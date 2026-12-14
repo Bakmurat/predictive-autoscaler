@@ -61,7 +61,7 @@ A latency claim needs a live experiment with a latency measurement, which this i
 
 ```sh
 python3.12 -m venv eval/.venv
-eval/.venv/bin/pip install "numpy>=1.26,<2.0" "pandas>=2.1" "scikit-learn>=1.3" "tensorflow>=2.15"
+eval/.venv/bin/pip install "numpy>=1.26,<2.0" "pandas>=2.1" "scikit-learn>=1.3" "tensorflow==2.21.0" "keras==3.15.1"
 
 eval/.venv/bin/python eval/offline_eval.py --quick           # smoke, about a minute
 eval/.venv/bin/python eval/offline_eval.py --full            # the reported run

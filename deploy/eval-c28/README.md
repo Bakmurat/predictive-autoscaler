@@ -641,7 +641,24 @@ kubeconfig, a local API server, the cluster UID in the records; it deletes only 
   itself: the Deployments differ in the image only, all pods are new and on the new digest, the ready endpoints are
   the new pods, the release's pods are untouched. Then cold completion: re-planned read-only until a fresh window is
   clean, because the new ingress keeps the dispatch counters of the old target pods it discovered for a while
-  (`retiredSeriesKeep`), and nothing is classified away. Then ONE unmodified `bounded.py` admission run, of which the
+  (`retiredSeriesKeep`), and nothing is classified away. Then the routes (stage `routes`).
+  (The bed is an installation whose release enforces NetworkPolicies, and its params say so, as a real
+  installation's do: only then does `prepare` render the route policies that let the operator reach the routes and
+  the forecast route reach the forecaster. Until this stage existed the bed's params said the opposite and its
+  operator could reach neither route, which no stage noticed.) Both route Deployments
+  must be served only by Ready pods of the new image, each route's Service must select exactly those pods and land
+  on the route port of their forwarding container, and each must forward one real request. For the metrics route
+  the operator's own telemetry query for one target, at one fixed past instant, goes through the route and directly
+  to the store, and both answers must be one well-formed series at that instant with identical data (an answer's own
+  text is never copied into a log). For the forecast route the forecaster's
+  serving certificate is read from the forecaster pod itself, a TLS connection through the route is then verified
+  (chain and name) against exactly that certificate and the route's DNS name, and `/health` and `/ready` must be
+  answered by the application over it. The trust mode is a pinned serving leaf: it does not establish trust under
+  the operator's CA, and a documented 503 from `/ready` shows that the answer was forwarded, not that the forecaster
+  is ready. No credential is read or used: this shows forwarding and the forecaster's liveness, not prediction
+  capability; and a port-forward to a Service enters the selected pod directly, so neither the ClusterIP path nor
+  NetworkPolicy behaviour is part of it (the PA conditions the operator reports are archived beside it as supporting
+  evidence from the real client). Then ONE unmodified `bounded.py` admission run, of which the
   origin's first minute is asserted (the generator ran before the origin; raw ingress samples bracket the minute
   from a zero; the reducer observes it). Then an endpoint leaves and another arrives, read from the ingress's own
   counters without and with requests.
