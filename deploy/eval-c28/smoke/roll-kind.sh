@@ -9,8 +9,10 @@
 #
 # Two scenarios, each on a cluster of its own (run one after the other; smoke/roll_kind.py describes every stage):
 #   forward (default; 12 replicas per target; about 90 minutes): install, bedcheck, forward (open; a roll whose
-#           executor is killed after two members; recovery; the reviewed resume; cold completion), admission (ONE
-#           unmodified bounded admission run: the origin's first minute), churn;
+#           executor is killed after two members; recovery; the reviewed resume; cold completion), routes (both routes
+#           forward real requests on the new image: the telemetry query through the metrics route, a verified TLS
+#           connection through the forecast route), admission (ONE unmodified bounded admission run: the origin's
+#           first minute), churn;
 #   reverse (4 replicas, a reduced size; about 10 minutes): install, bedcheck, reverse (a roll held and killed before
 #           the fourth member, then taken back through a successor transition).
 # What it does NOT show: a lost patch response (covered by the API-server test and the unit tests), the same endpoint
@@ -47,7 +49,7 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$IMAGES_FILE" ] && [ -n "$OUT" ] || { echo "roll-smoke: --images and --out are required" >&2; exit 2; }
 case "$SCENARIO" in
-  forward) DEFAULT_STAGES=(install bedcheck forward admission churn); DEFAULT_REPLICAS=12 ;;
+  forward) DEFAULT_STAGES=(install bedcheck forward routes admission churn); DEFAULT_REPLICAS=12 ;;
   reverse) DEFAULT_STAGES=(install bedcheck reverse); DEFAULT_REPLICAS=4 ;;
   *) echo "roll-smoke: --scenario is forward or reverse" >&2; exit 2 ;;
 esac

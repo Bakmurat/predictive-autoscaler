@@ -494,6 +494,9 @@ def test_the_app_refuses_to_start_with_a_qualification_it_cannot_honour(tmp_path
         app.default_service(env)
     monkeypatch.setattr(Q, "read_build_info", lambda path=Q.BUILD_INFO_PATH: EVAL)
     monkeypatch.setattr(app.time, "time", lambda: NOW)
+    # The service's own clock (ReceiptClock) reads time.time_ns: without this the basis below is judged at the real
+    # date, and the test stops passing on the day its fixed-date qualification expires (it did, on 2026-12-01).
+    monkeypatch.setattr(app.time, "time_ns", lambda: NOW * 1_000_000_000)
     svc = app.default_service(env)
     try:
         h = svc.health()

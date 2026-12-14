@@ -380,3 +380,308 @@ def test_the_result_is_published_only_after_a_successful_cleanup(stubbed):
     failed = run("failed", STUB_DRIVER_RC="1")                  # a failed driver is never a PASS, cleanup or not
     assert failed.returncode != 0 and "PASS" not in failed.stdout
     assert (tmp / "failed" / "cleanup.txt").read_text().startswith("deleted ")
+
+
+# --- the routes stage: both routes forward real requests on the new image ---------------------------------------------
+
+import contextlib  # noqa: E402
+import http.server  # noqa: E402
+import ssl  # noqa: E402
+import threading  # noqa: E402
+
+ROUTE_NAME = "c28-forecast-route.pa-eval-system.svc"
+QUERY = 'sum(rate(c28_ingress_requests_total{target="c28-demo-pa-n"}[60s]))'
+VECTOR = {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {}, "value": [1, "0"]}]}}
+HEALTHY = {"/health": (200, {"status": "healthy", "version": "0.1.0-preview", "state": "ok"}),
+           "/ready": (200, {"status": "ready"})}
+
+
+@pytest.fixture(scope="module")
+def certs(tmp_path_factory):
+    """A private CA and three leaf certificates signed by it (openssl): `a` and `b` carry the route's name, `c` does
+    not. Returns {name: (certificate file, key file)}."""
+    d = tmp_path_factory.mktemp("certs")
+
+    def ssl_(*args):
+        subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
+    ssl_("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.crt", "-days", "2",
+         "-subj", "/CN=test-ca")
+    for name, sans in (("a", f"DNS:{ROUTE_NAME},DNS:forecaster"), ("b", f"DNS:{ROUTE_NAME},DNS:forecaster"),
+                       ("c", "DNS:forecaster.pa-eval-system.svc")):
+        (d / f"{name}.ext").write_text(f"subjectAltName={sans}\n")
+        ssl_("req", "-newkey", "rsa:2048", "-nodes", "-keyout", f"{name}.key", "-out", f"{name}.csr", "-subj",
+             "/CN=forecaster")
+        ssl_("x509", "-req", "-in", f"{name}.csr", "-CA", "ca.crt", "-CAkey", "ca.key", "-CAcreateserial", "-out",
+             f"{name}.crt", "-days", "2", "-extfile", f"{name}.ext")
+    return {n: (str(d / f"{n}.crt"), str(d / f"{n}.key")) for n in "abc"}
+
+
+@contextlib.contextmanager
+def serving(answers, cert=None):
+    """A local HTTP(S) server answering `answers` {path without query: (status, JSON document or raw bytes)}; yields
+    its port and the list of the paths it was asked for."""
+    asked = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            code, doc = answers.get(self.path.split("?")[0], (404, {"error": "not found"}))
+            body = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+    httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    if cert is not None:
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(*cert)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
+    thread.start()
+    try:
+        yield httpd.server_address[1], asked
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+        thread.join(timeout=5)
+
+
+def route_pod(name, image=NEW, ready=True, image_id=None, terminating=False, started=True):
+    meta = {"name": name, "uid": "uid-" + name}
+    if terminating:
+        meta["deletionTimestamp"] = "2026-01-01T00:00:00Z"
+    return {"metadata": meta, "spec": {"containers": [{"name": "route", "image": image}]},
+            "status": {"conditions": [{"type": "Ready", "status": "True" if ready else "False",
+                                       "lastTransitionTime": "2026-01-01T00:00:00Z"}],
+                       "containerStatuses": [{"name": "route", "imageID": image if image_id is None else image_id}]
+                       if started else []}}
+
+
+@contextlib.contextmanager
+def routed(tmp_path, certs, metrics_direct=None, metrics_routed=None, pod_cert="a", route_cert="a",
+           forecaster=None, pods=None, fence=None, replicas=1, ready_replicas=None):
+    """A driver whose cluster is local servers: the store (direct), the metrics route, the forecaster pod and the
+    forecast route. Yields (driver, what each server was asked)."""
+    pods = pods or {n: [route_pod(n + "-1")] for n in RK.ROUTES}
+    forecaster = forecaster or HEALTHY
+    direct = {"/prometheus/api/v1/query": metrics_direct or (200, VECTOR)}
+    via = {"/prometheus/api/v1/query": metrics_routed or (200, VECTOR)}
+    with serving(direct) as (dport, dasked), serving(via) as (mport, masked), \
+            serving(forecaster, certs[pod_cert]) as (pport, _pa), serving(forecaster, certs[route_cert]) as (rport, rasked):
+        s = smoke(tmp_path, stages=("routes",))
+        os.makedirs(s.work, exist_ok=True)
+        s.a.query_api = f"http://127.0.0.1:{dport}/prometheus"
+        s.guard = lambda: None
+        s.status = lambda: {"fence": fence}
+        seen = []
+
+        def kj(*args):
+            seen.append(args)
+            kind, name = args[3], args[4] if len(args) > 4 else None
+            if kind == "deployment":
+                return {"spec": {"replicas": replicas, "selector": {"matchLabels": {"app": name}}},
+                        "status": {"readyReplicas": replicas if ready_replicas is None else ready_replicas}}
+            if kind == "service":
+                return {"spec": {"ports": [{"port": 8481 if name == "c28-metrics-route" else 8443}]}}
+            if kind == RK.PA:
+                return {"status": {"metricSource": {"query": QUERY}}}
+            if kind == "pods" and "component=forecaster" in args[-1]:
+                fc = route_pod("forecaster-1")
+                fc["spec"]["containers"] = [{"name": "forecaster", "image": "x", "ports": [{"containerPort": 8443}]}]
+                return {"items": [fc]}
+            if kind == "pods":
+                return {"items": pods[args[-1].split("=")[1]]}
+            raise AssertionError(args)
+        s.kj = kj
+        targets = {"svc/c28-metrics-route": mport, "pod/forecaster-1": pport, "svc/c28-forecast-route": rport}
+        forwards = []
+
+        @contextlib.contextmanager
+        def forwarded(target, port):
+            forwards.append((target, port))
+            yield targets[target]
+        s.forwarded = forwarded
+        yield s, {"direct": dasked, "metrics": masked, "forecast": rasked, "kj": seen, "forwards": forwards}
+
+
+def test_routes_proves_identity_then_one_real_request_through_each_route(tmp_path, certs):
+    with routed(tmp_path, certs) as (s, asked):
+        s.routes()
+        out = json.load(open(os.path.join(s.work, "routes.json")))
+    assert asked["forwards"] == [("svc/c28-metrics-route", 8481), ("pod/forecaster-1", 8443),
+                                 ("svc/c28-forecast-route", 8443)]
+    assert len(asked["direct"]) == len(asked["metrics"]) == 1 and asked["direct"] == asked["metrics"]
+    assert "query=sum%28rate%28c28_ingress_requests_total" in asked["metrics"][0] and "&time=" in asked["metrics"][0]
+    assert time.time() - 300 < out["metrics"]["time"] <= time.time() - 119          # a settled, past instant
+    assert out["metrics"]["query"] == QUERY and out["metrics"]["equals_direct"] is True
+    assert asked["forecast"] == ["/health", "/ready"]
+    assert out["forecast"]["server_name"] == ROUTE_NAME and out["forecast"]["verified"] is True
+    assert len(out["forecast"]["certificate_sha256"]) == 64 and out["forecast"]["tls"].startswith("TLSv1.")
+    assert out["forecast"]["health"] == {"http": 200, "status": "healthy", "version": "0.1.0-preview"}
+    assert out["forecast"]["ready"] == {"http": 200, "answer": "ready"}
+    assert {n: [p["name"] for p in out["pods"][n]] for n in RK.ROUTES} == {n: [n + "-1"] for n in RK.ROUTES}
+    assert "NOT prediction capability" in out["shows"] and "ClusterIP" in out["shows"]
+    assert not any("secret" in " ".join(map(str, a)).lower() for a in asked["kj"])   # no Secret is asked for
+    assert [c["check"][:28] for c in s.checks] == ["both routes are served only ", "the operator's telemetry que",
+                                                   "a TLS connection through the"]
+
+
+@pytest.mark.parametrize("pod", [
+    route_pod("x", image=OLD), route_pod("x", image=OLD, image_id=NEW), route_pod("x", ready=False),
+    route_pod("x", terminating=True),
+    route_pod("x", image_id=OLD), route_pod("x", image_id=""), route_pod("x", started=False), None, "two"])
+def test_a_route_not_served_by_exactly_its_ready_pods_of_the_new_image_fails_before_any_request(tmp_path, certs, pod):
+    listed = [] if pod is None else [route_pod("x"), route_pod("y")] if pod == "two" else [pod]
+    for broken in RK.ROUTES:
+        pods = {n: [route_pod(n + "-1")] for n in RK.ROUTES}
+        pods[broken] = listed
+        with routed(tmp_path, certs, pods=pods) as (s, asked):
+            with pytest.raises(RK.Failed, match=f"{broken} is not served by exactly its 1 Ready"):
+                s.routes()
+            assert asked["forwards"] == [] and asked["direct"] == []
+
+
+def test_a_route_whose_deployment_does_not_report_all_replicas_ready_fails(tmp_path, certs):
+    with routed(tmp_path, certs, ready_replicas=0) as (s, asked):
+        with pytest.raises(RK.Failed, match="is not served by exactly its 1 Ready"):
+            s.routes()
+        assert asked["forwards"] == []
+
+
+def test_routes_refuses_an_open_transition_and_a_missing_new_image(tmp_path, certs):
+    with routed(tmp_path, certs, fence={"transition": "t"}) as (s, asked):
+        with pytest.raises(RK.Failed, match="routes runs after a COMPLETED roll: an image transition is still open"):
+            s.routes()
+        assert asked["kj"] == []
+    with routed(tmp_path, certs) as (s, _asked):
+        s.a.new_fixture = None
+        with pytest.raises(RK.Failed, match="routes needs --new-fixture"):
+            s.routes()
+
+
+TWO = {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {"a": "1"}, "value": [1, "0"]},
+                                                                         {"metric": {"a": "2"}, "value": [1, "0"]}]}}
+OTHER = {"status": "success", "data": {"resultType": "vector", "result": [{"metric": {}, "value": [1, "7"]}]}}
+
+
+@pytest.mark.parametrize("answers,text", [
+    (dict(metrics_routed=(200, OTHER)), "differs from the store's direct answer"),
+    (dict(metrics_routed=(502, {"error": "bad gateway"})), r"\(routed\) is not one series"),
+    (dict(metrics_routed=(502, VECTOR)), r"\(routed\) is not one series"),          # the status counts, not the body
+    (dict(metrics_routed=(200, {**VECTOR, "status": "error"})), r"\(routed\) is not one series"),
+    (dict(metrics_routed=(200, b"<html>")), r"\(routed\) is not one series"),
+    (dict(metrics_routed=(200, {"status": "error", "errorType": "x"})), r"\(routed\) is not one series"),
+    (dict(metrics_routed=(200, TWO), metrics_direct=(200, TWO)), r"\(direct\) is not one series"),
+    (dict(metrics_routed=(200, {"status": "success", "data": {"resultType": "vector", "result": []}}),
+          metrics_direct=(200, {"status": "success", "data": {"resultType": "vector", "result": []}})),
+     r"\(direct\) is not one series"),
+    (dict(metrics_direct=(200, {"status": "success", "data": {"resultType": "matrix", "result": [1]}})),
+     r"\(direct\) is not one series"),
+])
+def test_the_metrics_route_must_give_the_stores_own_answer_of_exactly_one_series(tmp_path, certs, answers, text):
+    with routed(tmp_path, certs, **answers) as (s, asked):
+        with pytest.raises(RK.Failed, match=text):
+            s.routes()
+        assert asked["forecast"] == [] and not os.path.exists(os.path.join(s.work, "routes.json"))
+
+
+@pytest.mark.parametrize("kw,text", [
+    (dict(route_cert="b"), "was not verified"),                       # another certificate, even of the same CA
+    (dict(pod_cert="c", route_cert="c"), "was not verified"),         # the forecaster's own, but not for the route
+    (dict(forecaster={"/health": (200, {"status": "starting", "version": "v"}), "/ready": (200, {"status": "ready"})}),
+     "/health through the forecast route is not the forecaster's answer"),
+    (dict(forecaster={"/health": (200, b"ok"), "/ready": (200, {"status": "ready"})}),
+     "/health through the forecast route is not the forecaster's answer"),
+    (dict(forecaster={"/health": (200, {"status": "healthy"}), "/ready": (200, {"status": "ready"})}),
+     "/health through the forecast route is not the forecaster's answer"),
+    (dict(forecaster={**HEALTHY, "/ready": (500, {"detail": {"error": "Boom"}})}), "/ready through the forecast route"),
+    (dict(forecaster={**HEALTHY, "/ready": (503, {"detail": {"error": "SomethingElse"}})}), "/ready through the"),
+    (dict(forecaster={**HEALTHY, "/ready": (200, {"status": "ok"})}), "/ready through the forecast route"),
+    (dict(forecaster={**HEALTHY, "/ready": (503, b"upstream gone")}), "/ready through the forecast route"),
+])
+def test_the_forecast_route_must_present_the_forecasters_certificate_for_its_name_and_its_answers(tmp_path, certs,
+                                                                                                 kw, text):
+    with routed(tmp_path, certs, **kw) as (s, _asked):
+        with pytest.raises(RK.Failed, match=text):
+            s.routes()
+        assert not os.path.exists(os.path.join(s.work, "routes.json"))
+
+
+@pytest.mark.parametrize("error", ["Starting", "StateUnavailable"])
+def test_a_documented_not_ready_answer_still_shows_forwarding(tmp_path, certs, error):
+    answers = {**HEALTHY, "/ready": (503, {"detail": {"error": error, "message": "m"}})}
+    with routed(tmp_path, certs, forecaster=answers) as (s, _asked):
+        s.routes()
+        assert json.load(open(os.path.join(s.work, "routes.json")))["forecast"]["ready"] == {"http": 503,
+                                                                                            "answer": error}
+
+
+def test_a_verified_get_trusts_exactly_the_given_certificate_and_the_given_name(certs):
+    der = {n: ssl.PEM_cert_to_DER_cert(open(certs[n][0]).read()) for n in "abc"}
+    with serving(HEALTHY, certs["a"]) as (port, asked):
+        got = RK.verified_get(port, ROUTE_NAME, der["a"], "/health")        # a CA-signed leaf as its own anchor
+        assert got["http"] == 200 and got["body"]["status"] == "healthy" and got["tls"].startswith("TLSv1.")
+        assert RK.verified_get(port, "forecaster", der["a"], "/ready")["body"] == {"status": "ready"}
+        for name, anchor in ((ROUTE_NAME, der["b"]), ("another.name", der["a"]), ("127.0.0.1", der["a"])):
+            n = len(asked)
+            with pytest.raises(RK.Failed, match="was not verified"):
+                RK.verified_get(port, name, anchor, "/health")
+            assert len(asked) == n                                           # and no request was sent over it
+    with serving(HEALTHY) as (port, _asked):                                 # a peer that does not speak TLS
+        with pytest.raises(RK.Failed, match="was not verified|no answer"):
+            RK.verified_get(port, ROUTE_NAME, der["a"], "/health")
+    with serving(HEALTHY, certs["a"]) as (port, _asked):
+        pass
+    with pytest.raises(RK.Failed, match="no answer to /health"):             # nothing listens any more
+        RK.verified_get(port, ROUTE_NAME, der["a"], "/health")
+
+
+def test_the_port_forward_is_ready_before_it_is_used_and_always_ended(tmp_path, monkeypatch):
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "kubectl").write_text(textwrap.dedent(f"""\
+        #!{sys.executable}
+        import socket, sys, time
+        open({str(tmp_path / 'argv')!r}, "w").write(" ".join(sys.argv[1:]))
+        if "svc/absent" in sys.argv:
+            sys.exit(1)
+        s = socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        s.bind(("127.0.0.1", int(sys.argv[-1].split(":")[0]))); s.listen(5)
+        while True:
+            c, _ = s.accept(); c.close()
+        """))
+    (fake / "kubectl").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{fake}{os.pathsep}{os.environ['PATH']}")
+    s = smoke(tmp_path)
+    started = []
+    real = subprocess.Popen
+    monkeypatch.setattr(RK.subprocess, "Popen", lambda *a, **kw: started.append(real(*a, **kw)) or started[-1])
+    with s.forwarded("svc/c28-metrics-route", 8481) as port:
+        import socket
+        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+        assert started[0].poll() is None
+    assert started[0].poll() is not None                                     # ended on leaving
+    argv = (tmp_path / "argv").read_text()
+    assert argv.endswith(f"-n pa-eval-system port-forward svc/c28-metrics-route {port}:8481")
+    assert f"--kubeconfig {s.kcfg} --context kind-x" in argv
+    with pytest.raises(RK.Failed, match="no port-forward to svc/absent within 30 s"):
+        with s.forwarded("svc/absent", 1):
+            raise AssertionError("not reached")
+    assert all(p.poll() is not None for p in started)
+    with pytest.raises(RuntimeError):                                        # ended on an error inside, too
+        with s.forwarded("svc/c28-metrics-route", 8481):
+            raise RuntimeError("inside")
+    assert all(p.poll() is not None for p in started) and len(started) == 3
+
+
+def test_the_forward_scenario_runs_the_routes_stage_right_after_the_completed_roll():
+    script = open(os.path.join(SMOKE, "roll-kind.sh")).read()
+    assert "forward) DEFAULT_STAGES=(install bedcheck forward routes admission churn);" in script
+    assert "reverse) DEFAULT_STAGES=(install bedcheck reverse);" in script
+    src = open(os.path.join(SMOKE, "roll_kind.py")).read()
+    body = src.split("    def routes(self):")[1].split("\n    # --- reverse")[0]
+    assert "secret" not in body.lower().replace("no credential", "") and "token" not in body.replace("no token", "")
+    assert src.count("ssl.CERT_NONE") == 1 and "CERT_NONE" not in src.split("def verified_get")[1].split("\nclass ")[0]

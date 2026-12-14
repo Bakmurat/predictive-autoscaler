@@ -18,6 +18,10 @@ Stages (each leaves its records, plans, receipts and observations under DIR):
              patch per member; what the cluster itself shows afterwards
   complete   cold completion (the zero-counter evidence and the telemetry gate, nothing substituted) before any
              request has been sent, re-planned until a fresh window is clean or the budget ends
+  routes     after a completed forward roll: both routes are served by Ready pods of the NEW image and forward real
+             requests (the operator's own telemetry query through the metrics route, identical to the store's direct
+             answer; a TLS connection through the forecast route verified against the forecaster's own certificate
+             and the route's name, answered by the application). No credential is used
   reverse    (a second cluster) open; roll, held by a smoke-only barrier before the fourth member's patch and killed
              there; the mixed state asserted; a successor transition with the ORIGINAL params (kind reverse); the
              fence continuous; the three members rolled back; completion without an observer, with its limitation
@@ -29,17 +33,23 @@ Stages (each leaves its records, plans, receipts and observations under DIR):
 """
 
 import argparse
+import contextlib
 import copy
 import glob
+import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
 import signal
+import socket
+import ssl
 import stat
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -52,6 +62,8 @@ CHART = os.path.join(ROOT, "charts", "predictive-autoscaler")
 OWNER, DEMO = "c28-roll-owner", "c28-roll-demo"
 STORAGE_CLASS = "c28-retained"
 TARGETS = ("c28-demo-pa-n", "c28-demo-pa-r")
+ROUTE_NS, ROUTES = "pa-eval-system", ("c28-metrics-route", "c28-forecast-route")
+PA = "predictiveautoscalers.autoscaling.devkuban.com"
 # What the UNMODIFIED telemetry gate says about an image whose counters are born at the first request, and nothing else
 COLD_GAP = frozenset(f"telemetry {kind}/{t}: no series" for kind in ("ingress", "requests") for t in TARGETS)
 MEMBERS = (("pa-eval-system", "c28-forecast-route"), ("pa-eval-system", "c28-metrics-route"), ("demo", "c28-ingress"),
@@ -63,6 +75,53 @@ SYSTEM_DAEMONSETS = (("kube-system", "kindnet"), ("kube-system", "kube-proxy"),
 class Failed(Exception):
     pass
 
+
+
+class _Named(http.client.HTTPSConnection):
+    """HTTPS to a local port, verified against the NAME the certificate must carry (not the loopback address)."""
+
+    def __init__(self, port, name, context):
+        super().__init__("127.0.0.1", port, timeout=15, context=context)
+        self.name, self.context, self.served, self.version = name, context, None, None
+
+    def connect(self):
+        raw = socket.create_connection(("127.0.0.1", self.port), timeout=15)
+        try:
+            self.sock = self.context.wrap_socket(raw, server_hostname=self.name)
+        except BaseException:
+            raw.close()
+            raise
+        self.served, self.version = self.sock.getpeercert(binary_form=True), self.sock.version()
+
+
+def verified_get(port, name, certificate, path):
+    """One GET over a TLS connection to 127.0.0.1:port that is VERIFIED: the peer must present a chain that ends in
+    exactly `certificate` (DER; it is the only trust anchor), valid now and valid for `name`. Returns the status, the
+    JSON body (None when it is not JSON) and the TLS version; raises Failed when the connection is not verified."""
+    strict = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)       # verification and the name check are its defaults
+    if strict.verify_mode != ssl.CERT_REQUIRED or not strict.check_hostname:
+        raise Failed("this Python's TLS client context does not verify by default")
+    strict.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN   # the given certificate itself is the anchor
+    strict.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(certificate))
+    conn = _Named(port, name, strict)
+    try:
+        conn.request("GET", path, headers={"Host": name, "Connection": "close"})
+        r = conn.getresponse()
+        body = r.read(1 << 16)
+    except ssl.SSLError as e:
+        raise Failed(f"the TLS connection for {name} was not verified: {getattr(e, 'reason', None) or type(e).__name__}"
+                     ) from None
+    except (OSError, http.client.HTTPException) as e:
+        raise Failed(f"no answer to {path} for {name}: {type(e).__name__}") from None
+    finally:
+        conn.close()
+    if conn.served != certificate:
+        raise Failed(f"the peer for {name} did not present the expected certificate")
+    try:
+        doc = json.loads(body)
+    except ValueError:
+        doc = None
+    return {"http": r.status, "body": doc, "tls": conn.version}
 
 class Smoke:
     def __init__(self, a):
@@ -617,6 +676,157 @@ class Smoke:
             raise Failed(f"after completion: verify exit {rc}, status {self.status()}")
         self.ok("cold completion: zero-valued counters of the replacement processes and a clean telemetry gate, "
                 "before any request was sent", out["data"]["zero_counters"]["file"])
+
+    # --- routes: both routes forward real requests on the NEW image (after the completed forward roll) ---------------
+    @contextlib.contextmanager
+    def forwarded(self, target, port):
+        """A local port that kubectl forwards to `target` (svc/<name> or pod/<name>) of the control namespace; yields
+        the port once it accepts connections. A forward to a Service reaches the pod the Service selects: kube-proxy's
+        ClusterIP path is not part of it."""
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            local = s.getsockname()[1]
+        p = subprocess.Popen(["kubectl", "--kubeconfig", self.kcfg, "--context", self.ctx, "-n", ROUTE_NS,
+                              "port-forward", target, f"{local}:{port}"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        try:
+            end = time.time() + 30
+            while True:
+                try:
+                    socket.create_connection(("127.0.0.1", local), timeout=2).close()
+                    break
+                except OSError:
+                    if p.poll() is not None or time.time() > end:
+                        raise Failed(f"no port-forward to {target} within 30 s") from None
+                    time.sleep(0.5)
+            yield local
+        finally:
+            p.kill()
+            p.wait()
+
+    @staticmethod
+    def get_json(url):
+        """(status, JSON document or None) of one plain-HTTP GET."""
+        try:
+            with urllib.request.urlopen(url, timeout=30) as r:
+                code, body = r.status, r.read(1 << 22)
+        except urllib.error.HTTPError as e:
+            code, body = e.code, e.read(1 << 22)
+        except OSError as e:
+            raise Failed(f"no answer from {urllib.parse.urlsplit(url).netloc}: {type(e).__name__}") from None
+        try:
+            return code, json.loads(body)
+        except ValueError:
+            return code, None
+
+    @staticmethod
+    def pod_facts(p):
+        st = p.get("status") or {}
+        ready = [c for c in st.get("conditions") or [] if c["type"] == "Ready"]
+        return {"name": p["metadata"]["name"], "uid": p["metadata"]["uid"],
+                "terminating": bool(p["metadata"].get("deletionTimestamp")),
+                "ready": bool(ready) and ready[0]["status"] == "True",
+                "ready_since": ready[0].get("lastTransitionTime") if ready else None,
+                "images": [c["image"] for c in p["spec"]["containers"]],
+                "image_ids": [c.get("imageID") or "" for c in st.get("containerStatuses") or []]}
+
+    def routes(self):
+        """After a completed forward roll, both routes are served by Ready pods of the NEW image and forward real
+        requests:
+          metrics   the operator's own telemetry query for one target, at one fixed past instant, is sent through the
+                    metrics route and directly to the store; both must answer success with exactly one series and
+                    identical data;
+          forecast  the forecaster's serving certificate is read from the forecaster pod itself; a TLS connection
+                    through the forecast route is then VERIFIED (chain and name) against exactly that certificate
+                    and the route's DNS name, the name the operator uses, and /health and /ready must be answered by
+                    the application over it.
+        No credential is read or used, so this shows forwarding and the application's liveness, not prediction
+        capability. A forward to a Service reaches the pod the Service selects; the ClusterIP path is the operator's
+        own and is not part of this probe."""
+        self.guard()
+        self.demo = getattr(self, "demo", os.path.join(self.work, "demo.json"))
+        new = self.a.new_fixture
+        if not new:
+            raise Failed("routes needs --new-fixture")
+        if self.status()["fence"] is not None:
+            raise Failed("routes runs after a COMPLETED roll: an image transition is still open")
+        digest, out, ports = new.rsplit("@", 1)[1], {"image": new, "pods": {}}, {}
+        for name in ROUTES:
+            dep = self.kj("-n", ROUTE_NS, "get", "deployment", name)
+            svc = self.kj("-n", ROUTE_NS, "get", "service", name)
+            sel = ",".join(f"{k}={v}" for k, v in sorted(dep["spec"]["selector"]["matchLabels"].items()))
+            facts = [self.pod_facts(p) for p in self.kj("-n", ROUTE_NS, "get", "pods", "-l", sel)["items"]]
+            bad = [f["name"] for f in facts if f["terminating"] or not f["ready"] or f["images"] != [new]
+                   or not f["image_ids"] or any(digest not in i for i in f["image_ids"])]
+            want = dep["spec"]["replicas"]
+            if bad or not facts or len(facts) != want or (dep.get("status") or {}).get("readyReplicas") != want:
+                raise Failed(f"{name} is not served by exactly its {want} Ready pod(s) of the new image: {facts}")
+            if len(svc["spec"]["ports"]) != 1:
+                raise Failed(f"{name}: the Service does not have exactly one port")
+            ports[name], out["pods"][name] = svc["spec"]["ports"][0]["port"], facts
+        self.ok("both routes are served only by Ready pods of the new image",
+                json.dumps({n: [f["name"] for f in out["pods"][n]] for n in ROUTES}))
+
+        query = self.kj("-n", "demo", "get", PA, TARGETS[0])["status"]["metricSource"]["query"]
+        base = urllib.parse.urlsplit(self.a.query_api)
+        at = int(time.time()) - 120                        # a settled instant: both answers describe the same data
+        path = base.path.rstrip("/") + "/api/v1/query?" + urllib.parse.urlencode({"query": query, "time": at})
+        answers = {"direct": self.get_json(f"{base.scheme}://{base.netloc}{path}")}
+        with self.forwarded("svc/c28-metrics-route", ports["c28-metrics-route"]) as local:
+            answers["routed"] = self.get_json(f"http://127.0.0.1:{local}{path}")
+        for how, (code, doc) in answers.items():
+            data = (doc or {}).get("data") if isinstance(doc, dict) else None
+            if code != 200 or (doc or {}).get("status") != "success" or not isinstance(data, dict) or \
+                    data.get("resultType") != "vector" or len(data.get("result") or []) != 1:
+                raise Failed(f"the telemetry query ({how}) is not one series of a successful instant query: HTTP "
+                             f"{code}, {json.dumps(doc)[:300]}")
+        if answers["routed"][1]["data"] != answers["direct"][1]["data"]:
+            raise Failed("the metrics route's answer differs from the store's direct answer for the same instant")
+        sha = hashlib.sha256(json.dumps(answers["routed"][1]["data"], sort_keys=True).encode()).hexdigest()
+        out["metrics"] = {"query": query, "time": at, "service_port": ports["c28-metrics-route"], "http": 200,
+                          "series": 1, "data_sha256": sha, "equals_direct": True}
+        self.ok("the operator's telemetry query through the metrics route equals the store's direct answer",
+                f"one series at {at}, data sha256 {sha[:12]}")
+
+        fc = [p for p in self.kj("-n", ROUTE_NS, "get", "pods", "-l", "app.kubernetes.io/instance=pa-eval,"
+                                 "app.kubernetes.io/component=forecaster")["items"]
+              if self.pod_facts(p)["ready"] and not p["metadata"].get("deletionTimestamp")]
+        if len(fc) != 1:
+            raise Failed(f"not exactly one Ready forecaster pod: {[p['metadata']['name'] for p in fc]}")
+        fport = next(p["containerPort"] for c in fc[0]["spec"]["containers"] if c["name"] == "forecaster"
+                     for p in c.get("ports") or [])
+        loose = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)    # ONLY to read the certificate the forecaster itself serves
+        loose.check_hostname, loose.verify_mode = False, ssl.CERT_NONE
+        with self.forwarded(f"pod/{fc[0]['metadata']['name']}", fport) as local:
+            try:
+                with socket.create_connection(("127.0.0.1", local), timeout=15) as raw:
+                    with loose.wrap_socket(raw) as tls:
+                        own = tls.getpeercert(binary_form=True)
+            except OSError as e:
+                raise Failed(f"no TLS handshake with the forecaster pod: {type(e).__name__}") from None
+        name, health = f"c28-forecast-route.{ROUTE_NS}.svc", {}
+        with self.forwarded("svc/c28-forecast-route", ports["c28-forecast-route"]) as local:
+            for path in ("/health", "/ready"):
+                health[path] = verified_get(local, name, own, path)
+        code, doc = health["/health"]["http"], health["/health"]["body"]
+        if code != 200 or not isinstance(doc, dict) or doc.get("status") != "healthy" or not doc.get("version"):
+            raise Failed(f"/health through the forecast route is not the forecaster's answer: HTTP {code}")
+        code, doc = health["/ready"]["http"], health["/ready"]["body"]
+        detail = (doc.get("detail") if isinstance(doc, dict) else None) or {}
+        if not ((code == 200 and doc == {"status": "ready"}) or
+                (code == 503 and isinstance(detail, dict) and detail.get("error") in ("Starting", "StateUnavailable"))):
+            raise Failed(f"/ready through the forecast route is not one of the forecaster's answers: HTTP {code}")
+        out["forecast"] = {
+            "server_name": name, "service_port": ports["c28-forecast-route"], "verified": True,
+            "certificate_sha256": hashlib.sha256(own).hexdigest(), "tls": health["/health"]["tls"],
+            "health": {"http": 200, "status": "healthy", "version": health["/health"]["body"]["version"]},
+            "ready": {"http": code, "answer": "ready" if code == 200 else detail.get("error")}}
+        out["shows"] = ("forwarding through both routes on the new image and the forecaster's liveness; NOT "
+                        "prediction capability (no token is used) and not the ClusterIP path")
+        self.write("routes.json", out)
+        self.ok("a TLS connection through the forecast route, verified against the forecaster's own certificate and "
+                "the route's name, is answered by the application",
+                f"{name}: /health 200 healthy, /ready {code} {out['forecast']['ready']['answer']}")
 
     # --- reverse: a partial roll taken back through a successor transition (the second cluster) ----------------------
     def reverse(self):

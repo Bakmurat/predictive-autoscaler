@@ -641,7 +641,15 @@ kubeconfig, a local API server, the cluster UID in the records; it deletes only 
   itself: the Deployments differ in the image only, all pods are new and on the new digest, the ready endpoints are
   the new pods, the release's pods are untouched. Then cold completion: re-planned read-only until a fresh window is
   clean, because the new ingress keeps the dispatch counters of the old target pods it discovered for a while
-  (`retiredSeriesKeep`), and nothing is classified away. Then ONE unmodified `bounded.py` admission run, of which the
+  (`retiredSeriesKeep`), and nothing is classified away. Then the routes (stage `routes`): both route Deployments
+  must be served only by Ready pods of the new image, and each must forward one real request. For the metrics route
+  the operator's own telemetry query for one target, at one fixed past instant, goes through the route and directly
+  to the store, and both answers must be one series with identical data. For the forecast route the forecaster's
+  serving certificate is read from the forecaster pod itself, a TLS connection through the route is then verified
+  (chain and name) against exactly that certificate and the route's DNS name, and `/health` and `/ready` must be
+  answered by the application over it. No credential is read or used: this shows forwarding and the forecaster's
+  liveness, not prediction capability; and a port-forward to a Service reaches the pod the Service selects, so the
+  ClusterIP path is not part of it. Then ONE unmodified `bounded.py` admission run, of which the
   origin's first minute is asserted (the generator ran before the origin; raw ingress samples bracket the minute
   from a zero; the reducer observes it). Then an endpoint leaves and another arrives, read from the ingress's own
   counters without and with requests.
