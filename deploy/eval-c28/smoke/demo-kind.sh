@@ -17,9 +17,11 @@
 #                                                      demonstration objects of ANOTHER run id, run the generator from
 #                                                      the reviewed k6 image by digest with a 3-minute smoke segment
 #                                                      (a StatefulSet with one replica: at most one generator pod),
-#                                                      and check placement, the single generator pod, a planned
-#                                                      restart with exit 0, the records in the pod log, and the
-#                                                      reduction against the ingress's raw samples
+#                                                      and check placement, the single generator pod, the first
+#                                                      two incarnations (each ended with exit 0 at its segment
+#                                                      boundary; each one's log saved as it ends, see demo_kind.py
+#                                                      incarnations), and their reduction against the ingress's
+#                                                      raw samples in a window fixed before any record is read
 #   deploy/eval-c28/smoke/demo-kind.sh --images images.json
 #                                                      FULL mode with the reviewed images of a c28-images/v1 file
 #                                                      (fixture and generator): pulled BY DIGEST on the nodes from
@@ -944,44 +946,59 @@ PY
   exit 0
 fi
 
-# --- a planned restart: the segment ends, k6 exits 0, the kubelet starts the next incarnation -------------------------
-restarted() {
-  [ "$(k -n "$NS" get pods -l app.kubernetes.io/name=c28-demo-generator \
-        -o jsonpath='{.items[0].status.containerStatuses[0].lastState.terminated.exitCode}')" = 0 ]
-}
-wait_for $(( (SEGMENT_MINUTES * 2 + 2) * 60 )) "the generator's first segment ended with exit 0" restarted
-[ "$(gen_pods)" = 1 ] || die "the planned restart left $(gen_pods) generator pods"
-pass "the generator exited 0 at its segment boundary and was restarted in place (one pod throughout)"
-log "collecting seven more minutes of the second incarnation"
-sleep 420
+# --- two incarnations, each one's log saved as it ends ---------------------------------------------------------------
+# The generator ends a segment with exit 0 and the kubelet starts the next incarnation in the same pod, at every
+# boundary. The kubelet keeps one earlier container's log, so each required incarnation's log is read while its
+# container is the pod's last terminated one (demo_kind.py incarnations: which container that is, is decided only
+# while the next one runs; the log must lie inside that container's lifetime; a missed incarnation, a log that cannot
+# be attributed and a passed deadline are refusals). What is judged is fixed here, before a record is read:
+#   - the incarnations: the first two of this pod, both ended at their segment boundary;
+#   - the window: from the minute the generator was first seen running to the second incarnation's segment boundary;
+#   - the ingress: for each target a sample later than the window's end, waited for with a deadline.
+WANT=2; POD=c28-demo-generator-0
+"$PY" "$SMOKE_DIR/demo_kind.py" incarnations --kubeconfig "$KCFG" --context "kind-$CLUSTER" --namespace "$NS" \
+  --name c28-demo-generator --pod "$POD" --want "$WANT" --first-started-by "$GEN_STARTED" \
+  --deadline $(( (SEGMENT_MINUTES * (WANT + 1) + 2) * 60 )) --out "$WORK" \
+  || die "the generator's first $WANT incarnations could not be collected as they ended"
+[ "$(gen_pods)" = 1 ] || die "the planned restarts left $(gen_pods) generator pods"
+pass "the generator's first $WANT incarnations exited 0 at their segment boundaries in one pod; each log was read while its container was the last terminated one"
 
 # --- the records and the reduction -----------------------------------------------------------------------------------
 guard
-POD="$(k -n "$NS" get pods -l app.kubernetes.io/name=c28-demo-generator -o jsonpath='{.items[0].metadata.name}')"
-k -n "$NS" logs "$POD" --previous > "$WORK/pod-previous.log" 2>/dev/null || true
-k -n "$NS" logs "$POD" > "$WORK/pod.log"
+END_MS="$("$PY" -c 'import json, sys; print(json.load(open(sys.argv[1]))["window_end_ms"])' "$WORK/incarnations.json")"
+case "$END_MS" in ""|*[!0-9]*) die "the window's end could not be read from incarnations.json" ;; esac
+[ $(( END_MS % 60000 )) = 0 ] || die "the window's end $END_MS is not a whole minute"
+START="$(date -u -d "@$(( (GEN_STARTED / 60) * 60 ))" +%Y-%m-%dT%H:%M:%SZ)"
+END="$(date -u -d "@$(( END_MS / 1000 ))" +%Y-%m-%dT%H:%M:%SZ)"
+log "window fixed before the reduction: $START to $END (the second incarnation's segment boundary)"
 k -n "$NS" get configmap c28-demo-generator -o jsonpath='{.data.config\.json}' > "$WORK/config.json"
-for t in c28-demo-pa-n c28-demo-pa-r; do
-  k get --raw "/api/v1/namespaces/monitoring/services/vm:8428/proxy/api/v1/query?query=c28_ingress_requests_total%7Btarget%3D%22$t%22%7D%5B30m%5D" \
-    > "$WORK/ingress-$t.json" || die "the ingress samples of $t could not be read"
-done
-"$PY" - "$WORK" <<'PY'
+ingress_brackets_end() {                    # both targets: one raw series whose last sample is later than the end
+  local t
+  for t in c28-demo-pa-n c28-demo-pa-r; do
+    k get --raw "/api/v1/namespaces/monitoring/services/vm:8428/proxy/api/v1/query?query=c28_ingress_requests_total%7Btarget%3D%22$t%22%7D%5B30m%5D" \
+      > "$WORK/ingress-$t.json.new" || return 1
+    mv "$WORK/ingress-$t.json.new" "$WORK/ingress-$t.json"
+  done
+  "$PY" - "$WORK" "$END_MS" <<'PY'
 import json, sys
-d = sys.argv[1]
+d, end_s = sys.argv[1], int(sys.argv[2]) / 1000.0
 out = {}
 for t in ("c28-demo-pa-n", "c28-demo-pa-r"):
     res = json.load(open(f"{d}/ingress-{t}.json"))["data"]["result"]
     assert len(res) == 1, f"{t}: expected one raw series, got {len(res)}"
     out[t] = [[float(ts), float(v)] for ts, v in res[0]["values"]]
+    assert out[t] and out[t][-1][0] > end_s, f"{t}: no sample after the window's end yet"
 json.dump(out, open(d + "/ingress.json", "w"))
 PY
-START="$(date -u -d "@$(( (GEN_STARTED / 60) * 60 ))" +%Y-%m-%dT%H:%M:%SZ)"
-END="$(date -u -d "@$(( ($(date +%s) / 60 - 3) * 60 ))" +%Y-%m-%dT%H:%M:%SZ)"
-c28 demo-reduce --config "$WORK/config.json" --log "$WORK/pod-previous.log" --log "$WORK/pod.log" \
+}
+wait_for 120 "an ingress sample of each target later than the window's end" ingress_brackets_end
+LOGS=(); for n in $(seq 1 "$WANT"); do LOGS+=(--log "$WORK/incarnation-$n.log"); done
+c28 demo-reduce --config "$WORK/config.json" "${LOGS[@]}" \
   --ingress "$WORK/ingress.json" --start "$START" --end "$END" --out "$WORK/reduction.json"
-"$PY" - "$WORK/reduction.json" <<'PY'
+"$PY" - "$WORK/reduction.json" "$WORK/incarnations.json" <<'PY'
 import json, sys
-red = json.load(open(sys.argv[1]))
+red, want = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))
+ids = [i["incarnation"] for i in want["incarnations"]]
 allowed = {"incarnation_boundary", "ingress_gap", "before_first_record"}
 for target, t in red["targets"].items():
     s = t["summary"]
@@ -990,13 +1007,17 @@ for target, t in red["targets"].items():
     assert not odd, (target, odd, [(r["minute"], r["state"], r["reasons"]) for r in t["rows"]])
     tot = s["observed_totals"]
     assert tot["dropped"] == 0 and tot["dispatched"] == tot["due"] == tot["intended"] > 0, (target, tot)
-incs = {i["incarnation"]: i for i in red["incarnations"]}
-assert len(incs) >= 2 and any(i["ended"] == "segment-end" for i in incs.values()), incs
+    mine = [i for i in red["incarnations"] if i["target"] == target]
+    # exactly the incarnations that were collected, in order, each complete: nothing missing between or before them
+    assert [i["incarnation"] for i in mine] == ids, (target, [i["incarnation"] for i in mine], ids)
+    assert all(i["ended"] == "segment-end" and i["start_record"] == "valid" and i["lost_lines"] == 0 for i in mine), mine
+assert sorted(red["targets"]) == ["c28-demo-pa-n", "c28-demo-pa-r"], sorted(red["targets"])
 assert red["log"]["records"] > 0
+assert red["end_ms"] == want["window_end_ms"], (red["end_ms"], want["window_end_ms"])
 print("reduction:", json.dumps({t: v["summary"]["states"] for t, v in red["targets"].items()}),
-      f"incarnations {len(incs)}, other log lines {red['log']['other']}")
+      f"incarnations {len(ids)}, other log lines {red['log']['other']}")
 PY
-pass "records in the pod log reduce to observed minutes from the recorded origin; two incarnations, the first ended at its segment boundary"
+pass "records of the two collected incarnations reduce to observed minutes from the recorded origin, in a window fixed beforehand"
 
 # --- memory (R2-18): what the generator really uses at this rate, for the record -------------------------------------
 MEM="$(k -n "$NS" exec "$POD" -- cat /sys/fs/cgroup/memory.current 2>/dev/null || true)"

@@ -461,6 +461,30 @@ status at a segment end; it is functionality, not evidence. **Not run for the 28
 therefore exercised the default full mode's own checks. The generator's restart and replacement were run on kind
 (next paragraph).
 
+**The full mode's default path collects each incarnation's log as it ends (2026-12-14).** The generator restarts in
+place at every segment boundary and the kubelet keeps the log of one earlier container only. The default path used to
+read `kubectl logs` and `kubectl logs --previous` once, seven minutes after the first restart; with 3-minute segments
+those were the third and fourth incarnations, and its window (ending three minutes before the read) held no fully
+recorded minute: a qualifying run of 2026-12-14 failed there with `observed: 0`. Now `demo_kind.py incarnations` saves
+the log of each of the first two incarnations while its container is the pod's last terminated one. Which container
+that is, is decided only while a container is running (the kubelet gives each container the count of those before
+it, so with container count+1 running the last terminated one is number count; in back-off the count is ambiguous
+and nothing is read). The text read must lie inside that container's lifetime as the API reports it (2 s allowed for
+whole-second timestamps), and the pod's last terminated container must be the same after the read as before. It
+refuses: a count ahead of the saved logs (a short or failed incarnation in between counts too), another container
+than the one seen running, another pod, a non-zero exit, a first container that started after the generator was
+first seen running, a restart more than 90 s late, a log that is not exactly one complete incarnation, and a passed
+deadline (checked before every read, after it, and before the log is saved; each read's timeout is what is left).
+The window is fixed before any
+record is reduced: from the minute the generator was first seen running to the second incarnation's segment
+boundary; the smoke waits (bounded) for an ingress sample later than that end for each target. The pass criteria are
+the earlier ones (`observed >= 2` per target, no reason outside the three expected ones, exact totals) plus: exactly
+the collected incarnations, in order, each ended at its segment boundary with a valid start record and no lost line.
+The helper's self-test (in `--render-only`, so in `scripts/verify.sh`) covers several boundaries passing before the
+first read, a restart delayed by the kubelet's back-off, a short failed incarnation in between, another container's
+log under an unchanged status, a restart during the read, a log arriving after the deadline, and missing or
+incomplete logs.
+
 **On a kind cluster (2026-11-11, `demo-kind.sh --replacement --images`, the laptop bed; functionality, not
 evidence).** The reviewed fixture and k6 images by digest, no operator and no forecaster, the schedule placed at its
 daily peak with 17.5 rps per replica (about 157 arrivals a second per target), 3-minute smoke segments, remote write
