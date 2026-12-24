@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -43,6 +44,11 @@ func CheckCRDRevision(ctx context.Context, rd client.Reader, required int) error
 	crd := &metav1.PartialObjectMetadata{}
 	crd.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
 	if err := rd.Get(ctx, client.ObjectKey{Name: CRDName}, crd); err != nil {
+		if unreachable(err) {
+			return fmt.Errorf("the Kubernetes API cannot be reached (the CRD was not checked): %w; if the API server's address "+
+				"changed, a NetworkPolicy may still allow only the old one (chart value networkPolicy.kubeAPI.cidrs; compare "+
+				"kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes)", err)
+		}
 		return fmt.Errorf("read CRD %s: %w", CRDName, err)
 	}
 	raw, ok := crd.GetLabels()[CRDRevisionLabel]
@@ -59,6 +65,13 @@ func CheckCRDRevision(ctx context.Context, rd client.Reader, required int) error
 			"(kubectl apply --server-side -f charts/predictive-autoscaler/crds/) before upgrading", CRDName, n, required)
 	}
 	return nil
+}
+
+// unreachable reports whether err is a failure to reach the API server (no route, a refused or timed-out connection, the
+// check's own deadline), as opposed to an answer from it.
+func unreachable(err error) bool {
+	var n net.Error
+	return apierrors.ReasonForError(err) == metav1.StatusReasonUnknown && errors.As(err, &n)
 }
 
 // WaitForCRDRevision retries CheckCRDRevision with backoff (1 s doubling to 30 s) until it passes or ctx ends. While it
@@ -103,7 +116,11 @@ func WaitForCRDRevision(ctx context.Context, rd client.Reader, required int, pro
 			return nil
 		}
 		reason.Store(err.Error())
-		log.Info("Waiting for a compatible CRD before starting (not ready, no controller running)", "reason", err.Error())
+		msg := "Waiting for a compatible CRD before starting (not ready, no controller running)"
+		if unreachable(err) {
+			msg = "Waiting for the Kubernetes API before starting (not ready, no controller running)"
+		}
+		log.Info(msg, "reason", err.Error())
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
