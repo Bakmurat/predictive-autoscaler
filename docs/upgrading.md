@@ -1,5 +1,12 @@
 # Upgrading
 
+## Demand memory for scale-down (CRD revision 6)
+
+Revision 6 adds `spec.behavior.scaleDown.demandMemorySeconds` (default 0, off): a scale-down then respects the highest
+rate measured in the last this many seconds. Apply the CRD before the operator, as for every revision: an older CRD would
+prune the field and silently switch it off, so the operator waits, unready, until revision 6 is installed. Nothing
+changes for an autoscaler that does not set it.
+
 ## Wait allowances for the forecasting service and the metrics backend (behaviour change)
 
 One request to the forecasting service now waits at most 5 s (the client used to wait up to 120 s) and one metrics

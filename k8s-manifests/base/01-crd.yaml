@@ -9,7 +9,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
     controller-gen.kubebuilder.io/version: v0.20.1
   labels:
-    autoscaling.devkuban.com/crd-revision: "5"
+    autoscaling.devkuban.com/crd-revision: "6"
   name: predictiveautoscalers.autoscaling.devkuban.com
 spec:
   group: autoscaling.devkuban.com
@@ -82,6 +82,18 @@ spec:
                   scaleDown:
                     description: ScaleDown tunes scale-down.
                     properties:
+                      demandMemorySeconds:
+                        description: |-
+                          DemandMemorySeconds makes a scale-down respect the highest request rate measured in the last this many seconds,
+                          not only the current one: the smallest count it scales down to is the one that would serve that peak (with
+                          headroomPercent of spare capacity). It keeps capacity through short dips of a bursty workload, at the cost of
+                          more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
+                          a start, a leader change or a changed query, nothing is scaled down until it spans the whole time again.
+                          0, the default, disables it.
+                        format: int32
+                        maximum: 3600
+                        minimum: 0
+                        type: integer
                       headroomPercent:
                         default: 10
                         description: |-

@@ -27,17 +27,19 @@ def cases():
 def test_the_fixture_is_large_and_exercises_the_policy():
     cs = cases()
     decisions = [d for c in cs for d in c["decisions"]]
-    assert len(cs) == 48 and len(decisions) > 3000
+    assert len(cs) == 72 and len(decisions) > 3000
+    assert sum(c["input"].get("demand_memory_seconds", 0) > 0 for c in cs) == 24
     assert sum(d["applied"] < d["current"] for d in decisions) >= 50
     assert sum(d["cap_binding"] for d in decisions) >= 20
 
 
-@pytest.mark.parametrize("i", range(48))
+@pytest.mark.parametrize("i", range(72))
 def test_the_python_replay_matches_the_operators_decisions(i):
     c = cases()[i]
     inp = c["input"]
     params = P.PolicyParams(inp["Min"], inp["Max"], inp["capacity_rpm"], inp["headroom_percent"],
-                            inp["max_extra_replicas"], inp["max_extra_percent"])
+                            inp["max_extra_replicas"], inp["max_extra_percent"],
+                            demand_memory_seconds=inp.get("demand_memory_seconds", 0))
     steps = [P.Step(epoch(s["t"]), s["rpm"], s["upper_rps"]) for s in inp["Steps"]]
     got = P.replay(params, steps, inp["Min"])
     for d, want in zip(got, c["decisions"]):
@@ -45,6 +47,25 @@ def test_the_python_replay_matches_the_operators_decisions(i):
             want["current"], want["reactive"], want["predictive"], want["cap_binding"], want["desired"],
             want["applied"]), (want["t"], d)
     assert len(got) == len(c["decisions"])
+
+
+def test_a_demand_memory_holds_the_recent_peak_and_a_fresh_one_holds_everything():
+    p = P.PolicyParams(1, 12, 600, 0, 2, 50, demand_memory_seconds=1200)
+    rpm = [600] * 25 + [3000] + [600] * 40                       # a one-minute spike of five replicas at minute 25
+    got = [d.applied for d in P.replay(p, [P.Step(60 * i, r, None) for i, r in enumerate(rpm)], 3)]
+    plain = [d.applied for d in P.replay(P.PolicyParams(1, 12, 600, 0, 2, 50), [P.Step(60 * i, r, None) for i, r in enumerate(rpm)], 3)]
+    assert got[:20] == [3] * 20 and min(plain[:20]) == 1         # an incomplete memory keeps the count
+    assert got[25:50] == [5] * 25                                # held 1200 s, then the 300 s scale-down window
+    assert got[-1] == 1 and plain[25:32].count(5) == 7 and plain[40] == 1
+
+
+def test_the_policy_fingerprint_changes_only_with_a_demand_memory():
+    import dataclasses
+    from forecasting.contracts import canonical_json, sha256_hex
+    p = P.PolicyParams(1, 12, 600, 10, 2, 50)
+    old = {k: v for k, v in dataclasses.asdict(p).items() if k != "demand_memory_seconds"}
+    assert p.fingerprint() == sha256_hex(canonical_json({"schema": P.POLICY_SCHEMA, **old}))
+    assert dataclasses.replace(p, demand_memory_seconds=600).fingerprint() != p.fingerprint()
 
 
 # --- cost integrals -------------------------------------------------------------------------------------------------

@@ -26,9 +26,10 @@ const (
 	// CRDRevisionLabel is the label on the CRD that numbers its schema revision (a kubebuilder marker on the type).
 	CRDRevisionLabel = "autoscaling.devkuban.com/crd-revision"
 	// RequiredCRDRevision is the lowest CRD revision this operator works with.
-	RequiredCRDRevision = 5 // 2: spec.behavior.scaleDown.headroomPercent; 3: spec.metrics.requests.capacityPerReplica;
+	RequiredCRDRevision = 6 // 2: spec.behavior.scaleDown.headroomPercent; 3: spec.metrics.requests.capacityPerReplica;
 	// 4: the forecast contract v2 settings (spec.prediction), spec.behavior.startup and status.prediction;
-	// 5: spec.prediction.families (an older CRD would prune it, silently widening a naive-only autoscaler)
+	// 5: spec.prediction.families (an older CRD would prune it, silently widening a naive-only autoscaler);
+	// 6: spec.behavior.scaleDown.demandMemorySeconds (an older CRD would prune it, silently switching it off)
 )
 
 // CRDName is the operator's own CRD.

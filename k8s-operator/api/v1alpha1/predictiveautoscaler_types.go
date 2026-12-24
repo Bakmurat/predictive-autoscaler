@@ -65,6 +65,17 @@ type ScaleDownBehavior struct {
 	// +kubebuilder:default=10
 	// +optional
 	HeadroomPercent *int32 `json:"headroomPercent,omitempty"`
+
+	// DemandMemorySeconds makes a scale-down respect the highest request rate measured in the last this many seconds,
+	// not only the current one: the smallest count it scales down to is the one that would serve that peak (with
+	// headroomPercent of spare capacity). It keeps capacity through short dips of a bursty workload, at the cost of
+	// more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
+	// a start, a leader change or a changed query, nothing is scaled down until it spans the whole time again.
+	// 0, the default, disables it.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=3600
+	// +optional
+	DemandMemorySeconds *int32 `json:"demandMemorySeconds,omitempty"`
 }
 
 // DefaultScaleDownHeadroomPercent applies when spec.behavior.scaleDown.headroomPercent is absent.
@@ -76,6 +87,14 @@ func (s PredictiveAutoscalerSpec) ScaleDownHeadroomPercent() int32 {
 		return DefaultScaleDownHeadroomPercent
 	}
 	return *s.Behavior.ScaleDown.HeadroomPercent
+}
+
+// ScaleDownDemandMemorySeconds is the effective demand memory (0, off, when the field or a parent is absent).
+func (s PredictiveAutoscalerSpec) ScaleDownDemandMemorySeconds() int32 {
+	if s.Behavior == nil || s.Behavior.ScaleDown == nil || s.Behavior.ScaleDown.DemandMemorySeconds == nil {
+		return 0
+	}
+	return *s.Behavior.ScaleDown.DemandMemorySeconds
 }
 
 const (
@@ -357,7 +376,7 @@ type PredictiveAutoscalerStatus struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:shortName=pa
-//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=5"
+//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=6"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-options=Prune=false,Delete=false,ServerSideApply=true"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-wave=-1"
 //+kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.targetDeployment.name"

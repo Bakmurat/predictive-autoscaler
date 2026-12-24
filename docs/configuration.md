@@ -36,6 +36,7 @@ brackets (20 and 60). The same applies to `metrics.requests`. Set these fields e
 | `behavior.startup.minimumDelaySeconds` | int 0–3600 | no | 0 | yes | A floor for the budget, kept even when measurements are lower. |
 | `behavior.startup.actuationAllowanceSeconds` | int 0–300 | no | 15 | yes | Time for the forecast request and the `/scale` write. |
 | `behavior.scaleDown.headroomPercent` | int 0–99 | no | 10 | yes | Spare request capacity a scale-down must leave in the resulting fleet at the measured rate (see the decision rule). `0` disables it. |
+| `behavior.scaleDown.demandMemorySeconds` | int 0–3600 | no | 0 (off) | yes | A scale-down respects the highest rate measured in the last this many seconds instead of the current one. Keeps capacity through short dips of bursty traffic for more replica-time. |
 | `resources.*` | — | no | 100 m / 128 MB / 10,000 rpm | **no** | Accepted, ignored. |
 
 ## status
@@ -85,7 +86,11 @@ Scale-up is applied at once. Scale-down never goes below the **headroom floor**:
 `ceil(rate / (capacity per replica × (1 − headroom/100)))`, capped at `maxReplicas`. For example, at 798 rpm and 2 requests/s per pod
 (120 rpm) seven pods would run at 95 % of capacity, so eight are kept; seven are allowed from 756 rpm down. While the
 floor holds the count (ledger action `hold_headroom`, condition `ScaleDownHeadroom=True`), the scale-down window starts
-again. The floor uses the measured rate only, never the forecast. It is applied after the forecast adjustments (the
+again. With `behavior.scaleDown.demandMemorySeconds` above 0 the floor is taken at the highest rate measured in that time
+(also with headroom 0; the ledger shows it as `scale_down_demand_peak_rpm`). The memory is in the operator's process:
+after a start, a leader change or a changed metric query nothing is scaled down below `maxReplicas` until it spans the
+whole time again. A minute without a measurement adds nothing to it, so a peak during a metrics outage is not remembered.
+The floor uses the measured rate only, never the forecast. It is applied after the forecast adjustments (the
 sanity check and the overestimate cap) and before the scale-down holds, so neither the overestimate override nor the
 restart floor bypasses it; a forecast-derived count above the floor still bounds the scale-down. Scale-down then needs desired below current **continuously for 5 minutes** and no scale-up in the
 last 5 minutes (stabilization), at least 2 minutes since the previous scale-down (cooldown), and then removes at most

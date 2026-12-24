@@ -77,6 +77,7 @@ type scaleState struct {
 	lastRPM            float64   // Previous reconcile's current RPM (for ramp-up detection)
 	reEvalCounter      int       // Counts reconciles since last periodic re-evaluation (OPER-01)
 	overrideActive     bool      // True when overestimate cap fired; bypasses stabilization (OPER-03)
+	demand             demandMemory
 	// The state belongs to one mode and one target object: it is reset when either changes, so hypothetical
 	// (Recommend-mode) history never carries into Active mode and a re-created target starts clean. Its
 	// signal-dependent part also belongs to one compiled query (signal = its hash) and restarts when that changes.
@@ -373,6 +374,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		// signal; the real write timestamps (lastScaleUp/lastScaleDown) stay, so cooldowns still apply.
 		st.overestimateStreak, st.overrideActive, st.lastRPM, st.reEvalCounter = 0, false, 0, 0
 		st.belowCurrentSince = time.Time{}
+		st.demand = demandMemory{} // rates of the previous query say nothing about this one
 		st.signal = compiled.SHA256
 	}
 	wantSource := &autoscalerv1alpha1.MetricSourceStatus{Query: compiled.Query, SHA256: compiled.SHA256,
@@ -471,6 +473,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	// needMeasured: the measured rate converts to a replica need only with a capacity; otherwise the decision holds.
 	needMeasured := vmErr == nil && capacityOK
+	if needMeasured {
+		r.getOrCreateScaleState(key).demand.remember(r.now(), currentRPM,
+			time.Duration(autoscaler.Spec.ScaleDownDemandMemorySeconds())*time.Second)
+	}
 
 	// The v2 predictive term: ceil(U / capacity), capped at the predictive extra above the reactive need. No confidence
 	// damping, overestimate cap or divergence check runs on it (prediction stays nil on this path).
@@ -790,8 +796,12 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		headroomPct = autoscaler.Spec.ScaleDownHeadroomPercent()
 		floor := int32(0)
 		if needMeasured { // an unmeasured rate or a missing capacity gives no floor and records none
-			floor = headroomFloor(currentRPM, capacityRPM, headroomPct, autoscaler.Spec.MaxReplicas)
+			floor = scaleDownFloor(&state.demand, r.now(), currentRPM, capacityRPM, headroomPct, currentReplicas,
+				autoscaler.Spec.MaxReplicas)
 			dec.ScaleDownHeadroomFloor = &floor
+			if peak, _ := state.demand.peak(r.now()); state.demand.window > 0 {
+				dec.ScaleDownDemandPeakRPM = &peak
+			}
 		}
 		var eventual int32
 		eventual, headroomHold = headroomEventual(state, currentReplicas, desiredReplicas, floor)
@@ -1822,7 +1832,8 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		setStatus("ScaleDownHeadroom", metav1.ConditionFalse, "RecommendMode", "Recommend mode applies no scale-down")
 	case in.headroomHold:
 		setStatus("ScaleDownHeadroom", metav1.ConditionTrue, "Holding", fmt.Sprintf(
-			"a lower count would leave less than %d%% spare request capacity at the measured rate; holding %d", in.headroomPercent, in.current))
+			"a lower count would leave less than %d%% spare request capacity at %s; holding %d", in.headroomPercent,
+			headroomRate(autoscaler.Spec.ScaleDownDemandMemorySeconds()), in.current))
 	default:
 		setStatus("ScaleDownHeadroom", metav1.ConditionFalse, "NotHolding", fmt.Sprintf(
 			"headroom %d%% is not blocking a scale-down", in.headroomPercent))

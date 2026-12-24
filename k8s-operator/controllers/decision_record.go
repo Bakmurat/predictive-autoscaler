@@ -58,6 +58,9 @@ type decisionRecord struct {
 	// ScaleDownHeadroomFloor is the smallest count that keeps spec.behavior.scaleDown.headroomPercent of spare capacity at
 	// the measured rate (Active scale-down decisions only; absent otherwise).
 	ScaleDownHeadroomFloor *int32 `json:"scale_down_headroom_floor,omitempty"`
+	// ScaleDownDemandPeakRPM is the highest rate in the demand memory the floor was taken at (only with
+	// spec.behavior.scaleDown.demandMemorySeconds above 0).
+	ScaleDownDemandPeakRPM *float64 `json:"scale_down_demand_peak_rpm,omitempty"`
 	// ForecastContract is window-max-rps/v1 on the forecast v2 path (engine statistical), absent on the v1 path; V2
 	// links the forecast by issuance ID and records its acceptance or rejection and the capped predictive term.
 	ForecastContract string            `json:"forecast_contract,omitempty"`
