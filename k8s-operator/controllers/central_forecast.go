@@ -218,8 +218,8 @@ func centralBasis(out *v2Outcome, targetUID, querySHA string, p policyParams) st
 type centralOutcome struct {
 	Use            bool
 	Reason, Detail string
-	BaseRPS        *float64 // the usable central forecast of this decision
-	evidence       *centralEvidence
+	BaseRPS        *float64         // the usable central forecast of this decision
+	evidence       *centralEvidence // nil: not evaluated in this reconcile
 }
 
 // usableCentral is the central forecast of a verified answer that can still be acted on: the operator's own clock

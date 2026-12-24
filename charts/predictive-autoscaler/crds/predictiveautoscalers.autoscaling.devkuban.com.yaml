@@ -657,7 +657,7 @@ spec:
                   reason:
                     description: |-
                       Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
-                      ForecastMissing, RateUnavailable.
+                      ForecastMissing, RateUnavailable, NotEvaluated (the target is paused; the evidence is kept).
                     type: string
                 required:
                 - basis

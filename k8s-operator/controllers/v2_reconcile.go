@@ -358,8 +358,11 @@ func (out *v2Outcome) ledger(pol *v2Policy, capacityRPM float64, capacityOK bool
 		d.ServiceEligible, d.BaseWindowMaxRPS, d.UpperWindowMaxRPS = resp.PredictiveEligible, &base, resp.UpperWindowMaxRPS
 	}
 	if c := out.central; c != nil {
-		d.Central = &centralDetail{Use: c.Use, Reason: c.Reason, VirtualReplicas: c.evidence.without.count,
-			VirtualReplicasWith: c.evidence.with.count, VirtualReadyReplicas: c.evidence.without.ready, VirtualReadyWith: c.evidence.with.ready}
+		d.Central = &centralDetail{Use: c.Use, Reason: c.Reason}
+		if e := c.evidence; e != nil {
+			d.Central.VirtualReplicas, d.Central.VirtualReplicasWith = e.without.count, e.with.count
+			d.Central.VirtualReadyReplicas, d.Central.VirtualReadyWith = e.without.ready, e.with.ready
+		}
 	}
 	if pol != nil {
 		d.Accepted = true

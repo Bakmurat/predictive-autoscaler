@@ -368,8 +368,8 @@ predictive-extra cap. The bound's coverage trust does not apply to it. It has ev
 - On a day the central forecast may be used only if each of the three days before it was measured for at least 90 % and,
   over the three together, `shortageCost × shortage saved > extra replica-time`.
 - `status.centralForecast` shows the days, whether it is in use and why (`EvidenceCollecting`, `NoNetBenefit`,
-  `NotReleased`, `ForecastMissing`, `RateUnavailable`, `NetBenefit`); the ledger has `v2.central`. The days survive an
-  operator restart; a change of the target, the query, the forecast settings, the lead or any policy field starts them
+  `NotReleased`, `ForecastMissing`, `RateUnavailable`, `NotEvaluated`, `NetBenefit`); the ledger has `v2.central`. The days
+  survive an operator restart and a pause of the target; a change of the target, the query, the forecast settings, the lead or any policy field starts them
   again. A change of `shortageCost` does not.
 - **No decision uses it by default**: the operator needs `CENTRAL_FORECAST_USE=enabled` (chart:
   `operator.useCentralForecast: true`). Without it the evidence is only collected (`NotReleased`).

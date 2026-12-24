@@ -498,11 +498,15 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM, HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(),
 			MaxExtraReplicas: v2out.Settings.ExtraMaxReplicas, MaxExtraPercent: v2out.Settings.ExtraMaxPercent,
 			DemandMemorySeconds: autoscaler.Spec.ScaleDownDemandMemorySeconds()}, currentReplicas, rate)
+	} else if centralSet {
+		// A pause or an incomplete configuration interrupts the evidence, it does not erase it: the gap is not compared.
+		v2out.central = &centralOutcome{Reason: "NotEvaluated",
+			Detail: "the target is paused or the configuration is incomplete; the evidence so far is kept"}
 	} else {
 		delete(r.central, key)
 	}
 	if centralSet {
-		if v2out.central != nil && v2out.central.Use {
+		if v2out.central.Use {
 			dec.ForecastStatus = "used"
 		} else if dec.ForecastStatus == "used" {
 			dec.ForecastStatus = "not_eligible" // the eligible bound is not what this autoscaler asked for
@@ -1855,9 +1859,13 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		st.Prediction = in.v2.predictionStatus(in.v2Policy, in.capacityOK, in.mode)
 		ok, reason, msg := in.v2.readiness(in.capacityOK, in.mode)
 		set("PredictionReady", ok, reason, msg)
-		st.CentralForecast = nil
-		if c := in.v2.central; c != nil {
+		switch c := in.v2.central; {
+		case c == nil:
+			st.CentralForecast = nil
+		case c.evidence != nil:
 			st.CentralForecast = c.evidence.status(c.Use, c.Reason, c.Detail)
+		case st.CentralForecast != nil: // not evaluated now: the published days stay
+			st.CentralForecast.InUse, st.CentralForecast.Reason, st.CentralForecast.Message = false, c.Reason, c.Detail
 		}
 	} else {
 		st.Prediction, st.CentralForecast = nil, nil

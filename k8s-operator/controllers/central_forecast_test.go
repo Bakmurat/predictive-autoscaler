@@ -350,3 +350,35 @@ func TestAnExpiredCentralForecastIsNotUsed(t *testing.T) {
 		t.Fatalf("status %s desired %d; %+v", d.ForecastStatus, d.DesiredReplicas, st)
 	}
 }
+
+// A pause for maintenance must not cost three days of evidence: the days stay published and in memory, the paused time is
+// not compared, and the comparison goes on after the resume.
+func TestAPauseKeepsTheEvidence(t *testing.T) {
+	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+	f.r.CentralForecastUse = true
+	f.stub.set("shadow", 100)
+	f.reconcile(t)
+	f.evidence(t).days = goodDays(f.now, 600, 60000)
+	f.at(70)
+	f.reconcile(t)
+	scaleTo(t, f, 0)
+	for i := 2; i < 12; i++ {
+		f.at(10 + 60*i)
+		f.reconcile(t)
+	}
+	st := f.pa(t).Status.CentralForecast
+	if st == nil || st.InUse || st.Reason != "NotEvaluated" || len(st.Days) != 4 || st.Days[3].MeasuredSeconds != 60 {
+		t.Fatalf("while paused: %+v", st)
+	}
+	if c := f.cond(t, "PredictionReady"); c.Status != "False" || c.Reason != "NotEvaluated" {
+		t.Fatalf("PredictionReady while paused: %+v", c)
+	}
+	scaleTo(t, f, 5)
+	for i := 12; i < 14; i++ {
+		f.at(10 + 60*i)
+		f.reconcile(t)
+	}
+	if st = f.pa(t).Status.CentralForecast; !st.InUse || len(st.Days) != 4 || st.Days[3].MeasuredSeconds != 120 {
+		t.Fatalf("after the resume: %+v", st)
+	}
+}

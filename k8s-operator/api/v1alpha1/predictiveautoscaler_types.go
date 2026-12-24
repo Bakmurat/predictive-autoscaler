@@ -75,7 +75,7 @@ type CentralForecastStatus struct {
 	// InUse: the central forecast was the predictive term of the last decision (in Recommend mode nothing is written).
 	InUse bool `json:"inUse"`
 	// Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
-	// ForecastMissing, RateUnavailable.
+	// ForecastMissing, RateUnavailable, NotEvaluated (the target is paused; the evidence is kept).
 	Reason string `json:"reason"`
 	// +optional
 	Message string `json:"message,omitempty"`
