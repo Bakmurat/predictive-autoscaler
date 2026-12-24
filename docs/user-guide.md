@@ -175,6 +175,9 @@ The fields that matter:
   [section 9](#9-scale-down-behaviour-and-headroom)).
 - **`behavior.scaleDown.demandMemorySeconds`**: how long a scale-down remembers the highest measured rate (default 0,
   off; `600` is a reasonable start for bursty traffic).
+- **`behavior.centralForecast.shortageCost`** (preview, engine `statistical`): lets the forecast's central value raise the
+  decision on days it recently paid for itself ([configuration.md](configuration.md#central-forecast-preview)). Not used
+  for decisions unless the operator was installed with `operator.useCentralForecast: true`.
 
 Set these fields explicitly: defaults differ depending on whether the parent object (`prediction`, `metrics.requests`)
 is present, and `metrics.requests.enabled` defaults to `false`. The CRD accepts some fields the operator ignores

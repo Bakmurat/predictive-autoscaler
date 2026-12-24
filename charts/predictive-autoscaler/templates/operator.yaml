@@ -84,6 +84,10 @@ spec:
             - name: SCALE_WRITE_ALLOWLIST
               value: {{ join "," $allowlist | quote }}
             {{- end }}
+            {{- if .Values.operator.useCentralForecast }}
+            - name: CENTRAL_FORECAST_USE
+              value: enabled
+            {{- end }}
             {{- if $ledger.enabled }}
             - name: FORECAST_LOG
               value: /var/lib/predictive-autoscaler/forecasts.jsonl

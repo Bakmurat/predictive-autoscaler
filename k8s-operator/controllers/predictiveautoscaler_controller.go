@@ -129,6 +129,10 @@ type PredictiveAutoscalerReconciler struct {
 	// WriteAllowlist, when set, limits every replica write to the listed Deployments at their reviewed UIDs
 	// (write_allowlist.go); nil restricts nothing.
 	WriteAllowlist *WriteAllowlist
+	// CentralForecastUse releases central forecasts for decisions (CENTRAL_FORECAST_USE); false collects and publishes
+	// their evidence only.
+	CentralForecastUse bool
+	central            map[string]*centralEvidence
 }
 
 func (r *PredictiveAutoscalerReconciler) mlAPI() *mlAPIClient {
@@ -278,6 +282,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if errors.IsNotFound(err) {
 			log.Info("PredictiveAutoscaler resource not found, ignoring")
 			forgetConditionMetrics(req.Namespace, req.Name)
+			delete(r.central, req.NamespacedName.String())
 			return ctrl.Result{}, nil
 		}
 		log.Error(err, "Failed to get PredictiveAutoscaler")
@@ -480,9 +485,36 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 
 	// The v2 predictive term: ceil(U / capacity), capped at the predictive extra above the reactive need. No confidence
 	// damping, overestimate cap or divergence check runs on it (prediction stays nil on this path).
+	// With spec.behavior.centralForecast the central value takes the bound's place, on its own evidence.
 	var v2pol *v2Policy
+	var v2PeakRPS float64 // the forecast peak the predictive term was formed from
+	centralSet := useV2 && autoscaler.Spec.CentralForecast() != nil
+	if centralSet && capacityOK && !paused && v2out.SettingsErr == nil && autoscaler.Status.MetricSource != nil {
+		var rate *float64
+		if needMeasured {
+			rate = &currentRPM
+		}
+		v2out.central = r.runCentral(key, &autoscaler, v2out, string(deployment.UID), policyParams{Min: autoscaler.Spec.MinReplicas,
+			Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM, HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(),
+			MaxExtraReplicas: v2out.Settings.ExtraMaxReplicas, MaxExtraPercent: v2out.Settings.ExtraMaxPercent,
+			DemandMemorySeconds: autoscaler.Spec.ScaleDownDemandMemorySeconds()}, currentReplicas, rate)
+	} else {
+		delete(r.central, key)
+	}
+	if centralSet {
+		if v2out.central != nil && v2out.central.Use {
+			dec.ForecastStatus = "used"
+		} else if dec.ForecastStatus == "used" {
+			dec.ForecastStatus = "not_eligible" // the eligible bound is not what this autoscaler asked for
+		}
+	}
 	if useV2 && dec.ForecastStatus == "used" {
-		pol := v2PredictiveReplicas(*v2out.Response.UpperWindowMaxRPS, capacityRPM, reactiveReplicas,
+		if centralSet {
+			v2PeakRPS = *v2out.central.BaseRPS
+		} else {
+			v2PeakRPS = *v2out.Response.UpperWindowMaxRPS
+		}
+		pol := v2PredictiveReplicas(v2PeakRPS, capacityRPM, reactiveReplicas,
 			autoscaler.Spec.MinReplicas, v2out.Settings.ExtraMaxReplicas, v2out.Settings.ExtraMaxPercent)
 		v2pol, predictedReplicas = &pol, pol.Capped
 		if pol.Binding {
@@ -628,8 +660,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		// Recalculating here could select a different window at a target-time boundary.
 		predictedRpmGauge.WithLabelValues(appName, appNS).Set(*dec.LeadWindowPeak)
 	} else if v2pol != nil {
-		// v2: the verified upper bound of the window peak the decision used (requests per minute).
-		predictedRpmGauge.WithLabelValues(appName, appNS).Set(*v2out.Response.UpperWindowMaxRPS * 60)
+		// v2: the window peak the decision used, the verified upper bound or the central forecast (requests per minute).
+		predictedRpmGauge.WithLabelValues(appName, appNS).Set(v2PeakRPS * 60)
 	} else {
 		// Absence distinguishes an unused/empty forecast from a usable forecast of zero RPM.
 		predictedRpmGauge.DeleteLabelValues(appName, appNS)
@@ -1823,8 +1855,12 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		st.Prediction = in.v2.predictionStatus(in.v2Policy, in.capacityOK, in.mode)
 		ok, reason, msg := in.v2.readiness(in.capacityOK, in.mode)
 		set("PredictionReady", ok, reason, msg)
+		st.CentralForecast = nil
+		if c := in.v2.central; c != nil {
+			st.CentralForecast = c.evidence.status(c.Use, c.Reason, c.Detail)
+		}
 	} else {
-		st.Prediction = nil
+		st.Prediction, st.CentralForecast = nil, nil
 		meta.RemoveStatusCondition(&st.Conditions, "PredictionReady")
 	}
 	switch {

@@ -3,12 +3,9 @@ package controllers
 import (
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"testing"
 	"time"
-
-	"github.com/go-logr/logr"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -71,43 +68,16 @@ func replayV2(in replayV2Input, current int32) []replayV2Decision {
 	state := r.getOrCreateScaleState("replay/v2")
 	now := r.now()
 	state.lastScaleUp, state.lastScaleDown = now, now // a fresh Active state
+	policy := policyParams{Min: in.Min, Max: in.Max, CapacityRPM: in.CapacityRPM, HeadroomPercent: in.HeadroomPercent,
+		MaxExtraReplicas: in.MaxExtraReplicas, MaxExtraPercent: in.MaxExtraPercent, DemandMemorySeconds: in.DemandMemorySeconds}
 	var out []replayV2Decision
 	for i, s := range in.Steps {
 		if timed {
 			clock = times[i]
 		}
-		d := replayV2Decision{T: s.T, Current: current}
-		measured := s.RPM != nil
-		if measured {
-			d.Reactive = boundedReplicas(math.Ceil(*s.RPM / in.CapacityRPM))
-			state.demand.remember(r.now(), *s.RPM, time.Duration(in.DemandMemorySeconds)*time.Second)
-		}
-		predicted, used := int32(0), false
-		if s.UpperRPS != nil {
-			p := v2PredictiveReplicas(*s.UpperRPS, in.CapacityRPM, d.Reactive, in.Min, in.MaxExtraReplicas, in.MaxExtraPercent)
-			predicted, used, d.CapBinding = p.Capped, true, p.Binding
-			d.Predictive = &p.Capped
-		}
-		desired, _ := unifiedDesired(predicted, d.Reactive, in.Min, in.Max, current, used, measured)
-		d.Desired, d.Applied = desired, current
-		switch {
-		case desired > current:
-			d.Applied = desired
-			state.lastScaleUp, state.belowCurrentSince = r.now(), time.Time{}
-		case desired < current:
-			floor := int32(0)
-			if measured {
-				floor = scaleDownFloor(&state.demand, r.now(), *s.RPM, in.CapacityRPM, in.HeadroomPercent, current, in.Max)
-			}
-			if eventual, hold := headroomEventual(state, current, desired, floor); !hold {
-				d.Applied = r.calculateScaleDownTarget(logr.Discard(), state, current, eventual)
-			}
-			if d.Applied < current {
-				state.lastScaleDown = r.now()
-			}
-		default:
-			state.belowCurrentSince = time.Time{}
-		}
+		p := r.policyStep(state, policy, current, s.RPM, s.UpperRPS)
+		d := replayV2Decision{T: s.T, Current: current, Reactive: p.Reactive, Predictive: p.Predictive, CapBinding: p.CapBinding,
+			Desired: p.Desired, Applied: p.Applied}
 		out = append(out, d)
 		current = d.Applied
 	}

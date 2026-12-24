@@ -98,6 +98,12 @@ func main() {
 	if writeAllowlist != nil {
 		setupLog.Info("Replica writes are limited to the write allowlist", "deployments", writeAllowlist.Len())
 	}
+	centralUse, err := controllers.CentralForecastUseFromEnv()
+	if err != nil {
+		setupLog.Error(err, "unable to read the central forecast release")
+		os.Exit(1)
+	}
+	setupLog.Info("Central forecasts", "usedInDecisions", centralUse)
 	restConfig := ctrl.GetConfigOrDie()
 
 	// The CRD revision gate runs BEFORE the manager exists: ctrl.NewManager already binds the probe and metrics ports
@@ -132,13 +138,15 @@ func main() {
 	}
 
 	if err = (&controllers.PredictiveAutoscalerReconciler{
-		Client:         mgr.GetClient(),
-		Scheme:         mgr.GetScheme(),
-		Log:            ctrl.Log.WithName("controllers").WithName("PredictiveAutoscaler"),
-		Recorder:       mgr.GetEventRecorder("predictive-autoscaler"),
-		APIReader:      mgr.GetAPIReader(),
-		Discovery:      controllers.RESTDiscovery{Client: discoveryClient.RESTClient()},
-		WriteAllowlist: writeAllowlist,
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Log:       ctrl.Log.WithName("controllers").WithName("PredictiveAutoscaler"),
+		Recorder:  mgr.GetEventRecorder("predictive-autoscaler"),
+		APIReader: mgr.GetAPIReader(),
+		Discovery: controllers.RESTDiscovery{Client: discoveryClient.RESTClient()},
+
+		CentralForecastUse: centralUse,
+		WriteAllowlist:     writeAllowlist,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PredictiveAutoscaler")
 		os.Exit(1)

@@ -75,6 +75,7 @@
       "properties": {
         "replicas": {"type": "integer", "minimum": 1},
         "watchNamespaces": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}},
+        "useCentralForecast": {"type": "boolean"},
         "rbac": {
           "type": "object",
           "additionalProperties": false,

@@ -245,3 +245,28 @@ def test_the_controller_sees_only_what_it_had_and_the_truth_only_scores():
     assert contemporaneous["shortage"][1] > hindsight["shortage"][1]       # reacting late costs shortage
     assert blind["replica_time"][1] == 1 * 1800                            # held at minReplicas throughout
     assert blind["shortage"][1] > contemporaneous["shortage"][1] and blind["unknown_truth_seconds"] == 0
+
+
+# --- the operator's evidence for the central forecast ------------------------------------------------------------------
+
+CENTRAL = FIXTURE.with_name("central-evidence-parity.json")
+
+
+@pytest.mark.parametrize("i", range(3))
+def test_the_operators_central_evidence_is_this_simulators(i):
+    """The operator accumulates the evidence step by step; replay and window_costs recompute each day from outside."""
+    c = json.loads(CENTRAL.read_text())[i]
+    k, rpm, central, startup, day = c["policy"], c["rpm"], c["central_rps"], c["startup_seconds"], 86400
+    p = P.PolicyParams(k["Min"], k["Max"], k["CapacityRPM"], k["HeadroomPercent"], k["MaxExtraReplicas"], k["MaxExtraPercent"],
+                       demand_memory_seconds=k["DemandMemorySeconds"])
+    truth = {60 * j: rpm[j + 1] / 60 for j in range(len(rpm) - 1)}      # the rate measured at the next decision
+    totals = []
+    for uppers in ([None] * len(rpm), central):
+        d = P.replay(p, [P.Step(60 * j, r, u) for j, (r, u) in enumerate(zip(rpm, uppers))], 1)
+        w = [P.window_costs(d, 1, truth, 60, p.capacity_rpm / 60, startup, 0, end) for end in (day, 2 * day)]
+        totals.append([(w[0][x], w[1][x] - w[0][x]) for x in ("shortage", "replica_time")])
+    without, with_ = totals
+    for n in range(2):
+        assert without[0][n] - with_[0][n] == pytest.approx(c["saved"][n], abs=2e-3)
+        assert with_[1][n] - without[1][n] == pytest.approx(c["extra"][n], abs=2e-3)
+    assert min(c["saved"]) > 0 and min(c["extra"]) > 0

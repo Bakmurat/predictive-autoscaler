@@ -9,7 +9,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
     controller-gen.kubebuilder.io/version: v0.20.1
   labels:
-    autoscaling.devkuban.com/crd-revision: "6"
+    autoscaling.devkuban.com/crd-revision: "7"
   name: predictiveautoscalers.autoscaling.devkuban.com
 spec:
   group: autoscaling.devkuban.com
@@ -79,6 +79,25 @@ spec:
               behavior:
                 description: Behavior tunes how Active mode applies its decisions.
                 properties:
+                  centralForecast:
+                    description: |-
+                      CentralForecast lets the forecast's central value (the window's point peak) raise the decision instead of the
+                      calibrated upper bound, on days for which the operator's own evidence says it pays (engine statistical, an update
+                      interval of at most 120 seconds). Absent: the upper bound and its coverage trust decide, as before.
+                    properties:
+                      shortageCost:
+                        description: |-
+                          ShortageCost is the price of being short: how many replica-minutes of idle capacity one replica-minute of
+                          shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the three
+                          days before it, shortageCost x (shortage saved) exceeds the replica-time it added. 120 means that being one
+                          replica short for a minute is as bad as keeping one spare replica for two hours.
+                        format: int32
+                        maximum: 100000
+                        minimum: 1
+                        type: integer
+                    required:
+                    - shortageCost
+                    type: object
                   scaleDown:
                     description: ScaleDown tunes scale-down.
                     properties:
@@ -578,6 +597,73 @@ spec:
                   (0 desired replicas): nothing is wanted of it.
                 format: int32
                 type: integer
+              centralForecast:
+                description: CentralForecast is the evidence for the central forecast
+                  (absent unless spec.behavior.centralForecast is set).
+                properties:
+                  basis:
+                    description: |-
+                      Basis fingerprints what the evidence is about (target, query, forecast settings, lead, policy). A change starts
+                      the evidence again.
+                    type: string
+                  days:
+                    description: Days holds the current UTC day and the three before
+                      it, oldest first.
+                    items:
+                      description: CentralForecastDay is one UTC day of the comparison,
+                        in replica-seconds.
+                      properties:
+                        date:
+                          type: string
+                        extraReplicaSeconds:
+                          description: ExtraReplicaSeconds is the replica-time with
+                            the forecast minus the replica-time without it.
+                          format: int64
+                          type: integer
+                        forecastSeconds:
+                          description: ForecastSeconds is the part of it that had
+                            a usable forecast.
+                          format: int64
+                          type: integer
+                        measuredSeconds:
+                          description: MeasuredSeconds is the compared time (the request
+                            rate was measured); a day counts from 90 % of 86400.
+                          format: int64
+                          type: integer
+                        shortageSavedSeconds:
+                          description: 'ShortageSavedSeconds is the shortage without
+                            the forecast minus the shortage with it (negative: it
+                            did worse).'
+                          format: int64
+                          type: integer
+                      required:
+                      - date
+                      - extraReplicaSeconds
+                      - forecastSeconds
+                      - measuredSeconds
+                      - shortageSavedSeconds
+                      type: object
+                    maxItems: 8
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - date
+                    x-kubernetes-list-type: map
+                  inUse:
+                    description: 'InUse: the central forecast was the predictive term
+                      of the last decision (in Recommend mode nothing is written).'
+                    type: boolean
+                  message:
+                    type: string
+                  reason:
+                    description: |-
+                      Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
+                      ForecastMissing, RateUnavailable.
+                    type: string
+                required:
+                - basis
+                - inUse
+                - reason
+                type: object
               conditions:
                 description: |-
                   Conditions represent the latest available observations: Ready, CapacityConfigured, TelemetryAvailable,

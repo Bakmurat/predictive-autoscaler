@@ -300,6 +300,14 @@ def test_scale_target_names_are_dns_1123_subdomains_label_by_label(tmp_path, ski
     assert run([f"d{i}" for i in range(64)]).returncode == 0
 
 
+def test_central_forecasts_are_released_only_on_request(render, tmp_path):
+    assert "CENTRAL_FORECAST_USE" not in _operator_env(render())
+    assert _operator_env(render({"operator": {"useCentralForecast": True}}))["CENTRAL_FORECAST_USE"] == "enabled"
+    assert "CENTRAL_FORECAST_USE" not in _operator_env(render({"operator": {"useCentralForecast": False}}))
+    for bad in ("true", "enabled", 1):
+        assert helm(_merge(BASE, {"operator": {"useCentralForecast": bad}}), tmp_path, check=False).returncode != 0
+
+
 # --- operator.writeAllowlist: every replica write limited to reviewed Deployments, by UID -----------------------------
 
 UID_WEB, UID_API = "6f1d2c3a-8b7e-4f5a-9c0d-1e2f3a4b5c6d", "0a9b8c7d-6e5f-4a3b-8c2d-1f0e9d8c7b6a"

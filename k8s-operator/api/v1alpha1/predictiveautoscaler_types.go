@@ -50,6 +50,57 @@ type BehaviorConfig struct {
 	// Startup sets the scale-out-to-Ready budget the predictive lead is chosen from (engine statistical).
 	// +optional
 	Startup *StartupBehavior `json:"startup,omitempty"`
+
+	// CentralForecast lets the forecast's central value (the window's point peak) raise the decision instead of the
+	// calibrated upper bound, on days for which the operator's own evidence says it pays (engine statistical, an update
+	// interval of at most 120 seconds). Absent: the upper bound and its coverage trust decide, as before.
+	// +optional
+	CentralForecast *CentralForecastBehavior `json:"centralForecast,omitempty"`
+}
+
+// CentralForecastBehavior judges the central forecast by its replayed effect. The operator runs two virtual fleets on
+// the measured demand through its own policy, with and without the central forecast, and compares them per UTC day.
+type CentralForecastBehavior struct {
+	// ShortageCost is the price of being short: how many replica-minutes of idle capacity one replica-minute of
+	// shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the three
+	// days before it, shortageCost x (shortage saved) exceeds the replica-time it added. 120 means that being one
+	// replica short for a minute is as bad as keeping one spare replica for two hours.
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100000
+	ShortageCost int32 `json:"shortageCost"`
+}
+
+// CentralForecastStatus is the evidence for the central forecast (absent unless spec.behavior.centralForecast is set).
+type CentralForecastStatus struct {
+	// InUse: the central forecast was the predictive term of the last decision (in Recommend mode nothing is written).
+	InUse bool `json:"inUse"`
+	// Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
+	// ForecastMissing, RateUnavailable.
+	Reason string `json:"reason"`
+	// +optional
+	Message string `json:"message,omitempty"`
+	// Basis fingerprints what the evidence is about (target, query, forecast settings, lead, policy). A change starts
+	// the evidence again.
+	Basis string `json:"basis"`
+	// Days holds the current UTC day and the three before it, oldest first.
+	// +optional
+	// +listType=map
+	// +listMapKey=date
+	// +kubebuilder:validation:MaxItems=8
+	Days []CentralForecastDay `json:"days,omitempty"`
+}
+
+// CentralForecastDay is one UTC day of the comparison, in replica-seconds.
+type CentralForecastDay struct {
+	Date string `json:"date"`
+	// ShortageSavedSeconds is the shortage without the forecast minus the shortage with it (negative: it did worse).
+	ShortageSavedSeconds int64 `json:"shortageSavedSeconds"`
+	// ExtraReplicaSeconds is the replica-time with the forecast minus the replica-time without it.
+	ExtraReplicaSeconds int64 `json:"extraReplicaSeconds"`
+	// MeasuredSeconds is the compared time (the request rate was measured); a day counts from 90 % of 86400.
+	MeasuredSeconds int64 `json:"measuredSeconds"`
+	// ForecastSeconds is the part of it that had a usable forecast.
+	ForecastSeconds int64 `json:"forecastSeconds"`
 }
 
 // ScaleDownBehavior tunes scale-down.
@@ -87,6 +138,14 @@ func (s PredictiveAutoscalerSpec) ScaleDownHeadroomPercent() int32 {
 		return DefaultScaleDownHeadroomPercent
 	}
 	return *s.Behavior.ScaleDown.HeadroomPercent
+}
+
+// CentralForecast is spec.behavior.centralForecast, nil when absent.
+func (s PredictiveAutoscalerSpec) CentralForecast() *CentralForecastBehavior {
+	if s.Behavior == nil {
+		return nil
+	}
+	return s.Behavior.CentralForecast
 }
 
 // ScaleDownDemandMemorySeconds is the effective demand memory (0, off, when the field or a parent is absent).
@@ -350,6 +409,10 @@ type PredictiveAutoscalerStatus struct {
 	// MetricSource is the compiled request-rate query (absent while the configuration is invalid).
 	MetricSource *MetricSourceStatus `json:"metricSource,omitempty"`
 
+	// CentralForecast is the evidence for the central forecast (absent unless spec.behavior.centralForecast is set).
+	// +optional
+	CentralForecast *CentralForecastStatus `json:"centralForecast,omitempty"`
+
 	// Prediction is the forecast contract v2 state (engine statistical only): the published lead the forecasting
 	// service reads, the startup measurement, and the last forecast with the operator's own verdict on it.
 	// +optional
@@ -376,7 +439,7 @@ type PredictiveAutoscalerStatus struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:shortName=pa
-//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=6"
+//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=7"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-options=Prune=false,Delete=false,ServerSideApply=true"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-wave=-1"
 //+kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.targetDeployment.name"

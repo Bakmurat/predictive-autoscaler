@@ -98,3 +98,26 @@ func TestDemandMemoryDefaultsToOff(t *testing.T) {
 		t.Fatal("an absent field must be off")
 	}
 }
+
+func TestAChangedQueryForgetsTheDemand(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "6000")
+	setDemandMemory(t, f, 900)
+	f.reconcile(t)
+	key := f.req.NamespacedName.String()
+	if p, _ := f.r.scaleStates[key].demand.peak(f.now); p != 6000 {
+		t.Fatalf("remembered %v", p)
+	}
+	a := f.pa(t)
+	a.Spec.Metrics.Requests.Source = &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
+		Query: `sum(rate(other_requests_total{app="{{ .Name }}"}[1m]))`}
+	if err := f.r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	vmServer(t, rateBody(t, "600"), 200)
+	f.at(310)
+	f.reconcile(t)
+	m := &f.r.scaleStates[key].demand
+	if p, complete := m.peak(f.now); p != 600 || complete || !m.since.Equal(f.now) {
+		t.Fatalf("the previous query's rates are still remembered: %+v", m)
+	}
+}
