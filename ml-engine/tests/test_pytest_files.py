@@ -87,6 +87,16 @@ def test_a_suite_or_a_file_without_a_test_is_a_failure(tmp_path):
     assert status == 1 and "1 failed: test_empty.py" in out, out
 
 
+@pytest.mark.parametrize("files, said", [
+    ({"test_z.py": "import os, sys\nif 'test_other' not in sys.modules:\n    os._exit(0)\n"}, "did not come to its end"),
+    ({"test_z.py": "x = 1\n", "conftest.py": "def pytest_sessionfinish(session):\n    session.exitstatus = 0\n"}, "no test was collected"),
+])
+def test_nothing_collected_and_nothing_reported_are_not_the_same(tmp_path, files, said):
+    """Alone the file ends with status 0 and without a test, as it had none in the whole suite."""
+    status, out = run(tmp_path, {"test_other.py": GOOD, **files})
+    assert status == 1 and "1 failed: test_z.py" in out and said in out, out
+
+
 def test_options_reach_the_collection_and_every_file(tmp_path):
     files = {"test_a.py": GOOD + "def test_slow():\n    assert False\n", "test_b.py": GOOD}
     status, out = run(tmp_path, files, "--deselect", "test_a.py::test_slow")

@@ -68,7 +68,11 @@ def run(path, tests, options):
     began = time.monotonic()
     status, output, names = pytest_run(*options, path)
     ran = names["ran"] if names else []
-    if status == 0 and sorted(ran) != sorted(tests):
+    if status == 0 and names is None:
+        status = f"0, but pytest did not come to its end: 0 tests reported of {len(tests)}"
+    elif status == 0 and not tests:
+        status = "0, but no test was collected in it"
+    elif status == 0 and sorted(ran) != sorted(tests):
         short = lambda some: ", ".join(sorted(n.partition("::")[2] for n in some)[:5]) or "none"
         status = (f"0, but {len(ran)} tests reported of {len(tests)}; collected and not reported: {short(set(tests) - set(ran))}; "
                   f"reported and not collected: {short(set(ran) - set(tests))}")
