@@ -20,6 +20,7 @@
 #            else python3)
 #   GO       go binary (default: go on PATH, else /usr/local/go/bin/go)
 #   LOG      log path (default: logs/verify-<utc>.log, gitignored; use /dev/null to skip)
+#   VERIFY_JOBS  test files of one Python suite that run at the same time (default: half the processors, at most 8)
 
 set -u
 set -o pipefail
@@ -44,6 +45,7 @@ fi
 LOG="${LOG:-$ROOT/logs/verify-$(date -u +%Y%m%dT%H%M%SZ).log}"
 case "$LOG" in "$ROOT"/logs/*) mkdir -p "$ROOT/logs" ;; esac
 PYTEST_ARGS="${PYTEST_ARGS:-}"
+VERIFY_JOBS="${VERIFY_JOBS:-$("$PYTHON" -c 'import os; print(max(1, min(8, (os.cpu_count() or 1) // 2)))')}"
 
 run_go=1; run_py=1
 for a in "$@"; do
@@ -83,8 +85,14 @@ if [ "$run_go" = 1 ]; then
 fi
 
 if [ "$run_py" = 1 ]; then
-  # shellcheck disable=SC2086
-  ( cd ml-engine && "$PYTHON" -m pytest -q $PYTEST_ARGS tests ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+  # Every test file in its own process, VERIFY_JOBS at a time (scripts/pytest_files.py: nothing is selected or skipped,
+  # and any process that does not end with status 0 fails the suite). A selection in PYTEST_ARGS runs as one pytest.
+  if [ -z "$PYTEST_ARGS" ]; then
+    ( cd ml-engine && "$PYTHON" ../scripts/pytest_files.py --jobs "$VERIFY_JOBS" tests ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+  else
+    # shellcheck disable=SC2086
+    ( cd ml-engine && "$PYTHON" -m pytest -q $PYTEST_ARGS tests ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+  fi
   status_line "pytest" "$rc" | tee -a "$LOG"; [ "$rc" -eq 0 ] || overall=1
   # The C2.8 evaluation harness (manifests, plans, run-lock, collector, scorer) on synthetic data, and its offline smoke.
   ( cd deploy/eval-c28/harness && "$PYTHON" -m pytest -q -p no:cacheprovider tests ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
@@ -93,7 +101,7 @@ if [ "$run_py" = 1 ]; then
   # (tests/test_cold_install.py builds the fixture: with a Go toolchain, or with C28_REQUIRE_GO=1 as in CI, it must
   # run; it is skipped only where there is no toolchain and nobody required one.)
   ( cd deploy/eval-c28/staging && KUBECONFIG=/dev/null GO="$GO" C28_REQUIRE_GO="${C28_REQUIRE_GO:-$([ -n "$GO" ] && echo 1 || echo 0)}" \
-      "$PYTHON" -m pytest -q -p no:cacheprovider tests ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+      "$PYTHON" ../../../scripts/pytest_files.py --jobs "$VERIFY_JOBS" tests ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
   status_line "c28 staging" "$rc" | tee -a "$LOG"; [ "$rc" -eq 0 ] || overall=1
   # The C2.8 public-trace demonstration's selection/transformation (deploy/eval-c28/trace), on synthetic inputs only.
   ( cd deploy/eval-c28/trace && KUBECONFIG=/dev/null "$PYTHON" -m pytest -q -p no:cacheprovider tests ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}

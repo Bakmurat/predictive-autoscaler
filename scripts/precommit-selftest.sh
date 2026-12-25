@@ -32,6 +32,7 @@ mkdir -p .githooks scripts
 cp "$ROOT/.githooks/pre-commit" .githooks/pre-commit
 cp "$ROOT/scripts/precommit-verify.sh" scripts/precommit-verify.sh
 cp "$ROOT/scripts/verify.sh" scripts/verify.sh
+cp "$ROOT/scripts/pytest_files.py" scripts/pytest_files.py
 chmod +x .githooks/pre-commit scripts/precommit-verify.sh scripts/verify.sh
 git config core.hooksPath .githooks
 [ -x .githooks/pre-commit ] || { note "the gate was not installed into the clone"; exit 1; }
