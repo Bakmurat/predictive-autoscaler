@@ -94,7 +94,7 @@ from typing import Callable, Dict, Mapping, Optional, Tuple
 
 from api.identity import API_GROUP, API_VERSION, AutoscalerNotFound, LookupFailed, ProvenanceRefused
 from api.identity import CLUSTER_WIDE, WatchPolicy
-from data.bounded_http import bounded_get
+from data.metrics_store import store_get
 from forecasting import calibration as cal
 from forecasting import demonstration as D
 from forecasting import policy_sim as P
@@ -158,7 +158,7 @@ class ServiceConfig:
 
 
 class ForecastService:
-    def __init__(self, config: ServiceConfig, *, reader, fetch: Callable = bounded_get, clock=None, worker=None):
+    def __init__(self, config: ServiceConfig, *, reader, fetch: Callable = store_get, clock=None, worker=None):
         if config.fit_mode not in ("worker", "inline", "off"):
             raise ValueError(f"unknown fit mode {config.fit_mode!r}")
         if not isinstance(config.watch, WatchPolicy):

@@ -76,6 +76,9 @@ spec:
               value: {{ include "pa.forecasterURL" . | quote }}
             - name: PROMETHEUS_URL
               value: {{ required "prometheus.url is required" .Values.prometheus.url | quote }}
+            {{- with include "pa.prometheusEnv" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.operator.watchNamespaces }}
             - name: WATCH_NAMESPACES
               value: {{ join "," . | quote }}
@@ -109,7 +112,8 @@ spec:
             periodSeconds: 10
           securityContext: {{- include "pa.containerSecurity" . | nindent 12 }}
           resources: {{- toYaml .Values.operator.resources | nindent 12 }}
-          {{- if or $ledger.enabled .Values.forecaster.auth.enabled }}
+          {{- $storeMounts := include "pa.prometheusMounts" . | trim }}
+          {{- if or $ledger.enabled .Values.forecaster.auth.enabled $storeMounts }}
           volumeMounts:
             {{- if $ledger.enabled }}
             - {name: ledger, mountPath: /var/lib/predictive-autoscaler}
@@ -118,8 +122,11 @@ spec:
             - {name: forecaster-token, mountPath: /var/run/secrets/predictive-autoscaler/forecaster-token, readOnly: true}
             - {name: forecaster-ca, mountPath: /etc/predictive-autoscaler/forecaster-ca, readOnly: true}
             {{- end }}
+            {{- with $storeMounts }}
+            {{- . | nindent 12 }}
+            {{- end }}
           {{- end }}
-      {{- if or $ledger.enabled .Values.forecaster.auth.enabled }}
+      {{- if or $ledger.enabled .Values.forecaster.auth.enabled $storeMounts }}
       volumes:
         {{- if $ledger.enabled }}
         - name: ledger
@@ -141,6 +148,9 @@ spec:
           secret:
             secretName: {{ include "pa.forecasterTLSSecret" . }}
             items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
+        {{- with include "pa.prometheusVolumes" . | trim }}
+        {{- . | nindent 8 }}
         {{- end }}
       {{- end }}
       {{- with .Values.operator.nodeSelector }}

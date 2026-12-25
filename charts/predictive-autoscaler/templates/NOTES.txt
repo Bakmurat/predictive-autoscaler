@@ -31,6 +31,11 @@ this release is in):
 The operator logs the CRD revision it found and the one it requires, and waits until the installed revision is at
 least the required one.
 {{- end }}
+{{- if and (.Values.prometheus.auth).existingSecret (hasPrefix "http://" .Values.prometheus.url) }}
+
+WARNING: prometheus.url is http: the credentials in Secret {{ .Values.prometheus.auth.existingSecret }} are sent unencrypted. Use https
+for a store outside this cluster.
+{{- end }}
 {{- if and (eq .Values.forecaster.tls.source "selfSigned") .Values.forecaster.auth.enabled }}
 
 TLS: the forecasting service uses a self-signed certificate (Secret {{ include "pa.fullname" . }}-forecaster-tls). It is

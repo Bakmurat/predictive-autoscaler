@@ -1137,3 +1137,130 @@ def test_the_forecaster_gets_the_operators_watched_namespaces_from_the_same_valu
     assert _forecaster_env(docs)["WATCH_NAMESPACES"] == _operator_env(docs)["WATCH_NAMESPACES"] == "shop,payments"
     docs = render(engine)                                    # no list: neither workload is restricted
     assert "WATCH_NAMESPACES" not in _forecaster_env(docs) and "WATCH_NAMESPACES" not in _operator_env(docs)
+
+
+# --- a metrics store that needs credentials, a tenant header or a private CA (prometheus.auth, caSecret, headers) -----
+
+STORE_AUTH = {"auth": {"existingSecret": "store-auth"}}
+STORE_ALL = {"url": "https://mimir.example/prometheus", **STORE_AUTH, "caSecret": "store-ca",
+             "headers": {"X-Scope-OrgID": "team-a|team-b"}}
+STORE_PARITY = json.loads((ROOT / "k8s-operator" / "controllers" / "testdata" / "metrics-store-parity.json").read_text())
+
+
+def _store_access(docs):
+    """{component: {environment variable: value, or the Secret volume it points into}} for every pod."""
+    out = {}
+    for d, pod in pod_specs(docs):
+        (c,) = pod["containers"]
+        volumes = {v["name"]: v for v in pod.get("volumes", [])}
+        mounts = {m["mountPath"]: m for m in c.get("volumeMounts", [])}
+        env = {e["name"]: e.get("value") for e in c["env"] if e["name"].startswith("PROMETHEUS_") and e["name"] != "PROMETHEUS_URL"}
+        for name, path in env.items():
+            mount = mounts.get(path) or mounts.get(os.path.dirname(path))
+            if mount:
+                assert mount["readOnly"] is True and "subPath" not in mount         # a subPath mount is never updated
+                env[name] = (os.path.basename(path) if path != mount["mountPath"] else "", volumes[mount["name"]]["secret"])
+        wired = {v[1]["secretName"] for v in env.values() if isinstance(v, tuple)}
+        assert {v["secret"]["secretName"] for v in volumes.values() if "secret" in v} - wired <= {"pa-predictive-autoscaler-forecaster-tls"}
+        out.setdefault(d["metadata"]["labels"]["app.kubernetes.io/component"], []).append(env)
+    for component, envs in out.items():
+        assert all(e == envs[0] for e in envs), component                          # every training target alike
+    return {component: envs[0] for component, envs in out.items()}
+
+
+@pytest.mark.parametrize("extra,components", [
+    ({}, {"operator", "forecaster", "trainer"}),
+    ({"forecaster": {"engine": "statistical"}, "training": {"targets": []}}, {"operator", "forecaster"}),
+    ({"forecaster": {"auth": {"enabled": False}}}, {"operator", "forecaster", "trainer"}),   # the operator's only volumes
+    ({"operator": {"forecastLedger": {"enabled": True}}}, {"operator", "forecaster", "trainer"}),
+], ids=["legacy", "statistical", "no-forecaster-auth", "ledger"])
+def test_every_component_that_reads_the_store_gets_the_same_access(render, extra, components):
+    auth = ("", {"secretName": "store-auth", "optional": True, "items": [
+        {"key": k, "path": k} for k in ("token", "username", "password")]})          # these keys only, whichever exist
+    ca = ("ca.crt", {"secretName": "store-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]})
+    headers = '{"X-Scope-OrgID":"team-a|team-b"}'
+    for prometheus, want in (
+            ({}, {}),                                                                # the default: nothing changes
+            ({"auth": {"existingSecret": ""}, "caSecret": "", "headers": {}}, {}),
+            (STORE_AUTH, {"PROMETHEUS_AUTH_DIR": auth}),                              # http is allowed: in-cluster stores
+            ({"url": STORE_ALL["url"], "caSecret": "store-ca"}, {"PROMETHEUS_CA_FILE": ca}),
+            ({"headers": STORE_ALL["headers"]}, {"PROMETHEUS_HEADERS": headers}),
+            (STORE_ALL, {"PROMETHEUS_AUTH_DIR": auth, "PROMETHEUS_CA_FILE": ca, "PROMETHEUS_HEADERS": headers})):
+        docs = render(_merge(extra, {"prometheus": prometheus}))
+        assert _store_access(docs) == {c: want for c in components}, prometheus
+        # The chart never creates these Secrets and grants no component a read of Secrets.
+        assert not [d for d in by_kind(docs, "Secret") if d["metadata"]["name"].startswith("store-")]
+        assert not any("secrets" in r["resources"] for d in docs if d["kind"] in ("Role", "ClusterRole") for r in d["rules"])
+
+
+def test_the_components_read_the_variables_the_chart_sets(render):
+    names = set(_store_access(render({"prometheus": STORE_ALL}))["operator"])
+    assert names == {"PROMETHEUS_AUTH_DIR", "PROMETHEUS_CA_FILE", "PROMETHEUS_HEADERS"}
+    for source in ("k8s-operator/controllers/metrics_store.go", "ml-engine/data/metrics_store.py"):
+        text = (ROOT / source).read_text()
+        assert all(f'"{n}"' in text for n in names), source
+
+
+def test_credentials_are_never_values_and_never_part_of_the_url(render):
+    for auth in ({"token": "tok"}, {"username": "u", "password": "p"}, {"existingSecret": "a", "token": "tok"},
+                 {"existingSecret": "Not_A_Name"}, {"existingSecret": 7}):
+        p = render({"prometheus": {"auth": auth}}, check=False)
+        assert p.returncode != 0 and "/prometheus/auth" in p.stderr, auth
+    for url in ("http://reader:hunter2@prom:9090", "https://hunter2@prom", "https://reader:hun/ter2@prom", "http://prom/hunter2@x",
+                "http://reader:hunter2 x@prom", "reader:hunter2@prom:9090"):               # with another mistake besides
+        p = render({"prometheus": {"url": url}}, check=False)
+        assert p.returncode != 0 and "a URL without user information" in p.stderr and "prometheus.auth.existingSecret" in p.stderr
+        assert "hunter2" not in p.stderr and "ter2" not in p.stderr                # the refusal does not repeat it
+    for bad in ("Not_A_Name", 7, {"name": "x"}):
+        assert render({"prometheus": {"url": STORE_ALL["url"], "caSecret": bad}}, check=False).returncode != 0, bad
+
+
+def test_a_store_ca_needs_https(render):
+    p = render({"prometheus": {"caSecret": "store-ca"}}, check=False)               # BASE's URL is http
+    assert p.returncode != 0 and "an https URL, because prometheus.caSecret is set" in p.stderr
+
+
+def test_the_schema_and_the_components_accept_the_same_store_headers(render):
+    # The table the operator's and the forecaster's clients are held to, against the schema.
+    for case in STORE_PARITY["headers"]:
+        p = render({"prometheus": {"headers": case["headers"]}}, check=False)
+        assert (p.returncode == 0) is ("error" not in case), (case, p.stderr)
+        if p.returncode == 0:
+            docs = [d for d in yaml.safe_load_all(p.stdout) if d]
+            assert json.loads(_operator_env(docs)["PROMETHEUS_HEADERS"]) == case["headers"]
+    p = render({"prometheus": {"headers": {"X-Scope-OrgID": "a", "x-scope-orgid": "b"}}}, check=False)
+    assert p.returncode != 0 and STORE_PARITY["headers_twice"] in p.stderr
+    p = render({"prometheus": {"headers": {"Authorization": "Bearer hunter2"}}}, check=False)
+    assert "prometheus.auth.existingSecret" in p.stderr and "hunter2" not in p.stderr
+    assert render({"prometheus": {"headers": {f"X-{i}": "v" for i in range(17)}}}, check=False).returncode != 0
+
+
+def test_an_upgrade_that_reuses_values_from_before_these_settings_renders_as_before(tmp_path):
+    # helm upgrade --reuse-values keeps the old chart's defaults, which have no prometheus.auth at all.
+    docs = helm(_merge(BASE, {"prometheus": {"auth": None, "caSecret": None, "headers": None}}), tmp_path)
+    assert _store_access(docs) == {c: {} for c in ("operator", "forecaster", "trainer")}
+
+
+def test_notes_warn_about_credentials_over_plain_http(tmp_path):
+    want = "prometheus.url is http: the credentials in Secret store-auth are sent unencrypted"
+    assert want in _render_notes(tmp_path, _merge(BASE, {"prometheus": STORE_AUTH}))
+    assert "unencrypted" not in _render_notes(tmp_path, _merge(BASE, {"prometheus": STORE_ALL}))
+    assert "unencrypted" not in _render_notes(tmp_path, BASE)
+
+
+def test_the_store_access_ci_value_set_uses_every_setting(tmp_path):
+    values = yaml.safe_load((CHART / "ci" / "store-access-values.yaml").read_text())
+    access = _store_access(helm(values, tmp_path))
+    assert set(access) == {"operator", "forecaster", "trainer"} and all(len(env) == 3 for env in access.values())
+
+
+def test_the_store_access_settings_are_documented():
+    helm_doc = (ROOT / "docs" / "helm.md").read_text()
+    assert all(v in helm_doc for v in ("prometheus.auth.existingSecret", "prometheus.caSecret", "prometheus.headers",
+                                       "X-Scope-OrgID", "signing proxy"))
+    assert "signing proxy" in (ROOT / "docs" / "limitations.md").read_text()
+    guide = (ROOT / "docs" / "user-guide.md").read_text()
+    assert all(v in guide for v in ("prometheus.auth.existingSecret", "prometheus.caSecret", "prometheus.headers",
+                                    "the metrics store refused access"))
+    configuration = (ROOT / "docs" / "configuration.md").read_text()
+    assert all(f"`{v}`" in configuration for v in ("PROMETHEUS_AUTH_DIR", "PROMETHEUS_CA_FILE", "PROMETHEUS_HEADERS"))

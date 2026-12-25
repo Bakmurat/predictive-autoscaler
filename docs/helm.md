@@ -22,6 +22,7 @@ the cluster's version itself.
 ```yaml
 prometheus:
   url: http://prometheus-server.monitoring.svc:80   # Prometheus, VictoriaMetrics vmselect, Thanos Query, ...
+                                                     # credentials, tenant header, private CA: see the next section
 networkPolicy:
   prometheus:                                        # where Prometheus runs (or set networkPolicy.enabled: false)
     namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
@@ -34,6 +35,65 @@ training:
 needs enough request history (seven-day default lookback; at least 235 usable 10-minute points with the default model,
 subject to the trainer's sequence and gap checks and a complete recent inference window) and a training run per autoscaler. Until then each autoscaler runs on the reactive rule,
 and new autoscalers run in Recommend mode (they publish recommendations and change nothing until `spec.mode: Active`).
+
+## A metrics store that needs credentials, a tenant header or a private CA
+
+The operator, the forecasting service and the trainer all read your metrics store. These values give all of them the
+same access:
+
+| Value | What it is |
+|---|---|
+| `prometheus.auth.existingSecret` | A Secret **you** create in the release namespace, with the key `token` (sent as `Authorization: Bearer`) **or** the keys `username` and `password` (basic authentication), never both kinds. The chart does not create it and takes no credential as a value. |
+| `prometheus.caSecret` | A Secret in the release namespace with the key `ca.crt`: the private CA of an `https` store. It is then the only CA trusted. Leave it empty for a publicly trusted certificate. Refused with an `http` URL. |
+| `prometheus.headers` | A map of plain request headers, such as `X-Scope-OrgID` (Mimir, Cortex) or `THANOS-TENANT`. Anyone who may read the pods can read them, so put nothing secret here. `Authorization`, `Cookie`, `Host`, `Content-*` and the connection headers are refused. A VictoriaMetrics cluster needs no header: its tenant is part of the URL. |
+
+A complete example: a store outside the cluster, with a token, a tenant and a private CA. First the Secrets. Files keep
+the credential out of your shell history:
+
+```sh
+kubectl --kubeconfig <file> --context <context> create namespace predictive-autoscaler
+kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler create secret generic metrics-store \
+  --from-file=token=./token              # or: --from-file=username=./username --from-file=password=./password
+kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler create secret generic metrics-store-ca \
+  --from-file=ca.crt=./ca.crt
+```
+
+Then the values:
+
+```yaml
+prometheus:
+  url: https://mimir.example.com/prometheus
+  auth:
+    existingSecret: metrics-store
+  caSecret: metrics-store-ca
+  headers:
+    X-Scope-OrgID: team-a
+networkPolicy:
+  prometheus:
+    ipBlocks: ["192.0.2.20/32"]          # the store's address
+    ports: [443]                         # the port in the URL
+```
+
+- **Rotation needs no restart.** The components read the mounted files for every request. Change the Secret; the
+  kubelet updates the files within a minute or two, and the next request uses them.
+- **Never a request without credentials.** If the Secret, or the key it needs, is missing, empty, longer than 16 KiB or
+  more than one line, nothing is sent. The same holds for a CA that is missing or not a certificate.
+  `TelemetryAvailable` is then False, its message names the key, and the replica count is held. One final line end is
+  ignored. A pod starts without the `auth` Secret and reports it; it does not start without the CA Secret.
+- **A refusal names the setting.** When the store answers 401 or 403, `TelemetryAvailable` says "the metrics store
+  refused access" and which values to check. The forecaster and the training log say the same.
+- **Nothing leaks.** No token, password or header value is written to a log, a status, an event or the decision ledger.
+  With credentials or headers set, an error does not show the store's own error text (it may repeat the request). To see
+  it, run `status.metricSource.query` yourself.
+- **Redirects are not followed** with credentials or headers set, because the headers would go to the new address too.
+  Set `prometheus.url` to the address that answers.
+- **No credentials in the URL.** `https://user:password@host` is refused: it would stand in the pod spec in plain text.
+- **Use `https`** for a store outside the cluster. With an `http` URL the credentials travel unencrypted; this is
+  allowed for a store inside the cluster, and the install notes say so.
+
+**Cloud-managed stores that sign requests** (Amazon Managed Service for Prometheus, Google Cloud Managed Service for
+Prometheus, Azure Monitor) are not supported directly. Run a signing proxy that adds the cloud credentials, and point
+`prometheus.url` at the proxy. Client certificates (mutual TLS) are not supported either.
 
 ## What it installs
 

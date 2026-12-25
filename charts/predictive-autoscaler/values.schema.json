@@ -66,8 +66,54 @@
       "additionalProperties": false,
       "required": ["url"],
       "properties": {
-        "url": {"type": "string", "pattern": "^https?://[^\\s]+$", "description": "The Prometheus-compatible query API base URL (required)."}
-      }
+        "url": {"type": "string", "description": "The Prometheus-compatible query API base URL (required). Never with user information: it would stand in the pod spec in plain text."},
+        "auth": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "existingSecret": {"type": "string", "pattern": "^([a-z0-9]([-.a-z0-9]*[a-z0-9])?)?$", "maxLength": 253, "description": "A Secret in the release namespace with the key token (a bearer token), or the keys username and password (basic authentication). Empty: no credentials."}
+          }
+        },
+        "caSecret": {"type": "string", "pattern": "^([a-z0-9]([-.a-z0-9]*[a-z0-9])?)?$", "maxLength": 253, "description": "A Secret in the release namespace with the key ca.crt: the private CA of an https store, the only one trusted then. Empty: the system roots."},
+        "headers": {
+          "type": "object",
+          "description": "Plain, non-secret request headers, such as X-Scope-OrgID.",
+          "maxProperties": 16,
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$",
+            "if": {
+              "anyOf": [
+                {"pattern": "^[Aa][Uu][Tt][Hh][Oo][Rr][Ii][Zz][Aa][Tt][Ii][Oo][Nn]$"},
+                {"pattern": "^[Cc][Oo][Oo][Kk][Ii][Ee]$"},
+                {"pattern": "^[Pp][Rr][Oo][Xx][Yy]-.*$"},
+                {"pattern": "^[Hh][Oo][Ss][Tt]$"},
+                {"pattern": "^[Cc][Oo][Nn][Tt][Ee][Nn][Tt]-.*$"},
+                {"pattern": "^[Cc][Oo][Nn][Nn][Ee][Cc][Tt][Ii][Oo][Nn]$"},
+                {"pattern": "^[Tt][Rr][Aa][Nn][Ss][Ff][Ee][Rr]-[Ee][Nn][Cc][Oo][Dd][Ii][Nn][Gg]$"},
+                {"pattern": "^[Aa][Cc][Cc][Ee][Pp][Tt]-[Ee][Nn][Cc][Oo][Dd][Ii][Nn][Gg]$"},
+                {"pattern": "^[Tt][Ee]$"},
+                {"pattern": "^[Tt][Rr][Aa][Ii][Ll][Ee][Rr]$"},
+                {"pattern": "^[Uu][Pp][Gg][Rr][Aa][Dd][Ee]$"},
+                {"pattern": "^[Ee][Xx][Pp][Ee][Cc][Tt]$"}
+              ]
+            },
+            "then": {"const": "a header this setting may set: credentials belong in the Secret of prometheus.auth.existingSecret, and HTTP itself sets Host, Content-* and the connection headers"}
+          },
+          "additionalProperties": {"type": "string", "maxLength": 1024, "pattern": "^[\\x21-\\x7e]([\\x20-\\x7e]*[\\x21-\\x7e])?$"}
+        }
+      },
+      "$comment": "A const is the refusal's text: the error of a pattern would repeat the URL, with the password in it.",
+      "allOf": [
+        {
+          "if": {"required": ["url"], "properties": {"url": {"pattern": "@"}}},
+          "then": {"properties": {"url": {"const": "a URL without user information (an @): put the credentials in the Secret of prometheus.auth.existingSecret"}}},
+          "else": {"properties": {"url": {"pattern": "^https?://[^\\s]+$"}}}
+        },
+        {
+          "if": {"required": ["url", "caSecret"], "properties": {"url": {"pattern": "^http://"}, "caSecret": {"minLength": 1}}},
+          "then": {"properties": {"url": {"const": "an https URL, because prometheus.caSecret is set"}}}
+        }
+      ]
     },
     "operator": {
       "type": "object",

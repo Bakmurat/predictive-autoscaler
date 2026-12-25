@@ -16,7 +16,8 @@ import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
 
-from data.bounded_http import BodyTooLarge, TransportFailure, bounded_get
+from data.bounded_http import BodyTooLarge, TransportFailure
+from data.metrics_store import status_problem, store_get
 
 STEP_SECONDS = 600
 HISTORY_HOURS = 168
@@ -45,7 +46,7 @@ def _grid_end(now: datetime) -> datetime:
 
 
 def query_history(base_url: str, query: str, *, now: Optional[datetime] = None, hours: int = HISTORY_HOURS,
-                  fetch: Fetch = bounded_get, deadline_s: float = DEADLINE_S,
+                  fetch: Fetch = store_get, deadline_s: float = DEADLINE_S,
                   max_bytes: int = MAX_RESPONSE_BYTES) -> List[Dict]:
     """Return [{"timestamp": naive-UTC ISO, "value": requests per minute}, ...] on the 10-minute grid.
 
@@ -67,7 +68,7 @@ def query_history(base_url: str, query: str, *, now: Optional[datetime] = None, 
     except TransportFailure as e:
         raise HistoryUnavailable(f"history query failed: {e}") from e
     if status >= 500 or status in (401, 403, 429):
-        raise HistoryUnavailable(f"metrics backend answered HTTP {status}")
+        raise HistoryUnavailable(status_problem(status))
     if status != 200:
         raise HistoryRefused(f"metrics backend refused the query: HTTP {status}")
     try:

@@ -43,5 +43,8 @@ production-ready. Known limits, most important first:
     90 % at low discrete load in the acceptance simulations).
 11. **No published images, chart or releases yet:** the chart is installed from the source tree (helm.md); images are
     built from source (getting-started.md).
+12. **No cloud request signing for the metrics store.** A bearer token, basic authentication, plain headers and a
+    private CA work (helm.md). Amazon, Google and Azure managed Prometheus sign requests or use short-lived cloud
+    credentials: they need a signing proxy in front. Client certificates (mutual TLS) are not supported.
 
 The plan to address these is tracked by the maintainers; items 1–2 come first.

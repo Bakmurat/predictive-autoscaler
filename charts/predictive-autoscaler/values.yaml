@@ -20,6 +20,13 @@ images:
 # Example: http://prometheus-server.monitoring.svc.cluster.local:80
 prometheus:
   url: ""
+  # Access to a store that needs it, for every component that reads it (operator, forecaster, trainer). See docs/helm.md
+  auth:
+    # A Secret you create in the release namespace, with the key token (sent as a bearer token) OR the keys username and
+    # password (basic authentication). The chart never takes a credential as a value, and refuses one in the URL.
+    existingSecret: ""
+  caSecret: ""               # a Secret with the key ca.crt: the private CA of an https store, the only CA trusted then
+  headers: {}                # plain, non-secret request headers, e.g. {X-Scope-OrgID: team-a}; they are visible in the pods
 
 operator:
   replicas: 1                # more replicas only add standby leaders (leader election is always on)

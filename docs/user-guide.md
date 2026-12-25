@@ -117,6 +117,7 @@ cluster, or give several releases disjoint `operator.watchNamespaces`. Other opt
 
 | Value | What it does |
 |---|---|
+| `prometheus.auth.existingSecret`, `prometheus.caSecret`, `prometheus.headers` | Access to a metrics store that needs a bearer token or basic authentication (from a Secret you create), a private CA, or a tenant header such as `X-Scope-OrgID`. All three parts get the same access. [How, with an example](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca). |
 | `operator.watchNamespaces` | Limit the operator to these namespaces (empty: all). The forecaster enforces the same list: a forecast request for another namespace is refused before any lookup (HTTP 422; in the v2 API with the reason `IdentityMismatch`). Its read permissions stay cluster-wide, so the list, not RBAC, is the forecaster's namespace boundary. |
 | `operator.forecastLedger.enabled` | Keep an append-only JSON-lines ledger of every forecast attempt and decision, for auditing; on an emptyDir unless you give `persistence.existingClaim`. |
 | `forecaster.persistence.*` | The model volume: size, storage class, access mode (`ReadWriteOnce` or `ReadWriteMany`, never `ReadWriteOncePod`), `retain` (`true` by default: the chart-created claim is kept on uninstall), or your own `existingClaim`. |
@@ -658,6 +659,9 @@ Reference: [helm.md, Monitoring](helm.md#monitoring).
   s and, when they changed, exits so that the kubelet restarts its container with the new files, and the operator
   reloads the CA. Expect a delay of the Secret sync plus up to a minute, and a short restart, not an instant reload;
   meanwhile the operator uses a recent cached forecast or the reactive rule.
+- **Your metrics store:** credentials come only from a Secret you create (`prometheus.auth.existingSecret`), never from
+  a value or the URL. They are read again for every request, so a rotated Secret needs no restart. They are never
+  written to a log, a status or an event, and never sent to an address a redirect names.
 - **NetworkPolicies** (on by default, need an enforcing CNI): only the operator may call the forecasting service, the
   trainer accepts no connections, and all three may reach only DNS, the Kubernetes API and your metrics store.
   **With `networkPolicy.kubeAPI.cidrs` empty (the default) the "Kubernetes API" rule allows any destination on the
@@ -725,6 +729,9 @@ With Argo CD the CRD (and, with `retain: true`, the model claim) are also protec
 | The operator pod stays unready; its log says `Waiting for the Kubernetes API before starting` (or the trainer and the forecasting service cannot connect to it) | The API server's address changed (a rebuilt or readdressed control plane) and `networkPolicy.kubeAPI.cidrs` still allows only the old one. Nothing is scaled meanwhile. | Compare the list with `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes` and upgrade the release with the current addresses. On Cilium use `networkPolicy.kubeAPI.cilium: true`, which follows the API server ([helm.md](helm.md)). |
 | `Ready=False`, `CrossNamespaceTarget` | `targetDeployment.namespace` differs from the autoscaler's namespace. | Create the autoscaler in the Deployment's namespace. |
 | `Ready=False`, `DeploymentNotFound` | Wrong Deployment name, or it does not exist yet. | Fix `targetDeployment.name`. |
+| `TelemetryAvailable=False`, "the metrics store refused access (HTTP 401 ...)" or 403 | The store needs credentials or a tenant header, or does not accept the ones it got. | Set `prometheus.auth.existingSecret`, and `prometheus.headers` for a store with tenants ([helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca)). After a change of the Secret, wait a minute or two: the pods need no restart. |
+| `TelemetryAvailable=False`, "metrics store client not usable: ..." | The Secret with the credentials or the CA is missing or not usable. Nothing was sent. The message names the key. | Correct the Secret. |
+| `TelemetryAvailable=False`, "certificate signed by unknown authority" | The store's certificate comes from a private CA. | Set `prometheus.caSecret`. |
 | `Ready=False`, `InvalidMetricQuery` | The query uses template features other than `{{ .Namespace }}` / `{{ .Name }}`, or is too long. | Rewrite the query ([configuration.md](configuration.md)). |
 | `TelemetryAvailable=False`, `MetricsUnavailable`; replicas do not change | The query returns no series, several series or an error; or the metrics store is down. | Run `status.metricSource.query` against your metrics store; aggregate to one series; check label names (`namespace` vs `exported_namespace`) and that a Service name differs from the Deployment name. No series at all can also mean that the query's range is too short for your scrape interval: make it at least four times as long ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
 | Calculated is empty, `CapacityConfigured=False` (`CapacityMissing`) | Neither `capacityPerReplica` nor `targetRPS` is set. The operator calculates nothing and holds the current count; it no longer assumes a capacity. | Measure the capacity ([how](configuration.md#measuring-capacitypereplica)) and set `metrics.requests.capacityPerReplica`. |

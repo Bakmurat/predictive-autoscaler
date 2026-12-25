@@ -43,6 +43,9 @@ training:
     - {namespace: shop, name: web-pa, schedule: "0 */6 * * *"}
 ```
 
+If your metrics store needs a token, a password, a tenant header or a private CA, never put them in the URL: see
+[helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca).
+
 The chart separates service accounts and permissions, uses non-root containers and NetworkPolicies, and protects the
 forecasting API with TokenReview over TLS. The default self-signed certificate is for plain Helm; Argo CD needs
 cert-manager or an existing TLS Secret. Tighten the Kubernetes API egress addresses for your cluster. See

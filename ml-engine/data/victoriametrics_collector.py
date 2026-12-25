@@ -3,16 +3,24 @@ VictoriaMetrics collector for the predictive autoscaler.
 Collects CPU and memory usage metrics from VictoriaMetrics.
 """
 
+import json
 import logging
+import urllib.parse
 from datetime import datetime, timedelta
 from typing import Dict, List
-import requests
 import pandas as pd
 import os
+
+from data.bounded_http import BodyTooLarge, TransportFailure
+from data.metrics_store import shown_url, status_problem, store_get
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+QUERY_TIMEOUT_S = 30
+MAX_RESPONSE_BYTES = 32 << 20
 
 
 def _floor_to_grid(dt, seconds):
@@ -34,9 +42,7 @@ class VictoriaMetricsCollector:
             victoria_metrics_url: URL of VictoriaMetrics instance (e.g., http://victoriametrics:8428)
         """
         self.vm_url = victoria_metrics_url or os.getenv("VICTORIA_METRICS_URL", "http://victoriametrics:8428")
-        self.session = requests.Session()
-        self.session.timeout = 30
-        logger.info(f"VictoriaMetrics collector initialized with URL: {self.vm_url}")
+        logger.info(f"VictoriaMetrics collector initialized with URL: {shown_url(self.vm_url)}")
 
     def query_range(
         self,
@@ -47,27 +53,25 @@ class VictoriaMetricsCollector:
     ) -> Dict:
         """Execute a VictoriaMetrics range query."""
         try:
-            params = {
+            params = urllib.parse.urlencode({
                 "query": query,
                 "start": int(start_time.timestamp()),
                 "end": int(end_time.timestamp()),
                 "step": step,
-            }
-            
-            response = self.session.get(
-                f"{self.vm_url}/api/v1/query_range",
-                params=params
-            )
-            response.raise_for_status()
-            result = response.json()
-            
+            })
+            status, body = store_get(f"{self.vm_url}/api/v1/query_range?{params}", deadline_s=QUERY_TIMEOUT_S,
+                                     max_bytes=MAX_RESPONSE_BYTES)
+            if status != 200:
+                raise TransportFailure(status_problem(status))
+            result = json.loads(body)
+
             if result.get("status") != "success":
-                logger.error(f"Query failed: {result}")
+                logger.error(f"Query failed: {result.get('errorType')}")
                 return {"status": "error", "data": {"result": []}}
             
             return result
 
-        except requests.exceptions.RequestException as e:
+        except (TransportFailure, BodyTooLarge, ValueError) as e:
             logger.error(f"VictoriaMetrics query failed: {e}")
             return {"status": "error", "data": {"result": []}}
 

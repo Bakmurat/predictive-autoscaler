@@ -62,16 +62,25 @@ spec:
                 {{- end }}
                 - name: PROMETHEUS_URL
                   value: {{ required "prometheus.url is required" $.Values.prometheus.url | quote }}
+                {{- with include "pa.prometheusEnv" $ | trim }}
+                {{- . | nindent 16 }}
+                {{- end }}
               securityContext: {{- include "pa.containerSecurity" $ | nindent 16 }}
               resources: {{- toYaml $.Values.training.resources | nindent 16 }}
               volumeMounts:
                 - {name: models, mountPath: /models}
                 - {name: tmp, mountPath: /tmp}
+                {{- with include "pa.prometheusMounts" $ | trim }}
+                {{- . | nindent 16 }}
+                {{- end }}
           volumes:
             - name: models
               persistentVolumeClaim: {claimName: {{ include "pa.modelsClaim" $ | quote }}}
             - name: tmp
               emptyDir: {sizeLimit: {{ $.Values.forecaster.tmpSizeLimit }}}
+            {{- with include "pa.prometheusVolumes" $ | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
           {{- if ne $.Values.forecaster.persistence.accessMode "ReadWriteMany" }}
           affinity:
             podAffinity:            # a ReadWriteOnce volume: run on the forecaster's node

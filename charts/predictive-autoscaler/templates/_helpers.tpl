@@ -167,6 +167,54 @@ capabilities:
 {{- end }}
 {{- end -}}
 
+{{/* What every component that reads the metrics store needs for prometheus.auth, prometheus.caSecret and
+prometheus.headers: environment, volume mounts, volumes; empty when nothing is set. The files are read for every request,
+so a changed Secret needs no restart. (.Values.prometheus.auth) may be absent: an upgrade with --reuse-values. */}}
+{{- define "pa.prometheusEnv" -}}
+{{- if (.Values.prometheus.auth).existingSecret }}
+- name: PROMETHEUS_AUTH_DIR
+  value: /var/run/secrets/predictive-autoscaler/prometheus-auth
+{{- end }}
+{{- if .Values.prometheus.caSecret }}
+- name: PROMETHEUS_CA_FILE
+  value: /etc/predictive-autoscaler/prometheus-ca/ca.crt
+{{- end }}
+{{- with .Values.prometheus.headers }}
+{{- $seen := dict }}
+{{- range $name, $_ := . }}
+{{- if hasKey $seen (lower $name) }}{{ fail "prometheus.headers names a header twice (header names ignore case)" }}{{ end }}
+{{- $_ := set $seen (lower $name) true }}
+{{- end }}
+- name: PROMETHEUS_HEADERS
+  value: {{ toJson . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- define "pa.prometheusMounts" -}}
+{{- if (.Values.prometheus.auth).existingSecret }}
+- {name: prometheus-auth, mountPath: /var/run/secrets/predictive-autoscaler/prometheus-auth, readOnly: true}
+{{- end }}
+{{- if .Values.prometheus.caSecret }}
+- {name: prometheus-ca, mountPath: /etc/predictive-autoscaler/prometheus-ca, readOnly: true}
+{{- end }}
+{{- end -}}
+
+{{- define "pa.prometheusVolumes" -}}
+{{- with (.Values.prometheus.auth).existingSecret }}
+- name: prometheus-auth      # optional: one kind of the keys is there; the component reports a missing Secret or key
+  secret:
+    secretName: {{ . | quote }}
+    optional: true
+    items: [{key: token, path: token}, {key: username, path: username}, {key: password, path: password}]
+{{- end }}
+{{- with .Values.prometheus.caSecret }}
+- name: prometheus-ca        # only the CA
+  secret:
+    secretName: {{ . | quote }}
+    items: [{key: ca.crt, path: ca.crt}]
+{{- end }}
+{{- end -}}
+
 {{/* NetworkPolicy egress rules every component needs: DNS, the Kubernetes API, Prometheus (built as data, then YAML).
 With kubeAPI.cilium the API rule is left out: the CiliumNetworkPolicy in networkpolicies.yaml allows it instead. */}}
 {{- define "pa.commonEgress" -}}

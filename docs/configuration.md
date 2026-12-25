@@ -416,12 +416,20 @@ one spare replica for two hours.
 | `WATCH_NAMESPACES` | all | Comma-separated namespaces to watch. |
 | `ML_API_TOKEN_FILE` | unset | A projected service account token for the forecasting service's audience, read on every request and sent as `Authorization: Bearer`. With it set, `ML_API_URL` must be https, and a missing or empty file sends nothing (forecast status `auth_misconfigured`, reactive rule). |
 | `ML_API_CA_FILE` | unset | The forecasting service's CA bundle. It is reloaded when it changes (checked at most every 60 s); a configured file that is missing or invalid sends nothing. Redirects are never followed. |
-The chart sets `PROMETHEUS_URL` consistently for the operator, forecasting service and trainer.
+| `PROMETHEUS_AUTH_DIR` | unset | A mounted Secret with the key `token` (sent as `Authorization: Bearer`), or the keys `username` and `password` (basic authentication). Read for every query. Anything but one usable credential sends nothing: the rate is unavailable and the count is held. |
+| `PROMETHEUS_CA_FILE` | unset | The private CA of an https metrics store, read for every query; the system roots are then not trusted. A missing or invalid file, or an http `PROMETHEUS_URL`, sends nothing. |
+| `PROMETHEUS_HEADERS` | unset | A JSON object of plain request headers for the metrics store, such as `{"X-Scope-OrgID": "team-a"}`. |
+
+The chart sets the `PROMETHEUS_*` variables alike for the operator, the forecasting service and the trainer
+(`prometheus.*`, see [helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca)).
+With `PROMETHEUS_AUTH_DIR` or `PROMETHEUS_HEADERS` set, the operator follows no redirect from the metrics store and does
+not quote its error text. User information in `PROMETHEUS_URL` (`user:password@`) is refused by all three.
 
 ## Forecasting service
 | Variable | Default | Purpose |
 |---|---|---|
 | `PROMETHEUS_URL` | the in-cluster VictoriaMetrics address | Prometheus-compatible query endpoint for the history. `VICTORIA_METRICS_URL` is still read as a deprecated fallback. |
+| `PROMETHEUS_AUTH_DIR` / `PROMETHEUS_CA_FILE` / `PROMETHEUS_HEADERS` | unset | Access to the metrics store, with the same rules and messages as for the operator above; also for the trainer. Redirects are never followed. |
 | `MODEL_DIR` | `/app/models/trained` | Model store (artifacts `lstm_<key>.pkl` + `.meta.json`). |
 | `COLD_START_CRONJOB` | unset | Without any compatible model at startup, create one Job from this CronJob. Unset = never (a local run or a test cannot create Jobs). |
 | `FORECAST_ADMISSION` / `FORECAST_INFERENCE_SLOTS` | `4` / `2` | Concurrent forecast jobs / concurrent inferences; beyond that the service answers 503. |

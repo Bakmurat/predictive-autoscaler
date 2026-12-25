@@ -30,8 +30,9 @@ from datetime import datetime, timezone
 from typing import Callable, List, Optional, Tuple
 
 from api.identity import CONTRACT, ResolvedSignal
-from data.bounded_http import BodyTooLarge, TransportFailure, bounded_get
+from data.bounded_http import BodyTooLarge, TransportFailure
 from data.history import HistoryRefused, HistoryUnavailable
+from data.metrics_store import status_problem, store_get
 from forecasting.contracts import ALLOWED_INTERVALS, MAX_HISTORY_DAYS
 
 DEFAULT_SETTLEMENT_S = 120
@@ -115,7 +116,7 @@ class RpsGrid:
 
 
 def read_rps_history(base_url: str, signal: ResolvedSignal, *, now, interval_s: int, history_seconds: int,
-                     settlement_s: int = DEFAULT_SETTLEMENT_S, fetch: Fetch = bounded_get,
+                     settlement_s: int = DEFAULT_SETTLEMENT_S, fetch: Fetch = store_get,
                      deadline_s: float = DEADLINE_S, max_chunk_bytes: int = MAX_CHUNK_BYTES,
                      max_total_bytes: int = MAX_TOTAL_BYTES, max_points_per_chunk: int = MAX_POINTS_PER_CHUNK,
                      monotonic: Callable[[], float] = time.monotonic,
@@ -162,7 +163,7 @@ def read_rps_history(base_url: str, signal: ResolvedSignal, *, now, interval_s: 
             raise HistoryUnavailable(f"history query failed: {e}") from e
         at_ms = receipt_ms()
         if status >= 500 or status in (401, 403, 429):
-            raise HistoryUnavailable(f"metrics backend answered HTTP {status}")
+            raise HistoryUnavailable(status_problem(status))
         if status != 200:
             raise HistoryRefused(f"metrics backend refused the query: HTTP {status}")
         used += len(body)

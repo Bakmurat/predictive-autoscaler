@@ -24,6 +24,14 @@ rate measured in the last this many seconds. Apply the CRD before the operator, 
 prune the field and silently switch it off, so the operator waits, unready, until revision 6 is installed. Nothing
 changes for an autoscaler that does not set it.
 
+## Access to the metrics store (no new CRD revision)
+
+New values give every component credentials, a private CA and plain headers for the metrics store
+([helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca)). Nothing changes for
+a store that needs none of them. **User information in `prometheus.url` is now refused** (`https://user:password@host`):
+the operator used to send it and the forecasting service did not. Move it to a Secret with the keys `username` and
+`password`, and name it in `prometheus.auth.existingSecret`.
+
 ## Wait allowances for the forecasting service and the metrics backend (behaviour change)
 
 One request to the forecasting service now waits at most 5 s (the client used to wait up to 120 s) and one metrics

@@ -122,6 +122,9 @@ type PredictiveAutoscalerReconciler struct {
 	// MLAPI reaches the forecasting service (token, TLS, no redirects); nil builds one from the environment on first use.
 	MLAPI     *mlAPIClient
 	mlAPIOnce sync.Once
+	// MetricsStore reads the metrics store (credentials, CA, plain headers); nil builds one from the environment on first use.
+	MetricsStore     *metricsStoreClient
+	metricsStoreOnce sync.Once
 	// Clock is the time source of the forecast v2 path and the startup measurement (nil: time.Now); tests inject one.
 	Clock           func() time.Time
 	v2Cache         map[string]*v2CachedForecast
@@ -147,6 +150,15 @@ func (r *PredictiveAutoscalerReconciler) mlAPI() *mlAPIClient {
 		}
 	})
 	return r.MLAPI
+}
+
+func (r *PredictiveAutoscalerReconciler) metricsStore() *metricsStoreClient {
+	r.metricsStoreOnce.Do(func() {
+		if r.MetricsStore == nil {
+			r.MetricsStore = newMetricsStoreClientFromEnv(vmQueryTimeout)
+		}
+	})
+	return r.MetricsStore
 }
 
 func (r *PredictiveAutoscalerReconciler) reader() client.Reader {
@@ -1099,20 +1111,14 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 	params.Set("deny_partial_response", "1") // VictoriaMetrics cluster: fail rather than answer partially (also checked below)
 	params.Set("partial_response", "false")  // the same for Thanos Query, where a partial answer differs only by its warnings
 
-	httpClient := &http.Client{Timeout: vmQueryTimeout}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, fmt.Sprintf("%s?%s", endpoint, params.Encode()), nil)
-	if err != nil {
-		return 0, fmt.Errorf("VM query failed: %w", err)
-	}
-	resp, err := httpClient.Do(httpReq)
+	resp, err := r.metricsStore().get(ctx, fmt.Sprintf("%s?%s", endpoint, params.Encode()))
 	if err != nil {
 		return 0, fmt.Errorf("VM query failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return 0, fmt.Errorf("VM returned status %d: %s", resp.StatusCode, string(body))
+		return 0, r.metricsStore().statusError(resp)
 	}
 
 	var vmResp VMInstantQueryResponse

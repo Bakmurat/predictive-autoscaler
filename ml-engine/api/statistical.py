@@ -14,8 +14,9 @@ path but the open ones protected, the token checked before the body is read), id
 forecasting.contracts) and bounded admission (api/admission.py, the same rule as the legacy _run_admitted). Started by
 api/serve.py (`python -m api.serve statistical`), which also restarts it when the TLS files rotate.
 
-Configuration (environment): PROMETHEUS_URL (required), FORECAST_STATE_DIR (default /state: the journal and fit
-artifacts, a retained volume), FORECAST_STATE_QUOTA_BYTES, FORECAST_ADMISSION, FORECAST_FIT_MODE (worker | off),
+Configuration (environment): PROMETHEUS_URL (required) with PROMETHEUS_AUTH_DIR, PROMETHEUS_CA_FILE and
+PROMETHEUS_HEADERS (data/metrics_store.py), FORECAST_STATE_DIR (default /state: the journal and fit artifacts, a
+retained volume), FORECAST_STATE_QUOTA_BYTES, FORECAST_ADMISSION, FORECAST_FIT_MODE (worker | off),
 FORECAST_MAX_AUTOSCALERS (default 8: the autoscalers registered at once; one more gets 503 AutoscalerLimitReached),
 FORECAST_AUTOSCALER_IDLE_SECONDS (default 86400: a registration without a request this long is released; 0: never) and
 the FORECASTER_AUTH* / FORECASTER_TLS_* settings of api/auth.py. FORECAST_LAB_QUALIFICATION names a reviewed

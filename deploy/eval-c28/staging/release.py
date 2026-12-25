@@ -95,7 +95,7 @@ TLS_TYPE = "kubernetes.io/tls"
 # sha256: a changed template, or another lookup under the same file name, is not covered and needs a new review.
 REVIEWED_LOOKUP = {"templates/forecaster-tls.yaml": {
     "sha256": ("e106607acb395f1965acec2ead357658b66e0ca024b0b357bc128fc950af0418",),
-    "with": {"templates/_helpers.tpl": ("cc5fe690f32d54b39d139f2e3e033af4412c441ba246277fb5d9c7090d724901",)}}}
+    "with": {"templates/_helpers.tpl": ("978cf273fe7a7858221b88c7729d6c72d73ecdba87e14ae7849e0e93296d7730",)}}}
 # A finding about the live object, in fixed words: never the text of imageroll.spec_findings, which quotes values.
 FINDING = {"absent-live": "rendered, absent live", "live-only": "live only",
            "entries": "the number of entries differs", "values": "the values differ"}
