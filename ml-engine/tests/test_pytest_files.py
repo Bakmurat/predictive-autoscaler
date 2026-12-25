@@ -20,9 +20,10 @@ def run(tmp_path, files, *options):
 
 
 def test_a_suite_that_passes_is_counted(tmp_path):
-    files = {"test_a.py": GOOD, "b_test.py": GOOD + "def test_more():\n    pass\n", "deep/test_a.py": GOOD, "helper.py": "raise SystemExit(1)\n"}
-    status, out = run(tmp_path, dict(files, **{"deep/__init__.py": ""}))
-    assert status == 0 and "3 files with 4 tests, 0 failed" in out, out
+    files = {"test_a.py": GOOD, "b_test.py": GOOD + "def test_more():\n    pass\n", "deep/test_a.py": GOOD, "helper.py": "raise SystemExit(1)\n",
+             "deep/__init__.py": "", "own/test_c.py": GOOD, "own/pytest.ini": "[pytest]\n"}       # own: another root directory when its file runs alone
+    status, out = run(tmp_path, files)
+    assert status == 0 and "4 files with 5 tests, 0 failed" in out, out
 
 
 @pytest.mark.parametrize("name", ["test_bad.py", "bad_test.py", "deep/bad_test.py"])      # both of pytest's default patterns
@@ -52,10 +53,31 @@ def test_a_process_that_ends_early_with_status_0_is_a_failure(tmp_path, text):
     assert status == 1 and "1 failed: test_early.py" in out and "tests reported of 2" in out, out
 
 
-def test_a_file_with_other_tests_when_it_runs_alone_is_a_failure(tmp_path):
-    fewer = "import sys\ndef test_a():\n    pass\nif 'test_other' in sys.modules:\n    def test_b():\n        pass\n"
-    status, out = run(tmp_path, {"test_other.py": GOOD, "test_z.py": fewer})
-    assert status == 1 and "1 tests reported of 2" in out, out
+@pytest.mark.parametrize("when, said", [("in", "1 tests reported of 2"), ("not in", "2 tests reported of 1")])
+def test_a_file_with_other_tests_when_it_runs_alone_is_a_failure(tmp_path, when, said):
+    text = f"import sys\ndef test_a():\n    pass\nif 'test_other' {when} sys.modules:\n    def test_b():\n        pass\n"
+    status, out = run(tmp_path, {"test_other.py": GOOD, "test_z.py": text})
+    assert status == 1 and said in out, out
+
+
+@pytest.mark.parametrize("collected, alone", [("test_original():", "test_substitute():"), ("test_a(n):", "test_a(m):")])
+def test_a_file_with_another_test_in_the_place_of_one_is_a_failure(tmp_path, collected, alone):
+    """As many tests, and the one that fails in the whole suite is not among them."""
+    text = f"""import pytest, sys
+each = pytest.mark.parametrize("n", [1]) if "(n)" in "{collected}" else lambda f: f
+if "test_other" in sys.modules:
+    @each
+    def {collected}
+        assert False
+else:
+    @(pytest.mark.parametrize("m", [2]) if "(m)" in "{alone}" else each)
+    def {alone}
+        pass
+"""
+    status, out = run(tmp_path, {"test_other.py": GOOD, "test_z.py": text})
+    assert status == 1 and "1 failed: test_z.py" in out and "1 tests reported of 1" in out, out
+    named = {"test_original():": ("test_original;", "test_substitute"), "test_a(n):": ("test_a[1];", "test_a[2]")}[collected]
+    assert f"not reported: {named[0]}" in out and f"not collected: {named[1]}" in out, out
 
 
 def test_a_suite_or_a_file_without_a_test_is_a_failure(tmp_path):
