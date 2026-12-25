@@ -693,6 +693,7 @@ With Argo CD the CRD (and, with `retain: true`, the model claim) are also protec
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
+| The operator pod stays unready; its log says `Waiting for the Kubernetes API before starting` (or the trainer and the forecasting service cannot connect to it) | The API server's address changed (a rebuilt or readdressed control plane) and `networkPolicy.kubeAPI.cidrs` still allows only the old one. Nothing is scaled meanwhile. | Compare the list with `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes` and upgrade the release with the current addresses. On Cilium use `networkPolicy.kubeAPI.cilium: true`, which follows the API server ([helm.md](helm.md)). |
 | `Ready=False`, `CrossNamespaceTarget` | `targetDeployment.namespace` differs from the autoscaler's namespace. | Create the autoscaler in the Deployment's namespace. |
 | `Ready=False`, `DeploymentNotFound` | Wrong Deployment name, or it does not exist yet. | Fix `targetDeployment.name`. |
 | `Ready=False`, `InvalidMetricQuery` | The query uses template features other than `{{ .Namespace }}` / `{{ .Name }}`, or is too long. | Rewrite the query ([configuration.md](configuration.md)). |
