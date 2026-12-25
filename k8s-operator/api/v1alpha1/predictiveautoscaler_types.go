@@ -7,6 +7,8 @@ import (
 
 // PredictiveAutoscalerSpec defines the desired state of PredictiveAutoscaler
 // +kubebuilder:validation:XValidation:rule="self.minReplicas <= self.maxReplicas",message="minReplicas must not exceed maxReplicas"
+// +kubebuilder:validation:XValidation:rule="!has(self.behavior) || !has(self.behavior.centralForecast) || (has(self.prediction) && has(self.prediction.engine) && self.prediction.engine == 'statistical')",message="behavior.centralForecast needs prediction.engine statistical"
+// +kubebuilder:validation:XValidation:rule="!has(self.behavior) || !has(self.behavior.centralForecast) || (has(self.prediction) && has(self.prediction.sampleIntervalSeconds) && self.prediction.sampleIntervalSeconds <= 120 && has(self.prediction.updateIntervalSeconds) && self.prediction.updateIntervalSeconds <= 120)",message="behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120 (both are 300 when not set)"
 type PredictiveAutoscalerSpec struct {
 	// TargetDeployment specifies the deployment to scale
 	TargetDeployment TargetDeployment `json:"targetDeployment"`
@@ -52,8 +54,9 @@ type BehaviorConfig struct {
 	Startup *StartupBehavior `json:"startup,omitempty"`
 
 	// CentralForecast lets the forecast's central value (the window's point peak) raise the decision instead of the
-	// calibrated upper bound, on days for which the operator's own evidence says it pays (engine statistical, an update
-	// interval of at most 120 seconds). Absent: the upper bound and its coverage trust decide, as before.
+	// calibrated upper bound, on days for which the operator's own evidence says it pays. It needs prediction.engine
+	// statistical, prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120: the evidence
+	// compares decisions at most 150 seconds apart. Absent: the upper bound and its coverage trust decide, as before.
 	// +optional
 	CentralForecast *CentralForecastBehavior `json:"centralForecast,omitempty"`
 }
@@ -75,12 +78,14 @@ type CentralForecastStatus struct {
 	// InUse: the central forecast was the predictive term of the last decision (in Recommend mode nothing is written).
 	InUse bool `json:"inUse"`
 	// Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
-	// ForecastMissing, RateUnavailable, NotEvaluated (the target is paused; the evidence is kept).
+	// ForecastMissing, RateUnavailable, DeadlinePassed (the forecast expired before the write), CadenceTooSlow (decisions
+	// are too far apart to be compared) or NotEvaluated (the target is paused, or there is no lead). The last two keep the
+	// days as they are.
 	Reason string `json:"reason"`
 	// +optional
 	Message string `json:"message,omitempty"`
-	// Basis fingerprints what the evidence is about (target, query, forecast settings, lead, policy). A change starts
-	// the evidence again.
+	// Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy). A
+	// change starts the evidence again; a longer lead does not.
 	Basis string `json:"basis"`
 	// Days holds the current UTC day and the three before it, oldest first.
 	// +optional
@@ -121,7 +126,8 @@ type ScaleDownBehavior struct {
 	// not only the current one: the smallest count it scales down to is the one that would serve that peak (with
 	// headroomPercent of spare capacity). It keeps capacity through short dips of a bursty workload, at the cost of
 	// more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
-	// a start, a leader change or a changed query, nothing is scaled down until it spans the whole time again.
+	// a start, a leader change, a changed query or a gap in the measurements, nothing is scaled down until it spans the
+	// whole time again.
 	// 0, the default, disables it.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=3600
@@ -425,8 +431,8 @@ type PredictiveAutoscalerStatus struct {
 	LastScaleTime *metav1.Time `json:"lastScaleTime,omitempty"`
 
 	// Conditions represent the latest available observations: Ready, CapacityConfigured, TelemetryAvailable,
-	// ForecastAvailable, ScalingActive, ConflictDetected, VPAInterference, ScaleOutBlocked, ScaleDownHeadroom and,
-	// with engine statistical, PredictionReady. ScalingActive is True with reason Active; when False its reason
+	// ForecastAvailable, ScalingActive, ScalingLimited, ConflictDetected, VPAInterference, ScaleOutBlocked,
+	// ScaleDownHeadroom, ScaleDownReadiness and, with engine statistical, PredictionReady. ScalingActive is True with reason Active; when False its reason
 	// names why scaling on demand is off: RecommendMode, TargetPaused (the target Deployment has 0 desired
 	// replicas: nothing is written in any mode until its count is positive again; the operator never writes 0),
 	// TargetNotAllowed (the operator's write allowlist does not name the target at its current UID), Conflict,

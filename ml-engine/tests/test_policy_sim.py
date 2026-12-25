@@ -27,19 +27,21 @@ def cases():
 def test_the_fixture_is_large_and_exercises_the_policy():
     cs = cases()
     decisions = [d for c in cs for d in c["decisions"]]
-    assert len(cs) == 72 and len(decisions) > 3000
-    assert sum(c["input"].get("demand_memory_seconds", 0) > 0 for c in cs) == 24
+    assert len(cs) == 81 and len(decisions) > 3000
+    assert sum(c["input"].get("demand_memory_seconds", 0) > 0 for c in cs) == 33
+    assert [c["input"].get("decision_interval_seconds") for c in cs[72:]] == [60] * 3 + [120] * 3 + [300] * 3    # the gaps
     assert sum(d["applied"] < d["current"] for d in decisions) >= 50
     assert sum(d["cap_binding"] for d in decisions) >= 20
 
 
-@pytest.mark.parametrize("i", range(72))
+@pytest.mark.parametrize("i", range(81))
 def test_the_python_replay_matches_the_operators_decisions(i):
     c = cases()[i]
     inp = c["input"]
     params = P.PolicyParams(inp["Min"], inp["Max"], inp["capacity_rpm"], inp["headroom_percent"],
                             inp["max_extra_replicas"], inp["max_extra_percent"],
-                            demand_memory_seconds=inp.get("demand_memory_seconds", 0))
+                            demand_memory_seconds=inp.get("demand_memory_seconds", 0),
+                            decision_interval_seconds=inp.get("decision_interval_seconds", 60))
     steps = [P.Step(epoch(s["t"]), s["rpm"], s["upper_rps"]) for s in inp["Steps"]]
     got = P.replay(params, steps, inp["Min"])
     for d, want in zip(got, c["decisions"]):

@@ -13,7 +13,7 @@ import (
 // the first sample is the peak and the size stays small.
 type demandMemory struct {
 	samples []demandSample
-	since   time.Time     // measured from here on
+	since   time.Time     // measured without a gap from here on
 	window  time.Duration // the window the samples were kept for
 }
 
@@ -22,13 +22,20 @@ type demandSample struct {
 	rpm float64
 }
 
-// remember adds a measured rate and drops what is older than the window. A window of 0 clears the memory.
-func (m *demandMemory) remember(now time.Time, rpm float64, window time.Duration) {
+// demandGap is the longest time between two measurements that is no gap: two and a half decision intervals, which is
+// 150 s, 300 s and 750 s for decisions 60 s, 120 s and 300 s apart. One missing measurement is tolerated and two in a row
+// are not; the half absorbs what single decisions take, so that chance does not decide.
+func demandGap(decisionInterval time.Duration) time.Duration { return decisionInterval * 5 / 2 }
+
+// remember adds a measured rate and drops what is older than the window. A window of 0 clears the memory. After a gap the
+// memory has to span its window again, because the rate inside the gap is not known; older rates still in the window stay.
+func (m *demandMemory) remember(now time.Time, rpm float64, window, decisionInterval time.Duration) {
 	if window <= 0 {
 		*m = demandMemory{}
 		return
 	}
-	if m.since.IsZero() {
+	// The newest sample is never dropped before the next one, so it dates the last measurement.
+	if n := len(m.samples); n == 0 || now.Sub(m.samples[n-1].at) > demandGap(decisionInterval) {
 		m.since = now
 	}
 	// A longer window than before: rates older than the previous one are already gone.

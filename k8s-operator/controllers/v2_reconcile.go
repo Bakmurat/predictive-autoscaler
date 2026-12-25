@@ -192,7 +192,8 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 	out.Verdict = out.Response.verdict(s, r.now())
 }
 
-// forecastStatus is the decision record's forecast status (and the ForecastAvailable reason) for the v2 path.
+// forecastStatus is the decision record's forecast status for the v2 path, and the ForecastAvailable reason where the
+// central forecast does not give its own.
 func (out *v2Outcome) forecastStatus() string {
 	switch {
 	case out.SettingsErr != nil:

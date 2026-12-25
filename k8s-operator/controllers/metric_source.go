@@ -68,6 +68,16 @@ func compileMetricQuery(src *autoscalerv1alpha1.MetricSource, namespace, name st
 	return compiledMetricQuery{Query: q, SHA256: hex.EncodeToString(sum[:])}, nil
 }
 
+// noSeriesHint says what to check when the rate query matched nothing. rate() needs two samples inside its range, so a
+// range too short for the scrape interval looks exactly like a wrong label.
+func noSeriesHint(src *autoscalerv1alpha1.MetricSource) string {
+	hint := "the query matched nothing; a range such as [1m] needs a scrape interval of at most a quarter of it"
+	if src == nil || src.Preset == "" || src.Preset == autoscalerv1alpha1.PresetIstio {
+		hint += "; the istio preset's range is [1m]: with a longer scrape interval use the prometheus preset with a longer range, such as [5m]"
+	}
+	return hint
+}
+
 // renderQueryTemplate renders text with only {{ .Namespace }} and {{ .Name }} substitutions. The parsed tree is
 // allowlisted (text, comments and those two fields; text/template's predefined functions exist even with an empty
 // FuncMap, so they are rejected structurally), the values are escaped as PromQL string-literal content, and the

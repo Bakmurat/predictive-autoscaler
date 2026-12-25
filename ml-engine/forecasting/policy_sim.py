@@ -134,9 +134,11 @@ class _State:
         self.last_up, self.last_down, self.below_since = now, now, None    # a fresh Active state
         self.demand, self.demand_since = [], None
 
-    def remember(self, now: int, rpm: float, memory: int) -> Tuple[float, bool]:
-        """Go rememberDemand: (the highest measured rate of the last `memory` seconds, the memory spans all of it)."""
-        if self.demand_since is None:
+    def remember(self, now: int, rpm: float, memory: int, interval: int) -> Tuple[float, bool]:
+        """Go demandMemory.remember: (the highest measured rate of the last `memory` seconds, the memory spans all of
+        it). After a gap (Go demandGap: more than two and a half decision intervals without a measurement) it has to
+        span its whole time again."""
+        if not self.demand or 2 * (now - self.demand[-1][0]) > 5 * interval:
             self.demand_since = now
         while self.demand and (now - self.demand[0][0] >= memory):
             self.demand.pop(0)
@@ -172,8 +174,8 @@ def replay(params: PolicyParams, steps: Sequence[Step], current: int) -> List[De
         now = s.t
         measured = s.rpm is not None
         reactive = bounded_replicas(math.ceil(s.rpm / p.capacity_rpm)) if measured else 0
-        peak, full = state.remember(now, s.rpm, p.demand_memory_seconds) if measured and p.demand_memory_seconds > 0 \
-            else (s.rpm, True)
+        peak, full = state.remember(now, s.rpm, p.demand_memory_seconds, p.decision_interval_seconds) \
+            if measured and p.demand_memory_seconds > 0 else (s.rpm, True)
         predicted, used, binding, predictive = 0, False, False, None
         if s.upper_rps is not None:
             predicted, binding = predictive_replicas(s.upper_rps, p.capacity_rpm, reactive, p.min_replicas,

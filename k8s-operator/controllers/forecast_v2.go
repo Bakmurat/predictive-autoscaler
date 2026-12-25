@@ -1096,7 +1096,7 @@ func (r *PredictiveAutoscalerReconciler) requestV2(ctx context.Context, b v2Bind
 	}
 	switch {
 	case resp.StatusCode >= 400 && resp.StatusCode < 500:
-		return nil, &forecastRefusedError{status: resp.StatusCode, body: string(raw)}
+		return nil, refusedBy(autoscalerv1alpha1.EngineStatistical, resp.StatusCode, string(raw))
 	case resp.StatusCode != http.StatusOK:
 		return nil, &forecastServerError{status: resp.StatusCode, body: string(raw)}
 	case len(raw) > v2MaxResponseBytes:

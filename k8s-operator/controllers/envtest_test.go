@@ -17,6 +17,7 @@ import (
 	"github.com/go-logr/logr"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	eventsv1 "k8s.io/api/events/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -609,6 +610,24 @@ func TestEnvtestALongConditionMessageDoesNotBreakTheStatusUpdate(t *testing.T) {
 	}
 	if err := update(conditionMessage(long)); err != nil {
 		t.Fatalf("a truncated message must be accepted: %v", err)
+	}
+}
+
+// The events API refuses a note longer than 1024 bytes, and the recorder does not send it again: the operator cuts it.
+func TestEnvtestALongEventNoteIsCutToWhatTheServerAccepts(t *testing.T) {
+	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
+	create := func(name, note string) error {
+		return f.c.Create(context.Background(), &eventsv1.Event{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: f.req.Namespace},
+			EventTime: metav1.NowMicro(), ReportingController: "predictive-autoscaler", ReportingInstance: "envtest", Action: "Reconcile",
+			Reason: "ForecastUnavailable", Type: "Warning", Note: note, Regarding: corev1.ObjectReference{
+				APIVersion: autoscalerv1alpha1.GroupVersion.String(), Kind: "PredictiveAutoscaler", Namespace: f.req.Namespace, Name: "web"}})
+	}
+	long := strings.Repeat("ü", maxEventNote)
+	if err := create("long", long); err == nil {
+		t.Fatal("precondition: the API server must reject an over-long note")
+	}
+	if err := create("cut", shorten(long, maxEventNote)); err != nil {
+		t.Fatalf("a shortened note must be accepted: %v", err)
 	}
 }
 

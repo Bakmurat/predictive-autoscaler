@@ -19,6 +19,7 @@ import (
 // Input JSON: {"min":1,"max":12,"capacity_rpm":600,"headroom_percent":10,"max_extra_replicas":2,"max_extra_percent":50,
 //              "steps":[{"t":"RFC3339","rpm":3000,"upper_rps":42.5}, ...]}
 // rpm null = the rate could not be measured (hold); upper_rps null = no eligible forecast (reactive only).
+// Optional: demand_memory_seconds, and with it decision_interval_seconds, the time between two decisions (default 60).
 // When every step's t is RFC3339 the scale-down holds (post-upscale stabilization, below-current window, cooldown) run
 // exactly on those step times (the reconciler's injected clock, which Reconcile's holds read too); otherwise t is a
 // label and the steps are instantaneous. ml-engine/forecasting/policy_sim.py replays the same policy in the
@@ -39,6 +40,7 @@ type replayV2Input struct {
 	MaxExtraReplicas    int64   `json:"max_extra_replicas"`
 	MaxExtraPercent     int64   `json:"max_extra_percent"`
 	DemandMemorySeconds int32   `json:"demand_memory_seconds,omitempty"`
+	DecisionInterval    int32   `json:"decision_interval_seconds,omitempty"`
 	Steps               []replayV2Step
 }
 
@@ -69,7 +71,8 @@ func replayV2(in replayV2Input, current int32) []replayV2Decision {
 	now := r.now()
 	state.lastScaleUp, state.lastScaleDown = now, now // a fresh Active state
 	policy := policyParams{Min: in.Min, Max: in.Max, CapacityRPM: in.CapacityRPM, HeadroomPercent: in.HeadroomPercent,
-		MaxExtraReplicas: in.MaxExtraReplicas, MaxExtraPercent: in.MaxExtraPercent, DemandMemorySeconds: in.DemandMemorySeconds}
+		MaxExtraReplicas: in.MaxExtraReplicas, MaxExtraPercent: in.MaxExtraPercent, DemandMemorySeconds: in.DemandMemorySeconds,
+		DecisionIntervalSeconds: in.DecisionInterval}
 	var out []replayV2Decision
 	for i, s := range in.Steps {
 		if timed {
@@ -144,7 +147,7 @@ func timedReplayMatchesReconcile(t *testing.T, memory int32) {
 	rates := []float64{3000, 6000, 6600, 6600, 1200, 1200, 1200, 1200, 1200, 600, 600, 600, 600, 600, 600}
 	uppers := []float64{40, 120, 0, 110, 25, 0, 20, 20, 0, 12, 12, 0, 10, 10, 10}
 	in := replayV2Input{Min: 1, Max: 12, CapacityRPM: 600, HeadroomPercent: 10, MaxExtraReplicas: 2, MaxExtraPercent: 50,
-		DemandMemorySeconds: memory}
+		DemandMemorySeconds: memory, DecisionInterval: 300}
 	for i := range rates {
 		s := replayV2Step{T: v2Origin.Add(time.Duration(10+300*i) * time.Second).Format(time.RFC3339), RPM: f64(rates[i])}
 		if uppers[i] > 0 {

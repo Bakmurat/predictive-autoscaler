@@ -70,7 +70,59 @@ func v2ParityCases() []v2ParityCase {
 		in.DemandMemorySeconds = []int32{60, 300, 600, 1800}[c%4]
 		cases = append(cases, v2ParityCase{Input: in, Decisions: replayV2(in, in.Min)})
 	}
+	return append(cases, v2GapCases()...)
+}
+
+// v2GapDecisions are the decisions without a measurement in the middle of a gap case: one is no gap, two are, and the
+// last case has no decision at all for longer than the memory.
+var v2GapDecisions = []int{1, 2, 15}
+
+// v2GapCases: a demand memory of ten decisions on the 60 s, 120 s and 300 s grids, high demand until it is complete, a
+// time without measurements, then low demand until the count comes down. The first new measurement comes a third of an
+// interval late after one missing decision and as much early after two, so that the limit in between is pinned too.
+func v2GapCases() []v2ParityCase {
+	var cases []v2ParityCase
+	for g, interval := range []int32{60, 120, 300} {
+		for _, missing := range v2GapDecisions {
+			in := replayV2Input{Min: 1, Max: 12, CapacityRPM: 600, HeadroomPercent: []int32{10, 0, 25}[g], MaxExtraReplicas: 2,
+				MaxExtraPercent: 50, DemandMemorySeconds: 10 * interval, DecisionInterval: interval}
+			t, step := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC), time.Duration(interval)*time.Second
+			for i := 0; i < 12+missing+20; i++ {
+				at := time.Duration(i) * step
+				if i == 12+missing {
+					at += map[int]time.Duration{1: step / 3, 2: -step / 3}[missing]
+				}
+				s := replayV2Step{T: t.Add(at).Format(time.RFC3339)}
+				switch {
+				case i < 12:
+					s.RPM = f64(5000)
+				case i >= 12+missing:
+					s.RPM = f64(600)
+				case missing > 10:
+					continue
+				}
+				in.Steps = append(in.Steps, s)
+			}
+			cases = append(cases, v2ParityCase{Input: in, Decisions: replayV2(in, in.Min)})
+		}
+	}
 	return cases
+}
+
+// firstDownAfterGap is the number of decisions from the first low rate of a gap case to its first scale-down.
+func firstDownAfterGap(t *testing.T, c v2ParityCase) int {
+	t.Helper()
+	resumed := -1
+	for i, s := range c.Input.Steps {
+		if resumed < 0 && s.RPM != nil && *s.RPM == 600 {
+			resumed = i
+		}
+		if resumed >= 0 && c.Decisions[i].Applied < c.Decisions[i].Current {
+			return i - resumed
+		}
+	}
+	t.Fatalf("no scale-down after the gap: %+v", c.Input)
+	return 0
 }
 
 func TestV2PolicyParityFixtures(t *testing.T) {
@@ -115,5 +167,19 @@ func TestV2PolicyParityFixtures(t *testing.T) {
 	}
 	if ups < 50 || downs < 50 || holds < 100 {
 		t.Fatalf("the fixture does not exercise the policy: %d scale-ups, %d scale-downs, %d holds", ups, downs, holds)
+	}
+	// The gap cases tell the rule from its absence. The memory is ten decisions long and the ordinary stabilization
+	// takes 5, 3 or 1 of them (300 s): without a gap the count comes down when the last high rate has left the window,
+	// after a gap only a whole window after the first new measurement.
+	for i, c := range got[len(got)-3*len(v2GapDecisions):] {
+		missing := v2GapDecisions[i%len(v2GapDecisions)]
+		want := 10 + []int{5, 3, 1}[i/len(v2GapDecisions)]
+		if missing == 1 {
+			want -= missing + 1
+		}
+		if n := firstDownAfterGap(t, c); n != want {
+			t.Errorf("%d s grid, %d decisions without a rate: first scale-down after %d decisions, want %d", c.Input.DecisionInterval,
+				missing, n, want)
+		}
 	}
 }

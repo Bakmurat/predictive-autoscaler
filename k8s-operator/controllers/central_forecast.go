@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"slices"
+	"strings"
 	"time"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
@@ -33,6 +35,9 @@ const (
 	// CentralForecastUseEnv releases the central forecast for decisions. Unset (the default) the evidence is collected
 	// and published, and no decision uses it.
 	CentralForecastUseEnv = "CENTRAL_FORECAST_USE"
+	// centralNotReleased ends every detail while it is unset, so that this is known on the first day and not only after
+	// three good ones.
+	centralNotReleased = "; this operator does not use central forecasts in decisions: the chart value operator.useCentralForecast is not true"
 )
 
 // CentralForecastUseFromEnv is true only for the exact value "enabled"; any other non-empty value is an error.
@@ -53,14 +58,14 @@ type startingPods struct {
 }
 
 // shadowFleet is one virtual target: the policy's state, the count it asked for and which of its pods are ready. Pods
-// become ready the startup delay after the scale-up; a scale-down removes starting pods first, the newest first.
+// become ready the startup delay after the scale-up; a scale-down removes starting pods first, the last to be ready first.
 // ml-engine/forecasting/policy_sim.py (_Pods, window_costs) is the same model; TestCentralEvidenceParityFixture holds
 // the two together.
 type shadowFleet struct {
 	state    scaleState
 	count    int32
 	ready    int32
-	starting []startingPods
+	starting []startingPods // by readyAt
 }
 
 func newShadowFleet(now time.Time, count int32) shadowFleet {
@@ -93,7 +98,12 @@ func (f *shadowFleet) scale(now time.Time, target int32, startup time.Duration) 
 	case diff > 0 && startup <= 0:
 		f.ready += diff
 	case diff > 0:
-		f.starting = append(f.starting, startingPods{now.Add(startup), diff})
+		// Not always at the end: the startup delay is shorter again once a slow start is over.
+		i, readyAt := len(f.starting), now.Add(startup)
+		for i > 0 && f.starting[i-1].readyAt.After(readyAt) {
+			i--
+		}
+		f.starting = slices.Insert(f.starting, i, startingPods{readyAt, diff})
 	case diff < 0:
 		remove := -diff
 		for n := len(f.starting); remove > 0 && n > 0; n = len(f.starting) {
@@ -121,16 +131,32 @@ type centralDay struct {
 type centralEvidence struct {
 	basis          string
 	without, with  shadowFleet
-	last           time.Time // the previous step (zero: none yet)
+	last           time.Time // the previous step (zero: none yet, or the comparison was interrupted since)
 	lastHadCentral bool
-	days           []centralDay // ascending; at most the evidence days and the current one
+	days           []centralDay // ascending dates; at most the evidence days and the current one
 }
 
 func utcDate(t time.Time) string { return t.UTC().Format("2006-01-02") }
 
+// entry is what is listed for a UTC date, nil when it is not.
+func (e *centralEvidence) entry(date string) *centralDay {
+	for i := range e.days {
+		if e.days[i].date == date {
+			return &e.days[i]
+		}
+	}
+	return nil
+}
+
+// day is the entry a UTC date is scored in, added for a new date. nil: the clock went back to a date that is no longer
+// listed, and it is not scored. status.centralForecast.days is a map by date: the API server rejects the whole status when
+// a date is in it twice.
 func (e *centralEvidence) day(date string) *centralDay {
-	if n := len(e.days); n > 0 && e.days[n-1].date == date {
-		return &e.days[n-1]
+	if d := e.entry(date); d != nil {
+		return d
+	}
+	if n := len(e.days); n > 0 && date < e.days[n-1].date {
+		return nil
 	}
 	e.days = append(e.days, centralDay{date: date})
 	if len(e.days) > centralEvidenceDays+1 {
@@ -152,12 +178,13 @@ func (e *centralEvidence) step(r *PredictiveAutoscalerReconciler, p policyParams
 		s0, t0 := e.without.advance(e.last, now, need)
 		s1, t1 := e.with.advance(e.last, now, need)
 		if known {
-			d := e.day(utcDate(e.last))
-			d.saved += s0 - s1
-			d.extra += t1 - t0
-			d.measured += dt.Seconds()
-			if e.lastHadCentral {
-				d.forecastPresent += dt.Seconds()
+			if d := e.day(utcDate(e.last)); d != nil {
+				d.saved += s0 - s1
+				d.extra += t1 - t0
+				d.measured += dt.Seconds()
+				if e.lastHadCentral {
+					d.forecastPresent += dt.Seconds()
+				}
 			}
 		}
 	}
@@ -168,23 +195,34 @@ func (e *centralEvidence) step(r *PredictiveAutoscalerReconciler, p policyParams
 
 // verdict says whether the central forecast may be used on the UTC day of now.
 func (e *centralEvidence) verdict(now time.Time, shortageCost int32) (use bool, reason, detail string) {
-	var saved, extra float64
-	have := 0
-	for i := 1; i <= centralEvidenceDays; i++ {
-		date := utcDate(now.AddDate(0, 0, -i))
-		for _, d := range e.days {
-			if d.date == date && d.measured >= centralMinMeasured {
-				saved, extra, have = saved+d.saved, extra+d.extra, have+1
-			}
+	var sum centralDay
+	have, shares := 0, make([]string, centralEvidenceDays)
+	for i := range shares {
+		d := centralDay{date: utcDate(now.UTC().AddDate(0, 0, i-centralEvidenceDays))}
+		if listed := e.entry(d.date); listed != nil {
+			d = *listed
 		}
+		shares[i] = fmt.Sprintf("%s %d %%", d.date, int(d.measured/864)) // rounded down: 90 % is the bar
+		if d.measured >= centralMinMeasured {
+			have++
+		} else {
+			shares[i] += fmt.Sprintf(" (%.1f h missing)", (86400-d.measured)/3600)
+		}
+		sum.saved, sum.extra = sum.saved+d.saved, sum.extra+d.extra
+		sum.measured, sum.forecastPresent = sum.measured+d.measured, sum.forecastPresent+d.forecastPresent
 	}
 	if have < centralEvidenceDays {
-		return false, "EvidenceCollecting", fmt.Sprintf("%d of the last %d UTC days are measured for at least 90 %%", have, centralEvidenceDays)
+		return false, "EvidenceCollecting", fmt.Sprintf("%d of the last %d UTC days are measured for at least 90 %%: %s; missing is "+
+			"the time without a measured request rate or a lead, with the target paused, or before the autoscaler ran",
+			have, centralEvidenceDays, strings.Join(shares, ", "))
 	}
 	detail = fmt.Sprintf("last %d days: %.0f replica-minutes of shortage saved at shortageCost %d, %.0f extra replica-minutes",
-		centralEvidenceDays, saved/60, shortageCost, extra/60)
-	if float64(shortageCost)*saved > extra {
+		centralEvidenceDays, sum.saved/60, shortageCost, sum.extra/60)
+	if float64(shortageCost)*sum.saved > sum.extra {
 		return true, "NetBenefit", detail
+	}
+	if missing := sum.measured - sum.forecastPresent; missing > sum.measured/2 {
+		detail += fmt.Sprintf("; forecasts were missing for %.0f %% of that time (%.1f of %.1f h)", 100*missing/sum.measured, missing/3600, sum.measured/3600)
 	}
 	return false, "NoNetBenefit", detail
 }
@@ -200,15 +238,13 @@ func (e *centralEvidence) status(use bool, reason, detail string) *autoscalerv1a
 }
 
 // centralBasis fingerprints what the evidence is about: the target, its query, the resolved forecast settings (families
-// and caps included), the lead and every policy input. Evidence of another basis is never reused. shortageCost is not
-// part of it: it is only the price the same evidence is judged at.
+// and caps included), what the lead is chosen from (status.prediction.leadBasis) and every policy input. Evidence of
+// another basis is never reused. The lead itself is not part of it: a slow start raises it a grid step at a time, and that
+// must not erase the evidence in the middle of a scale-out. Neither is shortageCost: it is only the price the same evidence
+// is judged at.
 func centralBasis(out *v2Outcome, targetUID, querySHA string, p policyParams) string {
-	lead := int64(0)
-	if out.published.Lead != nil {
-		lead = int64(out.published.Lead.Seconds)
-	}
 	return v2Hash(map[string]interface{}{"schema": "central-forecast-evidence/v1", "target_uid": targetUID, "query_sha256": querySHA,
-		"settings_sha256": out.published.SettingsSHA256, "lead_seconds": lead, "min": int64(p.Min), "max": int64(p.Max),
+		"settings_sha256": out.published.SettingsSHA256, "lead_basis": out.published.LeadBasis, "min": int64(p.Min), "max": int64(p.Max),
 		"capacity_rpm": v2FormatRPS(p.CapacityRPM), "headroom_percent": int64(p.HeadroomPercent),
 		"demand_memory_seconds": int64(p.DemandMemorySeconds), "max_extra_replicas": p.MaxExtraReplicas,
 		"max_extra_percent": p.MaxExtraPercent})
@@ -238,7 +274,36 @@ func usableCentral(out *v2Outcome, now time.Time) (*float64, string) {
 	return &base, ""
 }
 
-// runCentral advances the evidence by this decision and says whether the central forecast may be used in it.
+// centralGap says why a decision takes no part in the comparison, as a reason and its detail ("": it takes part).
+func centralGap(out *v2Outcome, configured, paused bool) (reason, detail string) {
+	s := out.Settings
+	interval := v2DecisionInterval(time.Duration(s.UpdateIntervalSeconds)*time.Second, s.SampleIntervalSeconds)
+	switch {
+	case !configured || out.SettingsErr != nil:
+		return "NotEvaluated", "the configuration is incomplete"
+	case time.Duration(interval)*time.Second > centralMaxStep: // the CRD's rule on spec refuses the same settings
+		return "CadenceTooSlow", fmt.Sprintf("one decision every %d s is too slow for the evidence (the forecast grid is %d s, the update "+
+			"interval %d s): set spec.prediction.sampleIntervalSeconds to 60 or 120 and spec.prediction.updateIntervalSeconds to at most 120",
+			interval, s.SampleIntervalSeconds, s.UpdateIntervalSeconds)
+	case paused:
+		return "NotEvaluated", "the target is paused"
+	case out.published.Lead == nil:
+		return "NotEvaluated", out.leadProblem
+	}
+	return "", ""
+}
+
+// interruptCentral leaves a decision out of the comparison. Nothing is erased: the days stay, in memory and published. The
+// time from the previous decision to the next one that takes part is not compared.
+func (r *PredictiveAutoscalerReconciler) interruptCentral(key, reason, detail string) *centralOutcome {
+	if e := r.central[key]; e != nil {
+		e.last = time.Time{}
+	}
+	return &centralOutcome{Reason: reason, Detail: detail + "; the evidence so far is kept"}
+}
+
+// runCentral advances the evidence by this decision, which has a lead (centralGap), and says whether the central forecast
+// may be used in it.
 func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome,
 	targetUID string, p policyParams, current int32, rpm *float64) *centralOutcome {
 	now := r.now()
@@ -260,16 +325,12 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	}
 	c := &centralOutcome{evidence: e}
 	base, why := usableCentral(out, now)
-	startup := time.Duration(0)
-	if l := out.published.Lead; l != nil {
-		startup = time.Duration(l.StartupDelaySeconds) * time.Second
-	}
-	e.step(r, p, startup, rpm, base)
+	e.step(r, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, rpm, base)
 	c.Use, c.Reason, c.Detail = e.verdict(now, a.Spec.Behavior.CentralForecast.ShortageCost)
 	switch {
 	case !c.Use:
 	case !r.CentralForecastUse:
-		c.Use, c.Reason, c.Detail = false, "NotReleased", "the evidence is positive, but this operator does not use central forecasts ("+c.Detail+")"
+		c.Use, c.Reason, c.Detail = false, "NotReleased", "the evidence is positive ("+c.Detail+")"
 	case base == nil:
 		c.Use, c.Reason, c.Detail = false, "ForecastMissing", why
 	case rpm == nil:

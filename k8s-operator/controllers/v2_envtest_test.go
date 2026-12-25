@@ -136,6 +136,124 @@ func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 	}
 }
 
+// The CRD's rules on spec and the operator's own check agree on which settings let the central forecast's evidence grow.
+// Both intervals are 300 s when they are not set, so leaving one out is refused as well. The rules concern only an
+// autoscaler that sets centralForecast.
+func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
+	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
+	const engine, cadence = "behavior.centralForecast needs prediction.engine statistical",
+		"behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120"
+	create := func(name string, prediction, behavior map[string]interface{}) (*unstructured.Unstructured, error) {
+		spec := map[string]interface{}{"targetDeployment": map[string]interface{}{"name": "web", "namespace": f.req.Namespace},
+			"minReplicas": int64(1), "maxReplicas": int64(3)}
+		if prediction != nil {
+			spec["prediction"] = prediction
+		}
+		if behavior != nil {
+			spec["behavior"] = behavior
+		}
+		u := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": autoscalerv1alpha1.GroupVersion.String(), "kind": "PredictiveAutoscaler",
+			"metadata": map[string]interface{}{"name": name, "namespace": f.req.Namespace}, "spec": spec}}
+		return u, f.c.Create(context.Background(), u)
+	}
+	statistical := func(grid, update int64) map[string]interface{} { // 0: not set
+		m := map[string]interface{}{"engine": "statistical"}
+		if grid > 0 {
+			m["sampleIntervalSeconds"] = grid
+		}
+		if update > 0 {
+			m["updateIntervalSeconds"] = update
+		}
+		return m
+	}
+	for name, c := range map[string]struct {
+		prediction map[string]interface{}
+		refusal    string // "": accepted
+	}{
+		"grid-60-update-60":   {statistical(60, 60), ""},
+		"grid-60-update-120":  {statistical(60, 120), ""},
+		"grid-120-update-60":  {statistical(120, 60), ""},
+		"grid-120-update-120": {statistical(120, 120), ""},
+		"grid-default":        {statistical(0, 60), cadence},
+		"grid-180":            {statistical(180, 60), cadence},
+		"update-default":      {statistical(60, 0), cadence},
+		"update-121":          {statistical(60, 121), cadence},
+		"no-prediction":       {nil, engine},
+		"no-engine":           {map[string]interface{}{"sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, engine},
+		"legacy-engine":       {map[string]interface{}{"engine": "legacyLstm", "sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, engine},
+	} {
+		_, err := create(name, c.prediction, map[string]interface{}{"centralForecast": map[string]interface{}{"shortageCost": int64(120)}})
+		if (err == nil) != (c.refusal == "") || (err != nil && !strings.Contains(err.Error(), c.refusal)) {
+			t.Errorf("%s: %v, want %q", name, err, c.refusal)
+		}
+		plain, err := create(name+"-plain", c.prediction, map[string]interface{}{"scaleDown": map[string]interface{}{}})
+		if err != nil {
+			t.Errorf("%s: without centralForecast it must be accepted: %v", name, err)
+			continue
+		}
+		if c.refusal == engine {
+			continue
+		}
+		raw, _ := json.Marshal(plain.Object["spec"]) // as stored, defaults included
+		var spec autoscalerv1alpha1.PredictiveAutoscalerSpec
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			t.Fatal(err)
+		}
+		out := &v2Outcome{published: autoscalerv1alpha1.PredictionStatus{Lead: &autoscalerv1alpha1.PredictionLead{}}}
+		out.Settings, out.SettingsErr = resolveV2Settings(spec)
+		if reason, detail := centralGap(out, true, false); reason != map[bool]string{true: "CadenceTooSlow"}[c.refusal == cadence] {
+			t.Errorf("%s: the operator says %q (%s), admission %q", name, reason, detail, c.refusal)
+		}
+	}
+}
+
+// What the operator publishes about the central forecast is accepted by the API server: a reason without any evidence
+// yet, and the days after the clock stepped back over midnight. It keys the days by date, so a date in the list twice
+// would cost the autoscaler its whole status.
+func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
+	f, _, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
+	ctx := context.Background()
+	read := func() *autoscalerv1alpha1.PredictiveAutoscaler {
+		var pa autoscalerv1alpha1.PredictiveAutoscaler
+		if err := f.c.Get(ctx, f.req.NamespacedName, &pa); err != nil {
+			t.Fatal(err)
+		}
+		return &pa
+	}
+	pa, sixty := read(), int32(60)
+	pa.Spec.Prediction.SampleIntervalSeconds, pa.Spec.Prediction.UpdateIntervalSeconds = &sixty, 60
+	pa.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{CentralForecast: &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: 120}} // no startup budget: no lead
+	if err := f.c.Update(ctx, pa); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, f.r, f.req)
+	if st := read().Status.CentralForecast; st == nil || st.Reason != "NotEvaluated" || len(st.Days) != 0 {
+		t.Fatalf("status.centralForecast without a lead: %+v", st)
+	}
+
+	now := time.Date(2026, 12, 25, 0, 1, 0, 0, time.UTC)
+	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
+	e := &centralEvidence{without: newShadowFleet(now, 1), with: newShadowFleet(now, 1), days: goodDays(now, 1, 1)}
+	for _, minutes := range []int{0, 1, -5, 1, 1, 1, 1, 1, 1} {
+		now = now.Add(time.Duration(minutes) * time.Minute)
+		e.step(r, policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, f64(1200), nil)
+	}
+	update := func(st *autoscalerv1alpha1.CentralForecastStatus) error {
+		pa := read()
+		pa.Status.CentralForecast = st
+		return f.c.Status().Update(ctx, pa)
+	}
+	st := e.status(false, "EvidenceCollecting", "")
+	if err := update(st); err != nil || len(st.Days) != 4 {
+		t.Fatalf("after the clock stepped back: %v, %+v", err, st.Days)
+	}
+	st.Days[2].Date = st.Days[3].Date
+	if err := update(st); err == nil {
+		t.Fatal("precondition: the API server must reject a date that is listed twice")
+	}
+}
+
 func TestEnvtestV2SchemaValidates(t *testing.T) {
 	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()

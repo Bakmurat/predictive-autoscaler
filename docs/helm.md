@@ -84,8 +84,8 @@ again.
 
 **Upgrading from a chart that kept `update` in the write role.** The permissions are the same afterwards with unchanged
 values, but the change is not atomic: Helm applies the objects one by one, roles before bindings, so the write role
-loses `update` before the scale binding exists. A replica write in that moment fails with Forbidden and is retried on
-the next reconcile. Upgrade with the autoscalers in `Recommend` if that matters to you, and afterwards ask the by-name
+loses `update` before the scale binding exists. A replica write in that moment fails with Forbidden and is decided again
+15 seconds later. Upgrade with the autoscalers in `Recommend` if that matters to you, and afterwards ask the by-name
 question above again: it must answer `yes` for exactly the Deployments you mean the operator to scale.
 
 - For a subresource, `resourceNames` holds the parent object's name, so the entries are the Deployments' names. Only

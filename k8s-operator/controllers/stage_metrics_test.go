@@ -96,6 +96,7 @@ func stageHarness(t *testing.T, mode, rpm string) (*PredictiveAutoscalerReconcil
 
 func TestRecommendPublishesTheCalculationAndRequestsNothing(t *testing.T) {
 	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeRecommend, "3000") // 3000 req/min at 600 per replica: 5
+	setReadyPods(t, r, req, 0)
 	runRPMReconcile(t, r, req, path)
 	ns, name := req.Namespace, req.Name
 	if got := seriesOf(t, modeGauge, ns, name); len(got) != 2 || got["mode=Recommend"] != 1 || got["mode=Active"] != 0 {
@@ -340,6 +341,8 @@ func TestEveryReasonTheOperatorSetsIsExportedByName(t *testing.T) {
 		regexp.MustCompile(`\breason = "([A-Z][A-Za-z0-9]+)"`),                            // a reason set in a variable
 		regexp.MustCompile(`(?m)^\s+return "([A-Z][A-Za-z0-9]+)"$`),                       // v2FailureReason
 		regexp.MustCompile(`const v2[A-Za-z]+ = "([A-Z][A-Za-z0-9]+)"`),                   // a reason held in a constant
+		regexp.MustCompile(`= false, "([A-Z][A-Za-z0-9]+)"`),                              // the central forecast's outcome
+		regexp.MustCompile(`return "([A-Z][A-Za-z0-9]+)", `),                              // centralGap
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -363,7 +366,8 @@ func TestEveryReasonTheOperatorSetsIsExportedByName(t *testing.T) {
 	if len(found) < 40 {
 		t.Fatalf("the scan found only %d reasons: its patterns no longer match the sources", len(found))
 	}
-	for _, r := range []string{"NotEligible", "ForecastRejected", "RequestRefused", "DataUnavailable", v2AutoscalerLimitReached} {
+	for _, r := range []string{"NotEligible", "ForecastRejected", "RequestRefused", "DataUnavailable", v2AutoscalerLimitReached,
+		"NotReleased", "NotEvaluated"} {
 		if found[r] == "" {
 			t.Errorf("the scan no longer finds %s: a reason set this way would be missed", r)
 		}

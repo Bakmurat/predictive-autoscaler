@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -247,5 +250,133 @@ func TestAStalledScaleRequestEndsAtTheDeadline(t *testing.T) {
 				t.Fatalf("a stalled %s must end without a write: %+v", stall, d)
 			}
 		})
+	}
+}
+
+// failingScaleWrites makes the next n /scale updates fail with a server error (n < 0: every one) and counts the attempts.
+func failingScaleWrites(r *PredictiveAutoscalerReconciler, n int) *int {
+	attempts := 0
+	wrapClient(r, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if sub == "scale" {
+				attempts++
+				if n < 0 || attempts <= n {
+					return apierrors.NewInternalError(stderrors.New("etcd: request timed out"))
+				}
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	return &attempts
+}
+
+// A write that failed is tried again within seconds, not at the next decision: on a 300 s grid that is up to five
+// minutes away. The retry is a new decision on what is measured then, and the ordinary schedule follows it.
+func TestAFailedScaleWriteIsRetriedWithinSeconds(t *testing.T) {
+	for _, engine := range []string{autoscalerv1alpha1.EngineStatistical, autoscalerv1alpha1.EngineLegacyLSTM} {
+		t.Run(engine, func(t *testing.T) {
+			f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000") // needs 5
+			a := f.pa(t)
+			a.Spec.Prediction.Engine = engine
+			if err := f.r.Update(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			if engine == autoscalerv1alpha1.EngineLegacyLSTM {
+				ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }))
+				t.Cleanup(ml.Close)
+				t.Setenv("ML_API_URL", ml.URL)
+			}
+			attempts := failingScaleWrites(f.r, 1)
+			reconcile := func(at int) ctrl.Result {
+				t.Helper()
+				f.at(at)
+				res, err := f.r.Reconcile(context.Background(), f.req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return res
+			}
+			if res := reconcile(1); res.RequeueAfter != failedWriteRetry || *attempts != 1 || lastDecision(t, f.path).Action != "scale_error" {
+				t.Fatalf("the failed write: requeue %v, %d attempts, %+v", res.RequeueAfter, *attempts, lastDecision(t, f.path))
+			}
+			vmServer(t, rateBody(t, "4200"), 200) // needs 7 by the time of the retry
+			// The status update of the failure triggers a reconcile at once: it waits for the retry.
+			if res := reconcile(6); res.RequeueAfter != 10*time.Second || *attempts != 1 {
+				t.Fatalf("before the retry: requeue %v, %d attempts", res.RequeueAfter, *attempts)
+			}
+			res := reconcile(16)
+			if d := lastDecision(t, f.path); d.Action != "scale_up" || d.AppliedReplicas != 7 || *attempts != 2 {
+				t.Fatalf("the retry decides anew: %+v, %d attempts", d, *attempts)
+			}
+			if c := condition(t, f.r, f.req.NamespacedName, "Ready"); c.Status != "True" {
+				t.Fatalf("Ready after the retry: %+v", c)
+			}
+			if engine == autoscalerv1alpha1.EngineStatistical && res.RequeueAfter != 285*time.Second {
+				t.Fatalf("after the retry the grid schedule applies again: requeue %v", res.RequeueAfter)
+			}
+		})
+	}
+}
+
+// An API that keeps refusing the write is asked every failedWriteRetry, whatever triggers a reconcile in between.
+func TestAWriteThatKeepsFailingIsNotHammered(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+	attempts := failingScaleWrites(f.r, -1)
+	var at []int
+	for s := 1; s <= 120; s++ {
+		f.at(s)
+		before := *attempts
+		if _, err := f.r.Reconcile(context.Background(), f.req); err != nil {
+			t.Fatal(err)
+		}
+		if *attempts != before {
+			at = append(at, s)
+		}
+	}
+	if want := []int{1, 16, 31, 46, 61, 76, 91, 106}; !reflect.DeepEqual(at, want) {
+		t.Fatalf("attempts at %v s, want %v", at, want)
+	}
+}
+
+// The API server is down for the status as well: the reconcile returns the error, and the immediate repeat it causes
+// still waits for the retry.
+func TestAFailedWriteWithAFailedStatusUpdateIsNotRepeatedAtOnce(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+	f.reconcile(t)
+	attempts := failingScaleWrites(f.r, -1)
+	wrapClient(f.r, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if sub == "status" {
+				return apierrors.NewServiceUnavailable("down")
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	scaleTo(t, f, 1)
+	f.at(301)
+	if _, err := f.r.Reconcile(context.Background(), f.req); err == nil || *attempts != 1 {
+		t.Fatalf("precondition: a failed write and a failed status update: %v, %d attempts", err, *attempts)
+	}
+	f.at(302)
+	if res, err := f.r.Reconcile(context.Background(), f.req); err != nil || res.RequeueAfter != failedWriteRetry-time.Second || *attempts != 1 {
+		t.Fatalf("the repeat: requeue %v, %v, %d attempts", res.RequeueAfter, err, *attempts)
+	}
+}
+
+func TestAFailedScaleDownIsRetriedWithinSeconds(t *testing.T) {
+	f := readinessHarness(t)
+	vmServer(t, rateBody(t, "600"), 200)
+	f.state().belowCurrentSince = f.now.Add(-time.Hour)
+	attempts := failingScaleWrites(f.r, 1)
+	f.now = f.now.Add(time.Minute)
+	if res := reconcileOnce(t, f.r, f.req); res.RequeueAfter != failedWriteRetry || lastDecision(t, f.path).Action != "scale_error" {
+		t.Fatalf("the failed write: requeue %v, %+v", res.RequeueAfter, lastDecision(t, f.path))
+	}
+	f.now = f.now.Add(failedWriteRetry)
+	if _, err := f.r.Reconcile(context.Background(), f.req); err != nil {
+		t.Fatal(err)
+	}
+	if d := lastDecision(t, f.path); d.Action != "scale_down" || d.AppliedReplicas != 8 || *attempts != 2 {
+		t.Fatalf("the retry: %+v, %d attempts", d, *attempts)
 	}
 }

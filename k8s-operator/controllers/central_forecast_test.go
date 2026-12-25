@@ -3,14 +3,21 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"math/rand"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/go-logr/logr/funcr"
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -45,6 +52,44 @@ func goodDays(now time.Time, saved, extra float64) []centralDay {
 		out = append(out, centralDay{date: utcDate(now.AddDate(0, 0, -i)), saved: saved, extra: extra, measured: 86400, forecastPresent: 86400})
 	}
 	return out
+}
+
+// withEvidence brings the autoscaler to three good days and one minute of today, the operator released for use and the
+// central forecast (80 rps: 7 replicas under the cap) in the decision.
+func withEvidence(t *testing.T, f *v2Fixture) {
+	t.Helper()
+	f.r.CentralForecastUse = true
+	f.stub.set("shadow", 100)
+	f.reconcile(t)
+	f.evidence(t).days = goodDays(f.now, 600, 60000)
+	f.at(70)
+	f.reconcile(t)
+	f.wantCentral(t, "with evidence", "NetBenefit", 60)
+}
+
+// wantCentral checks the published evidence: the reason (in use only with NetBenefit), the three days before today and
+// the seconds of today that were compared.
+func (f *v2Fixture) wantCentral(t *testing.T, when, reason string, today int64) *autoscalerv1alpha1.CentralForecastStatus {
+	t.Helper()
+	st := f.pa(t).Status.CentralForecast
+	if st == nil || st.Reason != reason || st.InUse != (reason == "NetBenefit") || len(st.Days) != centralEvidenceDays+1 ||
+		st.Days[centralEvidenceDays].MeasuredSeconds != today {
+		t.Fatalf("%s: %+v, want %s, %d days and %d s of today", when, st, reason, centralEvidenceDays, today)
+	}
+	return st
+}
+
+// setCadence sets the forecast grid (0: not set) and the update interval.
+func setCadence(t *testing.T, f *v2Fixture, grid, update int32) {
+	t.Helper()
+	a := f.pa(t)
+	a.Spec.Prediction.SampleIntervalSeconds, a.Spec.Prediction.UpdateIntervalSeconds = nil, update
+	if grid > 0 {
+		a.Spec.Prediction.SampleIntervalSeconds = &grid
+	}
+	if err := f.r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestCentralForecastCollectsEvidenceAndIsNotUsedBeforeIt(t *testing.T) {
@@ -204,6 +249,54 @@ func TestCentralVerdict(t *testing.T) {
 			t.Errorf("%s: %v %s, want %v %s", name, use, reason, tc.use, tc.reason)
 		}
 	}
+	// The days are UTC days wherever the operator runs, also around the end of summer time there.
+	ny, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now = time.Date(2026, 11, 2, 0, 15, 0, 0, time.UTC)
+	if use, reason, detail := (&centralEvidence{days: goodDays(now, 100, 9000)}).verdict(now.In(ny), 91); !use {
+		t.Errorf("in New York: %s (%s)", reason, detail)
+	}
+}
+
+// What the user reads: which day falls short and by how much, and that a forecast that was not there cannot have paid.
+func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
+	now := time.Date(2026, 12, 24, 0, 0, 5, 0, time.UTC)
+	for name, tc := range map[string]struct {
+		edit      func([]centralDay) []centralDay
+		reason    string
+		want, not []string
+	}{
+		"a day with a gap, a day without an entry": {func(d []centralDay) []centralDay { d[1].measured = 77759; return d[1:] }, "EvidenceCollecting",
+			[]string{"1 of the last 3", "2026-12-21 0 % (24.0 h missing)", "2026-12-22 89 % (2.4 h missing)", "2026-12-23 100 %"}, []string{"2026-12-24", "100 % ("}},
+		"nothing yet": {func([]centralDay) []centralDay { return nil }, "EvidenceCollecting",
+			[]string{"0 of the last 3", "2026-12-21 0 %", "2026-12-22 0 %", "2026-12-23 0 %", "without a measured request rate", "before the autoscaler ran"}, nil},
+		"no benefit, forecasts missing": {func(d []centralDay) []centralDay {
+			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 0, 43200, 21600
+			return d
+		}, "NoNetBenefit", []string{"replica-minutes of shortage saved", "forecasts were missing for 75 %", "54.0 of 72.0 h"}, nil},
+		"no benefit, forecasts for half of the time": {func(d []centralDay) []centralDay {
+			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 43200, 43200, 43200
+			return d
+		}, "NoNetBenefit", []string{"replica-minutes of shortage saved"}, []string{"missing"}},
+	} {
+		e := &centralEvidence{days: tc.edit(goodDays(now, 0, 0))}
+		_, reason, detail := e.verdict(now, 1)
+		if reason != tc.reason {
+			t.Errorf("%s: %s (%s), want %s", name, reason, detail, tc.reason)
+		}
+		for _, w := range tc.want {
+			if !strings.Contains(detail, w) {
+				t.Errorf("%s: %q does not say %q", name, detail, w)
+			}
+		}
+		for _, w := range tc.not {
+			if strings.Contains(detail, w) {
+				t.Errorf("%s: %q must not say %q", name, detail, w)
+			}
+		}
+	}
 }
 
 func TestShadowFleet(t *testing.T) {
@@ -224,6 +317,16 @@ func TestShadowFleet(t *testing.T) {
 	f.scale(at(181), 8, 90*time.Second)
 	f.scale(at(182), 4, 90*time.Second) // the newest starting pods go first, then the older ones, then a ready one
 	if f.count != 4 || f.ready != 4 || len(f.starting) != 0 {
+		t.Fatalf("after the scale-down: %+v", f)
+	}
+	// A slow start is over and the delay is short again: the later pods do not wait for the earlier ones.
+	f.scale(at(200), 5, 600*time.Second)
+	f.scale(at(260), 7, 60*time.Second)
+	if f.advance(at(260), at(330), 0); f.ready != 6 || len(f.starting) != 1 {
+		t.Fatalf("a shorter startup delay: %+v", f)
+	}
+	f.scale(at(330), 6, 60*time.Second) // the pod that would be ready last goes first
+	if f.count != 6 || f.ready != 6 || len(f.starting) != 0 {
 		t.Fatalf("after the scale-down: %+v", f)
 	}
 }
@@ -380,5 +483,325 @@ func TestAPauseKeepsTheEvidence(t *testing.T) {
 	}
 	if st = f.pa(t).Status.CentralForecast; !st.InUse || len(st.Days) != 4 || st.Days[3].MeasuredSeconds != 120 {
 		t.Fatalf("after the resume: %+v", st)
+	}
+}
+
+// Decisions further apart than one measured rate may stand for: the evidence can never grow, so the autoscaler names the
+// settings to change instead of collecting for ever. The days it has are kept for when the cadence is right again.
+func TestCentralForecastSaysThatTheCadenceIsTooSlow(t *testing.T) {
+	for name, c := range map[string]struct{ grid, update int32 }{
+		"default grid": {0, 60}, "default update interval": {60, 300}, "three-minute grid": {180, 60}} {
+		t.Run(name, func(t *testing.T) {
+			f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+			withEvidence(t, f)
+			basis := f.pa(t).Status.CentralForecast.Basis
+			setCadence(t, f, c.grid, c.update)
+			for i := 1; i <= 3; i++ {
+				f.at(10 + 300*i)
+				if d := f.reconcile(t); d.ForecastStatus == "used" || d.DesiredReplicas != 5 {
+					t.Fatalf("the decision must be reactive: %+v", d)
+				}
+			}
+			st := f.wantCentral(t, "too slow", "CadenceTooSlow", 60)
+			for _, w := range []string{"spec.prediction.sampleIntervalSeconds to 60 or 120", "spec.prediction.updateIntervalSeconds to at most 120"} {
+				if !strings.Contains(st.Message, w) {
+					t.Errorf("%q does not say %q", st.Message, w)
+				}
+			}
+			if cond := f.cond(t, "PredictionReady"); st.Basis != basis || cond.Status != "False" || cond.Reason != "CadenceTooSlow" || cond.Message != st.Message {
+				t.Fatalf("basis %.8s (was %.8s), PredictionReady %+v", st.Basis, basis, cond)
+			}
+			setCadence(t, f, 60, 60)
+			for i := 0; i < 2; i++ {
+				f.at(1210 + 60*i)
+				f.reconcile(t)
+			}
+			f.wantCentral(t, "at the right cadence again", "NetBenefit", 120)
+		})
+	}
+	// Also when it never collected anything.
+	f := centralHarness(t, autoscalerv1alpha1.ModeRecommend, "3000", 120)
+	setCadence(t, f, 0, 60)
+	f.reconcile(t)
+	if st := f.pa(t).Status.CentralForecast; st == nil || st.InUse || st.Reason != "CadenceTooSlow" || len(st.Days) != 0 {
+		t.Fatalf("from the first decision on: %+v", st)
+	}
+}
+
+// Without a configured fallback a failed list, an operator restart and a rollout each leave the autoscaler without a lead
+// for a moment. That interrupts the evidence like a pause: the days stay and the time around the gap is not compared.
+func TestAMomentWithoutALeadKeepsTheEvidence(t *testing.T) {
+	for _, what := range []string{"a failed list", "an operator restart", "a rollout"} {
+		t.Run(what, func(t *testing.T) {
+			f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+			a := f.pa(t)
+			a.Spec.Behavior.Startup = nil
+			if err := f.r.Update(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			serveCurrentReplicaSet(t, f)
+			fail := false
+			wrapClient(f.r, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				if _, ok := list.(*appsv1.ReplicaSetList); ok && fail {
+					return errors.New("the server was unable to return a response in the time allotted")
+				}
+				return c.List(ctx, list, opts...)
+			}})
+			key := f.req.NamespacedName.String()
+			measured := func() { // 20 starts of 60 s
+				for i := 0; i < startupMinSamples; i++ {
+					f.r.startupTrackers[key].samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now.Add(-time.Hour), seconds: 60}
+				}
+			}
+			f.reconcile(t)
+			if st := f.pa(t).Status.CentralForecast; st == nil || st.Reason != "NotEvaluated" || len(st.Days) != 0 {
+				t.Fatalf("no starts are measured yet: %+v", st)
+			}
+			measured()
+			withEvidence(t, f)
+			f.at(130)
+			f.reconcile(t)
+			f.wantCentral(t, "before", "NetBenefit", 120)
+
+			switch what {
+			case "a failed list":
+				fail = true
+			case "an operator restart":
+				f.r.central, f.r.startupTrackers, f.r.scaleStates = nil, nil, map[string]*scaleState{}
+			case "a rollout":
+				f.r.startupTrackers[key].rsUID = "rs-previous"
+			}
+			f.at(190)
+			if d := f.reconcile(t); d.ForecastStatus != "lead_insufficient" || d.DesiredReplicas != 5 {
+				t.Fatalf("without a lead the decision is reactive: %+v", d)
+			}
+			if st := f.wantCentral(t, "without a lead", "NotEvaluated", 120); !strings.Contains(st.Message, "fallbackDelaySeconds") {
+				t.Fatalf("the message must say why there is no lead: %q", st.Message)
+			}
+			if c := f.cond(t, "PredictionReady"); c.Status != "False" || c.Reason != "LeadInsufficient" {
+				t.Fatalf("PredictionReady: %+v", c)
+			}
+			fail = false
+			measured()
+			f.at(250)
+			f.reconcile(t)
+			f.wantCentral(t, "the lead is back", "NetBenefit", 120)
+			f.at(310)
+			f.reconcile(t)
+			f.wantCentral(t, "and the comparison goes on", "NetBenefit", 180)
+		})
+	}
+}
+
+// So does a configuration that is incomplete for a while: nothing is compared without a capacity or valid settings.
+func TestAnIncompleteConfigurationKeepsTheEvidence(t *testing.T) {
+	for want, spoil := range map[string]func(*autoscalerv1alpha1.PredictiveAutoscalerSpec){
+		"CapacityMissing": func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Metrics.Requests.CapacityPerReplica = nil },
+		"SettingsInvalid": func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Prediction.HorizonMinutes = 61 },
+	} {
+		t.Run(want, func(t *testing.T) {
+			f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+			withEvidence(t, f)
+			good := f.pa(t).Spec.DeepCopy()
+			set := func(at int, edit func(*autoscalerv1alpha1.PredictiveAutoscalerSpec)) {
+				t.Helper()
+				a := f.pa(t)
+				edit(&a.Spec)
+				if err := f.r.Update(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+				f.at(at)
+				f.reconcile(t)
+			}
+			set(130, spoil)
+			if st := f.wantCentral(t, "incomplete", "NotEvaluated", 60); !strings.HasPrefix(st.Message, "the configuration is incomplete") {
+				t.Fatalf("message %q", st.Message)
+			}
+			if c := f.cond(t, "ForecastAvailable"); c.Status != "False" || c.Reason != want {
+				t.Fatalf("ForecastAvailable: %+v", c)
+			}
+			set(190, func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { *s = *good })
+			f.wantCentral(t, "complete again", "NetBenefit", 60)
+			f.at(250)
+			f.reconcile(t)
+			f.wantCentral(t, "and the comparison goes on", "NetBenefit", 120)
+		})
+	}
+}
+
+// A pod that waits for a node raises the lead a grid step at a time. The lead basis stays, and so does the evidence: the
+// forecast is not switched off in the middle of the scale-out it is for. Another startup configuration starts again.
+func TestALongerLeadKeepsTheEvidence(t *testing.T) {
+	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+	serve := serveReplicaSetPods(t, f)
+	withEvidence(t, f)
+	basis, lead := f.pa(t).Status.CentralForecast.Basis, f.pa(t).Status.Prediction.Lead.Seconds
+	serve(podSpec{name: "slow", hash: "h", unschedulable: true}) // created at the origin
+	for i := 2; i <= 6; i++ {
+		f.at(10 + 60*i)
+		f.reconcile(t)
+		f.wantCentral(t, "while the pod waits", "NetBenefit", int64(60*i))
+	}
+	if now := f.pa(t).Status.Prediction.Lead.Seconds; now < lead+120 {
+		t.Fatalf("precondition: the lead grew by more than one step, %d s after %d s", now, lead)
+	}
+	serve()
+	f.at(430)
+	f.reconcile(t)
+	if st := f.wantCentral(t, "the pod started", "NetBenefit", 420); st.Basis != basis {
+		t.Fatalf("basis %.8s, was %.8s", st.Basis, basis)
+	}
+	a := f.pa(t)
+	one := int32(1)
+	a.Spec.Behavior.Startup.MinimumDelaySeconds = &one
+	if err := f.r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	f.at(490)
+	f.reconcile(t)
+	if st := f.pa(t).Status.CentralForecast; st.Basis == basis || len(st.Days) != 0 || st.Reason != "EvidenceCollecting" {
+		t.Fatalf("another startup configuration must start again: %+v", st)
+	}
+}
+
+// The clock can step back over midnight (a correction, a new leader on a node that is behind). Each date is listed once
+// and in order: status.centralForecast.days is a map by date.
+func TestCentralEvidenceListsADateOnce(t *testing.T) {
+	midnight := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	now := midnight
+	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
+	p := policyParams{Min: 1, Max: 12, CapacityRPM: 600, MaxExtraReplicas: 2, MaxExtraPercent: 50}
+	e := &centralEvidence{without: newShadowFleet(now, 1), with: newShadowFleet(now, 1), days: goodDays(now, 1, 1)}
+	run := func(from time.Time, minutes int) {
+		for i := 0; i <= minutes; i++ {
+			now = from.Add(time.Duration(i) * time.Minute)
+			e.step(r, p, 0, f64(1200), f64(1000))
+		}
+	}
+	want := func(when string, seconds ...float64) {
+		t.Helper()
+		if len(e.days) != len(seconds) {
+			t.Fatalf("%s: %+v", when, e.days)
+		}
+		for i, d := range e.days {
+			if date := utcDate(midnight.AddDate(0, 0, i-centralEvidenceDays)); d.date != date || d.measured != seconds[i] {
+				t.Fatalf("%s: %+v, want %s with %v s", when, e.days, date, seconds[i])
+			}
+		}
+	}
+	run(midnight.Add(time.Minute), 2)
+	want("after midnight", 86400, 86400, 86400, 120)
+	run(midnight.Add(-3*time.Minute), 5) // the clock went back: three minutes of the 24th again, then two of the 25th
+	want("after the step back", 86400, 86400, 86400+180, 240)
+	run(midnight.AddDate(0, 0, -20), 5) // a date that is no longer listed
+	want("a date older than the list", 86400, 86400, 86400+180, 240)
+}
+
+// The forecast's window ends while the fresh Scale is read. The write is refused, and nothing that is published still
+// says that the central forecast is in use.
+func TestACentralForecastThatExpiresBeforeTheWriteIsNotInUse(t *testing.T) {
+	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+	withEvidence(t, f)
+	scaleTo(t, f, 1)
+	f.at(130)
+	wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj client.Object, out client.Object, opts ...client.SubResourceGetOption) error {
+		if sub == "scale" {
+			f.at(170) // valid until 165 s
+		}
+		return c.SubResource(sub).Get(ctx, obj, out, opts...)
+	}})
+	reconcileOnce(t, f.r, f.req)
+	d := lastDecision(t, f.path)
+	if d.Action != "guard_abort" || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" || d.V2.Central.Use || d.V2.Central.Reason != "DeadlinePassed" {
+		t.Fatalf("decision %+v, central %+v", d, d.V2.Central)
+	}
+	if st := f.wantCentral(t, "after the refused write", "DeadlinePassed", 120); !strings.Contains(st.Message, "expired before the write") {
+		t.Fatalf("message %q", st.Message)
+	}
+	if c := f.cond(t, "PredictionReady"); c.Status != "False" || c.Reason != "DeadlinePassed" || f.pa(t).Status.Prediction.Eligible {
+		t.Fatalf("PredictionReady %+v, eligible %v", c, f.pa(t).Status.Prediction.Eligible)
+	}
+}
+
+// centralReasons brings an autoscaler into each state in which the central forecast is configured or normal, but not used.
+var centralReasons = map[string]func(*testing.T, *v2Fixture){
+	"EvidenceCollecting": func(*testing.T, *v2Fixture) {},
+	"NoNetBenefit":       func(t *testing.T, f *v2Fixture) { f.evidence(t).days = goodDays(f.now, 0, 60000) },
+	"NotReleased":        func(t *testing.T, f *v2Fixture) { f.evidence(t).days = goodDays(f.now, 600, 60000) },
+	"NotEvaluated":       func(t *testing.T, f *v2Fixture) { scaleTo(t, f, 0) },
+	"CadenceTooSlow":     func(t *testing.T, f *v2Fixture) { setCadence(t, f, 0, 60) },
+}
+
+// An operator installed without permission to use central forecasts says so whatever the evidence is, not only after three
+// good days. The reasons stay what they are.
+func TestEveryCentralReasonNamesTheMissingRelease(t *testing.T) {
+	for reason, prepare := range centralReasons {
+		for _, release := range []bool{false, true} {
+			f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+			f.r.CentralForecastUse = release
+			f.stub.set("shadow", 100)
+			f.reconcile(t)
+			prepare(t, f)
+			f.at(310)
+			f.reconcile(t)
+			want := reason
+			if reason == "NotReleased" && release {
+				want = "NetBenefit"
+			}
+			st, ready := f.pa(t).Status.CentralForecast, f.cond(t, "PredictionReady")
+			if st.Reason != want || ready.Reason != want || strings.Contains(st.Message, "operator.useCentralForecast") == release ||
+				!strings.Contains(ready.Message, st.Message) {
+				t.Errorf("%s, released %v: %+v; PredictionReady %+v", reason, release, st, ready)
+			}
+		}
+	}
+}
+
+// ForecastAvailable gives the central forecast's own reason instead of the bound's trust, and these states are no faults:
+// none of them is a Warning event.
+func TestForecastAvailableCarriesTheCentralReason(t *testing.T) {
+	for reason, prepare := range centralReasons {
+		f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+		f.stub.set("shadow", 100)
+		if reason == "EvidenceCollecting" {
+			f.stub.set("status:503", 0) // from another reason
+		}
+		f.reconcile(t)
+		prepare(t, f)
+		f.stub.set("shadow", 100)
+		f.events()
+		f.at(310)
+		if d := f.reconcile(t); d.ForecastStatus != "not_eligible" {
+			t.Errorf("%s: the ledger's status stays: %s", reason, d.ForecastStatus)
+		}
+		st, c := f.pa(t).Status.CentralForecast, f.cond(t, "ForecastAvailable")
+		if c.Status != "False" || c.Reason != reason || c.Message != st.Message || st.Reason != reason {
+			t.Errorf("%s: ForecastAvailable %+v, central %+v", reason, c, st)
+		}
+		events := f.events()
+		if !hasEvent(events, "Normal "+reason+" ") || hasEvent(events, "Warning Forecast") || hasEvent(events, "Warning Prediction") {
+			t.Errorf("%s: events %q", reason, events)
+		}
+	}
+}
+
+// One log line says what became of the forecast, after the central forecast has had its say.
+func TestTheForecastLogLineIsTheFinalState(t *testing.T) {
+	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+	withEvidence(t, f)
+	var lines []string
+	f.r.Log = funcr.New(func(_, args string) {
+		if strings.Contains(args, "Forecast v2 not used") {
+			lines = append(lines, args)
+		}
+	}, funcr.Options{})
+	f.at(130)
+	if d := f.reconcile(t); d.ForecastStatus != "used" || len(lines) != 0 {
+		t.Fatalf("status %s, logged %q", d.ForecastStatus, lines)
+	}
+	f.evidence(t).days = nil
+	f.at(190)
+	if f.reconcile(t); len(lines) != 1 || !strings.Contains(lines[0], `"reason"="EvidenceCollecting"`) {
+		t.Fatalf("logged %q", lines)
 	}
 }

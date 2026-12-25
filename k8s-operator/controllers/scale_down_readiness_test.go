@@ -1,0 +1,279 @@
+package controllers
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
+)
+
+// The scale-down hold of a target that cannot serve: a rate counted at the pods collapses when they lose readiness.
+
+func TestReadinessFloor(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		ready, reactive, current, max int32
+		want                          int32
+	}{
+		{"no pod Ready, no rate", 0, 0, 10, 12, 10},
+		{"no pod Ready, a rate is still counted", 0, 3, 10, 12, 10},
+		{"the ready pods are saturated", 2, 2, 10, 12, 10},
+		{"the ready pods are overloaded", 2, 3, 10, 12, 10},
+		{"more ready pods than the need: pending pods hide no demand", 4, 3, 10, 12, 0},
+		{"one ready pod and a measured zero", 1, 0, 10, 12, 0},
+		{"every pod Ready", 10, 2, 10, 12, 0},
+		{"every pod Ready and all of them needed", 10, 10, 10, 12, 0},
+		{"a rollout's extra pods are Ready too", 12, 12, 10, 12, 0},
+		{"a lowered maximum still applies", 0, 0, 10, 6, 6},
+	} {
+		if got := readinessFloor(tc.ready, tc.reactive, tc.current, tc.max); got != tc.want {
+			t.Errorf("%s: floor %d, want %d", tc.name, got, tc.want)
+		}
+	}
+}
+
+type readinessFixture struct {
+	r    *PredictiveAutoscalerReconciler
+	req  ctrl.Request
+	path string
+	rec  *events.FakeRecorder
+	now  time.Time
+}
+
+// readinessHarness: Active, ten Ready pods serving 6000 rpm at 600 rpm each, the clock in the test's hands and every
+// scale-down hold long over.
+func readinessHarness(t *testing.T) *readinessFixture {
+	t.Helper()
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "6000")
+	t.Cleanup(func() { forgetConditionMetrics(req.Namespace, req.Name) })
+	f := &readinessFixture{r: r, req: req, path: path, rec: rec, now: v2Origin}
+	r.Clock = func() time.Time { return f.now }
+	setReplicas(t, r, req, 10)
+	if d := f.after(t, 0); d.Action != "at_target" {
+		t.Fatalf("precondition: %+v", d)
+	}
+	st := f.state()
+	st.lastScaleUp, st.lastScaleDown = f.now.Add(-time.Hour), f.now.Add(-time.Hour)
+	drain(rec)
+	return f
+}
+
+func (f *readinessFixture) state() *scaleState { return f.r.scaleStates[f.req.NamespacedName.String()] }
+
+func (f *readinessFixture) after(t *testing.T, d time.Duration) decisionRecord {
+	t.Helper()
+	f.now = f.now.Add(d)
+	return runRPMReconcile(t, f.r, f.req, f.path)
+}
+
+// becomes sets the Ready pods and the rate measured from now on.
+func (f *readinessFixture) becomes(t *testing.T, ready int, rpm string) {
+	t.Helper()
+	setReadyPods(t, f.r, f.req, ready)
+	vmServer(t, rateBody(t, rpm), 200)
+}
+
+func (f *readinessFixture) condition(t *testing.T) (status, reason, message string) {
+	t.Helper()
+	c := condition(t, f.r, f.req.NamespacedName, "ScaleDownReadiness")
+	return string(c.Status), c.Reason, c.Message
+}
+
+// A failed dependency takes every pod out of service and the rate counted at them falls to zero: the count stays until
+// the pods are back, however long that takes.
+func TestACollapseToNoReadyPodsKeepsTheCount(t *testing.T) {
+	f := readinessHarness(t)
+	f.becomes(t, 0, "0")
+	for i := 0; i < 60; i++ {
+		d := f.after(t, time.Minute)
+		if d.Action != "hold_not_ready" || d.AppliedReplicas != 10 || d.ReadyReplicas == nil || *d.ReadyReplicas != 0 {
+			t.Fatalf("minute %d: %+v", i+1, d)
+		}
+		if !f.state().belowCurrentSince.IsZero() {
+			t.Fatalf("minute %d: the hold must restart the stabilization window", i+1)
+		}
+	}
+	status, reason, message := f.condition(t)
+	if status != "True" || reason != "TargetNotReady" || !strings.Contains(message, "0 of 10 pods are Ready") || !strings.Contains(message, "holding 10") {
+		t.Fatalf("ScaleDownReadiness: %s %s %s", status, reason, message)
+	}
+	ns, name := f.req.Namespace, f.req.Name
+	wantOnly(t, "decision", seriesOf(t, decisionActionGauge, ns, name), "action=hold_not_ready", 1)
+	wantSeries(t, conditionSeries(t, ns, name, "ScaleDownReadiness"), "True")
+	if got := seriesOf(t, conditionReasonGauge, ns, name); got["reason=TargetNotReady,type=ScaleDownReadiness"] != 1 {
+		t.Fatalf("the reason must be exported by name: %v", got)
+	}
+	for _, typ := range []string{"Ready", "ScalingActive"} {
+		if c := condition(t, f.r, f.req.NamespacedName, typ); c.Status != "True" {
+			t.Fatalf("a readiness hold is no failure of the operator: %+v", c)
+		}
+	}
+	if s := getPA(t, f.r, f.req).Status; s.CalculatedReplicas != 1 || s.StabilizedReplicas != 10 {
+		t.Fatalf("status: %+v", s)
+	}
+	ev := strings.Join(drain(f.rec), "\n")
+	if strings.Count(ev, "Warning ScaleDownHeld TargetNotReady: ") != 1 || strings.Contains(ev, "ScaleDownHoldEnded") {
+		t.Fatalf("one Warning when the hold starts: %s", ev)
+	}
+}
+
+// Most pods crash-loop and the survivors serve what they can: the rate shows their capacity, not the demand.
+func TestSaturatedSurvivorsAreNotScaledDown(t *testing.T) {
+	f := readinessHarness(t)
+	f.becomes(t, 2, "1190")
+	for i := 0; i < 20; i++ {
+		if d := f.after(t, time.Minute); d.Action != "hold_not_ready" || d.AppliedReplicas != 10 || d.ReactiveReplicas != 2 {
+			t.Fatalf("minute %d: %+v", i+1, d)
+		}
+	}
+}
+
+// Six of ten pods never start, and the four that serve are more than the demand needs: nothing is hidden.
+func TestPendingPodsDoNotBlockAScaleDownOfLowDemand(t *testing.T) {
+	f := readinessHarness(t)
+	f.becomes(t, 4, "1000") // needs 2, and 2 keep the headroom
+	var applied []int32
+	for i := 0; i < 20; i++ {
+		d := f.after(t, time.Minute)
+		if d.Action == "hold_not_ready" {
+			t.Fatalf("minute %d: %+v", i+1, d)
+		}
+		if n := len(applied); n == 0 || applied[n-1] != d.AppliedReplicas {
+			applied = append(applied, d.AppliedReplicas)
+		}
+	}
+	if want := []int32{10, 8, 6, 4, 2}; len(applied) != len(want) || applied[1] != 8 || applied[4] != 2 {
+		t.Fatalf("counts %v, want %v", applied, want)
+	}
+	if status, reason, _ := f.condition(t); status != "False" || reason != "NotHolding" {
+		t.Fatalf("ScaleDownReadiness: %s %s", status, reason)
+	}
+}
+
+// After the recovery an ordinary stabilization window comes first, whatever passed during the hold.
+func TestARecoveredTargetWaitsTheOrdinaryWindow(t *testing.T) {
+	f := readinessHarness(t)
+	f.becomes(t, 0, "0")
+	for i := 0; i < 30; i++ {
+		f.after(t, time.Minute)
+	}
+	drain(f.rec)
+	f.becomes(t, 10, "600") // needs 1, 2 with the headroom
+	for i := 0; i < 5; i++ {
+		if d := f.after(t, time.Minute); d.Action != "hold_stabilizing" || d.AppliedReplicas != 10 {
+			t.Fatalf("minute %d after the recovery: %+v", i+1, d)
+		}
+	}
+	if d := f.after(t, time.Minute); d.Action != "scale_down" || d.AppliedReplicas != 8 {
+		t.Fatalf("after the window: %+v", d)
+	}
+	if ev := strings.Join(drain(f.rec), "\n"); strings.Count(ev, "Normal ScaleDownHoldEnded") != 1 || strings.Contains(ev, "Warning ScaleDownHeld") {
+		t.Fatalf("one Normal event when the hold ends: %s", ev)
+	}
+}
+
+// The legacy forecast still expects the normal load while the rate has collapsed, which looks like a forecast that
+// overestimates. The override for that skips the stabilization window, but not the first one after such an outage: the
+// rate needs a moment to rise again once the pods are back.
+func TestTheOverestimateOverrideWaitsTheWindowAfterAnOutage(t *testing.T) {
+	for _, minutes := range []int{2, 3, 4} { // the third overestimate starts the override: after, at and before the recovery
+		f := readinessHarness(t)
+		forecastServer(t).Store(6000.0) // the 10 replicas in place
+		f.becomes(t, 2, "1200")
+		for i := 0; i < minutes; i++ {
+			if d := f.after(t, time.Minute); d.ForecastStatus != "used" || d.AppliedReplicas != 10 {
+				t.Fatalf("minute %d: %+v", i+1, d)
+			}
+		}
+		setReadyPods(t, f.r, f.req, 10) // the pods are back, the rate still shows the outage
+		for i := 0; i < 5; i++ {
+			if d := f.after(t, time.Minute); d.AppliedReplicas != 10 || !f.state().overrideActive {
+				t.Fatalf("%d minutes of outage, minute %d after it: %+v (override %v)", minutes, i+1, d, f.state().overrideActive)
+			}
+		}
+		if d := f.after(t, time.Minute); d.Action != "scale_down" || d.AppliedReplicas != 8 {
+			t.Fatalf("%d minutes of outage, after the window: %+v", minutes, d)
+		}
+		// The window is due once: afterwards the override works as always, with the cooldown only.
+		f.state().belowCurrentSince = time.Time{}
+		if d := f.after(t, scaleDownCooldown); minutes == 2 && d.Action != "scale_down" {
+			t.Fatalf("the next step under the override: %+v", d)
+		}
+	}
+}
+
+// With every pod gone the series can disappear as well: the count is held for the missing measurement then, and the
+// window after the outage is the same.
+func TestTheWindowIsDueAlsoAfterAnOutageWithoutAMeasurement(t *testing.T) {
+	f := readinessHarness(t)
+	forecastServer(t).Store(6000.0)
+	setReadyPods(t, f.r, f.req, 0)
+	vmServer(t, `{"status":"success","data":{"resultType":"vector","result":[]}}`, 200)
+	for i := 0; i < 5; i++ {
+		if d := f.after(t, time.Minute); d.Action != "keep_current" {
+			t.Fatalf("minute %d: %+v", i+1, d)
+		}
+	}
+	f.becomes(t, 10, "1200")
+	var down int
+	for i := 1; down == 0 && i <= 15; i++ {
+		if d := f.after(t, time.Minute); d.AppliedReplicas < 10 {
+			down = i
+		} else if i >= 3 && (d.Action != "hold_stabilizing" || !f.state().overrideActive) {
+			t.Fatalf("minute %d after the outage: %+v (override %v)", i, d, f.state().overrideActive)
+		}
+	}
+	if down != 8 { // the third overestimate starts the override, and five minutes follow it
+		t.Fatalf("scaled down after %d minutes", down)
+	}
+}
+
+func TestALoweredMaximumIsAppliedToATargetThatIsNotReady(t *testing.T) {
+	f := readinessHarness(t)
+	f.becomes(t, 0, "0")
+	setBounds(t, f.r, f.req, 1, 6)
+	var last decisionRecord
+	for i := 0; i < 20; i++ {
+		last = f.after(t, time.Minute)
+	}
+	if last.Action != "hold_not_ready" || last.AppliedReplicas != 6 {
+		t.Fatalf("lowered to the maximum and held there: %+v", last)
+	}
+}
+
+// One pod is missing and the others are at the headroom floor: both reasons hold, and the one that questions the rate
+// itself is reported.
+func TestReadinessIsReportedBeforeTheHeadroom(t *testing.T) {
+	f := readinessHarness(t)
+	f.becomes(t, 9, "5400") // needs 9; 10 keep the headroom
+	d := f.after(t, time.Minute)
+	if d.Action != "hold_not_ready" || d.ScaleDownHeadroomFloor == nil || *d.ScaleDownHeadroomFloor != 10 {
+		t.Fatalf("decision: %+v", d)
+	}
+	if c := condition(t, f.r, f.req.NamespacedName, "ScaleDownHeadroom"); c.Status != "False" || c.Reason != "NotHolding" {
+		t.Fatalf("ScaleDownHeadroom: %+v", c)
+	}
+	setReadyPods(t, f.r, f.req, 10)
+	if d = f.after(t, time.Minute); d.Action != "hold_headroom" {
+		t.Fatalf("with every pod Ready the headroom holds: %+v", d)
+	}
+}
+
+func TestRecommendModeHasNoReadinessHold(t *testing.T) {
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "0")
+	setReplicas(t, r, req, 10)
+	setReadyPods(t, r, req, 0)
+	if d := runRPMReconcile(t, r, req, path); d.Action != "recommend" || d.DesiredReplicas != 1 || d.ReadyReplicas != nil {
+		t.Fatalf("decision: %+v", d)
+	}
+	if c := condition(t, r, req.NamespacedName, "ScaleDownReadiness"); c.Status != "False" || c.Reason != "RecommendMode" {
+		t.Fatalf("ScaleDownReadiness: %+v", c)
+	}
+	if ev := strings.Join(drain(rec), "\n"); strings.Contains(ev, "ScaleDownHeld") {
+		t.Fatalf("nothing is held in Recommend mode: %s", ev)
+	}
+}

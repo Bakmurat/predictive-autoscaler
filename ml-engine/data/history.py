@@ -55,8 +55,10 @@ def query_history(base_url: str, query: str, *, now: Optional[datetime] = None, 
         raise HistoryRefused("empty query")
     end = _grid_end(now or datetime.now(timezone.utc))
     start = end - timedelta(hours=hours)
+    # Fail rather than answer partially: deny_partial_response is VictoriaMetrics' parameter, partial_response Thanos'.
     params = urllib.parse.urlencode({"query": query, "start": int(start.timestamp()), "end": int(end.timestamp()),
-                                     "step": f"{STEP_SECONDS}s", "deny_partial_response": "1"})
+                                     "step": f"{STEP_SECONDS}s", "deny_partial_response": "1",
+                                     "partial_response": "false"})
     try:
         status, body = fetch(f"{base_url.rstrip('/')}/api/v1/query_range?{params}", deadline_s=deadline_s,
                              max_bytes=max_bytes)

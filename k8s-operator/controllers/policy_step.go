@@ -15,6 +15,15 @@ type policyParams struct {
 	MaxExtraReplicas    int64
 	MaxExtraPercent     int64
 	DemandMemorySeconds int32
+	// DecisionIntervalSeconds is the time between two decisions (0: defaultReconcileSeconds).
+	DecisionIntervalSeconds int32 `json:",omitempty"`
+}
+
+func (p policyParams) decisionInterval() time.Duration {
+	if p.DecisionIntervalSeconds == 0 {
+		return defaultReconcileSeconds * time.Second
+	}
+	return time.Duration(p.DecisionIntervalSeconds) * time.Second
 }
 
 type policyDecision struct {
@@ -28,13 +37,14 @@ type policyDecision struct {
 // policyStep is one Active decision on a virtual target: the functions Reconcile uses, in its order, on `state` and the
 // count `current`, without a cluster. rpm nil: the rate could not be measured; upperRPS nil: no forecast is used. The
 // replay harness (replayV2) and the central forecast's evidence both decide through it, and
-// TestV2ReplayMatchesReconcile and TestV2TimedReplayMatchesReconcile hold it to Reconcile.
+// TestV2ReplayMatchesReconcile and TestV2TimedReplayMatchesReconcile hold it to Reconcile. One rule of Reconcile has no
+// counterpart here: a virtual fleet has no pods that lose readiness, so the readiness hold (readinessFloor) is not modelled.
 func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyParams, current int32, rpm, upperRPS *float64) policyDecision {
 	d := policyDecision{}
 	measured := rpm != nil
 	if measured {
 		d.Reactive = boundedReplicas(math.Ceil(*rpm / p.CapacityRPM))
-		state.demand.remember(r.now(), *rpm, time.Duration(p.DemandMemorySeconds)*time.Second)
+		state.demand.remember(r.now(), *rpm, time.Duration(p.DemandMemorySeconds)*time.Second, p.decisionInterval())
 	}
 	predicted, used := int32(0), false
 	if upperRPS != nil {

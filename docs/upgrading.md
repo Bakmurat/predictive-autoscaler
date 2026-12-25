@@ -5,7 +5,17 @@
 Revision 7 adds `spec.behavior.centralForecast` and `status.centralForecast`
 ([configuration.md](configuration.md#central-forecast-preview)). Apply the CRD before the operator, as for every
 revision. Nothing changes for an autoscaler that does not set it, and no decision uses a central forecast unless the
-operator is installed with `operator.useCentralForecast: true`.
+operator is installed with `operator.useCentralForecast: true`. An autoscaler that sets it needs engine `statistical` and
+the intervals named there; the API server refuses it otherwise.
+
+## A target that cannot serve is not scaled down (behaviour change)
+
+In Active mode a scale-down is now held while some of the target's pods are not Ready and the Ready ones are no more than
+the measured rate needs ([configuration.md](configuration.md#decision-rule)); earlier versions followed the collapsed
+rate down to `minReplicas`. A replica write that fails is decided again after 15 seconds instead of at the next decision.
+With a demand memory, a gap in the measurements starts its time again, as an operator restart does. Metrics queries now
+also ask Thanos Query to fail rather than answer partially. `ScaleDownReadiness` and `ScalingLimited` are new conditions.
+No CRD change.
 
 ## Demand memory for scale-down (CRD revision 6)
 

@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -125,9 +127,10 @@ func startV2Stub(t *testing.T, reader client.Reader, clock func() time.Time) *v2
 		mode := stub.mode.Load().(v2Mode)
 		switch {
 		case strings.HasPrefix(mode.Kind, "status:"):
-			code := 503
-			if mode.Kind == "status:422" {
-				code = 422
+			code, err := strconv.Atoi(strings.TrimPrefix(mode.Kind, "status:"))
+			if err != nil {
+				t.Errorf("stub mode %s: %v", mode.Kind, err)
+				code = 500
 			}
 			w.WriteHeader(code)
 			_, _ = w.Write([]byte(`{"detail":"stub"}`))
@@ -275,6 +278,116 @@ func TestV2ForecastOutageStaysReactive(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ForecastAvailable says what went wrong, not only that something did: the text PredictionReady has too.
+func TestV2ForecastAvailableSaysWhatWentWrong(t *testing.T) {
+	for name, c := range map[string]struct {
+		stub   string
+		edit   func(*autoscalerv1alpha1.PredictiveAutoscalerSpec)
+		reason string
+		want   []string
+	}{
+		"an outage":          {"status:503", nil, "Unavailable", []string{"forecast status: unavailable", "status 503", "stub"}},
+		"a refusal":          {"status:422", nil, "Unavailable", []string{"status 422", "stub"}},
+		"a malformed answer": {"malformed", nil, "Rejected", []string{"field autoscaler_namespace is missing"}},
+		"an untrusted bound": {"shadow", nil, "NotTrusted", []string{"ShadowInsufficient"}},
+		"no lead": {"eligible", func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Behavior = nil }, "LeadInsufficient",
+			[]string{"spec.behavior.startup.fallbackDelaySeconds"}},
+		"invalid settings": {"eligible", func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Prediction.HorizonMinutes = 7 }, "SettingsInvalid",
+			[]string{"horizon 7 min"}},
+		"the other engine's service": {"status:404", nil, "Unavailable",
+			[]string{"runs engine legacyLstm", "this autoscaler needs statistical", "forecaster.engine: statistical", `{"detail":"stub"}`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+			f.stub.set(c.stub, 1000)
+			if c.edit != nil {
+				a := f.pa(t)
+				c.edit(&a.Spec)
+				if err := f.r.Update(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.reconcile(t)
+			got, ready := f.cond(t, "ForecastAvailable"), f.cond(t, "PredictionReady")
+			if got.Status != "False" || got.Reason != c.reason || !strings.HasSuffix(got.Message, ": "+ready.Message) {
+				t.Fatalf("ForecastAvailable %+v, PredictionReady %+v", got, ready)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(got.Message, w) {
+					t.Errorf("%q does not say %q", got.Message, w)
+				}
+			}
+			if c.stub != "status:404" && strings.Contains(got.Message, "forecaster.engine") {
+				t.Errorf("%q blames the engine", got.Message)
+			}
+		})
+	}
+}
+
+// The same on the legacy path, for both ways to select it. A 404 there means that the chart installed the statistical
+// service, which has no /predict.
+func TestLegacyForecastAvailableSaysWhatWentWrong(t *testing.T) {
+	for _, engine := range []string{"", autoscalerv1alpha1.EngineLegacyLSTM} {
+		for code, want := range map[int][]string{
+			422: {"status 422", "no compatible model"},
+			503: {"status 503", "no compatible model"},
+			404: {"runs engine statistical", "this autoscaler needs legacyLstm", "spec.prediction.engine: statistical", "no compatible model"},
+		} {
+			r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+			a := getPA(t, r, req)
+			a.Spec.Prediction.Engine = engine
+			if err := r.Update(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"detail":"no compatible model"}`))
+			}))
+			t.Cleanup(ml.Close)
+			t.Setenv("ML_API_URL", ml.URL)
+			d := runRPMReconcile(t, r, req, path)
+			c := condition(t, r, req.NamespacedName, "ForecastAvailable")
+			if d.ForecastStatus != "unavailable" || d.AppliedReplicas != 5 || c.Reason != "Unavailable" {
+				t.Fatalf("engine %q, %d: %+v, ForecastAvailable %+v", engine, code, d, c)
+			}
+			for _, w := range append(want, "forecast status: unavailable: ") {
+				if !strings.Contains(c.Message, w) {
+					t.Errorf("engine %q, %d: %q does not say %q", engine, code, c.Message, w)
+				}
+			}
+			if code != 404 && strings.Contains(c.Message, "forecaster.engine") {
+				t.Errorf("engine %q, %d: %q blames the engine", engine, code, c.Message)
+			}
+		}
+	}
+}
+
+// The condition holds the whole error; the event is cut to what the events API accepts (a longer one is lost).
+func TestALongForecastErrorStillFitsAnEvent(t *testing.T) {
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	page := strings.Repeat("überlastet ", 400)
+	ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(502)
+		_, _ = w.Write([]byte(page))
+	}))
+	t.Cleanup(ml.Close)
+	t.Setenv("ML_API_URL", ml.URL)
+	runRPMReconcile(t, r, req, path)
+	if c := condition(t, r, req.NamespacedName, "ForecastAvailable"); !strings.Contains(c.Message, page) {
+		t.Fatalf("the condition lost the error: %q", c.Message)
+	}
+	const prefix = "Warning ForecastUnavailable "
+	for _, e := range drain(rec) {
+		if note, ok := strings.CutPrefix(e, prefix); ok {
+			if len(note) > 1024 || len(note) < 900 || !utf8.ValidString(note) || !strings.Contains(note, "status 502") {
+				t.Fatalf("%d bytes: %q", len(note), note)
+			}
+			return
+		}
+	}
+	t.Fatal("no ForecastUnavailable event")
 }
 
 func TestV2TelemetryOutageHoldsEvenWithAnEligibleForecast(t *testing.T) {

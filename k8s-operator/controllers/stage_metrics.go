@@ -114,8 +114,8 @@ var (
 	writeResults = []string{writeApplied, writeStale, writeGuardAbort, writeNotAllowed, writeReadFailed, writeRejected, writeUnknown}
 	modes        = []string{autoscalerv1alpha1.ModeRecommend, autoscalerv1alpha1.ModeActive}
 	// decisionActions are the actions recordDecision is called with (decision_record.go).
-	decisionActions = []string{"scale_up", "scale_down", "hold_stabilizing", "hold_cooldown", "hold_headroom", "at_target",
-		"keep_current", "scale_error", "recommend", "conflict_hold", "target_not_allowed", "guard_abort", "paused"}
+	decisionActions = []string{"scale_up", "scale_down", "hold_stabilizing", "hold_cooldown", "hold_headroom", "hold_not_ready",
+		"at_target", "keep_current", "scale_error", "recommend", "conflict_hold", "target_not_allowed", "guard_abort", "paused"}
 	// conditionReasons is every reason the operator sets on an exported condition; any other value is exported as
 	// Other. TestEveryReasonTheOperatorSetsIsExportedByName scans the sources for reasons missing here.
 	conditionReasons = []string{
@@ -131,15 +131,18 @@ var (
 		// ForecastAvailable
 		"Used", "Disabled", "Unavailable", "HorizonElapsed", "SanityRejected", "Unauthorized", "Forbidden",
 		"AuthUnavailable", "AuthMisconfigured", "NotTrusted", "Rejected", "LeadInsufficient", "SettingsInvalid",
-		// ConflictDetected, VPAInterference, ScaleOutBlocked, ScaleDownHeadroom
+		// ConflictDetected, VPAInterference, ScaleOutBlocked, ScaleDownHeadroom, ScaleDownReadiness
 		"ReplicaWriter", "NoConflict", "VPAUpdatesPods", "None", "FailedCreate", "QuotaExceeded", "Unschedulable",
-		"OwnershipUnresolved", "PodsUnreadable", "Holding", "NotHolding",
+		"OwnershipUnresolved", "PodsUnreadable", "Holding", "NotHolding", "TargetNotReady",
+		// ScalingLimited
+		"TooManyReplicas", "DesiredWithinRange", "NotMeasured",
 		// PredictionReady: the service's reasons, the operator's own verdicts and request failures
 		"HistoryInsufficient", "CalibrationInsufficient", "ShadowInsufficient", "CoverageLow", "DataUnavailable",
 		"IdentityMismatch", "StateUnavailable", "ConfigurationNotValidated", "ReplayGateMissing", "Ready",
 		"NotEligible", "EvidenceInsufficient", "EvidenceStale", "IssuedInFuture", "DeadlinePassed", "ForecastRejected",
 		"RequestRefused", "AutoscalerLimitReached",
 		"NetBenefit", "EvidenceCollecting", "NoNetBenefit", "NotReleased", "ForecastMissing", "RateUnavailable", "NotEvaluated",
+		"CadenceTooSlow",
 	}
 	// appliedOwner remembers, per autoscaler, the autoscaler and target objects (UIDs) its applied stage belongs to.
 	appliedOwner sync.Map

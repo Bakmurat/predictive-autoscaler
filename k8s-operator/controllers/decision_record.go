@@ -54,13 +54,16 @@ type decisionRecord struct {
 	DesiredSource      string   `json:"desired_source"` // prediction|reactive|tie|min_replicas|max_replicas|keep_current|paused
 	CurrentReplicas    int32    `json:"current_replicas"`
 	AppliedReplicas    int32    `json:"applied_replicas"`
-	Action             string   `json:"action"` // scale_up|scale_down|hold_stabilizing|hold_cooldown|hold_headroom|at_target|keep_current|scale_error|recommend|conflict_hold|target_not_allowed|guard_abort|paused
+	Action             string   `json:"action"` // scale_up|scale_down|hold_stabilizing|hold_cooldown|hold_headroom|hold_not_ready|at_target|keep_current|scale_error|recommend|conflict_hold|target_not_allowed|guard_abort|paused
 	// ScaleDownHeadroomFloor is the smallest count that keeps spec.behavior.scaleDown.headroomPercent of spare capacity at
 	// the measured rate (Active scale-down decisions only; absent otherwise).
 	ScaleDownHeadroomFloor *int32 `json:"scale_down_headroom_floor,omitempty"`
 	// ScaleDownDemandPeakRPM is the highest rate in the demand memory the floor was taken at (only with
 	// spec.behavior.scaleDown.demandMemorySeconds above 0).
 	ScaleDownDemandPeakRPM *float64 `json:"scale_down_demand_peak_rpm,omitempty"`
+	// ReadyReplicas is the target's Ready pods (Active scale-down decisions only): with some of them not Ready, and no more
+	// Ready ones than reactive_replicas, the scale-down is held (hold_not_ready).
+	ReadyReplicas *int32 `json:"ready_replicas,omitempty"`
 	// ForecastContract is window-max-rps/v1 on the forecast v2 path (engine statistical), absent on the v1 path; V2
 	// links the forecast by issuance ID and records its acceptance or rejection and the capped predictive term.
 	ForecastContract string            `json:"forecast_contract,omitempty"`
@@ -159,6 +162,19 @@ func (d *decisionRecord) setDecision(predicted, desired int32, keepCurrent bool)
 	default:
 		d.DesiredSource = "reactive"
 	}
+}
+
+// need is the replica count the decision asks for before the bounds: the larger of the reactive count and the used
+// forecast's. The v1 path clamps its forecast to maxReplicas first; its count before that clamp is confidence_adjusted.
+func (d *decisionRecord) need() int32 {
+	if d.ForecastStatus != "used" {
+		return d.ReactiveReplicas
+	}
+	forecast := d.PredictedReplicas
+	if forecast == d.MaxReplicas && d.hasSafeguard("max_clamp") && d.ConfidenceAdj != nil {
+		forecast = *d.ConfidenceAdj
+	}
+	return max(d.ReactiveReplicas, forecast)
 }
 
 func (d *decisionRecord) hasSafeguard(name string) bool {

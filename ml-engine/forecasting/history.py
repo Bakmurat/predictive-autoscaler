@@ -150,8 +150,9 @@ def read_rps_history(base_url: str, signal: ResolvedSignal, *, now, interval_s: 
         budget = min(max_chunk_bytes, max_total_bytes - used)
         if budget <= 0:
             raise HistoryRefused(f"history exceeds {max_total_bytes} bytes in total")
+        # Fail rather than answer partially: the first parameter is VictoriaMetrics', the second Thanos'.
         params = urllib.parse.urlencode({"query": signal.query, "start": cstart, "end": cend, "step": f"{interval_s}s",
-                                         "deny_partial_response": "1"})
+                                         "deny_partial_response": "1", "partial_response": "false"})
         try:
             status, body = fetch(f"{base_url.rstrip('/')}/api/v1/query_range?{params}", deadline_s=left,
                                  max_bytes=budget)
