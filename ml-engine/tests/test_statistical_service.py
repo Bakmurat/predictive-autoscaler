@@ -7,10 +7,12 @@ import hashlib
 import json
 import math
 import os
+import random
 import shutil
 import sys
 import threading
 import urllib.parse
+from pathlib import Path
 
 import pytest
 
@@ -20,6 +22,7 @@ from api.identity import CONTRACT, LookupFailed  # noqa: E402
 from forecasting import contracts as c  # noqa: E402
 from forecasting.clock import ManualClock  # noqa: E402
 from forecasting.service import ForecastService, ServiceConfig, ServiceError  # noqa: E402
+from forecasting.statistical import RECIPE_NAIVE  # noqa: E402
 
 DAY, DT, LEAD = 86400, 300, 1200
 QUERY = 'sum(rate(istio_requests_total{destination_workload="web",destination_workload_namespace="shop"}[5m]))'
@@ -972,3 +975,131 @@ def test_costs_follow_late_truth_receipts_and_survive_a_restart(tmp_path, monkey
                                           store_id="journal-1"), reader=Reader(pa), fetch=Backend(NOISY),
                             clock=ManualClock((o + 40) * 1000))
     assert again._policy_costs(bound, state, o, both) == (sha, after)
+
+
+# --- the recorded demand and the central forecast it would have had (/v2/history) -----------------------------------
+
+def history_pa(dt=300, lead=1200, days=3):
+    pa = pa_object({"horizonMinutes": 60, "sampleIntervalSeconds": dt, "updateIntervalSeconds": dt, "historyDays": days,
+                    "families": ["seasonalNaive"]})
+    pa["status"]["prediction"]["lead"].update(seconds=lead, startupDelaySeconds=90)
+    return pa
+
+
+def history_of(tmp_path, pa, origin, backend=None):
+    """(service, its clock, a request's settings hash, the /v2/history answer) one and a half seconds after `origin`."""
+    svc, clock = make(tmp_path, reader=Reader(pa), backend=backend)
+    clock.set(origin * 1000 + 1500)
+    settings = c.resolve_settings(pa).fingerprint()
+    return svc, clock, settings, svc.history(body(origin, settings))
+
+
+def by_time(answer, key):
+    return {answer["start"] + i * answer["sample_interval_seconds"]: v for i, v in enumerate(answer[key])}
+
+
+def test_history_is_what_predict_answered_at_every_past_origin(tmp_path):
+    """The two agree where the store has gaps too: predict() refuses an origin with a missing lag or too old an input,
+    and history() has no forecast there. The operator takes a history only from the model it hears from live."""
+    pa, end, backend = history_pa(), T0 + 6 * DAY, Backend()
+    outages = [T0 + 4 * DAY + 7 * 3600, T0 + 4 * DAY + 13 * 3600]          # 3 and 5 grid points long
+    backend.missing = {T0 + 4 * DAY + 9000, T0 + 4 * DAY + 60000, T0 + 5 * DAY + 30000} | \
+        {t + k * DT for t, n in zip(outages, (3, 5)) for k in range(n)}
+    svc, _, settings, answer = history_of(tmp_path / "h", pa, end, backend)
+    assert (answer["start"], len(answer["rps"])) == (end - DT - 3 * DAY + DT, 3 * DAY // DT)
+    rates, forecasts = by_time(answer, "rps"), by_time(answer, "base_window_max_rps")
+    assert all(v == (None if t in backend.missing else rps(t)) for t, v in rates.items())
+    origins = {m + k * DT for m in backend.missing for k in range(-1, 5)}                      # an old input
+    origins |= {m + DAY - k * DT for m in backend.missing for k in range(-1, LEAD // DT + 2)}  # a missing lag
+    origins |= {T0 + 4 * DAY + k * 7 * DT for k in range(24)}
+    live, clock = make(tmp_path / "p", reader=Reader(pa), backend=backend)
+    refused = {}
+    for t in sorted(t for t in origins if answer["start"] + DAY <= t < end):
+        clock.set(t * 1000 + 1500)
+        try:
+            issued = live.predict(body(t, settings))
+            assert (forecasts[t], answer["model_recipe"]) == (issued["base_window_max_rps"], issued["model_recipe"]), t
+        except ServiceError as e:
+            refused[e.reason] = refused.get(e.reason, 0) + 1
+            assert forecasts[t] is None, (t, e.reason)
+    assert refused["HistoryInsufficient"] > 10 and refused["DataUnavailable"] >= 4, refused
+    assert all(v is None for t, v in forecasts.items() if t < answer["start"] + DAY - DT)       # no yesterday to read
+    assert sum(v is not None for v in forecasts.values()) > 500
+
+
+def test_history_reads_nothing_later_than_each_origin(tmp_path):
+    pa, end, cut = history_pa(), T0 + 6 * DAY, T0 + 4 * DAY + 43200
+    changed = Backend(value=lambda t: rps(t) + (1000 if t > cut else 0))
+    changed.missing = {cut + 40 * DT + k * DT for k in range(9)}
+    before = by_time(history_of(tmp_path / "a", pa, end)[3], "base_window_max_rps")
+    after = by_time(history_of(tmp_path / "b", pa, end, changed)[3], "base_window_max_rps")
+    assert [after[t] for t in after if t <= cut] == [before[t] for t in before if t <= cut]
+    assert after[cut + DAY] == before[cut + DAY] + 1000                  # a day later those samples are the forecast
+
+
+def test_history_issues_and_journals_nothing(tmp_path):
+    svc, clock = make(tmp_path)
+    ek = c.response_from_wire(run(svc, clock, 20)[-1]).calibration_epoch
+
+    def state():
+        files = {p.name: p.read_bytes() for p in tmp_path.glob("journal.sqlite*") if not p.name.endswith("-shm")}
+        return files, [i.payload() for i in svc.store.issuances()], svc.store.latest_checkpoint(ek).state, exported(svc)
+    before = state()
+    assert len(before[0]) == 2 and len(before[1]) == 20                   # the database and its write-ahead log
+    clock.set((T0 + 20 * DT) * 1000 + 1500)                               # an origin that has no issuance yet
+    answer = svc.history(body(T0 + 20 * DT))
+    assert answer["base_window_max_rps"][-1] is not None
+    assert state() == before
+    assert ask(svc, clock, T0 + 20 * DT)["base_window_max_rps"] > 0       # and the next forecast is issued as ever
+
+
+def test_history_takes_exactly_a_forecast_request(tmp_path):
+    pa = history_pa()
+    svc, clock, settings, answer = history_of(tmp_path / "s", pa, T0)
+    assert {k: v for k, v in answer.items() if not isinstance(v, list)} == {
+        "schema": "central-history/v1", "autoscaler_uid": "pa-uid", "autoscaler_generation": 3, "target_uid": "dep-uid",
+        "metric_query_sha256": SHA, "settings_sha256": settings, "lead_seconds": 1200, "sample_interval_seconds": 300,
+        "model_recipe": RECIPE_NAIVE, "start": T0 - 3 * DAY}
+    good = body(T0, settings)
+    for bad in ({**good, "query": "up"}, {**good, "history_days": 28}, {**good, "autoscaler_uid": "other"},
+                {**good, "settings_sha256": "0" * 64}, body(T0 - DT, settings)):
+        with pytest.raises(ServiceError) as e:
+            svc.history(bad)
+        assert (e.value.status, e.value.reason) == (422, "IdentityMismatch")
+    backend = Backend()
+    down, _ = make(tmp_path / "d", reader=Reader(pa), backend=backend, clock=clock)
+    backend.down = True
+    with pytest.raises(ServiceError) as e:
+        down.history(good)
+    assert (e.value.status, e.value.reason) == (503, "DataUnavailable")
+
+
+def test_a_fortnight_of_minutes_stays_below_a_mebibyte(tmp_path):
+    value = lambda t: 0.0001 * (1 + math.sin(t / 9000) ** 2 / 3)          # noqa: E731 - the longest decimals a rate has
+    answer = history_of(tmp_path, history_pa(60, 3600, 14), T0 + 20 * DAY, Backend(value=value))[3]
+    assert len(answer["rps"]) == 20160 and answer["base_window_max_rps"][1440] is not None
+    assert 800_000 < len(json.dumps(answer, separators=(",", ":"))) < 1 << 20
+
+
+HISTORY_FIXTURE = Path(__file__).parents[2] / "k8s-operator/controllers/testdata/central-history.json"
+
+
+def fixture_demand(t):
+    """Whole requests per second: a daily wave with bursts at fixed times of the day, a little different every day."""
+    day, second = t // DAY, t % DAY
+    wave = 60 + 45 * math.sin(2 * math.pi * second / DAY) + 6 * math.sin(day * 1.7 + second / 5000)
+    return round(wave * (1.9 if second % 10800 < 2400 else 1))
+
+
+def test_the_operators_history_fixture_is_what_the_service_answers(tmp_path):
+    """The operator's tests replay the same file (controllers/central_history_test.go), so neither side can change the
+    answer alone. Regenerate with UPDATE_CENTRAL_HISTORY_FIXTURE=1."""
+    end, backend = T0 + 10 * DAY + 43200, Backend(value=fixture_demand)
+    rng = random.Random(5)
+    backend.missing = {t for t in range(end - 7 * DAY, end, 120) if rng.random() < 0.004}
+    backend.missing |= {T0 + 7 * DAY + 5 * 3600 + 120 * k for k in range(9)}                  # an outage
+    answer = history_of(tmp_path, history_pa(120, 600, 7), end, backend)[3]
+    text = json.dumps(answer, separators=(",", ":")) + "\n"
+    if os.environ.get("UPDATE_CENTRAL_HISTORY_FIXTURE") == "1":
+        HISTORY_FIXTURE.write_text(text)
+    assert HISTORY_FIXTURE.read_text() == text

@@ -74,6 +74,10 @@ proves nothing and releases nothing. A release frees the registration, the metri
 journal keeps the autoscaler's evidence under its retention rules, so the same object (the same UID) registering again
 continues exactly where it was.
 
+POST /v2/history (ForecastService.history) takes the same request, reads the same finalized history and answers with it
+and with the central forecast of every past origin on its grid. It issues, journals and scores nothing: the operator
+replays its own policy on the answer (k8s-operator/controllers/central_history.go).
+
 A request works under the registration it was admitted to (forecasting.metrics.Reservation). If that registration is
 replaced or released while the request is still reading history, the request is refused (503, retryable) before it
 issues, and whatever it would publish is dropped: old work never overwrites a replacement, never brings a released
@@ -86,6 +90,7 @@ stopped, so slow lookups cannot keep the check from ever reaching a later regist
 from __future__ import annotations
 
 import logging
+import math
 import os
 import threading
 import time
@@ -104,15 +109,16 @@ from forecasting.artifacts import ArtifactRefused, ArtifactStore, Binding, encod
 from forecasting.clock import ReceiptClock
 from forecasting.contracts import FAMILY_MODELS, FORECAST_CONTRACT, UNIT, BoundRequest, ContractRefused, V2Response, \
     bind_request, canonical_json, check_response, format_ms, sha256_hex, validated_profile
-from forecasting.history import HistoryRefused, HistoryUnavailable, read_rps_history
+from forecasting.history import HistoryRefused, HistoryUnavailable, RpsGrid, read_rps_history, watermark
 from forecasting.maturation import candidate, issued_outcome
 from forecasting.metrics import ForecastMetrics, RegistryFull, ServiceMetrics, Snapshot, UidConflict, model_samples
 from forecasting.qualification_metrics import QualificationMetrics
 from forecasting.statistical import RECIPE_E1, RECIPE_NAIVE, KernelSettings, KernelUnavailable, Series, fit_e1, \
-    forecast_e1, seasonal_naive
+    forecast_e1, seasonal_naive, seasonal_naive_peaks
 from forecasting.store import DEFAULT_QUOTA_BYTES, ForecastStore, IssuanceKey, StoreError, StoreUnavailable
 
 STATE_SCHEMA = "statistical-service-state/v3"       # v3: the coverage monitor (ledger v3) and its alarm accounting
+HISTORY_SCHEMA = "central-history/v1"               # the /v2/history answer
 DAY = 86400
 REFIT_SECONDS = 6 * 3600
 RECIPES = {"seasonal_naive": RECIPE_NAIVE, "statistical": RECIPE_E1}
@@ -385,7 +391,8 @@ class ForecastService:
 
     # --- the request --------------------------------------------------------------------------------------------
 
-    def predict(self, body) -> Dict:
+    def _read(self, body) -> Tuple[BoundRequest, RpsGrid, int, int]:
+        """Bind the request, admit it and read its finalized history: (request, history, registration token, now_ms)."""
         now_ms = self.clock.now_ms()
         try:
             bound = bind_request(body, self.reader, now_ms=now_ms, watch=self.config.watch)
@@ -417,6 +424,11 @@ class ForecastService:
             raise ServiceError(503, "DataUnavailable", f"history unavailable: {e}") from e
         if not grid.is_fresh(self.clock.now_ms() / 1000, s.settlement_seconds):
             raise ServiceError(503, "DataUnavailable", "the newest finalized observation is too old")
+        return bound, grid, token, now_ms
+
+    def predict(self, body) -> Dict:
+        bound, grid, token, now_ms = self._read(body)
+        sig = bound.signal
         with self._lock:
             # _forget (a replacement's or a release's cache cleanup) takes this lock too: a request that passes this
             # check finishes before the cleanup, and one that comes after it issues and caches nothing.
@@ -441,6 +453,26 @@ class ForecastService:
                 # origin is issued for the new lead.
                 raise ServiceError(422, "IdentityMismatch", f"the issuance committed for this decision origin does "
                                                             f"not fit the request: {e}") from e
+
+    def history(self, body) -> Dict:
+        """The recorded rates on the request's grid, None where there is a gap, and for every origin t on it the
+        seasonal-naive window peak that predict() would have answered then, None where it had none. Nothing later than t
+        is read for it."""
+        bound, grid, _, _ = self._read(body)
+        sig, s, lead = bound.signal, bound.settings, bound.lead.lead_seconds
+        dt, series, newest, base = s.sample_interval_seconds, Series.from_grid(grid), None, []
+        for t, peak in zip(grid.timestamps, seasonal_naive_peaks(series, lead, KernelSettings(dt)).tolist()):
+            asked = t + 1                       # the operator asks a second after the origin (v2ScheduleOffset)
+            end = watermark(asked, dt, s.settlement_seconds)
+            if math.isfinite(series.at(end)):
+                newest = end
+            fresh = newest is not None and asked - newest <= s.freshness_seconds               # RpsGrid.is_fresh
+            base.append(peak if fresh and math.isfinite(peak) else None)
+        return {"schema": HISTORY_SCHEMA, "autoscaler_uid": sig.autoscaler_uid,
+                "autoscaler_generation": sig.generation, "target_uid": sig.target_uid,
+                "metric_query_sha256": sig.sha256, "settings_sha256": bound.settings_sha256, "lead_seconds": lead,
+                "sample_interval_seconds": dt, "model_recipe": RECIPE_NAIVE, "start": grid.start,
+                "rps": list(grid.values), "base_window_max_rps": base}
 
     def _still_bound(self, body, bound: BoundRequest, now_ms: int) -> bool:
         """Whether the live objects, read again NOW, still give this request's binding (the same evidence key). The

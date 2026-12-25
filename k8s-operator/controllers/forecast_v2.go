@@ -1085,22 +1085,9 @@ func (r *PredictiveAutoscalerReconciler) fetchV2(ctx context.Context, key string
 
 // requestV2 is one POST /v2/predict: the answer read within its size limit, decoded strictly and bound to b.
 func (r *PredictiveAutoscalerReconciler) requestV2(ctx context.Context, b v2Binding, body []byte) (*v2Response, error) {
-	resp, err := r.mlAPI().post(ctx, mlAPIBaseURL()+"/v2/predict", body)
+	raw, err := r.postV2(ctx, "/v2/predict", body, v2MaxResponseBytes)
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, v2MaxResponseBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read the v2 answer: %w", err)
-	}
-	switch {
-	case resp.StatusCode >= 400 && resp.StatusCode < 500:
-		return nil, refusedBy(autoscalerv1alpha1.EngineStatistical, resp.StatusCode, string(raw))
-	case resp.StatusCode != http.StatusOK:
-		return nil, &forecastServerError{status: resp.StatusCode, body: string(raw)}
-	case len(raw) > v2MaxResponseBytes:
-		return nil, fmt.Errorf("%w: the answer exceeds %d bytes", errV2Refused, v2MaxResponseBytes)
 	}
 	out, err := decodeV2Response(raw)
 	if err == nil {
@@ -1110,6 +1097,28 @@ func (r *PredictiveAutoscalerReconciler) requestV2(ctx context.Context, b v2Bind
 		return nil, err
 	}
 	return out, nil
+}
+
+// postV2 is one POST to the statistical forecasting service: the body of a 200 answer of at most limit bytes.
+func (r *PredictiveAutoscalerReconciler) postV2(ctx context.Context, path string, body []byte, limit int64) ([]byte, error) {
+	resp, err := r.mlAPI().post(ctx, mlAPIBaseURL()+path, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read the v2 answer: %w", err)
+	}
+	switch {
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		return nil, refusedBy(autoscalerv1alpha1.EngineStatistical, resp.StatusCode, string(raw))
+	case resp.StatusCode != http.StatusOK:
+		return nil, &forecastServerError{status: resp.StatusCode, body: string(raw)}
+	case int64(len(raw)) > limit:
+		return nil, fmt.Errorf("%w: the answer exceeds %d bytes", errV2Refused, limit)
+	}
+	return raw, nil
 }
 
 // v2FailureReason is the PredictionReady reason for a failed request. The service's registration limit gets its own

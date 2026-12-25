@@ -49,7 +49,8 @@ type v2Stub struct {
 	requests atomic.Int32
 	mu       sync.Mutex
 	last     v2Request
-	after    func() // runs after each answer (a test moving the clock while the request is in flight)
+	after    func()           // runs after each answer (a test moving the clock while the request is in flight)
+	history  http.HandlerFunc // answers /v2/history (nil: no test expects such a request)
 }
 
 func (s *v2Stub) set(kind string, upper float64) { s.mode.Store(v2Mode{kind, upper}) }
@@ -103,12 +104,19 @@ func v2Wire(req v2Request, pa *autoscalerv1alpha1.PredictiveAutoscaler, mode v2M
 	}
 }
 
-// startV2Stub serves /v2/predict; /predict (the v1 path) fails the test.
+// startV2Stub serves /v2/predict, and /v2/history for a test that sets it; /predict (the v1 path) fails the test.
 func startV2Stub(t *testing.T, reader client.Reader, clock func() time.Time) *v2Stub {
 	t.Helper()
 	stub := &v2Stub{}
 	stub.set("collecting", 0)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		stub.mu.Lock()
+		history := stub.history
+		stub.mu.Unlock()
+		if req.URL.Path == "/v2/history" && history != nil {
+			history(w, req)
+			return
+		}
 		if req.URL.Path != "/v2/predict" {
 			t.Errorf("unexpected request to %s on the v2 path", req.URL.Path)
 			w.WriteHeader(404)

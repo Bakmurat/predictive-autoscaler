@@ -389,13 +389,16 @@ has evidence of its own:
 - Per UTC day it adds up the **shortage saved** (demand above ready capacity, in replica-seconds) and the **extra
   replica-time**. Time without a measured rate, without a lead, with the target paused, or more than 150 seconds between
   two decisions is not compared.
-- On a day the central forecast may be used only if each of the three days before it was measured for at least 90 % and,
-  over the three together, `shortageCost × shortage saved > extra replica-time`.
+- On a day the central forecast may be used only if at least three of the seven days before it were measured for at least
+  90 %, these measured days together satisfy `shortageCost × shortage saved > extra replica-time`, and yesterday alone did
+  not lose more than 1 % of the replica-time without the forecast. A week holds one of every weekday, so a quiet weekend,
+  for which yesterday's demand is the wrong forecast, does not keep the forecast out on Tuesday. A day that lost keeps it
+  out of the next one, whatever the week says.
 - `status.centralForecast` shows the days, whether it is in use and why (`EvidenceCollecting`, `NoNetBenefit`,
   `NotReleased`, `ForecastMissing`, `RateUnavailable`, `DeadlinePassed`, `NotEvaluated` (paused, or no lead),
   `CadenceTooSlow` (decisions more than 150 seconds apart), `NetBenefit`); the ledger has `v2.central`. While evidence is
   collected, the message lists how much of each of the last three days was measured; with `NoNetBenefit` it says when
-  forecasts were missing for most of the time.
+  forecasts were missing for most of the time, and when it was yesterday alone that lost.
 - The days survive an operator restart, a pause of the target and a time without a lead. A change of the target, the
   query, the forecast settings, `behavior.startup`, the decision interval or any policy field starts them again. A lead
   that grew after a slow start does not, and neither does a change of `shortageCost`.
@@ -406,6 +409,75 @@ has evidence of its own:
 This limits what a bad forecast can cost; it does not prove a forecast right, and shortage is a capacity proxy, not
 latency. `shortageCost` is a business decision: 120 says that being one replica short for a minute is as bad as keeping
 one spare replica for two hours.
+
+#### Evidence from the recorded demand
+
+Three days need not pass first. When the metrics store already holds the workload's demand, the operator replays it.
+The forecasting service returns the recorded rates and, for every past grid step, the central forecast it would have
+issued then (`POST /v2/history`). The operator runs both through the same two virtual fleets and the same rule. A
+replayed day counts like a measured one, and a complete day the operator measured itself is never replaced. No past
+forecast reads a later sample, and time without a recorded rate is not compared.
+
+Four complete UTC days before today are enough: three days of evidence and the day before them, because the first
+recorded day has no yesterday to forecast from and is no evidence itself. With eight or more the whole week counts. The
+evidence is there one decision after the first forecast arrived. Days the operator missed are filled in the same way, for
+example after an outage.
+
+**When it asks.** After a decision was applied and published, so that decision never waits for it. It asks at first, on
+the first decision of every UTC day and for a new `shortageCost`, and after a failure again ten minutes later, within the
+same [wait allowance](#waiting-for-the-forecasting-service-and-the-metrics-backend) as every request to the forecasting
+service.
+
+**What it needs.**
+
+- A first forecast, and so a startup budget: `behavior.startup.fallbackDelaySeconds` until enough starts are measured.
+- A decision at least every 150 seconds, as for live evidence.
+- `prediction.families: [seasonalNaive]`: only this forecast can be recomputed for past days.
+- `prediction.historyDays` of 5 or more. The replay reads the days a forecast reads; the default of 14 gives a report of
+  nine or ten judged days.
+- A query that gives for a past time what it gave then. Aggregations, arithmetic and functions over a fixed window do,
+  for example `sum(rate(x[2m])) or 0 * sum(up == 1)`. `offset`, `@`, `smoothed`, MetricsQL's `range_*` and `running_*`
+  functions, and a window that depends on how the query is asked (`rate(x)`, `rate(x[5i])`) do not. A function or
+  keyword the operator does not know is refused as well.
+
+Without a replay the live days are collected as before, and the message of `EvidenceCollecting` says why:
+
+| `no replay of the recorded demand: ...` | What to do |
+|---|---|
+| `only the seasonal-naive forecast can be replayed` | Set `prediction.families: [seasonalNaive]`. |
+| `spec.prediction.historyDays is N and a replay needs at least 5` | Remove the field or raise it. |
+| `the query uses "..."` | Rewrite that part of the query, or wait for three live days. |
+| `the forecasting service is older than the operator` | Upgrade the forecasting service. |
+| `the forecasting service did not answer in time`, `the time a decision may wait for the forecasting service was used up` | Reading `historyDays` of this query takes too long. Read fewer days (at least 5), or query a recording rule that already holds them. |
+| `DataUnavailable`, `RequestRefused`, `ForecastRejected`, `AutoscalerLimitReached` | The same failures as for a forecast; the operator's log has the detail. |
+
+**The report.** `status.centralForecast.history` says what the forecast would have done on the recorded days. It is there
+in Recommend mode too, and on an operator that does not release central forecasts. `summary` is one sentence, for
+example (invented numbers):
+
+```
+9 judged days up to 2026-12-24: the forecast would have been allowed on 7; shortage 1204 -> 311 replica-minutes, replica-time +2.9 %; used on every judged day it would have paid from a shortageCost of 14 on
+```
+
+- A **judged day** is a complete UTC day with at least three measured days in the week before it. Each day is judged on
+  those days alone, as live, so the report has no hindsight.
+- The shortage is given without the forecast and with it. The forecast counts only on the days it was allowed.
+- The last part is the break-even price: from this `shortageCost` on, the forecast would have saved more than it cost,
+  had it been used on every judged day. It is left out when it saved nothing.
+- `too little recorded traffic: ...` says how many complete days there are and how many a judged day needs.
+- `days[]` has one entry per UTC day, the current one included: `reason` (the verdict for the day), `measuredSeconds`,
+  `forecastUsedSeconds`, and `shortageSeconds` and `replicaSeconds`, each without the forecast and `...WithForecastSeconds`.
+- `from` is the first recorded rate and `to` the end of the replay; `shortageCost` and `startupDelaySeconds` are what it
+  was judged with.
+
+In `status.centralForecast.days`, `replicaSeconds` is the replica-time without the forecast, and `historySeconds` the
+replayed part of `measuredSeconds`; a day the operator measured itself has none.
+
+**What a replay assumes.** It applies today's capacity, bounds, caps and startup delay to every past day. It reads
+settled samples, while a live decision reads the rate seconds after it was scraped, and it knows no failed or late
+forecast. The recorded demand is traffic that was served, so a past overload shows only what got through. It is selected
+by the query, so an earlier Deployment of the same name counts too. And a `shortageCost` chosen after reading the report
+is fitted to its days: decide first what a shortage costs you.
 
 ## Operator environment
 | Variable | Default | Purpose |

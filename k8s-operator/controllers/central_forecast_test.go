@@ -49,7 +49,8 @@ func (f *v2Fixture) evidence(t *testing.T) *centralEvidence {
 func goodDays(now time.Time, saved, extra float64) []centralDay {
 	var out []centralDay
 	for i := centralEvidenceDays; i >= 1; i-- {
-		out = append(out, centralDay{date: utcDate(now.AddDate(0, 0, -i)), saved: saved, extra: extra, measured: 86400, forecastPresent: 86400})
+		out = append(out, centralDay{date: utcDate(now.AddDate(0, 0, -i)), saved: saved, extra: extra, measured: 86400, forecastPresent: 86400,
+			replicaTime: 2 * 86400})
 	}
 	return out
 }
@@ -242,7 +243,8 @@ func TestCentralVerdict(t *testing.T) {
 		"one bad day outweighs two":              {days(func(d []centralDay) { d[1].saved = -200 }), 1000, false, "NoNetBenefit"},
 		"a forecast that saves replica-time too": {days(func(d []centralDay) { d[0].extra, d[1].extra, d[2].extra = -1, -1, -1 }), 1, true, "NetBenefit"},
 		"a day measured for less than 90 %":      {days(func(d []centralDay) { d[2].measured = 77759 }), 1000, false, "EvidenceCollecting"},
-		"a missing day":                          {days(func(d []centralDay) { d[0].date = "2026-12-20" }), 1000, false, "EvidenceCollecting"},
+		"three days of the week":                 {days(func(d []centralDay) { d[0].date = "2026-12-17" }), 1000, true, "NetBenefit"},
+		"a day older than the week":              {days(func(d []centralDay) { d[0].date = "2026-12-16" }), 1000, false, "EvidenceCollecting"},
 		"nothing yet":                            {&centralEvidence{}, 1000, false, "EvidenceCollecting"},
 	} {
 		if use, reason, _ := tc.e.verdict(now, tc.cost); use != tc.use || reason != tc.reason {
@@ -260,6 +262,51 @@ func TestCentralVerdict(t *testing.T) {
 	}
 }
 
+// A daily forecast is wrong for a weekend and for the Monday after it. Over a week it still pays, so Tuesday is not judged
+// by those days alone; and whatever the week says, a day that lost keeps the forecast out of the next one.
+func TestCentralVerdictTakesTheWeekAndYesterday(t *testing.T) {
+	const cost, fleet = 10, 100000 // yesterday alone may lose 1 % of the fleet's replica-time: 1000
+	good, idle, bad := centralDay{saved: 1000, extra: 2000}, centralDay{}, centralDay{extra: 5000}
+	for name, tc := range map[string]struct {
+		days []centralDay // the days before now, oldest first
+		use  bool
+		text string
+	}{
+		"Tuesday, after a quiet weekend":              {[]centralDay{good, good, good, good, bad, idle, idle}, true, "7 measured days of the last 7"},
+		"the same days without the week":              {[]centralDay{bad, idle, idle}, false, "3 measured days of the last 7"},
+		"Sunday, after a Saturday that lost":          {[]centralDay{good, good, good, good, good, bad}, false, "yesterday alone did not (0 saved, 83 extra)"},
+		"yesterday lost as much as it may":            {[]centralDay{good, good, good, {extra: 1000}}, true, ""},
+		"yesterday lost a little more":                {[]centralDay{good, good, good, {extra: 1001}}, false, "yesterday alone did not"},
+		"yesterday made the shortage worse":           {[]centralDay{good, good, good, {saved: -101}}, false, "yesterday alone did not"},
+		"yesterday saved more than it cost":           {[]centralDay{good, good, good, {saved: 500, extra: 5000}}, true, ""},
+		"half of yesterday is measured, and it lost":  {[]centralDay{good, good, good, {extra: 501, replicaTime: fleet / 2, measured: 43200}}, false, "3 measured days of the last 7"},
+		"yesterday is not measured":                   {[]centralDay{good, good, good, {measured: -1}}, true, "3 measured days of the last 7"},
+		"half a day with a benefit is no evidence":    {[]centralDay{good, good, {saved: 1e6, measured: 43200}}, false, "2 of the last 7"},
+		"half a day with a loss does not undo a week": {[]centralDay{good, good, good, {extra: 1e6, measured: 43200}, idle}, true, "4 measured days of the last 7"},
+		"only yesterday paid":                         {[]centralDay{bad, bad, bad, {saved: 1000}}, false, "4 measured days of the last 7"},
+	} {
+		now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
+		e := &centralEvidence{}
+		for i, d := range tc.days {
+			if d.measured < 0 {
+				continue
+			}
+			d.date = utcDate(now.AddDate(0, 0, i-len(tc.days)))
+			if d.measured == 0 {
+				d.measured = 86400
+			}
+			if d.replicaTime == 0 {
+				d.replicaTime = fleet
+			}
+			e.days = append(e.days, d)
+		}
+		use, reason, detail := e.verdict(now, cost)
+		if use != tc.use || !strings.Contains(detail, tc.text) || (use && reason != "NetBenefit") {
+			t.Errorf("%s: %v %s (%s), want %v and %q", name, use, reason, detail, tc.use, tc.text)
+		}
+	}
+}
+
 // What the user reads: which day falls short and by how much, and that a forecast that was not there cannot have paid.
 func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 	now := time.Date(2026, 12, 24, 0, 0, 5, 0, time.UTC)
@@ -269,9 +316,10 @@ func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 		want, not []string
 	}{
 		"a day with a gap, a day without an entry": {func(d []centralDay) []centralDay { d[1].measured = 77759; return d[1:] }, "EvidenceCollecting",
-			[]string{"1 of the last 3", "2026-12-21 0 % (24.0 h missing)", "2026-12-22 89 % (2.4 h missing)", "2026-12-23 100 %"}, []string{"2026-12-24", "100 % ("}},
+			[]string{"1 of the last 7", "3 are needed", "2026-12-21 0 % (24.0 h missing)", "2026-12-22 89 % (2.4 h missing)", "2026-12-23 100 %"},
+			[]string{"2026-12-24", "2026-12-20", "100 % ("}},
 		"nothing yet": {func([]centralDay) []centralDay { return nil }, "EvidenceCollecting",
-			[]string{"0 of the last 3", "2026-12-21 0 %", "2026-12-22 0 %", "2026-12-23 0 %", "without a measured request rate", "before the autoscaler ran"}, nil},
+			[]string{"0 of the last 7", "2026-12-21 0 %", "2026-12-22 0 %", "2026-12-23 0 %", "without a measured request rate", "before the autoscaler ran"}, nil},
 		"no benefit, forecasts missing": {func(d []centralDay) []centralDay {
 			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 0, 43200, 21600
 			return d

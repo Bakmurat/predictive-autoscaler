@@ -1,5 +1,24 @@
 # Upgrading
 
+## Evidence from history for the central forecast (CRD revision 8)
+
+Revision 8 adds `status.centralForecast.history` and, in `status.centralForecast.days[]`, `historySeconds` and
+`replicaSeconds`: the evidence for a central forecast can come from the demand the metrics store already holds
+([configuration.md](configuration.md#evidence-from-the-recorded-demand)). There is no new spec field. Apply the CRD
+before the operator, as for every revision: an older one would drop these fields, so the operator waits, unready, until
+revision 8 is installed. The forecasting service needs this release too (`POST /v2/history`); with an older one the live
+days are collected as before, and the message says so.
+
+**The verdict takes the last seven days** instead of three, needs at least three of them measured, and keeps the forecast
+out of a day after one on which it lost ([configuration.md](configuration.md#central-forecast-preview)).
+
+**An autoscaler may start predicting minutes after the upgrade.** This concerns only an autoscaler that has all four:
+`spec.mode: Active`, `spec.behavior.centralForecast`, `prediction.families: [seasonalNaive]`, and an operator installed
+with `operator.useCentralForecast: true`. Until now it needed three live days of evidence. Now the recorded days count,
+and a central forecast that paid for itself on them raises the replica count from the second decision on. The limits do
+not change: the predictive-extra cap (2 replicas or 50 % by default) and `maxReplicas`. To read the report first, set
+`spec.mode: Recommend` before you upgrade.
+
 ## Central forecast, preview (CRD revision 7)
 
 Revision 7 adds `spec.behavior.centralForecast` and `status.centralForecast`

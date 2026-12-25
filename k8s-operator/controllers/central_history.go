@@ -1,0 +1,389 @@
+package controllers
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	stderrors "errors"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
+)
+
+// Evidence from history. The metrics store often holds days of the workload's demand before anybody asks for a central
+// forecast, so its evidence (central_forecast.go) need not wait for three live days. The forecasting service returns the
+// recorded rates and, for every past grid origin, the central forecast it would have issued then (POST /v2/history).
+// Nothing is decided there: replay feeds both through the live evidence's own step() and verdict() on the recorded
+// times, so a replayed day is what the operator would have measured had it been running.
+//
+// A replay cannot show failed or late requests, operator downtime or samples that had not settled yet, and it applies
+// today's capacity, bounds and startup delay to every past day. The recorded demand is served traffic, selected by the
+// query, so by the workload's name and not its UID.
+
+const (
+	centralHistorySchema = "central-history/v1"
+	// centralHistoryMinDays covers the current day, the evidence days that are needed and the day before those: the
+	// seasonal-naive forecast of a day is the demand of the day before it.
+	centralHistoryMinDays = centralEvidenceDays + 2
+	centralHistoryRetry   = 10 * time.Minute
+	centralHistoryBytes   = 4 << 20 // 28 days at 60 s stay below 2 MiB
+)
+
+// centralHistory is a POST /v2/history answer (ForecastService.history in ml-engine/forecasting/service.py). Point i is
+// the grid time Start + i*Interval: RPS is the rate recorded for it, Base the central forecast issued at it (nil: none).
+type centralHistory struct {
+	Schema         string     `json:"schema"`
+	AutoscalerUID  string     `json:"autoscaler_uid"`
+	Generation     int64      `json:"autoscaler_generation"`
+	TargetUID      string     `json:"target_uid"`
+	QuerySHA256    string     `json:"metric_query_sha256"`
+	SettingsSHA256 string     `json:"settings_sha256"`
+	LeadSeconds    int64      `json:"lead_seconds"`
+	Interval       int64      `json:"sample_interval_seconds"`
+	ModelRecipe    string     `json:"model_recipe"`
+	Start          int64      `json:"start"`
+	RPS            []*float64 `json:"rps"`
+	Base           []*float64 `json:"base_window_max_rps"`
+}
+
+// decodeCentralHistory accepts only the history that was asked for: the request's identity, settings and lead, forecasts
+// of the model (its recipe) whose live forecast the evidence is about, on the grid, historyDays long and ending at the
+// newest settled point.
+func decodeCentralHistory(raw []byte, b v2Binding, recipe string) (*centralHistory, error) {
+	h := &centralHistory{}
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.DisallowUnknownFields()
+	if err := d.Decode(h); err != nil {
+		return nil, fmt.Errorf("%w: %v", errV2Refused, err)
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return nil, fmt.Errorf("%w: data after the history", errV2Refused)
+	}
+	s, n := b.Settings, int64(len(h.RPS))
+	if h.Schema != centralHistorySchema || h.ModelRecipe != recipe || h.AutoscalerUID != b.AutoscalerUID ||
+		h.Generation != b.Generation || h.TargetUID != b.TargetUID || h.QuerySHA256 != b.QuerySHA ||
+		h.SettingsSHA256 != b.SettingsSHA || h.LeadSeconds != int64(b.Lead.Seconds) || h.Interval != s.SampleIntervalSeconds {
+		return nil, fmt.Errorf("%w: the history does not echo the request", errV2Refused)
+	}
+	end := h.Start + (n-1)*h.Interval
+	if n != s.HistoryDays*86400/h.Interval || int64(len(h.Base)) != n || h.Start%h.Interval != 0 || end > b.Origin ||
+		end < b.Origin-s.SettlementSeconds-2*h.Interval {
+		return nil, fmt.Errorf("%w: the history is not the grid of the last %d days", errV2Refused, s.HistoryDays)
+	}
+	for i := range h.RPS {
+		if (h.RPS[i] != nil && *h.RPS[i] < 0) || (h.Base[i] != nil && *h.Base[i] < 0) {
+			return nil, fmt.Errorf("%w: a negative rate", errV2Refused)
+		}
+	}
+	return h, nil
+}
+
+// replayedDay is one UTC day of a replay: the evidence, whose second fleet always uses the forecast, the policy that uses
+// it only while the evidence allows it, and the verdict that held on the day.
+type replayedDay struct {
+	reason          string
+	evidence, gated centralDay
+}
+
+// replay is the evidence an operator deciding every period seconds would hold had it run since the first recorded rate,
+// and the report: per UTC day the policy without a forecast beside the one that uses it only on the days the verdict,
+// taken from earlier days alone, allows.
+func (h *centralHistory) replay(basis string, p policyParams, startup time.Duration, period int64, cost int32) (*centralEvidence, *autoscalerv1alpha1.CentralForecastHistory) {
+	now := time.Unix(h.Start, 0).UTC()
+	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
+	fresh := func() *centralEvidence {
+		return &centralEvidence{basis: basis, without: newShadowFleet(now, p.Min), with: newShadowFleet(now, p.Min)}
+	}
+	e, gated := fresh(), fresh()
+	var days []replayedDay // all of them: an evidence keeps the last four
+	recorded := map[string]int64{}
+	from, warm, held := now, int64(math.MaxInt64), ""
+	for i := range h.RPS {
+		t := h.Start + int64(i)*h.Interval
+		if t%period != 0 {
+			continue
+		}
+		now = time.Unix(t, 0).UTC()
+		var rpm, forecast *float64
+		if h.RPS[i] != nil {
+			v := *h.RPS[i] * 60
+			rpm = &v
+			recorded[utcDate(time.Unix(t-period, 0))] += period
+			if warm == math.MaxInt64 {
+				from, warm = now, t+86400
+			}
+		}
+		e.step(r, p, startup, rpm, h.Base[i])
+		allowed, reason, _ := e.verdict(now, cost)
+		if allowed && rpm != nil {
+			forecast = h.Base[i]
+		}
+		gated.step(r, p, startup, rpm, forecast)
+		if t-period < warm {
+			// The first recorded day has no day before it to forecast from: it is no evidence, it only brings the
+			// virtual fleets into step with the demand, whatever count they started at.
+			e.days, gated.days = nil, nil
+		} else if n := len(e.days); rpm != nil && n > 0 { // the time since the last decision was scored: held was its verdict
+			d := replayedDay{held, e.days[n-1], gated.days[n-1]}
+			if k := len(days); k > 0 && days[k-1].gated.date == d.gated.date {
+				days = days[:k-1]
+			}
+			days = append(days, d)
+		}
+		held = reason
+	}
+	for i := range e.days {
+		e.days[i].history = e.days[i].measured
+	}
+	rep := &autoscalerv1alpha1.CentralForecastHistory{From: metav1.NewTime(from), To: metav1.NewTime(now), ShortageCost: cost,
+		StartupDelaySeconds: int32(startup / time.Second)}
+	round := func(v float64) int64 { return int64(math.Round(v)) }
+	for _, d := range days {
+		g := d.gated
+		rep.Days = append(rep.Days, autoscalerv1alpha1.CentralForecastHistoryDay{Date: g.date, Reason: d.reason,
+			MeasuredSeconds: round(g.measured), ForecastUsedSeconds: round(g.forecastPresent),
+			ShortageSeconds: round(g.shortage), ShortageWithForecastSeconds: round(g.shortage - g.saved),
+			ReplicaSeconds: round(g.replicaTime), ReplicaWithForecastSeconds: round(g.replicaTime + g.extra)})
+	}
+	complete := 0
+	for _, s := range recorded {
+		if s >= centralMinMeasured {
+			complete++
+		}
+	}
+	rep.Summary = historySummary(days, complete, int64(len(h.RPS))*h.Interval/86400)
+	return e, rep
+}
+
+// historySummary adds up the complete days that were judged. complete counts the complete recorded days among the last
+// window ones. The break-even price is the evidence's, whose fleet used the forecast on every day: it does not depend on
+// the shortageCost the days were judged at.
+func historySummary(days []replayedDay, complete int, window int64) string {
+	var gated, always centralDay
+	judged, allowed := 0, 0
+	for _, d := range days {
+		if d.reason == "EvidenceCollecting" || d.gated.measured < centralMinMeasured {
+			continue
+		}
+		judged++
+		if d.reason == "NetBenefit" {
+			allowed++
+		}
+		gated.date = d.gated.date
+		gated.shortage, gated.saved = gated.shortage+d.gated.shortage, gated.saved+d.gated.saved
+		gated.replicaTime, gated.extra = gated.replicaTime+d.gated.replicaTime, gated.extra+d.gated.extra
+		always.saved, always.extra = always.saved+d.evidence.saved, always.extra+d.evidence.extra
+	}
+	if judged == 0 {
+		return fmt.Sprintf("too little recorded traffic: %d complete UTC days with data in the last %d days, and a day is judged from "+
+			"%d on: one to look back on, %d as evidence and the day itself", complete, window, centralHistoryMinDays, centralEvidenceDays)
+	}
+	text := fmt.Sprintf("%d judged day%s up to %s: the forecast would have been allowed on %d; shortage %.0f -> %.0f "+
+		"replica-minutes, replica-time %+.1f %%", judged, map[bool]string{false: "s"}[judged == 1], gated.date, allowed,
+		gated.shortage/60, (gated.shortage-gated.saved)/60, 100*gated.extra/gated.replicaTime)
+	if always.saved > 0 {
+		// The smallest price the verdict's strict comparison accepts.
+		text += fmt.Sprintf("; used on every judged day it would have paid from a shortageCost of %.0f on",
+			math.Max(1, math.Floor(always.extra/always.saved)+1))
+	}
+	return text
+}
+
+// takeHistory puts the replayed days of s where the operator has no complete day of its own: a live day that counts as
+// evidence stays, otherwise the day that measured more does. The current day brings its virtual fleets and the time they
+// stand at along. A day comes whole from one of the two, so no interval counts twice.
+func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
+	on := func(days []centralDay, date string) *centralDay {
+		if i := slices.IndexFunc(days, func(d centralDay) bool { return d.date == date }); i >= 0 {
+			return &days[i]
+		}
+		return nil
+	}
+	var days []centralDay
+	for i := centralWindowDays; i >= 0; i-- {
+		date := utcDate(now.UTC().AddDate(0, 0, -i))
+		day, replayed := on(e.days, date), on(s.days, date)
+		if replayed != nil && (day == nil || day.measured < min(centralMinMeasured, replayed.measured)) {
+			day = replayed
+			if i == 0 {
+				e.without, e.with, e.last, e.lastHadCentral = s.without, s.with, s.last, s.lastHadCentral
+			}
+		}
+		if day != nil {
+			days = append(days, *day)
+		}
+	}
+	e.days = days
+}
+
+// --- the query ------------------------------------------------------------------------------------------------------
+
+// A replay needs a query that, asked for a range, gives at each step what an instant query at that step gave. In both
+// stores that excludes later samples ("@", offset, smoothed, the range_* functions, an aggregate that ranks series over
+// the whole range) and windows that depend on the range query's step (rate(m), [5i], [1h:]). Stores and versions keep
+// adding functions and modifiers, so these lists say what is known to hold in Prometheus and VictoriaMetrics alike, and
+// everything else is refused. scalar() is not on them: VictoriaMetrics drops it when any later step has a second series.
+var (
+	promAtOnce = []string{"sum", "avg", "min", "max", "count", "group", "stddev", "stdvar", "quantile", "topk", "bottomk",
+		"label_replace", "label_join", "round", "abs", "ceil", "floor", "clamp", "clamp_min", "clamp_max",
+		"histogram_quantile", "vector"}
+	promOverTime = []string{"rate", "irate", "increase", "delta", "idelta", "resets", "changes", "sum_over_time",
+		"avg_over_time", "min_over_time", "max_over_time", "last_over_time", "count_over_time", "quantile_over_time",
+		"present_over_time"}
+	promSetOperator = []string{"or", "and", "unless"}
+)
+
+const (
+	promString = `"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|` + "`[^`]*`"
+	promLabels = `\s*\([\w\s,.:]*\)`
+	promSpan   = `(?:[0-9.]+(?:ms|[smhdwy])?)+`
+)
+
+var (
+	// The groups: 1 ends an expression (a string, label matchers, a number, an aggregate's grouping), 2 needs one after it
+	// (an operator, a vector matching clause), 3 a window, 4 a parenthesis, 5 a word.
+	promToken = regexp.MustCompile(`(?is)^\s*(?:` +
+		`(` + promString + `|\{(?:` + promString + `|[^"'{}#` + "`" + `])*\}|[0-9.]+(?:e[-+]?[0-9]+)?|(?:by|without)` + promLabels + `)` +
+		`|((?:on|ignoring)` + promLabels + `(?:\s*group_(?:left|right)\b(?:` + promLabels + `)?)?|[-+*/%^=!<>,])` +
+		`|(\[[^\]]*\])|([()])|([a-z_:][\w:.]*))`)
+	promWindow = regexp.MustCompile(`^\[\s*` + promSpan + `\s*(?::\s*` + promSpan + `\s*)?\]$`)
+	promCall   = regexp.MustCompile(`(?is)^\s*(?:by\s*|without\s*)?\(`)
+)
+
+// notReplayable is the first word of the query that is not known to be replayable, "" when there is none.
+func notReplayable(q string) string {
+	var calls []string // per open parenthesis: the function whose window has not come yet, or ""
+	call, ended := "", false
+	for strings.TrimSpace(q) != "" {
+		m := promToken.FindStringSubmatch(q)
+		if m == nil {
+			return string([]rune(strings.TrimSpace(q))[0])
+		}
+		q = q[len(m[0]):]
+		n, word := len(calls), strings.ToLower(m[5])
+		switch {
+		case m[1] != "" || m[2] != "":
+			ended = m[1] != ""
+		case m[3] != "":
+			if n == 0 || calls[n-1] == "" || !promWindow.MatchString(m[3]) {
+				return m[3]
+			}
+			calls[n-1], ended = "", true
+		case m[4] == "(":
+			calls, call, ended = append(calls, call), "", false
+		case m[4] == ")" && n > 0 && calls[n-1] == "":
+			calls, ended = calls[:n-1], true
+		case m[4] == ")" && n > 0:
+			return calls[n-1] + "() without a range"
+		case m[4] == ")":
+			return ")"
+		case ended && slices.Contains(promSetOperator, word):
+			ended = false
+		case ended: // a word right after an expression modifies it
+			return m[5]
+		case promCall.MatchString(q):
+			if slices.Contains(promOverTime, word) {
+				call = word
+			} else if !slices.Contains(promAtOnce, word) {
+				return m[5]
+			}
+		default: // a metric
+			ended = true
+		}
+	}
+	return ""
+}
+
+// --- asking ---------------------------------------------------------------------------------------------------------
+
+// replayRefusal is why no history is asked for with these settings and this query, "" when it is. Asking could only
+// repeat the answer, so the text says what to change.
+func replayRefusal(s v2Settings, query string) string {
+	switch word := notReplayable(query); {
+	case !slices.Equal(s.Families, []string{"seasonalNaive"}): // a fitted model would need the fits of the past days
+		return "only the seasonal-naive forecast can be replayed: set spec.prediction.families to [seasonalNaive]"
+	case s.HistoryDays < centralHistoryMinDays:
+		return fmt.Sprintf("spec.prediction.historyDays is %d and a replay needs at least %d: %d days of evidence, the day before "+
+			"them and the current one", s.HistoryDays, centralHistoryMinDays, centralEvidenceDays)
+	case word != "":
+		return fmt.Sprintf("the query uses %q, which is not known to give for a past time what it gave then", word)
+	}
+	return ""
+}
+
+// historyProblem names a failed request by its class: the service's own text never reaches the status.
+func historyProblem(err error) string {
+	var refused *forecastRefusedError
+	switch {
+	case stderrors.As(err, &refused) && refused.status == http.StatusNotFound:
+		return "the forecasting service is older than the operator"
+	case stderrors.Is(err, errNotAsked):
+		return "the time a decision may wait for the forecasting service was used up"
+	case timeoutError(err):
+		return "the forecasting service did not answer in time"
+	}
+	return v2FailureReason(err)
+}
+
+// seedCentral asks for the history and replays it: at first, on the first decision of every UTC day (a recorded day is
+// complete then, also one the operator missed) and for a new shortageCost. It runs after the decision was applied and
+// published, so that decision does not wait for it, and it draws on the same wait allowance as every request to the
+// service. Whatever fails changes only the message; the live evidence goes on as before.
+func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome) {
+	if out == nil || out.central == nil || out.central.evidence == nil || out.Response == nil {
+		return
+	}
+	s, e := out.Settings, out.central.evidence
+	period := v2DecisionInterval(time.Duration(s.UpdateIntervalSeconds)*time.Second, s.SampleIntervalSeconds)
+	if time.Duration(period)*time.Second > centralMaxStep {
+		return // step() would compare nothing
+	}
+	const none = "no replay of the recorded demand: "
+	if why := replayRefusal(s, a.Status.MetricSource.Query); why != "" {
+		e.note = none + why
+		return
+	}
+	now, cost := r.now(), a.Spec.Behavior.CentralForecast.ShortageCost
+	fresh := e.report != nil && e.report.ShortageCost == cost && utcDate(e.report.To.Time) == utcDate(now)
+	if fresh || now.Sub(e.asked) < centralHistoryRetry {
+		return
+	}
+	h, err := r.fetchCentralHistory(ctx, key, *out.Binding, out.Response.ModelRecipe)
+	if !stderrors.Is(err, errNotAsked) { // nothing was sent: the next decision tries again
+		e.asked = now
+	}
+	if err != nil {
+		e.note = none + historyProblem(err)
+		r.Log.Info("No replay of the recorded demand", "predictiveautoscaler", key, "error", conditionMessage(err.Error()))
+		return
+	}
+	replayed, report := h.replay(e.basis, out.central.policy, time.Duration(out.Binding.Lead.StartupDelaySeconds)*time.Second,
+		period, cost)
+	e.report, e.note = report, ""
+	e.takeHistory(replayed, now)
+}
+
+func (r *PredictiveAutoscalerReconciler) fetchCentralHistory(ctx context.Context, key string, b v2Binding, recipe string) (*centralHistory, error) {
+	body, err := json.Marshal(b.request())
+	if err != nil {
+		return nil, err
+	}
+	fctx, answered, err := r.forecastContext(ctx, key)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := r.postV2(fctx, "/v2/history", body, centralHistoryBytes)
+	if err = answered(err); err != nil {
+		return nil, err
+	}
+	return decodeCentralHistory(raw, b, recipe)
+}

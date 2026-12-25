@@ -65,9 +65,10 @@ type BehaviorConfig struct {
 // the measured demand through its own policy, with and without the central forecast, and compares them per UTC day.
 type CentralForecastBehavior struct {
 	// ShortageCost is the price of being short: how many replica-minutes of idle capacity one replica-minute of
-	// shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the three
-	// days before it, shortageCost x (shortage saved) exceeds the replica-time it added. 120 means that being one
-	// replica short for a minute is as bad as keeping one spare replica for two hours.
+	// shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the measured
+	// days of the week before it (at least three), shortageCost x (shortage saved) exceeds the replica-time it added, and
+	// yesterday alone did not lose more than 1 % of the replica-time. 120 means that being one replica short for a minute
+	// is as bad as keeping one spare replica for two hours.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100000
 	ShortageCost int32 `json:"shortageCost"`
@@ -87,12 +88,61 @@ type CentralForecastStatus struct {
 	// Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy). A
 	// change starts the evidence again; a longer lead does not.
 	Basis string `json:"basis"`
-	// Days holds the current UTC day and the three before it, oldest first.
+	// Days holds the current UTC day and the seven before it, oldest first.
 	// +optional
 	// +listType=map
 	// +listMapKey=date
 	// +kubebuilder:validation:MaxItems=8
 	Days []CentralForecastDay `json:"days,omitempty"`
+	// History is the same comparison replayed on the demand the metrics store has recorded: what the forecast would have
+	// done on the days before now. Absent until the forecasting service has answered with it.
+	// +optional
+	History *CentralForecastHistory `json:"history,omitempty"`
+}
+
+// CentralForecastHistory replays the recorded demand as if the operator had run since from: per UTC day, the policy
+// without a forecast beside the policy that uses the central forecast only on the days the evidence before them allows.
+// The replay applies today's capacity, bounds and startup delay to every day, to settled samples of the served traffic
+// the query selects, and knows no failed or late forecast. A shortageCost chosen after reading it is fitted to its days.
+type CentralForecastHistory struct {
+	// From is the time of the first recorded request rate.
+	From metav1.Time `json:"from"`
+	// To is the end of the replay. It is refreshed at the start of every UTC day, and for another shortageCost.
+	To metav1.Time `json:"to"`
+	// ShortageCost is the price the days were judged at.
+	ShortageCost int32 `json:"shortageCost"`
+	// StartupDelaySeconds is the time a virtual pod took to become ready.
+	StartupDelaySeconds int32 `json:"startupDelaySeconds"`
+	// Summary adds up the complete days that were judged: on how many the forecast would have been allowed, the shortage
+	// without and with it, the replica-time it would have added, and the shortageCost from which the forecast, used on
+	// every one of them, would have paid.
+	Summary string `json:"summary"`
+	// Days holds the replayed UTC days, oldest first, up to the current one.
+	// +optional
+	// +listType=map
+	// +listMapKey=date
+	// +kubebuilder:validation:MaxItems=29
+	Days []CentralForecastHistoryDay `json:"days,omitempty"`
+}
+
+// CentralForecastHistoryDay is one replayed UTC day. Shortage is demand above ready capacity.
+type CentralForecastHistoryDay struct {
+	Date string `json:"date"`
+	// Reason is the verdict for the day, taken from the week before it: NetBenefit (the forecast was allowed), NoNetBenefit,
+	// or EvidenceCollecting (fewer than three days of that week are measured).
+	Reason string `json:"reason"`
+	// MeasuredSeconds is the compared time (a request rate is recorded).
+	MeasuredSeconds int64 `json:"measuredSeconds"`
+	// ForecastUsedSeconds is the part of it in which the forecast was allowed and there was one.
+	ForecastUsedSeconds int64 `json:"forecastUsedSeconds"`
+	// ShortageSeconds is the shortage without a forecast, in replica-seconds.
+	ShortageSeconds int64 `json:"shortageSeconds"`
+	// ShortageWithForecastSeconds is the shortage with the forecast used where it was allowed.
+	ShortageWithForecastSeconds int64 `json:"shortageWithForecastSeconds"`
+	// ReplicaSeconds is the replica-time without a forecast.
+	ReplicaSeconds int64 `json:"replicaSeconds"`
+	// ReplicaWithForecastSeconds is the replica-time with the forecast used where it was allowed.
+	ReplicaWithForecastSeconds int64 `json:"replicaWithForecastSeconds"`
 }
 
 // CentralForecastDay is one UTC day of the comparison, in replica-seconds.
@@ -106,6 +156,13 @@ type CentralForecastDay struct {
 	MeasuredSeconds int64 `json:"measuredSeconds"`
 	// ForecastSeconds is the part of it that had a usable forecast.
 	ForecastSeconds int64 `json:"forecastSeconds"`
+	// ReplicaSeconds is the replica-time without the forecast.
+	// +optional
+	ReplicaSeconds int64 `json:"replicaSeconds,omitempty"`
+	// HistorySeconds is the part of measuredSeconds that was replayed from the metrics store's history. Absent: the
+	// operator measured the whole day itself.
+	// +optional
+	HistorySeconds int64 `json:"historySeconds,omitempty"`
 }
 
 // ScaleDownBehavior tunes scale-down.
@@ -445,7 +502,7 @@ type PredictiveAutoscalerStatus struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:shortName=pa
-//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=7"
+//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=8"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-options=Prune=false,Delete=false,ServerSideApply=true"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-wave=-1"
 //+kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.targetDeployment.name"

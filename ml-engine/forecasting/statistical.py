@@ -152,6 +152,20 @@ def seasonal_naive(series: Series, input_end: int, targets: Sequence[int], ks: K
     return out
 
 
+def seasonal_naive_peaks(series: Series, lead_seconds: int, ks: KernelSettings) -> np.ndarray:
+    """max(seasonal_naive) over the window (t, t + lead] for every grid time t of the series, NaN where it is
+    unavailable. Every target is forecast once, with what was known when the first window that contains it opened."""
+    dt, steps = series.interval, lead_seconds // series.interval
+    points = np.full(len(series.values) - 1 + steps, np.nan)               # for start + dt, start + 2 dt, ...
+    for i in range(len(points)):
+        target = series.start + (i + 1) * dt
+        try:
+            points[i] = seasonal_naive(series, target - lead_seconds, (target,), ks)[0]
+        except KernelUnavailable:
+            pass
+    return np.lib.stride_tricks.sliding_window_view(points, steps).max(axis=1)
+
+
 # --- Holt-Winters (E1's recursions, generalized) --------------------------------------------------------------------
 
 def heuristic_init(y: np.ndarray, m: int) -> Tuple[float, float, np.ndarray]:

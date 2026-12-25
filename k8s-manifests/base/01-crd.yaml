@@ -9,7 +9,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
     controller-gen.kubebuilder.io/version: v0.20.1
   labels:
-    autoscaling.devkuban.com/crd-revision: "7"
+    autoscaling.devkuban.com/crd-revision: "8"
   name: predictiveautoscalers.autoscaling.devkuban.com
 spec:
   group: autoscaling.devkuban.com
@@ -89,9 +89,10 @@ spec:
                       shortageCost:
                         description: |-
                           ShortageCost is the price of being short: how many replica-minutes of idle capacity one replica-minute of
-                          shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the three
-                          days before it, shortageCost x (shortage saved) exceeds the replica-time it added. 120 means that being one
-                          replica short for a minute is as bad as keeping one spare replica for two hours.
+                          shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the measured
+                          days of the week before it (at least three), shortageCost x (shortage saved) exceeds the replica-time it added, and
+                          yesterday alone did not lose more than 1 % of the replica-time. 120 means that being one replica short for a minute
+                          is as bad as keeping one spare replica for two hours.
                         format: int32
                         maximum: 100000
                         minimum: 1
@@ -620,7 +621,7 @@ spec:
                       change starts the evidence again; a longer lead does not.
                     type: string
                   days:
-                    description: Days holds the current UTC day and the three before
+                    description: Days holds the current UTC day and the seven before
                       it, oldest first.
                     items:
                       description: CentralForecastDay is one UTC day of the comparison,
@@ -638,9 +639,20 @@ spec:
                             a usable forecast.
                           format: int64
                           type: integer
+                        historySeconds:
+                          description: |-
+                            HistorySeconds is the part of measuredSeconds that was replayed from the metrics store's history. Absent: the
+                            operator measured the whole day itself.
+                          format: int64
+                          type: integer
                         measuredSeconds:
                           description: MeasuredSeconds is the compared time (the request
                             rate was measured); a day counts from 90 % of 86400.
+                          format: int64
+                          type: integer
+                        replicaSeconds:
+                          description: ReplicaSeconds is the replica-time without
+                            the forecast.
                           format: int64
                           type: integer
                         shortageSavedSeconds:
@@ -661,6 +673,103 @@ spec:
                     x-kubernetes-list-map-keys:
                     - date
                     x-kubernetes-list-type: map
+                  history:
+                    description: |-
+                      History is the same comparison replayed on the demand the metrics store has recorded: what the forecast would have
+                      done on the days before now. Absent until the forecasting service has answered with it.
+                    properties:
+                      days:
+                        description: Days holds the replayed UTC days, oldest first,
+                          up to the current one.
+                        items:
+                          description: CentralForecastHistoryDay is one replayed UTC
+                            day. Shortage is demand above ready capacity.
+                          properties:
+                            date:
+                              type: string
+                            forecastUsedSeconds:
+                              description: ForecastUsedSeconds is the part of it in
+                                which the forecast was allowed and there was one.
+                              format: int64
+                              type: integer
+                            measuredSeconds:
+                              description: MeasuredSeconds is the compared time (a
+                                request rate is recorded).
+                              format: int64
+                              type: integer
+                            reason:
+                              description: |-
+                                Reason is the verdict for the day, taken from the week before it: NetBenefit (the forecast was allowed), NoNetBenefit,
+                                or EvidenceCollecting (fewer than three days of that week are measured).
+                              type: string
+                            replicaSeconds:
+                              description: ReplicaSeconds is the replica-time without
+                                a forecast.
+                              format: int64
+                              type: integer
+                            replicaWithForecastSeconds:
+                              description: ReplicaWithForecastSeconds is the replica-time
+                                with the forecast used where it was allowed.
+                              format: int64
+                              type: integer
+                            shortageSeconds:
+                              description: ShortageSeconds is the shortage without
+                                a forecast, in replica-seconds.
+                              format: int64
+                              type: integer
+                            shortageWithForecastSeconds:
+                              description: ShortageWithForecastSeconds is the shortage
+                                with the forecast used where it was allowed.
+                              format: int64
+                              type: integer
+                          required:
+                          - date
+                          - forecastUsedSeconds
+                          - measuredSeconds
+                          - reason
+                          - replicaSeconds
+                          - replicaWithForecastSeconds
+                          - shortageSeconds
+                          - shortageWithForecastSeconds
+                          type: object
+                        maxItems: 29
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - date
+                        x-kubernetes-list-type: map
+                      from:
+                        description: From is the time of the first recorded request
+                          rate.
+                        format: date-time
+                        type: string
+                      shortageCost:
+                        description: ShortageCost is the price the days were judged
+                          at.
+                        format: int32
+                        type: integer
+                      startupDelaySeconds:
+                        description: StartupDelaySeconds is the time a virtual pod
+                          took to become ready.
+                        format: int32
+                        type: integer
+                      summary:
+                        description: |-
+                          Summary adds up the complete days that were judged: on how many the forecast would have been allowed, the shortage
+                          without and with it, the replica-time it would have added, and the shortageCost from which the forecast, used on
+                          every one of them, would have paid.
+                        type: string
+                      to:
+                        description: To is the end of the replay. It is refreshed
+                          at the start of every UTC day, and for another shortageCost.
+                        format: date-time
+                        type: string
+                    required:
+                    - from
+                    - shortageCost
+                    - startupDelaySeconds
+                    - summary
+                    - to
+                    type: object
                   inUse:
                     description: 'InUse: the central forecast was the predictive term
                       of the last decision (in Recommend mode nothing is written).'

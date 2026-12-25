@@ -3,6 +3,7 @@ legacy service's middleware, unchanged), no legacy routes, the allowlisted entry
 
 import os
 import sys
+import threading
 
 import pytest
 from fastapi.testclient import TestClient
@@ -30,6 +31,9 @@ class FakeService:
         if self.error:
             raise self.error
         return self.answer
+
+    def history(self, body):
+        return {"history": self.predict(body)}
 
     def health(self):
         return {"status": "healthy", "state": "healthy"}
@@ -95,15 +99,19 @@ def test_predict_health_ready_and_metrics(tmp_path):
         assert "predictive_autoscaler_forecaster_autoscaler_slot_limit 8.0" in m.text
         assert c.post("/v2/predict", content=b"not json").status_code == 422
         assert c.post("/v2/predict", content=b"x" * (statistical.MAX_BODY + 1)).status_code == 413
+        r = c.post("/v2/history", json={"x": 2})
+        assert r.status_code == 200 and r.json() == {"history": {"ok": True}} and svc.calls == [{"x": 1}, {"x": 2}]
+        assert c.post("/v2/history", content=b"not json").status_code == 422 and c.get("/v2/history").status_code == 405
     assert svc.closed
 
 
+@pytest.mark.parametrize("path", ["/v2/predict", "/v2/history"])
 @pytest.mark.parametrize("status,reason", [(422, "IdentityMismatch"), (503, "StateUnavailable"),
                                            (503, "LeadInsufficient"), (503, "AutoscalerLimitReached")])
-def test_service_errors_keep_their_status(status, reason):
+def test_service_errors_keep_their_status(status, reason, path):
     c, _ = client(svc=FakeService(error=ServiceError(status, reason, "why")))
     with c:
-        r = c.post("/v2/predict", json={})
+        r = c.post(path, json={})
     assert r.status_code == status and r.json()["detail"]["error"] == reason
 
 
@@ -122,7 +130,7 @@ def test_tokenreview_protects_everything_but_the_open_paths(tmp_path):
     with c:
         assert c.get("/health").status_code == 200 and c.get("/ready").status_code == 200
         assert c.get("/metrics").status_code == 200
-        for path in ("/v2/predict", "/v2/predict/", "//v2/predict", "/docs"):
+        for path in ("/v2/predict", "/v2/predict/", "//v2/predict", "/v2/history", "/v2/history/", "/docs"):
             r = c.post(path, json={})
             assert r.status_code == 401, path
         r = c.post("/v2/predict", json={}, headers={"Authorization": "Bearer x"})
@@ -184,3 +192,25 @@ def test_readiness_follows_the_journal_and_liveness_stays_up():
     c, _ = client(svc=FakeService(ready=True))
     with c:
         assert c.get("/ready").status_code == 200
+
+
+def test_a_history_takes_a_forecasts_admission_slot():
+    class Slow(FakeService):
+        entered, go = threading.Event(), threading.Event()
+
+        def history(self, body):
+            self.entered.set()
+            assert self.go.wait(15)
+            return {}
+
+    c, svc = client({"FORECAST_ADMISSION": "1"}, Slow())
+    answers = []
+    with c:
+        t = threading.Thread(target=lambda: answers.append(c.post("/v2/history", json={}).status_code))
+        t.start()
+        assert svc.entered.wait(5)
+        r = c.post("/v2/predict", json={})
+        assert r.status_code == 503 and r.json()["detail"]["error"] == "StateUnavailable" and svc.calls == []
+        svc.go.set()
+        t.join(15)
+        assert answers == [200] and c.post("/v2/predict", json={}).status_code == 200      # the slot is free again

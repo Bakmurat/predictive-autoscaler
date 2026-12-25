@@ -975,6 +975,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		log.Error(err, "Failed to update status")
 	}
 
+	r.seedCentral(ctx, key, &autoscaler, v2out)
+
 	if retrySoon {
 		delete(r.lastReconcileMap, key)
 		return ctrl.Result{RequeueAfter: staleDecisionRetry}, nil

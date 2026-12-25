@@ -307,3 +307,53 @@ func TestEnvtestV2SchemaValidates(t *testing.T) {
 		t.Fatalf("valid v2 settings must be accepted: %v", err)
 	}
 }
+
+// The evidence and the report of a replay as the API server stores them: the CRD has every field and accepts the values.
+func TestEnvtestCentralHistoryIsStored(t *testing.T) {
+	f, stub, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
+	ctx := context.Background()
+	now := v2Origin.Add(10 * time.Second)
+	f.r.Clock = func() time.Time { return now }
+	var pa autoscalerv1alpha1.PredictiveAutoscaler
+	if err := f.c.Get(ctx, f.req.NamespacedName, &pa); err != nil {
+		t.Fatal(err)
+	}
+	sixty, most := int32(60), int32(28)
+	pa.Spec.Prediction.SampleIntervalSeconds, pa.Spec.Prediction.UpdateIntervalSeconds, pa.Spec.Prediction.HistoryDays = &sixty, 60, &most
+	pa.Spec.Prediction.Families = []string{"seasonalNaive"}
+	pa.Spec.Behavior.CentralForecast = &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: 120}
+	if err := f.c.Update(ctx, &pa); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recording{}
+	stub.set("collecting", 100)
+	stub.mu.Lock()
+	stub.history = rec.serve(t, func() *autoscalerv1alpha1.PredictiveAutoscaler {
+		var a autoscalerv1alpha1.PredictiveAutoscaler
+		if err := f.c.Get(ctx, f.req.NamespacedName, &a); err != nil {
+			t.Error(err)
+		}
+		return &a
+	})
+	stub.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		reconcileOnce(t, f.r, f.req)
+		now = now.Add(time.Minute)
+	}
+	e := f.r.central[f.req.NamespacedName.String()]
+	if e == nil || e.report == nil {
+		t.Fatal("no replay")
+	}
+	if err := f.c.Get(ctx, f.req.NamespacedName, &pa); err != nil {
+		t.Fatal(err)
+	}
+	st := pa.Status.CentralForecast
+	got, _ := json.Marshal(st.History)
+	want, _ := json.Marshal(e.report)
+	if string(got) != string(want) || len(st.History.Days) != 28 {
+		t.Fatalf("stored report (%d days)\n%s\nwant\n%s", len(st.History.Days), got, want)
+	}
+	if len(st.Days) != 8 || st.Days[0].HistorySeconds != 86400 || st.Days[0].ReplicaSeconds < 86400 || st.Reason != "NotReleased" {
+		t.Fatalf("stored evidence: %+v", st)
+	}
+}

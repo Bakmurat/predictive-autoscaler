@@ -227,7 +227,8 @@ operator:
   3 = adds `spec.metrics.requests.capacityPerReplica` and deprecates `targetRPS` ([upgrading.md](upgrading.md));
   4 = adds the forecast contract v2 settings (`spec.prediction.engine` and the keys after it), `spec.behavior.startup`
   and `status.prediction`; 5 = adds `spec.prediction.families`; 6 = adds `spec.behavior.scaleDown.demandMemorySeconds`;
-  7 = adds `spec.behavior.centralForecast` and `status.centralForecast`.
+  7 = adds `spec.behavior.centralForecast` and `status.centralForecast`; 8 = adds `status.centralForecast.history` and
+  `status.centralForecast.days[].historySeconds`.
   While the installed CRD is older than it needs, the operator starts no controller and does not campaign for
   leadership: its liveness probe passes and its readiness probe fails, with the reason in the log.
 - `helm uninstall` keeps the CRD, and with it every PredictiveAutoscaler. Delete the CRD by hand only if you want them
@@ -291,8 +292,8 @@ The forecasting service and the trainer share the model volume.
 `ml-engine/Dockerfile.statistical`; no TensorFlow, Keras, CUDA, pandas or scikit-learn), started as
 `python -m api.serve statistical`. The default stays `legacyLstm` until the release evaluation (design C2.8).
 
-- **What it serves:** `POST /v2/predict`, `/health`, `/ready` and `/metrics` only, behind the same TokenReview
-  authentication and TLS as the legacy service. Benchmark and legacy experiment switches (`ALLOW_BENCHMARK_EXPERIMENTS`,
+- **What it serves:** `POST /v2/predict`, `POST /v2/history`, `/health`, `/ready` and `/metrics` only, behind the same
+  TokenReview authentication and TLS as the legacy service. Benchmark and legacy experiment switches (`ALLOW_BENCHMARK_EXPERIMENTS`,
   `SEASONAL_EXPERIMENT`, ...) stop it from starting.
 - **A Recommend-only preview:** it issues shadow forecasts, calibrates them on matured windows and reports their quality
   (the `predictive_autoscaler_forecast_*` metrics), but every answer has `predictive_eligible: false` until its release

@@ -122,6 +122,28 @@ def with_gap(s, lo, hi):
     return Series(s.start, s.interval, v)
 
 
+@pytest.mark.parametrize("lead", [300, 1200, 3600])
+def test_the_naive_peaks_of_a_whole_series_are_the_kernels(lead):
+    s = daily(4, 300)
+    v = s.values.copy()
+    v[np.random.default_rng(1).random(len(v)) < 0.003] = np.nan
+    v[500:506] = np.nan
+    s, ks = Series(s.start, 300, v), KernelSettings(300)
+    got, available = S.seasonal_naive_peaks(s, lead, ks), 0
+    assert len(got) == len(v)
+    for i, peak in enumerate(got):
+        t = s.start + i * 300
+        try:
+            want = max(S.seasonal_naive(s, t, range(t + 300, t + lead + 1, 300), ks))
+            available += 1
+            assert peak == want, t
+        except KernelUnavailable:
+            assert math.isnan(peak), t
+    assert 0 < available < 3 * DAY // 300
+    short = Series(s.start, 300, s.values[:DAY // 300 - 1])
+    assert np.isnan(S.seasonal_naive_peaks(short, lead, ks)).all()       # not one origin has a whole window of lags
+
+
 def test_seasonal_naive_needs_every_lagged_slot():
     s = daily(3, 300)
     ks = KernelSettings(300)
