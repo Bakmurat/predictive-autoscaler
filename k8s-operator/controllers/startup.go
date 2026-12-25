@@ -55,6 +55,10 @@ const (
 // startupListTimeout bounds each read: a stalled API server must not stall the decision.
 var startupListTimeout = 3 * time.Second
 
+// lostReadinessMemory: for so long the pods that were lost at the last look count when the pods cannot be read. What takes a
+// target out often makes the API server slow too.
+const lostReadinessMemory = 5 * time.Minute
+
 type startupSample struct {
 	created time.Time
 	seconds int64
@@ -72,6 +76,11 @@ type startupTracker struct {
 	// starting holds the listed pods this process has seen while they had, by classifyNotReady's inference, never been
 	// Ready. Only such a pod's next Ready transition is sampled as a completed start.
 	starting map[types.UID]struct{}
+	// served holds the listed pods of all the target's ReplicaSets this process has seen Ready, for lostReadiness: a rollout
+	// forgets seenReady, but a pod that it is about to replace is still lost.
+	served map[types.UID]struct{}
+	lost   int32 // at the last successful look, which was at lostAt
+	lostAt time.Time
 }
 
 // startupObservation is one reconcile's view of the target's startup and of blocked scale-outs.
@@ -208,7 +217,7 @@ func sameTemplate(rs *appsv1.ReplicaSet, dep *appsv1.Deployment) bool {
 
 // currentReplicaSet is the Deployment's ReplicaSet for its current template: controlled by the Deployment, at the
 // Deployment's revision (when it records one) and with the Deployment's pod template. Exactly one must match; otherwise
-// the answer is nil (uncertain). owned holds the UIDs of all the Deployment's ReplicaSets.
+// it is nil (uncertain). owned holds the UIDs of all the Deployment's ReplicaSets, whatever matches.
 func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, dep *appsv1.Deployment, sel labels.Selector) (found *appsv1.ReplicaSet, owned map[types.UID]bool, err error) {
 	var list appsv1.ReplicaSetList
 	lctx, cancel := context.WithTimeout(ctx, startupListTimeout)
@@ -217,7 +226,7 @@ func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, 
 	if err != nil {
 		return nil, nil, err
 	}
-	revision := dep.Annotations[revisionAnnotation]
+	revision, fits := dep.Annotations[revisionAnnotation], 0
 	owned = map[types.UID]bool{}
 	for i := range list.Items {
 		rs := &list.Items[i]
@@ -231,10 +240,11 @@ func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, 
 		if revision != "" && rs.Annotations[revisionAnnotation] != revision {
 			continue
 		}
-		if found != nil {
-			return nil, nil, nil // two candidates: uncertain
-		}
+		fits++
 		found = rs
+	}
+	if fits != 1 { // none, or two candidates: uncertain
+		found = nil
 	}
 	return found, owned, nil
 }
@@ -269,10 +279,19 @@ func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key
 		rs, owned, err = r.currentReplicaSet(ctx, dep, sel)
 	}
 	var pods corev1.PodList
-	if err == nil && rs != nil {
+	if err == nil && len(owned) > 0 {
 		lctx, cancel := context.WithTimeout(ctx, startupListTimeout)
 		err = r.reader().List(lctx, &pods, client.InNamespace(dep.Namespace), client.MatchingLabelsSelector{Selector: sel})
 		cancel()
+	}
+	// The pods that stopped serving are looked for by their owner alone: between a change of the template and its ReplicaSet no
+	// start can be attributed, but an outage does not end there.
+	if err == nil {
+		tr.lost, tr.served = lostReadiness(pods.Items, owned, tr.served)
+		tr.lostAt = now
+	}
+	if now.Sub(tr.lostAt) <= lostReadinessMemory {
+		obs.Lost = tr.lost
 	}
 	switch {
 	case err != nil:
@@ -282,7 +301,6 @@ func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key
 		obs.ReadError = "the Deployment's current ReplicaSet could not be identified (none or several at its revision and template)"
 	default:
 		obs.Observable = true
-		obs.Lost = lostReadiness(pods.Items, owned, tr.seenReady)
 		if tr.rsUID != rs.UID { // a rollout or rollback: per-replica startup may have changed with the template
 			tr.rsUID, tr.samples, tr.seenReady, tr.starting = rs.UID, map[types.UID]startupSample{}, nil, nil
 		}

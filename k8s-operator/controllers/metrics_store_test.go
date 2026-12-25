@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ecdsa"
@@ -12,12 +13,15 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
+	stderrors "errors"
 	"fmt"
 	"io"
+	"log"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -26,6 +30,8 @@ import (
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -61,6 +67,23 @@ type metricsStoreParity struct {
 		Headers json.RawMessage `json:"headers"`
 		Error   string          `json:"error"`
 	} `json:"headers"`
+	Echoes   []storeEcho `json:"echoes"`
+	Failures []struct {
+		Name     string `json:"name"`
+		Timeout  bool   `json:"timeout"`
+		Operator string `json:"operator"`
+	} `json:"failures"`
+}
+
+// storeEcho is an answer that gives the request's headers back; the table explains it (echoes_about).
+type storeEcho struct {
+	Name     string          `json:"name"`
+	Answer   *string         `json:"answer"`
+	Status   int             `json:"status"`
+	Body     string          `json:"body"`
+	Sample   string          `json:"sample"`
+	Says     json.RawMessage `json:"says"`
+	Accepted bool            `json:"accepted"`
 }
 
 func readMetricsStoreParity(t *testing.T) metricsStoreParity {
@@ -73,8 +96,9 @@ func readMetricsStoreParity(t *testing.T) metricsStoreParity {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Credentials) < 20 || len(p.Headers) < 30 || len(p.URLs) < 5 || p.NotUsable == "" {
-		t.Fatalf("the parity table is incomplete: %d credentials, %d headers, %d urls", len(p.Credentials), len(p.Headers), len(p.URLs))
+	if len(p.Credentials) < 20 || len(p.Headers) < 30 || len(p.URLs) < 5 || len(p.Echoes) < 50 || len(p.Failures) < 13 || p.NotUsable == "" {
+		t.Fatalf("the parity table is incomplete: %d credentials, %d headers, %d urls, %d echoes, %d failures", len(p.Credentials),
+			len(p.Headers), len(p.URLs), len(p.Echoes), len(p.Failures))
 	}
 	return p
 }
@@ -492,67 +516,423 @@ func TestACorrectedSecretEndsTheHoldWithoutARestart(t *testing.T) {
 	}
 }
 
-// A store (or a proxy in front of it) may echo the request in any answer. With credentials or headers configured,
-// nothing of them reaches the log, the errors, the status, the events or the decision ledger.
-func TestNothingOfTheCredentialsLeaks(t *testing.T) {
-	const password, token, tenant = "pw-SECRET-1", "tok-SECRET-2", "tenant-SECRET-3"
-	basic := base64.StdEncoding.EncodeToString([]byte("reader-SECRET-4:" + password))
-	secrets := []string{"SECRET", basic}
-	for name, files := range map[string]map[string]string{
-		"token": {"token": token},
-		"basic": {"username": "reader-SECRET-4", "password": password},
-		// Refused before anything is sent: the message must not quote the value either.
-		"two lines": {"token": token + "\nX: y"},
-		"colon":     {"username": "reader-SECRET-4:x", "password": password},
-	} {
-		for _, status := range []int{200, 302, 400, 401, 403, 422, 500, 503} {
-			t.Run(fmt.Sprintf("%s/%d", name, status), func(t *testing.T) {
-				r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
-				var log bytes.Buffer
-				r.Log = funcr.New(func(prefix, args string) { fmt.Fprintln(&log, prefix, args) }, funcr.Options{Verbosity: 10})
-				store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, hr *http.Request) {
-					echo := fmt.Sprint(hr.Header)
-					w.Header().Set("Location", "/login?"+strings.ReplaceAll(echo, " ", "+"))
-					w.WriteHeader(status)
-					fmt.Fprintf(w, "you sent %s", echo) // for 200: not an answer either
-				}))
-				t.Cleanup(store.Close)
-				t.Setenv("PROMETHEUS_URL", store.URL)
-				t.Setenv("PROMETHEUS_AUTH_DIR", secretDir(t, files))
-				t.Setenv("PROMETHEUS_HEADERS", `{"X-Scope-OrgID":"`+tenant+`"}`)
-				d := runRPMReconcile(t, r, req, path)
-				if d.TelemetryStatus != "unavailable" || d.TelemetryError == nil {
-					t.Fatalf("decision %+v", d)
-				}
-				ledger, err := os.ReadFile(path)
-				if err != nil {
-					t.Fatal(err)
-				}
-				status, err := json.Marshal(getPA(t, r, req).Status)
-				if err != nil {
-					t.Fatal(err)
-				}
-				if log.Len() == 0 || !strings.Contains(log.String(), "Current request rate unavailable") {
-					t.Fatalf("the log was not captured: %s", log.String())
-				}
-				for where, text := range map[string]string{"log": log.String(), "ledger": string(ledger), "status": string(status),
-					"events": strings.Join(drain(rec), "\n")} {
-					for _, s := range secrets {
-						if strings.Contains(text, s) {
-							t.Fatalf("%s quotes a credential or header value: %s", where, text)
-						}
-					}
-				}
-			})
+// What the access settings of the tests below hold. No six characters in a row of them are part of any message.
+const (
+	secretToken, secretUser, secretPassword = "zq7-Kx9w.Vt4~Jp2", "uq8Hn3xB", "Wz5!mR7+kD9~"
+	secretTenant, secretNumber              = "tQ6-yL2f_8Gs", "739184291737200"
+)
+
+// quotes is a part of the settings that text repeats, or "".
+func quotes(text string) string {
+	basic := base64.StdEncoding.EncodeToString([]byte(secretUser + ":" + secretPassword))
+	for _, s := range []string{secretToken, secretUser, secretPassword, secretTenant, basic} {
+		for i := 0; i+6 <= len(s); i++ {
+			if strings.Contains(text, s[i:i+6]) {
+				return s[i : i+6]
+			}
+		}
+	}
+	for i := 0; i < 4; i++ { // all but the end of the number, also when one is taken from it or it is printed as a float
+		if part := secretNumber[i : i+8]; strings.Contains(text, part) {
+			return part
+		}
+	}
+	return ""
+}
+
+// says are the words of the message for this answer that the table names, "" when the operator may accept the answer.
+func (e storeEcho) says(t *testing.T, p metricsStoreParity) string {
+	t.Helper()
+	switch {
+	case p.Refused[fmt.Sprint(e.Status)] != "":
+		return p.Refused[fmt.Sprint(e.Status)]
+	case e.Status >= 300 && e.Status < 400:
+		return fmt.Sprintf("VM returned status %d: a redirect, which is not followed with credentials or headers configured", e.Status)
+	case e.Status != 0:
+		return fmt.Sprintf("VM returned status %d (the answer is not shown", e.Status)
+	case len(e.Says) == 0:
+		return ""
+	}
+	var words struct{ Operator string }
+	if json.Unmarshal(e.Says, &words.Operator) != nil { // not one text for both languages
+		if err := json.Unmarshal(e.Says, &words); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return strings.ReplaceAll(words.Operator, "{type}", "vector")
+}
+
+// echoFill replaces what does not depend on the query.
+var echoFill = strings.NewReplacer("{time}", "1", "{type}", "vector", "{zeros}", strings.Repeat("0", 400),
+	"{deep}", strings.Repeat("[", 100_000), "{filler}", strings.Repeat("x", 11<<20))
+
+// raw is the answer to r as it goes over the wire: each character of the table is one byte.
+func (e storeEcho) raw(r *http.Request) []byte {
+	answer := e.Body
+	switch {
+	case e.Answer != nil:
+		answer = *e.Answer
+	case e.Sample != "":
+		answer = `{"status":"success","data":{"resultType":"{type}","result":[{"value":` + e.Sample + `}]}}`
+	}
+	if e.Answer == nil {
+		answer = fmt.Sprintf("HTTP/1.1 %d {authorization}\r\nContent-Length: {length}\r\nWWW-Authenticate: {authorization}\r\n\r\n%s",
+			max(e.Status, 200), answer)
+	}
+	bytewise := make([]byte, 0, len(answer))
+	for _, c := range answer {
+		bytewise = append(bytewise, byte(c))
+	}
+	authorization := r.Header.Get("Authorization")
+	if authorization == "" { // plain headers alone are protected too
+		authorization = "Tenant " + r.Header.Get("X-Scope-OrgID")
+	}
+	_, credential, _ := strings.Cut(authorization, " ")
+	filled := echoFill.Replace(strings.NewReplacer("{authorization}", authorization, "{credential}", credential,
+		"{tenant}", r.Header.Get("X-Scope-OrgID"), "{number}", r.Header.Get("X-Account")).Replace(string(bytewise)))
+	head, body, _ := strings.Cut(filled, "\r\n\r\n")
+	return []byte(strings.Replace(head, "{length}", fmt.Sprint(len(body)), 1) + strings.TrimPrefix(filled, head))
+}
+
+// answer reads the query and gives its headers back.
+func (e storeEcho) answer(conn net.Conn) {
+	if r, err := http.ReadRequest(bufio.NewReader(conn)); err == nil {
+		_, _ = conn.Write(e.raw(r)) // fails when the client has read enough
+	}
+}
+
+// hostileStore has one connection, which it leaves to talk. ended returns when the client has given it up: its transport has
+// then written all it writes to the log.
+func hostileStore(t *testing.T, ln net.Listener, talk func(net.Conn)) (ended func()) {
+	t.Helper()
+	t.Cleanup(func() { _ = ln.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		talk(conn)
+		if half, ok := conn.(interface{ CloseWrite() error }); ok {
+			_ = half.CloseWrite()
+		}
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	return func() {
+		t.Helper()
+		select {
+		case <-done:
+		case <-time.After(20 * time.Second):
+			t.Fatal("the client keeps the connection")
 		}
 	}
 }
 
-// Without credentials and headers there is nothing to protect: the store's own words stay in the message.
+func loopback(t *testing.T) net.Listener {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ln
+}
+
+// everything runs one reconcile and gives all the operator says: its log and that of the libraries, the ledger, the status and
+// the events.
+func everything(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request, path string, rec *events.FakeRecorder,
+	ended func()) (decisionRecord, map[string]string) {
+	t.Helper()
+	var own, libraries bytes.Buffer
+	r.Log = funcr.New(func(prefix, args string) { fmt.Fprintln(&own, prefix, args) }, funcr.Options{Verbosity: 10})
+	log.SetOutput(&libraries)
+	defer log.SetOutput(os.Stderr)
+	d := runRPMReconcile(t, r, req, path)
+	ended()
+	log.SetOutput(os.Stderr) // nobody writes to the buffer any more
+	ledger, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := json.Marshal(getPA(t, r, req).Status)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d, map[string]string{"log": own.String(), "libraries' log": libraries.String(), "ledger": string(ledger), "status": string(status),
+		"events": strings.Join(drain(rec), "\n")}
+}
+
+func nothingIsQuoted(t *testing.T, said map[string]string) {
+	t.Helper()
+	for where, text := range said {
+		if part := quotes(text); part != "" {
+			t.Errorf("the %s repeats %q of the access settings: %s", where, part, shorten(text, 2000))
+		}
+	}
+}
+
+// The access settings of the tests below, one per way to be protected.
+func protectedAccess(t *testing.T) map[string]map[string]string {
+	headers := `{"X-Scope-OrgID":"` + secretTenant + `","X-Account":"` + secretNumber + `"}`
+	basic := map[string]string{"username": secretUser, "password": secretPassword}
+	return map[string]map[string]string{
+		"token":   {"PROMETHEUS_AUTH_DIR": secretDir(t, map[string]string{"token": secretToken}), "PROMETHEUS_HEADERS": headers},
+		"basic":   {"PROMETHEUS_AUTH_DIR": secretDir(t, basic), "PROMETHEUS_HEADERS": headers},
+		"headers": {"PROMETHEUS_HEADERS": headers},
+	}
+}
+
+// A store, or a proxy in front of it, may give the request's headers back at any place of its answer. With credentials or
+// headers configured nothing of them reaches the log (net/http writes to the standard one itself), the errors, the status,
+// the events or the decision ledger; and the message still names the class of the problem. It is the same for each kind of
+// access, although the credentials differ in every character and in length: not one character of them is quoted.
+func TestNothingOfTheCredentialsLeaks(t *testing.T) {
+	p, messages := readMetricsStoreParity(t), map[string]string{}
+	for access, env := range protectedAccess(t) {
+		for _, e := range p.Echoes {
+			t.Run(access+"/"+e.Name, func(t *testing.T) {
+				r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+				ln := loopback(t)
+				t.Setenv("PROMETHEUS_URL", "http://"+ln.Addr().String())
+				for name, value := range env {
+					t.Setenv(name, value)
+				}
+				d, said := everything(t, r, req, path, rec, hostileStore(t, ln, e.answer))
+				nothingIsQuoted(t, said)
+				if e.Accepted && d.TelemetryError != nil {
+					t.Fatalf("a good answer is refused: %s", *d.TelemetryError)
+				}
+				if want := e.says(t, p); want != "" {
+					if d.TelemetryStatus != "unavailable" || d.TelemetryError == nil || !strings.Contains(*d.TelemetryError, want) {
+						t.Fatalf("telemetry %s, want %q; the status: %s", d.TelemetryStatus, want, said["status"])
+					}
+					if !strings.Contains(said["log"], "Current request rate unavailable") || !strings.Contains(said["status"], "MetricsUnavailable") {
+						t.Fatalf("the problem is not reported: %v", said)
+					}
+					if before, seen := messages[e.Name]; seen && before != *d.TelemetryError {
+						t.Fatalf("the message depends on the answer: %q, and with other access settings %q", *d.TelemetryError, before)
+					}
+					messages[e.Name] = *d.TelemetryError
+				}
+			})
+		}
+	}
+	// Refused before anything is sent: the message must not quote the value either.
+	for name, files := range map[string]map[string]string{"two lines": {"token": secretToken + "\nX: y"},
+		"colon": {"username": secretUser + ":x", "password": secretPassword}} {
+		t.Run(name, func(t *testing.T) {
+			r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+			t.Setenv("PROMETHEUS_URL", "http://127.0.0.1:1")
+			t.Setenv("PROMETHEUS_AUTH_DIR", secretDir(t, files))
+			d, said := everything(t, r, req, path, rec, func() {})
+			if nothingIsQuoted(t, said); d.TelemetryError == nil || !strings.Contains(*d.TelemetryError, p.NotUsable) {
+				t.Fatalf("decision %+v", d)
+			}
+		})
+	}
+}
+
+// secretCertificate is a self-signed server certificate that carries the token in its subject and in a name, as a store can make one
+// after the first query.
+func secretCertificate(t *testing.T, change func(*x509.Certificate)) (tls.Certificate, []byte) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := &x509.Certificate{SerialNumber: big.NewInt(7), Subject: pkix.Name{CommonName: secretToken}, DNSNames: []string{secretToken, "localhost"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
+		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	change(c)
+	der, err := x509.CreateCertificate(rand.Reader, c, c, &key.PublicKey, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// An exchange that ends before there is a whole answer: the message names the class and what to check, and quotes neither a
+// certificate, a proxy, a name server nor the peer's last words. A timeout stays one for the callers that ask.
+func TestAFailedExchangeNamesItsClassAndQuotesNothing(t *testing.T) {
+	echo := "Bearer " + secretToken + " " + secretTenant
+	hold := make(chan struct{})
+	t.Cleanup(func() { close(hold) })
+	// said is a peer that says words as soon as it has heard something, and then does what next says.
+	said := func(words string, next func(net.Conn)) func(net.Conn) {
+		return func(conn net.Conn) {
+			_, _ = conn.Read(make([]byte, 64<<10))
+			_, _ = io.WriteString(conn, words)
+			next(conn)
+		}
+	}
+	ends, waits := func(net.Conn) {}, func(net.Conn) { <-hold }
+	plain := func(talk func(net.Conn)) func(*testing.T) string {
+		return func(t *testing.T) string {
+			ln := loopback(t)
+			hostileStore(t, ln, talk)
+			return "http://" + ln.Addr().String()
+		}
+	}
+	// secure is a peer with a certificate named after the token; the client trusts ca, or the certificate itself.
+	secure := func(change func(*x509.Certificate), ca []byte, talk func(net.Conn), protocols ...string) func(*testing.T) string {
+		return func(t *testing.T) string {
+			cert, own := secretCertificate(t, change)
+			if ca == nil {
+				ca = own
+			}
+			path := filepath.Join(t.TempDir(), "ca.crt")
+			if err := os.WriteFile(path, ca, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("PROMETHEUS_CA_FILE", path)
+			ln := loopback(t)
+			hostileStore(t, tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: protocols}), talk)
+			return "https://localhost:" + fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
+		}
+	}
+	unchanged := func(*x509.Certificate) {}
+	_, namesake := secretCertificate(t, unchanged) // another CA of the same name: x509 then quotes the name
+	// through puts tr in place of the transport of a store without a private CA.
+	through := func(tr *http.Transport, url string) func(*testing.T) string {
+		return func(t *testing.T) string {
+			before := http.DefaultTransport
+			http.DefaultTransport = tr
+			t.Cleanup(func() { http.DefaultTransport = before })
+			return url
+		}
+	}
+	unresolved := func(timeout bool) func(*testing.T) string {
+		return through(&http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: echo, Name: "store.example", Server: echo, IsTimeout: timeout}}
+		}}, "http://store.example")
+	}
+	// goAway waits for the query, a HEADERS frame (type 1) somewhere behind the 24 bytes of an HTTP/2 preface. Its answer is two
+	// frames: SETTINGS, and a GOAWAY with a text that leaves every stream open (up to the highest number) when the connection ends.
+	goAway := func(conn net.Conn) {
+		_, err := io.CopyN(io.Discard, conn, 24)
+		for frame := make([]byte, 9); err == nil && frame[3] != 1; {
+			if _, err = io.ReadFull(conn, frame); err == nil {
+				_, err = io.CopyN(io.Discard, conn, int64(frame[0])<<16|int64(frame[1])<<8|int64(frame[2]))
+			}
+		}
+		_, _ = conn.Write(append([]byte{0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, byte(8 + len(echo)), 7, 0, 0, 0, 0, 0, 127, 255, 255, 255, 0, 0, 0, 11}, echo...))
+	}
+	stores := map[string]func(*testing.T) string{
+		"a closed port": func(*testing.T) string { return "http://127.0.0.1:1" },
+		"a reset": plain(said("", func(conn net.Conn) {
+			_ = conn.(*net.TCPConn).SetLinger(0)
+			_ = conn.Close()
+		})),
+		"an unknown name":        unresolved(false),
+		"a silent name server":   unresolved(true),
+		"no answer in time":      plain(waits),
+		"half an answer in time": plain(said("HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n{\"status\":\""+echo, waits)),
+		"plain HTTP behind https": func(t *testing.T) string {
+			return strings.Replace(plain(said("HTTP/1.1 400 "+echo+"\r\n\r\n", ends))(t), "http", "https", 1)
+		},
+		"the last words of an HTTP/2 connection": secure(unchanged, nil, goAway, "h2"),
+		"a proxy's refusal": func(t *testing.T) string {
+			proxy, err := url.Parse(plain(said("HTTP/1.1 407 "+echo+"\r\nProxy-Authenticate: "+echo+"\r\n\r\n", ends))(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return through(&http.Transport{Proxy: http.ProxyURL(proxy)}, "https://store.example")(t)
+		},
+		"another CA":                     secure(unchanged, namesake, said("", ends)),
+		"a certificate for another host": secure(func(c *x509.Certificate) { c.DNSNames = []string{secretToken} }, nil, said("", ends)),
+		"an expired certificate":         secure(func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) }, nil, said("", ends)),
+		"a certificate for clients":      secure(func(c *x509.Certificate) { c.ExtKeyUsage[0] = x509.ExtKeyUsageClientAuth }, nil, said("", ends)),
+	}
+	for _, tc := range readMetricsStoreParity(t).Failures {
+		t.Run(tc.Name, func(t *testing.T) {
+			var libraries bytes.Buffer
+			log.SetOutput(&libraries)
+			defer log.SetOutput(os.Stderr)
+			t.Setenv("PROMETHEUS_AUTH_DIR", secretDir(t, map[string]string{"token": secretToken}))
+			store, known := stores[tc.Name]
+			if !known {
+				t.Fatal("the table has a case that this test does not know")
+			}
+			t.Setenv("PROMETHEUS_URL", store(t))
+			limit := 20 * time.Second
+			if tc.Timeout {
+				limit = 300 * time.Millisecond
+			}
+			_, err := measure(&PredictiveAutoscalerReconciler{MetricsStore: newMetricsStoreClientFromEnv(limit)})
+			log.SetOutput(os.Stderr) // nobody writes to the buffer any more
+			if err == nil || err.Error() != tc.Operator || timeoutError(err) != tc.Timeout || stderrors.Is(err, context.DeadlineExceeded) != tc.Timeout {
+				t.Fatalf("%v, want %q (a timeout: %v)", err, tc.Operator, tc.Timeout)
+			}
+			nothingIsQuoted(t, map[string]string{"error": err.Error(), "libraries' log": libraries.String()})
+		})
+	}
+}
+
+// net/http also logs what a server sends before the query, but that races with the query. So the logger itself is tested.
+func TestTheStandardLoggerQuotesNothingOnceTheStoreIsProtected(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	log.SetFlags(0)
+	defer func() { log.SetOutput(os.Stderr); log.SetFlags(log.LstdFlags) }()
+	said := func(headers string) string {
+		out.Reset()
+		t.Setenv("PROMETHEUS_HEADERS", headers)
+		newMetricsStoreClientFromEnv(time.Second)
+		log.Printf("a server says %q; err=<nil>", `a "word" and `+secretToken)
+		log.Print("a line without a quotation")
+		return out.String()
+	}
+	if text := said(""); !strings.Contains(text, secretToken) {
+		t.Fatalf("without credentials and headers: %s", text)
+	}
+	const want = "a server says \"(not shown: credentials or headers are configured)\"; err=<nil>\na line without a quotation\n"
+	for i := 0; i < 2; i++ { // a second client changes nothing
+		if text := said(`{"X-Scope-OrgID":"team-a"}`); text != want {
+			t.Fatalf("with a header: %s", text)
+		}
+	}
+}
+
+// A store that never answers looks the same with credentials: a timeout, with the two mistakes behind it named in the condition.
+func TestAProtectedStoreThatNeverAnswersNamesThePortAndTheNetworkPolicy(t *testing.T) {
+	shortWaits(t, testWaits)
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	ln, hold := loopback(t), make(chan struct{})
+	ended := hostileStore(t, ln, func(net.Conn) { <-hold })
+	t.Setenv("PROMETHEUS_URL", "http://"+ln.Addr().String())
+	for name, value := range protectedAccess(t)["token"] {
+		t.Setenv(name, value)
+	}
+	_, said := everything(t, r, req, path, rec, func() { close(hold); ended() })
+	nothingIsQuoted(t, said)
+	c := condition(t, r, req.NamespacedName, "TelemetryAvailable")
+	for _, want := range []string{"the metrics backend did not answer within", "check the port in prometheus.url",
+		"networkPolicy.prometheus", "context deadline exceeded"} {
+		if !strings.Contains(c.Message, want) {
+			t.Fatalf("TelemetryAvailable %+v, want %q in the message", c, want)
+		}
+	}
+}
+
+// Without credentials and headers there is nothing to protect: the store's own words, and those of the transport, stay in the
+// message. An answer with status 200 that is none reads the same in both cases.
 func TestAStoreWithoutCredentialsStillExplainsItself(t *testing.T) {
 	vmServer(t, `{"status":"error","errorType":"bad_data","error":"invalid parameter \"query\""}`, 400)
 	if _, err := measure(&PredictiveAutoscalerReconciler{}); err == nil || !strings.Contains(err.Error(), "bad_data") {
 		t.Fatalf("the body of a refused query: %v", err)
+	}
+	t.Setenv("VICTORIAMETRICS_URL", "http://127.0.0.1:1")
+	_, err := measure(&PredictiveAutoscalerReconciler{})
+	if err == nil || !strings.Contains(err.Error(), "dial tcp 127.0.0.1:1: connect: connection refused") {
+		t.Fatalf("a closed port: %v", err)
+	}
+	vmServer(t, "<html>a login page</html>", 200)
+	_, open := measure(&PredictiveAutoscalerReconciler{})
+	t.Setenv("PROMETHEUS_HEADERS", `{"X-Scope-OrgID":"team-a"}`)
+	_, err = measure(&PredictiveAutoscalerReconciler{})
+	if err == nil || open == nil || err.Error() != open.Error() || !strings.Contains(err.Error(), "check prometheus.url") {
+		t.Fatalf("a page with status 200: %v, with headers %v", open, err)
 	}
 }
 

@@ -75,8 +75,24 @@ jobs:
           cache-dependency-path: k8s-operator/go.sum
       - name: install
         run: python -m pip install -r ml-engine/requirements.txt -r ml-engine/requirements-dev.txt
+      - name: install promtool and vmalert-tool (checksums verified)      # they run the documented queries on both engines
+        env:
+          PROMETHEUS_VERSION: 3.5.0
+          PROMETHEUS_SHA256: e811827af26d822afb09a4f28314f61b618b12cff5369835a67f674d8b46f39a
+          VMUTILS_VERSION: v1.152.0
+          VMUTILS_SHA256: 8eee4a98ff1665c60682475e8a8b292b8d718b63a2f023124384dd2f6a220c79
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          curl -fsSLo prometheus.tgz "https://github.com/prometheus/prometheus/releases/download/v${PROMETHEUS_VERSION}/prometheus-${PROMETHEUS_VERSION}.linux-amd64.tar.gz"
+          echo "${PROMETHEUS_SHA256}  prometheus.tgz" | sha256sum -c -
+          tar -xzf prometheus.tgz "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool" && mv "prometheus-${PROMETHEUS_VERSION}.linux-amd64/promtool" bin/
+          curl -fsSLo vmutils.tgz "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/${VMUTILS_VERSION}/vmutils-linux-amd64-${VMUTILS_VERSION}.tar.gz"
+          echo "${VMUTILS_SHA256}  vmutils.tgz" | sha256sum -c -
+          tar -xzf vmutils.tgz vmalert-tool-prod && mv vmalert-tool-prod bin/vmalert-tool
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: verify (Python)
-        run: LOG=/dev/null PYTHON=python C28_REQUIRE_GO=1 scripts/verify.sh --python-only
+        run: LOG=/dev/null PYTHON=python C28_REQUIRE_GO=1 PROMQL_ENGINES_REQUIRED=1 scripts/verify.sh --python-only
 
   chart:
     name: chart (helm ${{ matrix.helm }} lint + template, kubeconform 1.33–1.35)

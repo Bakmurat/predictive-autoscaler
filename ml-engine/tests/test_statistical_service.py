@@ -231,17 +231,19 @@ def test_the_committed_forecast_is_exported_while_untrusted(tmp_path):
 
 
 def held_request(svc, clock, origin, settings=None):
-    """Start a request for `origin` on another thread and hold it while it loads its history; returns (release,
-    errors). Calling release() lets it finish and waits for it."""
+    """Start a request for `origin` on another thread and hold it before it reads its history (reading, it would keep
+    the others for the same history waiting); returns (release, errors). Calling release() lets it finish and waits
+    for it."""
     entered, go, errors = threading.Event(), threading.Event(), []
-    name = f"held-{origin}"
+    name, history = f"held-{origin}", svc._history
 
-    def hook():
+    def hook(bound, token):
         if threading.current_thread().name == name:
             entered.set()
             if not go.wait(15):
                 raise RuntimeError("the held request was never released")
-    svc._test_backend.on_fetch = hook
+        return history(bound, token)
+    svc._history = hook
 
     def work():
         try:
@@ -261,11 +263,9 @@ def held_request(svc, clock, origin, settings=None):
 
 
 def test_a_late_retry_of_an_older_window_never_replaces_the_newest_forecast(tmp_path):
-    backend = Backend()
-    svc, clock = make(tmp_path, backend=backend)
-    svc._test_backend = backend
+    svc, clock = make(tmp_path)
     first = c.response_from_wire(ask(svc, clock, T0))
-    release, errors = held_request(svc, clock, T0)                    # a retry of 00:00, held in its history load
+    release, errors = held_request(svc, clock, T0)                    # a retry of 00:00, held before its history
     newer = c.response_from_wire(ask(svc, clock, T0 + DT))            # 00:05 is issued and published meanwhile
     assert exported(svc)[("latest_window_start_timestamp_seconds", None)] == newer.window_start
     release()                                                         # the old retry finishes last
@@ -359,10 +359,8 @@ def test_a_real_change_of_epoch_takes_the_publication_over(tmp_path):
 
 
 def test_stale_work_of_an_older_epoch_never_restores_its_snapshot(tmp_path):
-    backend = Backend()
     reader = Reader(pa_object(prediction=dict(PREDICTION, updateIntervalSeconds=300)))
-    svc, clock = make(tmp_path, reader=reader, backend=backend)
-    svc._test_backend = backend
+    svc, clock = make(tmp_path, reader=reader)
     old = c.resolve_settings(reader.pa).fingerprint()
     release, errors = held_request(svc, clock, T0, old)               # bound to the old settings, held
     reader.pa = pa_object(prediction=dict(PREDICTION, updateIntervalSeconds=600))
@@ -464,13 +462,14 @@ def test_retention_keeps_the_journal_bounded_without_losing_evidence(tmp_path):
 
 def test_a_late_issuance_is_refused_never_backdated(tmp_path):
     # Codex repro: a backend delayed 310 s still committed a forecast after its first target, stamped with the start time.
+    # (A first read of these two days is two queries: each takes half of the delay.)
     clock = ManualClock(T0 * 1000)
-    svc, _ = make(tmp_path, clock=clock, backend=Backend(on_fetch=lambda: clock.advance(310_000)))
+    svc, _ = make(tmp_path, clock=clock, backend=Backend(on_fetch=lambda: clock.advance(155_000)))
     with pytest.raises(ServiceError) as e:
         ask(svc, clock, T0)
     assert (e.value.status, e.value.reason) == (503, "LeadInsufficient") and svc.store.issuances() == []
     clock2 = ManualClock(T0 * 1000)                       # 100 s late but still before first target - A: issued
-    slow, _ = make(tmp_path / "slow", clock=clock2, backend=Backend(on_fetch=lambda: clock2.advance(100_000)))
+    slow, _ = make(tmp_path / "slow", clock=clock2, backend=Backend(on_fetch=lambda: clock2.advance(50_000)))
     r = c.response_from_wire(ask(slow, clock2, T0))
     assert r.issued_at_ms == (T0 + 110) * 1000 and r.input_received_through_ms == (T0 + 110) * 1000   # actual times
 
@@ -709,7 +708,7 @@ def test_the_challenger_is_selected_only_on_bound_same_policy_costs(tmp_path, mo
     _key, full = svc._costs[("shop", "web-pa")]
     # The controller saw, at each decision, the newest observation its issuance was computed from; the truth only
     # scores. Recompute the replay from the journal with those inputs: the stored costs are exactly that.
-    obs = {ts: v for ts, v, _ in svc.store.observations("signal:" + last["evidence_key"], 0, 10 ** 10)}
+    obs = {ts: v for ts, v, _ in svc.store.observations(observed(svc), 0, 10 ** 10)}
     by_origin = {i.key.decision_origin: i.payload() for i in svc.store.issuances(last["evidence_key"])}
     lo, hi = (w - (last["window_end"] - last["decision_origin"]) for w in full["statistical"]["binding"]["window"])
     controller = {o: obs[b["input_end"]] for o, b in by_origin.items() if lo <= o <= hi}
@@ -978,6 +977,28 @@ def test_costs_follow_late_truth_receipts_and_survive_a_restart(tmp_path, monkey
 
 
 # --- the recorded demand and the central forecast it would have had (/v2/history) -----------------------------------
+
+def observed(svc):
+    """The journal's one series of observations: these tests have one autoscaler on one grid."""
+    (series,), = svc.store._db.execute("SELECT DISTINCT series FROM observations").fetchall()
+    return series
+
+
+def test_a_lead_that_grows_keeps_one_copy_of_the_observations(tmp_path):
+    # A pod that stays pending raises the lead with every decision, and every lead has evidence of its own. Each used to
+    # journal the whole history again: 1.5 GiB in an hour with eight autoscalers, and then no forecast for any of them.
+    reader = Reader()
+    svc, clock = make(tmp_path, reader=reader)
+    epochs, sizes, days = set(), [], int(PREDICTION["historyDays"])
+    for i in range(9):
+        origin = T0 + i * DT
+        reader.pa["status"]["prediction"]["lead"]["seconds"] = 900 + i * DT
+        clock.set(origin * 1000 + 10_000)
+        epochs.add(c.response_from_wire(svc.predict(body(origin, c.resolve_settings(reader.pa).fingerprint()))).calibration_epoch)
+        sizes.append(len(svc.store.observations(observed(svc), 0, 10 ** 11)))
+    assert len(epochs) == 9 and sizes == [days * 86400 // DT + i for i in range(9)]
+    svc.close()
+
 
 def history_pa(dt=300, lead=1200, days=3):
     pa = pa_object({"horizonMinutes": 60, "sampleIntervalSeconds": dt, "updateIntervalSeconds": dt, "historyDays": days,

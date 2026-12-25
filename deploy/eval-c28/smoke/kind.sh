@@ -188,13 +188,13 @@ PY
 # Check 7's classifier: does a PredictionReady (reason, message) prove an answer from the forecast API over the route?
 # Only what the operator derives from a response counts: the trust reasons it copies from the service's answer, a 422
 # refusal, Ready (a verified answer), and an HTTP error status ("ML API returned status", built only from a response read
-# over the verified connection). LeadInsufficient is decided by the operator before any request (v2_reconcile.go
-# readiness), so it proves nothing about the route; a TLS or dial failure is DataUnavailable with a transport error.
+# over the verified connection), whose reason is the service's own. Without that status LeadInsufficient is the
+# operator's, decided before any request (v2_reconcile.go readiness), so it proves nothing about the route; a TLS or
+# dial failure is DataUnavailable with a transport error.
 forecast_api_answered() {
   case "$1" in
     HistoryInsufficient|CalibrationInsufficient|ShadowInsufficient|CoverageLow|RequestRefused|Ready) return 0 ;;
-    DataUnavailable) [[ "$2" == "ML API returned status "* ]] ;;
-    *) return 1 ;;
+    *) [[ "$2" == "ML API returned status "* ]] ;;
   esac
 }
 classifier_self_test() {
@@ -212,6 +212,9 @@ no|SettingsInvalid|invalid settings
 no|EvidenceStale|no qualifying outcome within 900 s
 no||
 yes|DataUnavailable|ML API returned status 503: {"detail":{"error":"DataUnavailable","message":"the newest finalized observation is too old"}}
+yes|HistoryInsufficient|ML API returned status 503: {"detail":{"error":"HistoryInsufficient","message":"no forecast family has the history it needs"}}
+yes|StateUnavailable|ML API returned status 503: {"detail":{"error":"StateUnavailable","message":"the service is at capacity"}}
+yes|LeadInsufficient|ML API returned status 503: {"detail":{"error":"LeadInsufficient","message":"too late to issue for this decision origin"}}
 yes|HistoryInsufficient|trust state Untrusted, reason HistoryInsufficient, service eligibility false
 yes|RequestRefused|forecast refused
 yes|Ready|ready to activate: the forecast passed every check; Recommend mode still makes no writes

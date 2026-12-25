@@ -13,12 +13,17 @@ byte at a time can hold a worker indefinitely. Here the deadline covers every ph
   - the body is read in bounded chunks against a byte cap.
 A body counts only when its framing is complete: Content-Length fully read, or the chunked encoding terminated. A short
 or unframed body is a TransportFailure, never a shorter answer. The response and the connection are closed on every path.
+
+An error names the class of the problem and never quotes the server, nor a library's error, which does (a status line, the
+size of a chunk): a server, or a proxy in front of it, may give the request's credentials back at any place. For the same
+reason the library's error is not kept as the cause: a traceback would print it.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import http.client
+import os
 import socket
 import ssl
 import threading
@@ -26,6 +31,7 @@ import time
 import urllib.parse
 from typing import Dict, Optional, Tuple
 
+_NO_TRUSTED_ISSUER = (2, 18, 19, 20, 21)    # OpenSSL's verify codes: self-signed, or its issuer is not known here
 RESOLVER_SLOTS = 4
 _resolver = concurrent.futures.ThreadPoolExecutor(max_workers=RESOLVER_SLOTS, thread_name_prefix="bounded-http-dns")
 _resolver_slots = threading.BoundedSemaphore(RESOLVER_SLOTS)   # held from submission until the lookup has finished
@@ -45,8 +51,8 @@ def _resolve(host: str, port: int, timeout: float):
         return fut.result(timeout=timeout)
     except concurrent.futures.TimeoutError as e:
         raise DeadlineExceeded(f"name resolution of {host} exceeded the deadline") from e
-    except OSError as e:
-        raise TransportFailure(f"name resolution of {host} failed: {e}") from e
+    except (OSError, UnicodeError):                               # UnicodeError: no name that DNS can hold
+        raise TransportFailure(f"name resolution of {host} failed") from None
 
 
 class TransportFailure(Exception):
@@ -57,8 +63,26 @@ class DeadlineExceeded(TransportFailure):
     pass
 
 
+class UnknownAuthority(TransportFailure):
+    """The server's certificate is not signed by a CA that this client trusts."""
+
+
 class BodyTooLarge(Exception):
     pass
+
+
+def _failure(e: Exception) -> TransportFailure:
+    """A failed connection or exchange by its class (module docstring). All that is kept of e are the words for a number:
+    the system's for an errno, OpenSSL's for a verify code (they name the host that was asked for, no other)."""
+    if isinstance(e, ssl.SSLCertVerificationError):
+        if e.verify_code in _NO_TRUSTED_ISSUER:
+            return UnknownAuthority("certificate signed by unknown authority")
+        return TransportFailure(f"the certificate cannot be verified: {e.verify_message}")
+    if isinstance(e, TimeoutError):
+        return TransportFailure("timed out")
+    if isinstance(e, OSError) and not isinstance(e, ssl.SSLError) and e.errno:
+        return TransportFailure(os.strerror(e.errno).lower())
+    return TransportFailure("the connection was cut or the answer is not valid HTTP (check http or https, and the port)")
 
 
 def _try_timeout(sock, seconds: float) -> None:
@@ -134,14 +158,14 @@ def bounded_request(method: str, url: str, *, body: Optional[bytes] = None, head
                     raise
                 except OSError as e:
                     candidate.close()
-                    errors.append(f"{addr}: {e}")
+                    errors.append(str(_failure(e)))
                     if expired.is_set() or time.monotonic() >= deadline:
-                        raise DeadlineExceeded(f"connecting to {host} exceeded the deadline") from e
+                        raise DeadlineExceeded(f"connecting to {host} exceeded the deadline") from None
                     continue
                 sock = candidate
                 break
             if sock is None:
-                raise TransportFailure(f"could not connect to {host}: {'; '.join(errors)}")
+                raise TransportFailure(f"could not connect to {host}: {'; '.join(dict.fromkeys(errors))}")
             with lock:
                 live["sock"] = sock.dup()    # survives wrap_socket and http.client closing `sock`
             if expired.is_set():
@@ -154,7 +178,10 @@ def bounded_request(method: str, url: str, *, body: Optional[bytes] = None, head
             conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(host, port)
             conn.sock = sock   # use our connected, watched socket; http.client never opens another
             path = (u.path or "/") + (f"?{u.query}" if u.query else "")
-            conn.request(method, path, body=body, headers=headers or {})
+            try:
+                conn.request(method, path, body=body, headers=headers or {})
+            except (http.client.InvalidURL, ValueError):          # both quote what they do not send
+                raise TransportFailure("the URL or a header has a character that cannot be sent") from None
             _try_timeout(sock, remaining())
             resp = conn.getresponse()
             chunks, size = [], 0
@@ -173,14 +200,14 @@ def bounded_request(method: str, url: str, *, body: Optional[bytes] = None, head
                 if resp.length is None:
                     raise TransportFailure("unframed response (neither Content-Length nor chunked)")
                 if resp.length > 0:
-                    raise TransportFailure(f"truncated response: {resp.length} bytes missing")
+                    raise TransportFailure(f"truncated response: it ended after {size} bytes")
             return resp.status, b"".join(chunks)
         except (BodyTooLarge, TransportFailure):
             raise
         except (OSError, http.client.HTTPException, ssl.SSLError, ValueError) as e:
             if expired.is_set() or time.monotonic() >= deadline:
-                raise DeadlineExceeded(f"exchange exceeded its {deadline_s:g} s deadline") from e
-            raise TransportFailure(f"{type(e).__name__}: {e}") from e
+                raise DeadlineExceeded(f"exchange exceeded its {deadline_s:g} s deadline") from None
+            raise _failure(e) from None
     finally:
         timer.cancel()
         with lock:

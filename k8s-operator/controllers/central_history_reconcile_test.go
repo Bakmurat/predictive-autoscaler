@@ -64,8 +64,8 @@ func (r *recording) serve(t *testing.T, live func() *autoscalerv1alpha1.Predicti
 		s, _ := resolveV2Settings(a.Spec)
 		h := recordedDemand(origin-origin%86400-(s.HistoryDays+1)*86400, int(s.HistoryDays)+2, never, false)
 		h = between(h, origin-s.SettlementSeconds-s.HistoryDays*86400+60, origin-s.SettlementSeconds)
-		h.Schema, h.ModelRecipe, h.AutoscalerUID, h.Generation, h.TargetUID = centralHistorySchema, "seasonal-naive/daily@1", // v2Wire's
-			q.AutoscalerUID, q.AutoscalerGeneration, q.TargetUID
+		h.Schema, h.ModelRecipe, h.AutoscalerUID, h.Generation, h.TargetUID = centralHistorySchema, historyRecipe, q.AutoscalerUID,
+			q.AutoscalerGeneration, q.TargetUID
 		h.QuerySHA256, h.SettingsSHA256, h.LeadSeconds = q.MetricQuerySHA256, q.SettingsSHA256, int64(a.Status.Prediction.Lead.Seconds)
 		if r.edit != nil {
 			r.edit(q, h)
@@ -107,11 +107,11 @@ func TestAFreshInstallUsesTheForecastFromTheRecordedDemand(t *testing.T) {
 	if !st.InUse || st.Reason != "NetBenefit" || d.DesiredReplicas != 7 || d.ReactiveReplicas != 5 || d.AppliedReplicas != 7 {
 		t.Fatalf("the second decision uses the forecast: %+v, desired %d", st, d.DesiredReplicas)
 	}
-	if len(st.Days) != 8 || st.Days[7].Date != "2026-11-06" || st.Days[7].MeasuredSeconds != 43080 {
-		t.Fatalf("days: %+v", st.Days)
+	if d := st.Days[len(st.Days)-1]; len(st.Days) != 8 || d.Date != "2026-11-06" || d.MeasuredSeconds != 43080+60 || d.HistorySeconds != 43080 || d.ObservedSeconds != 60 {
+		t.Fatalf("today is replayed up to 11:58 and goes on live from the first decision: %+v", st.Days)
 	}
-	for _, d := range st.Days {
-		if d.HistorySeconds != d.MeasuredSeconds || d.ShortageSavedSeconds <= 0 || d.ReplicaSeconds < d.MeasuredSeconds {
+	for _, d := range st.Days[:7] {
+		if d.MeasuredSeconds != 86340 || d.HistorySeconds != 86340 || d.ObservedSeconds != 0 || d.ShortageSavedSeconds <= 0 || d.ReplicaSeconds < d.MeasuredSeconds {
 			t.Fatalf("a replayed day: %+v", d)
 		}
 	}
@@ -121,8 +121,8 @@ func TestAFreshInstallUsesTheForecastFromTheRecordedDemand(t *testing.T) {
 		!strings.HasPrefix(h.Summary, "9 judged days up to 2026-11-05: the forecast would have been allowed on 9;") {
 		t.Fatalf("report: %+v", h)
 	}
-	st, _ = f.decide(t, 2) // the operator goes on where the recording ended: the gap to it is not compared
-	if d := st.Days[7]; d.MeasuredSeconds != 43140 || d.HistorySeconds != 43080 {
+	st, _ = f.decide(t, 2)
+	if d := st.Days[7]; d.MeasuredSeconds != 43200 || d.HistorySeconds != 43080 || d.ObservedSeconds != 120 {
 		t.Fatalf("today goes on live: %+v", d)
 	}
 	// A restart continues from the published days and report, and has nothing to ask.
@@ -130,11 +130,14 @@ func TestAFreshInstallUsesTheForecastFromTheRecordedDemand(t *testing.T) {
 	if again, _ := f.decide(t, 3); !again.InUse || !reflect.DeepEqual(again.Days, st.Days) || !reflect.DeepEqual(again.History, st.History) || rec.asked.Load() != 1 {
 		t.Fatalf("after a restart: asked %d, %+v", rec.asked.Load(), again)
 	}
-	// The operator was away for most of a day: that day comes from the recording too.
-	if st, _ = f.decide(t, 1440); !st.InUse || !strings.HasPrefix(st.Message, "6 measured days of the last 7") || rec.asked.Load() != 2 {
-		t.Fatalf("after a day's absence: asked %d, %+v", rec.asked.Load(), st)
+	// The operator was away for two days. The day it missed whole comes from the recording too, and so does today up to now. The
+	// day it left on keeps what it saw: half of it is missing, and it does not count.
+	live := st.Days[7]
+	if st, _ = f.decide(t, 2880); !st.InUse || !strings.HasPrefix(st.Message, "5 measured days of the last 7") || rec.asked.Load() != 2 {
+		t.Fatalf("after two days' absence: asked %d, %+v", rec.asked.Load(), st)
 	}
-	if st, _ = f.decide(t, 1441); !strings.HasPrefix(st.Message, "7 measured days") || len(st.Days) != 8 || st.Days[6].Date != "2026-11-06" || st.Days[6].HistorySeconds != 86400 {
+	if st, _ = f.decide(t, 2881); !strings.HasPrefix(st.Message, "6 measured days") || len(st.Days) != 8 || st.Days[5] != live ||
+		st.Days[6].Date != "2026-11-07" || st.Days[6].HistorySeconds != 86340 || st.Days[7].HistorySeconds != 43080 {
 		t.Fatalf("the missed day is replayed: %+v", st)
 	}
 }
@@ -345,7 +348,7 @@ func TestAShortRecordingCountsAsFarAsItGoes(t *testing.T) {
 	}
 	st, d := f.decide(t, 11)
 	if st.Reason != "EvidenceCollecting" || strings.Contains(st.Message, "no replay") || d.AppliedReplicas != 5 ||
-		len(st.Days) != 3 || st.Days[0].Date != "2026-11-04" || st.Days[1].HistorySeconds != 86400 {
+		len(st.Days) != 3 || st.Days[0].Date != "2026-11-04" || st.Days[1].HistorySeconds != 86340 {
 		t.Fatalf("%+v, applied %d", st, d.AppliedReplicas)
 	}
 	if want := "too little recorded traffic: 2 complete UTC days with data in the last 14 days, and a day is judged from 5 on: one to look back on, 3 as evidence, each with a forecast for at least half of it, and the day itself"; st.History.Summary != want {
@@ -374,7 +377,7 @@ func TestTheHistoryIsRefreshedEveryDay(t *testing.T) {
 	untouched := func(days []autoscalerv1alpha1.CentralForecastDay) bool {
 		return reflect.DeepEqual(days, live) && days[0].HistorySeconds == 0 && days[0].ShortageSavedSeconds == -7000
 	}
-	if !untouched(live) || st.Days[3].HistorySeconds != 86400 {
+	if today := st.Days[7]; !untouched(live) || st.Days[3].HistorySeconds != 86340 || today.HistorySeconds != 43200 || today.ObservedSeconds != 120 {
 		t.Fatalf("days: %+v", st.Days)
 	}
 	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Behavior.CentralForecast.ShortageCost = 5000 })
@@ -392,7 +395,7 @@ func TestTheHistoryIsRefreshedEveryDay(t *testing.T) {
 	}
 	f.decide(t, 725)
 	if st, _ = f.decide(t, 726); rec.asked.Load() != 4 || utcDate(st.History.To.Time) != "2026-11-07" || len(st.Days) != 8 || !untouched(st.Days[3:6]) ||
-		st.Days[6].HistorySeconds != 86400 {
+		st.Days[6].HistorySeconds != 43200 { // the day the evidence began on: up to its first decision, once
 		t.Fatalf("after midnight: asked %d: %+v", rec.asked.Load(), st)
 	}
 	for _, m := range []int{735, 736, 1000, 1441, 2159, 2164} {
@@ -478,6 +481,35 @@ func TestTheReplayWaitsForASlowStart(t *testing.T) {
 	st, _ := f.decide(t, 4)
 	if rec.asked.Load() != 1 || st.Reason != "NetBenefit" || st.History.StartupDelaySeconds != 120 {
 		t.Fatalf("asked %d, %+v", rec.asked.Load(), st)
+	}
+}
+
+// A replay that is due waits while the decisions are not compared, and while the days reach further than the clock, which went
+// back: what it would be put beside is not known then.
+func TestNoHistoryIsAskedForWhileTheEvidenceStands(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, nil)
+	f.decide(t, 0)
+	f.decide(t, 1)
+	price := func(cost int32) { // a new price makes a replay due
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Behavior.CentralForecast.ShortageCost = cost })
+	}
+	for _, c := range []struct {
+		minute   int
+		cost     int32
+		replicas int32
+		asked    int32
+	}{
+		{29, 120, 5, 1}, {30, 120, 5, 1}, {25, 130, 5, 1}, {29, 130, 5, 1}, {30, 130, 5, 2}, // back by five minutes, until 12:30 comes again
+		{50, 140, 0, 2}, {51, 140, 0, 2}, {52, 140, 5, 3}, // paused, and resumed
+	} {
+		price(c.cost)
+		scaleTo(t, f, c.replicas)
+		if f.decide(t, c.minute); rec.asked.Load() != c.asked {
+			t.Fatalf("minute %d: asked %d times, want %d", c.minute, rec.asked.Load(), c.asked)
+		}
+	}
+	if st, _ := f.decide(t, 53); st.History.ShortageCost != 140 || st.Reason != "NetBenefit" {
+		t.Fatalf("%+v", st)
 	}
 }
 

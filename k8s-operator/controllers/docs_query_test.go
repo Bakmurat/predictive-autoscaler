@@ -97,7 +97,7 @@ func TestTheQuickstartsQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 		if why := notReplayable(compiled.Query); why != "" {
 			t.Errorf("%s: not replayable for %q", pa.Name, why)
 		}
-		if !strings.Contains(source.Query, "max_over_time(avg(count_over_time(") || !strings.Contains(source.Query, "and count(last_over_time(") {
+		if !strings.Contains(source.Query, "* clamp_max(lifetime(") || !strings.Contains(source.Query, "and count(last_over_time(") {
 			t.Errorf("%s: the demo's store is VictoriaMetrics, so its query must be the guide's form for it:\n%s", pa.Name, source.Query)
 		}
 		seen[pa.Name] = source.Query

@@ -1,11 +1,14 @@
 package controllers
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -197,6 +200,29 @@ func TestAnOutageThatSlowsTheOtherPodsRemovesNone(t *testing.T) {
 				t.Fatalf("after the window: %+v", d)
 			}
 		})
+	}
+}
+
+// Somebody rolls out a fix in the middle of an outage. Until the new ReplicaSet exists no pod can be attributed to a start,
+// but the lost ones still count: the fleet stays.
+func TestAChangedTemplateDoesNotEndAnOutage(t *testing.T) {
+	f := readinessHarness(t)
+	serveReplicaSetPods(t, &v2Fixture{r: f.r, req: f.req})(lostPods(5)...)
+	f.becomes(t, 5, "2400")
+	for i := 0; i < 12; i++ {
+		if i == 2 {
+			var dep appsv1.Deployment
+			if err := f.r.Get(context.Background(), f.req.NamespacedName, &dep); err != nil {
+				t.Fatal(err)
+			}
+			dep.Spec.Template.Spec.Containers = append(dep.Spec.Template.Spec.Containers, corev1.Container{Name: "fix", Image: "nginx:2"})
+			if err := f.r.Update(context.Background(), &dep); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if d := f.after(t, time.Minute); d.Action != "hold_not_ready" || d.AppliedReplicas != 10 {
+			t.Fatalf("minute %d: %+v", i+1, d)
+		}
 	}
 }
 

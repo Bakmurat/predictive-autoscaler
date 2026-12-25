@@ -9,7 +9,7 @@ import hashlib
 PERIOD = 1800            # seconds from one wave to the next; divides 86400
 HIGH = 480               # how long a wave lasts, both ramps included
 RAMP = 30                # seconds from the low rate to the high one
-LOW_RPS, HIGH_RPS = 15.0, 130.0
+LOW_RPS, HIGH_RPS = 15.0, 140.0     # with the noise always one pod and always six (25 a second each): the counts repeat too
 NOISE = 0.05
 
 

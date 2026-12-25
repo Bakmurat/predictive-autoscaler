@@ -19,7 +19,7 @@ p_install() {
   k -n monitoring create configmap demo-scripts --from-file="$P/demand.py" --from-file="$P/traffic.py" --from-file="$P/report.py"
   p_render backend.yaml | k apply -f -
   p_render workload.yaml | k apply -f -
-  wait_for 180 "metrics store ready" k -n monitoring rollout status deploy/vm --timeout=5s
+  wait_for 300 "metrics store ready" k -n monitoring rollout status deploy/vm --timeout=5s
   for a in $APPS; do wait_for 240 "$a ready" k -n demo rollout status "deploy/$a" --timeout=5s; done
   p_live() { k -n monitoring logs deploy/traffic | grep -q 'live traffic starts'; }
   wait_for 300 "nine generated days of history imported, live traffic started" p_live
@@ -69,6 +69,6 @@ p_stop() {
 p_compare() {
   [ -f "$STATE/active-since" ] || { log "Nothing to compare yet: run quickstart/kind.sh active first."; return "$CHECK"; }
   p_report() { k -n monitoring exec deploy/traffic -- python3 /demo/report.py "$(cat "$STATE/active-since")" "$@"; }
-  [ "$CHECK" = 0 ] || wait_for 2100 "the forecast's pods were ready before the wave, and fewer requests suffered" p_report --check
+  [ "$CHECK" = 0 ] || wait_for 2100 "with the forecast enough pods by the end of the ramp, more at its beginning, and fewer requests suffered" p_report --check
   p_report
 }

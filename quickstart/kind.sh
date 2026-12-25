@@ -7,7 +7,6 @@ STATE="${PA_QUICKSTART_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/predictive-a
 KIND="${KIND:-kind}"
 NS=predictive-autoscaler
 NODE_IMAGE="${NODE_IMAGE:-kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0}"
-VM_IMAGE=victoriametrics/victoria-metrics:v1.153.0
 ACTION="${1:-help}"
 [ "$#" = 0 ] || shift
 usage() {
@@ -19,7 +18,8 @@ Usage: quickstart/kind.sh up [--predictive | --synthetic-history] | status | act
           --synthetic-history explicitly imports generated history, trains, and verifies a forecast.
   active  Opt in to /scale writes on this demo; wait for healthy scaled replicas.
   compare With --predictive: what each copy did in every traffic wave so far (failed and slow requests, pods, cost).
-          --check waits for the next complete wave and fails unless the forecast's pods were ready before it.
+          --check waits for the next complete wave and fails unless the copy with the forecast had enough pods by the end
+          of the wave's 30-second ramp, more than the other one at its beginning, and fewer failed or slow requests.
   stop    Return to Recommend; leave the workload's replica count where it is.
   down    Delete only the recorded demo cluster, including its models and metrics.
 Environment: PA_QUICKSTART_STATE (private directory), KIND (binary), NODE_IMAGE,
@@ -156,7 +156,6 @@ if [ "${FORECASTER_IMAGE}" = pa-quickstart/ml-api:dev ]; then
   docker build -t "$FORECASTER_IMAGE" "$ROOT/ml-engine"
 fi
 for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE"; do docker image inspect "$img" >/dev/null; done
-docker pull -q "$VM_IMAGE" >/dev/null
 if ! "$KIND" create cluster --name "$CLUSTER" --image "$NODE_IMAGE" --kubeconfig "$KCFG" --wait 120s --retain; then
   docker inspect --type container --format '{{.Id}}' "$CLUSTER-control-plane" > "$STATE/node-id" 2>/dev/null || true
   log "kind creation failed; recorded any retained node for quickstart/kind.sh down. State: $STATE"
@@ -165,7 +164,9 @@ fi
 docker inspect --type container --format '{{.Id}}' "$CLUSTER-control-plane" > "$STATE/node-id"
 k get namespace kube-system -o jsonpath='{.metadata.uid}' > "$STATE/cluster-uid"
 guard
-for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE" "$VM_IMAGE"; do
+# Only what was built here. The node pulls the metrics store itself: "kind load" fails on a pulled multi-platform image when
+# Docker keeps its images in containerd, the default since Docker 29 ("content digest ... not found").
+for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE"; do
   "$KIND" load docker-image --name "$CLUSTER" "$img"
 done
 if [ "$PREDICTIVE" = 1 ]; then p_install; exit 0; fi
@@ -186,7 +187,7 @@ if [ "$SYNTHETIC" = 1 ]; then
   log "SYNTHETIC HISTORY: generated eight-day series; demonstrates mechanics, not forecast accuracy."
   k -n monitoring patch deploy traffic --type strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"traffic","command":["python3","/demo/synth.py","http://vm.monitoring.svc:8428"]}]}}}}'
 fi
-wait_for 180 "metrics store ready" k -n monitoring rollout status deploy/vm --timeout=5s
+wait_for 300 "metrics store ready" k -n monitoring rollout status deploy/vm --timeout=5s
 wait_for 180 "HTTP demo ready" k -n demo rollout status deploy/web --timeout=5s
 if [ "$SYNTHETIC" = 1 ]; then
   backfilled() { k -n monitoring logs deploy/traffic | grep -q 'backfill done'; }

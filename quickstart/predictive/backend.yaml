@@ -10,7 +10,7 @@ spec:
       containers:
         - name: vm
           image: victoriametrics/victoria-metrics:v1.153.0
-          imagePullPolicy: Never
+          imagePullPolicy: IfNotPresent
           args: ["-retentionPeriod=30d", "-search.latencyOffset=0s", "-search.disableCache", "-memory.allowedPercent=60"]
           ports: [{containerPort: 8428}]
           resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}

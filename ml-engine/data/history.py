@@ -5,13 +5,15 @@ accepts a query from a request body. The window is server-controlled: HISTORY_HO
 boundary, sampled on that grid. The answer must be one complete series of finite, non-negative per-second rates on the
 grid; anything else is refused rather than repaired. Gaps (missing samples) are kept as gaps; the downstream gap policy
 (gapfill) handles them as before. The one req/s -> req/min conversion of the service happens here. The exchange is
-bounded as a whole (data.bounded_http: a hard deadline over headers and body, and a body cap).
+bounded as a whole (data.bounded_http: a hard deadline over headers and body, and a body cap). No error quotes the answer
+(data.metrics_store says why): a sample is named by its number.
 """
 
 from __future__ import annotations
 
 import json
 import math
+import sys
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Dict, List, Optional, Tuple
@@ -73,19 +75,19 @@ def query_history(base_url: str, query: str, *, now: Optional[datetime] = None, 
         raise HistoryRefused(f"metrics backend refused the query: HTTP {status}")
     try:
         doc = json.loads(body)
-    except ValueError as e:
-        raise HistoryRefused(f"history answer is not JSON: {e}") from e
+    except (ValueError, RecursionError):                          # RecursionError: nested too deep
+        raise HistoryRefused("history answer is not JSON") from None
     return _parse_series(doc, start, end)
 
 
 def _number(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    """A finite number that fits a float: JSON has integers that do not."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= sys.float_info.max
 
 
 def _parse_series(doc, start: datetime, end: datetime) -> List[Dict]:
     if not isinstance(doc, dict) or doc.get("status") != "success":
-        status = doc.get("status") if isinstance(doc, dict) else type(doc).__name__
-        raise HistoryRefused(f"history query status {status!r}")
+        raise HistoryRefused("history query: the status is not success")
     if doc.get("isPartial"):
         raise HistoryRefused("partial history answer")
     data = doc.get("data")
@@ -97,30 +99,30 @@ def _parse_series(doc, start: datetime, end: datetime) -> List[Dict]:
     values = result[0].get("values")
     if not isinstance(values, list):
         raise HistoryRefused("series without values")
-    lo, hi = start.timestamp(), end.timestamp()
+    lo, hi, n = start.timestamp(), end.timestamp(), len(values)
     out, last = [], None
-    for sample in values:
+    for i, sample in enumerate(values, 1):
         if not (isinstance(sample, list) and len(sample) == 2):
-            raise HistoryRefused(f"malformed sample {sample!r}")
+            raise HistoryRefused(f"malformed sample ({i} of {n})")
         ts, raw = sample
-        if not _number(ts) or not math.isfinite(ts):
-            raise HistoryRefused(f"malformed sample timestamp {ts!r}")
+        if not _number(ts):
+            raise HistoryRefused(f"malformed sample timestamp ({i} of {n})")
         if ts != int(ts) or int(ts) % STEP_SECONDS != 0:
-            raise HistoryRefused(f"sample at {ts} is off the {STEP_SECONDS} s grid")
+            raise HistoryRefused(f"sample {i} of {n} is off the {STEP_SECONDS} s grid")
         if not (lo <= ts <= hi):
-            raise HistoryRefused(f"sample at {ts} is outside the requested window")
+            raise HistoryRefused(f"sample {i} of {n} is outside the requested window")
         if last is not None and ts <= last:
-            raise HistoryRefused(f"duplicate or unordered sample at {ts}")
+            raise HistoryRefused(f"duplicate or unordered sample ({i} of {n})")
         last = ts
         if not (isinstance(raw, str) or _number(raw)):
-            raise HistoryRefused(f"non-numeric sample {raw!r}")
+            raise HistoryRefused(f"sample {i} of {n} is not a number")
         try:
             rps = float(raw)
-        except (TypeError, ValueError) as e:
-            raise HistoryRefused(f"non-numeric sample {raw!r}") from e
+        except ValueError:
+            raise HistoryRefused(f"sample {i} of {n} is not a number") from None
         rpm = rps * 60.0  # the one req/s -> req/min conversion of the service
         if not math.isfinite(rps) or rps < 0 or not math.isfinite(rpm):
-            raise HistoryRefused(f"sample {raw!r} is not a finite, non-negative rate")
+            raise HistoryRefused(f"sample {i} of {n} is not a finite, non-negative rate")
         out.append({"timestamp": datetime.fromtimestamp(int(ts), tz=timezone.utc).replace(tzinfo=None).isoformat(),
                     "value": rpm})
     return out

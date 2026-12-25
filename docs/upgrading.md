@@ -36,6 +36,26 @@ The sections below say what changed. The steps are always the same:
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
 
+## What counts as evidence for the central forecast (CRD revision 9)
+
+This concerns autoscalers with `behavior.centralForecast`, and the last point every one with engine `statistical`. There is
+no new spec field. Revision 9 adds `status.centralForecast.observedUntil` and, in `status.centralForecast.days[]`,
+`observedSeconds` and `outageSeconds`. Apply the CRD before the operator, as for every revision: an older one would drop
+these fields, so the operator waits, unready, until revision 9 is installed.
+
+- **The evidence starts again once**, because its days are counted in another way: each second once, on its own day, and
+  the last minute of a day not at all ([configuration.md](configuration.md#central-forecast-preview)). Where the recorded
+  demand can be replayed, it is there again within two decisions. Otherwise the forecast is out until enough days are
+  collected.
+- **What the operator saw itself is no longer replaced by a replay.** A day that it missed for some hours used to be filled
+  from the metrics store. It now keeps what was seen, and does not count when more than a tenth is missing. A day that the
+  operator missed whole is replayed as before.
+- **Queries with `delta` or `idelta` are no longer replayed**: next to a gap in the samples VictoriaMetrics answers them
+  differently for a past time. Write the rate with `rate`, in [your store's form](configuration.md#the-request-rate-query).
+  Another query starts the evidence again, too.
+- **Decisions now start at the multiples of the decision interval**, so that a live day and a replayed one see the same
+  rates. With `prediction.updateIntervalSeconds: 120` on a grid of 60 seconds these are the even minutes.
+
 ## Evidence from history for the central forecast (CRD revision 8)
 
 **Before you apply this CRD, look at the autoscalers that set `behavior.centralForecast`.** Revision 8 accepts it only
@@ -65,6 +85,35 @@ with `operator.useCentralForecast: true`. Until now it needed three live days of
 and a central forecast that paid for itself on them raises the replica count from the second decision on. The limits do
 not change: the predictive-extra cap (2 replicas or 50 % by default) and `maxReplicas`. To read the report first, set
 `spec.mode: Recommend` before you upgrade.
+
+## Statistical engine: the history is read once, short gaps are bridged (no new CRD revision)
+
+This concerns only autoscalers with `engine: statistical`.
+
+- **Much smaller queries.** The forecasting service read the whole history again for every request: 20,160 points a
+  minute with 14 days and a 60-second step. It now keeps the history in memory and asks only for what is new
+  ([numbers](configuration.md#what-the-statistical-service-reads-from-the-metrics-store)). After the upgrade, and after
+  every restart of the service, the history is loaded once, in one query per day. Until then decisions are reactive and
+  `PredictionReady` says how many days are loaded.
+- **The journal no longer fills up behind two Prometheus replicas.** They answer with slightly different rates, and the
+  service kept every difference for good. It now keeps the newest 100,000 of them. A journal that is full of them gets its
+  room back step by step.
+- **One failed scrape yesterday no longer stops the seasonal-naive forecast.** For a point missing in a gap of at most
+  five minutes the forecast takes the higher of the two measured rates around the gap. A longer gap stops it as before,
+  and with a step of 360 seconds or more one missing point is already longer. The recorded rates are not changed.
+- **The evidence for the seasonal-naive upper bound starts again.** The gap rule can change its values, so the forecast
+  has a new recipe name, `seasonal-naive/daily/v2`, and old results do not count for it. A forecast that was `Trusted`
+  has to earn it again: **about three days with the validated configuration, and decisions are reactive meanwhile**. A
+  trusted statistical (E1) forecast waits with it. The evidence for a [central
+  forecast](configuration.md#central-forecast-preview) is the operator's own and goes on.
+- **`PredictionReady` shows the forecasting service's own reason** when the service cannot answer:
+  `HistoryInsufficient`, `StateUnavailable`, `LeadInsufficient` or `IdentityMismatch`. Until now all of them were
+  `DataUnavailable`. If you have alerts or dashboards of your own on
+  `predictive_autoscaler_condition_reason{type="PredictionReady"}`, check them.
+
+**Rolling back** the forecasting service: an older version cannot go on with a journal this one has written to; it
+answers HTTP 500 and decisions stay reactive. Move `/state/journal.sqlite*` away on its volume and restart it. It then
+starts without evidence.
 
 ## Central forecast, preview (CRD revision 7)
 

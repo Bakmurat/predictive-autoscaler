@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -49,6 +50,49 @@ def legacy(url):
 
 READERS = {"query_history": v1, "read_rps_history": v2, "collector": legacy}
 every_reader = pytest.mark.parametrize("reader", READERS.values(), ids=READERS.keys())
+
+# What the access settings of the leak tests hold: the same as in the operator's test. No six characters in a row of them
+# are part of any message.
+TOKEN, USER, PASSWORD, TENANT, NUMBER = "zq7-Kx9w.Vt4~Jp2", "uq8Hn3xB", "Wz5!mR7+kD9~", "tQ6-yL2f_8Gs", "739184291737200"
+PLAIN = {"X-Scope-OrgID": TENANT, "X-Account": NUMBER}
+WITH_TOKEN = {"files": {"token": TOKEN}, "headers": PLAIN}
+every_echo = pytest.mark.parametrize("echo", PARITY["echoes"], ids=lambda e: e["name"])
+FILL = {"type": "matrix", "zeros": "0" * 400, "deep": "[" * 100_000, "filler": "x" * (11 << 20)}
+
+
+def quotes(text):
+    """The parts of the access settings that a text repeats."""
+    texts = [TOKEN, USER, PASSWORD, TENANT, base64.b64encode(f"{USER}:{PASSWORD}".encode()).decode()]
+    parts = [t[i:i + 6] for t in texts for i in range(len(t) - 5)] + [NUMBER[i:i + 8] for i in range(4)]
+    return [p for p in parts if p in text]
+
+
+def wire(echo, h):
+    """The answer of the parity table to the request h (echoes_about), as it goes over the wire: each character is a byte."""
+    answer = echo.get("answer")
+    if answer is None:
+        body = echo.get("body")
+        if body is None:
+            body = '{"status":"success","data":{"resultType":"{type}","result":[{"values":[%s]}]}}' % echo["sample"]
+        answer = (f"HTTP/1.1 {echo.get('status', 200)} {{authorization}}\r\nContent-Length: {{length}}\r\n"
+                  f"WWW-Authenticate: {{authorization}}\r\n\r\n{body}")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(h.path).query))
+    step = {"10m": 600, "1m": 60}.get(q["step"]) or int(q["step"].rstrip("s"))
+    authorization = h.headers.get("Authorization") or f"Tenant {h.headers['X-Scope-OrgID']}"
+    for name, value in {"authorization": authorization, "credential": authorization.partition(" ")[2],
+                        "tenant": h.headers["X-Scope-OrgID"], "number": h.headers["X-Account"],
+                        "time": str(int(q["end"]) // step * step), **FILL}.items():
+        answer = answer.replace("{%s}" % name, value)
+    head, end, body = answer.partition("\r\n\r\n")
+    return (head.replace("{length}", str(len(body))) + end + body).encode("latin-1")
+
+
+def words(echo):
+    """What the readers of a history say of this answer; "" when they may accept it."""
+    says = echo.get("says", "")
+    if "status" in echo:
+        return PARITY["refused"].get(str(echo["status"]), f"HTTP {echo['status']}")
+    return (says if isinstance(says, str) else says.get("service", "")).replace("{type}", "matrix")
 
 
 class Store:
@@ -105,6 +149,33 @@ def store():
     for s in made:
         s.httpd.shutdown()
         s.httpd.server_close()
+
+
+@pytest.fixture
+def hostile(store):
+    """A store, or a proxy in front of it, that gives the request's headers back at the place that the table says."""
+    def answer(echo, h):
+        try:
+            h.wfile.write(wire(echo, h))
+        except OSError:                             # the client has read enough
+            pass
+    return lambda echo: store(answer=lambda h: answer(echo, h))
+
+
+@pytest.fixture
+def said(caplog, capfd):
+    """said(call) -> (its result or None, all that came out of it: the error with its causes, the log and both outputs)."""
+    def run(call):
+        caplog.clear()
+        capfd.readouterr()
+        result, error = None, ""
+        with caplog.at_level(logging.DEBUG):
+            try:
+                result = call()
+            except (Exception, SystemExit) as e:
+                error = "".join(traceback.format_exception(e))
+        return result, error + caplog.text + "".join(capfd.readouterr())
+    return run
 
 
 @pytest.fixture
@@ -221,7 +292,9 @@ def test_every_reader_reads_the_mounted_secret_for_each_request(store, access, c
 @pytest.fixture(scope="module")
 def pki(tmp_path_factory):
     """store, other: self-signed certificates for 127.0.0.1 (their own CAs). issued: signed by `middle`, an
-    intermediate CA whose certificate is not self-signed (what a private PKI often gives out as its ca.crt)."""
+    intermediate CA whose certificate is not self-signed (what a private PKI often gives out as its ca.crt). named,
+    namesake, elsewhere (for another host) and expired have the token as their name, as a store can make them after the
+    first query."""
     if shutil.which("openssl") is None:
         pytest.skip("openssl not available to make throwaway certificates")
     d = tmp_path_factory.mktemp("pki")
@@ -238,14 +311,21 @@ def pki(tmp_path_factory):
         openssl("req", "-new", *key, "-subj", f"/CN={name}", "-keyout", f"{name}.key", "-out", f"{name}.csr")
         openssl("x509", "-req", "-in", f"{name}.csr", "-CA", f"{by}.crt", "-CAkey", f"{by}.key", "-set_serial", "7",
                 "-days", "1", "-extfile", f"{name}.ext", "-out", f"{name}.crt")
+    for name, also, days in (("named", ",DNS:localhost", 1), ("namesake", "", 1), ("elsewhere", "", 1),
+                             ("expired", ",DNS:localhost", -1)):
+        (d / f"{name}.ext").write_text(f"subjectAltName=DNS:{TOKEN}{also}\n")
+        openssl("req", "-new", *key, "-subj", f"/CN={TOKEN}", "-keyout", f"{name}.key", "-out", f"{name}.csr")
+        openssl("x509", "-req", "-in", f"{name}.csr", "-signkey", f"{name}.key", "-days", days, "-extfile", f"{name}.ext",
+                "-out", f"{name}.crt")
     return d
 
 
 @every_reader
 def test_a_private_ca_is_the_only_one_trusted(store, access, caplog, pki, tmp_path, reader):
     s = store(certificate=(pki / "store.crt", pki / "store.key"))
+    untrusted = "certificate signed by unknown authority (check prometheus.caSecret)"        # as the operator says it
     ok, said = read(reader, s.url, caplog)
-    assert not ok and "CERTIFICATE_VERIFY_FAILED" in said               # the system roots do not know a private CA
+    assert not ok and untrusted in said                                 # the system roots do not know a private CA
     ca = tmp_path / "ca.crt"
     shutil.copy(pki / "store.crt", ca)
     access(ca=ca, files={"token": "tok-1"})
@@ -253,7 +333,7 @@ def test_a_private_ca_is_the_only_one_trusted(store, access, caplog, pki, tmp_pa
     assert len(ms._ca_context(s.url).get_ca_certs()) == 1               # not the system roots as well
     shutil.copy(pki / "other.crt", ca)                                  # rotated: the next read uses the new CA
     ok, said = read(reader, s.url, caplog)
-    assert not ok and "CERTIFICATE_VERIFY_FAILED" in said
+    assert not ok and untrusted in said
     for content in ("", "not a certificate"):
         ca.write_text(content)
         ok, said = read(reader, s.url, caplog)
@@ -300,18 +380,78 @@ def test_a_refused_store_names_the_chart_values(store, access, caplog, reader, s
         assert not ok and PARITY["refused"][str(status)] in said and "login page" not in said
 
 
+@every_echo
+def test_nothing_of_the_credentials_leaks(hostile, access, said, caplog, echo):
+    # A store, or a proxy in front of it, may give the request back at any place of its answer. The messages are the same
+    # for each kind of access, although the credentials differ in every character and in length: not one is quoted.
+    s, messages = hostile(echo), []
+    readers = {**READERS, "rates": lambda url: VictoriaMetricsCollector(url).get_istio_request_rate("web", "shop", hours=1)}
+    for kind in ({"headers": PLAIN}, WITH_TOKEN, {"files": {"username": USER, "password": PASSWORD}}):
+        access(**kind)
+        for name, reader in readers.items():
+            result, text = said(lambda: reader(s.url))
+            assert quotes(text) == [], (name, text[:2000])
+            if name in ("query_history", "read_rps_history") and words(echo):
+                assert result is None and words(echo) in text, (name, text[:2000])
+            assert result is not None or not echo.get("accepted"), text[:2000]
+            messages.append([line for line in text.splitlines() if "History" in line and ": " in line] + caplog.messages)
+    n = len(readers)
+    assert messages[:n] == messages[n:2 * n] == messages[2 * n:] and any(messages[:n])
+    assert [a and a.partition(" ")[0] for a in s.sent("Authorization")] == [None] * n + ["Bearer"] * n + ["Basic"] * n
+
+
 @every_reader
-@pytest.mark.parametrize("files", [{"token": "tok-SECRET-2"}, {"username": "reader-SECRET-4", "password": "pw-SECRET-1"},
-                                   {"token": "tok-SECRET-2\nX: y"}, {"username": "a-SECRET-4:x", "password": "pw-SECRET-1"},
-                                   {"token": "tok-SECRET-2 \u2026"}], ids=["token", "basic", "lines", "colon", "ascii"])
-def test_nothing_of_the_credentials_leaks(store, access, caplog, reader, files):
-    # A store, or a proxy in front of it, may echo the request in any answer.
-    basic = base64.b64encode(f"{files.get('username')}:{files.get('password')}".encode()).decode()
-    for status in (200, 302, 400, 401, 403, 422, 500, 503):
-        s = store(answer=lambda h: reply(h, status, f"you sent {h.headers}", Location="/login?" + urllib.parse.quote(str(h.headers))))
-        access(files=files, headers={"X-Scope-OrgID": "tenant-SECRET-3"})
-        ok, said = read(reader, s.url, caplog)
-        assert not ok and said and "SECRET" not in said and basic not in said, said
+@pytest.mark.parametrize("files", [{"token": f"{TOKEN}\nX: y"}, {"username": f"{USER}:x", "password": PASSWORD},
+                                   {"token": f"{TOKEN} \u2026"}], ids=["lines", "colon", "ascii"])
+def test_a_credential_that_is_not_sent_is_not_quoted(access, said, reader, files):
+    access(files=files, headers=PLAIN)
+    result, text = said(lambda: reader("http://127.0.0.1:1"))
+    assert not result and PARITY["not_usable"] in text and quotes(text) == [], text
+
+
+@pytest.mark.parametrize("case", [c for c in PARITY["failures"] if "service" in c], ids=lambda c: c["name"])
+def test_a_failed_exchange_names_its_class_and_quotes_nothing(store, access, said, monkeypatch, pki, case):
+    import socket
+    import struct
+    from data import bounded_http
+    from tests.test_metric_contract import serve
+    name, late, echo = case["name"], bool(case.get("timeout")), f"Bearer {TOKEN} {TENANT}"
+
+    def peer(conn, stop):                                               # it answers whatever it hears
+        conn.recv(65536)
+        conn.sendall({"plain HTTP behind https": f"HTTP/1.1 400 {echo}\r\n\r\n", "half an answer in time":
+                      f'HTTP/1.1 200 OK\r\nContent-Length: 900\r\n\r\n{{"status":"{echo}'}.get(name, "").encode())
+        if name == "a reset":
+            conn.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        stop.wait(10 if late else 0)
+        conn.close()
+
+    def lookup(*a, **kw):
+        raise socket.gaierror(socket.EAI_NONAME, f"the name server says {echo}")
+    certificate, ca = {"another CA": ("named", "namesake"), "a certificate for another host": ("elsewhere", "elsewhere"),
+                       "an expired certificate": ("expired", "expired")}.get(name, (None, None))
+    url, close = "http://127.0.0.1:1", lambda: None                     # a closed port
+    if certificate:
+        s = store(certificate=(pki / f"{certificate}.crt", pki / f"{certificate}.key"))
+        url = s.url.replace("127.0.0.1", "localhost")
+    elif name == "an unknown name":
+        url = "http://store.example"
+        monkeypatch.setattr(bounded_http, "_getaddrinfo", lookup)
+    elif name != "a closed port":
+        url, close = serve(peer)
+        url = url.replace("http", "https") if name == "plain HTTP behind https" else url
+    access(**WITH_TOKEN, ca=ca and pki / f"{ca}.crt")
+    limit = 0.5 if late else 20.0
+    try:
+        for read_it in (lambda: query_history(url, SIG.query, now=NOW, hours=1, deadline_s=limit),
+                        lambda: read_rps_history(url, SIG, now=NOW, interval_s=300, history_seconds=3600,
+                                                 deadline_s=limit)):
+            result, text = said(read_it)
+            text = re.sub(r"exceeded its [\d.]+ s", "exceeded its 0.5 s", text)            # the second one gives what is left
+            assert not result and f"HistoryUnavailable: history query failed: {case['service']}\n" in text, text
+            assert quotes(text) == [] and ("DeadlineExceeded" in text) == late, text
+    finally:
+        close()
 
 
 def test_a_header_value_that_cannot_be_sent_is_not_quoted(access, caplog):
@@ -319,6 +459,15 @@ def test_a_header_value_that_cannot_be_sent_is_not_quoted(access, caplog):
     for reader in READERS.values():
         ok, said = read(reader, "http://127.0.0.1:1", caplog)
         assert not ok and "X-Scope-OrgID" in said and "SECRET" not in said
+
+
+def test_the_exchange_itself_quotes_no_header_that_it_cannot_send(store, said):
+    from data.bounded_http import bounded_get                           # the Kubernetes API's token takes this way too
+    s = store()
+    result, text = said(lambda: bounded_get(s.url, headers={"Authorization": f"Bearer {TOKEN}\nX: y"}, deadline_s=20,
+                                            max_bytes=10))
+    assert not result and "TransportFailure: the URL or a header has a character that cannot be sent" in text
+    assert quotes(text) == [] and s.seen == [], text
 
 
 @pytest.mark.parametrize("url", ["http://reader:SECRET@{}", "http://SECRET@{}", "http://reader:SEC%RET@{}",
@@ -352,8 +501,13 @@ def test_the_statistical_forecaster_sends_the_credentials_and_reports_a_refusal(
         ServiceConfig(prometheus_url=url, state_dir=str(tmp_path / name), fit_mode="off"), reader=T.Reader(),
         clock=ManualClock(T.T0 * 1000 + 10_000))
     access(files={"token": "tok-1"}, headers={"X-Scope-OrgID": "team-a"})
-    assert service("ok", s.url).predict(T.body(T.T0))["unit"] == "requests/second"
-    assert set(s.sent("Authorization")) == {"Bearer tok-1"} and set(s.sent("X-Scope-OrgID")) == {"team-a"}
+    svc = service("ok", s.url)
+    assert svc.predict(T.body(T.T0))["unit"] == "requests/second"
+    assert s.sent("Authorization") == ["Bearer tok-1"] * 2 and s.sent("X-Scope-OrgID") == ["team-a"] * 2     # two days
+    access(files={"token": "tok-2"})                                    # rotated: the next minute's small query has it
+    svc.clock.set((T.T0 + T.DT) * 1000 + 10_000)
+    svc.predict(T.body(T.T0 + T.DT))
+    assert s.sent("Authorization")[2:] == ["Bearer tok-2"] and s.sent("X-Scope-OrgID")[2:] == ["team-a"]
     refusing = store(answer=lambda h: reply(h, 401, "a login page"))
     with pytest.raises(ServiceError) as e:
         service("refused", refusing.url).predict(T.body(T.T0))
@@ -421,3 +575,101 @@ def test_the_manual_trainings_configuration_shows_no_user_information(monkeypatc
         t.main()
     summary = (tmp_path / "training_summary.json").read_text()
     assert urls and "prom.example" in summary and "SECRET" not in summary + caplog.text
+
+
+# --- what the components log and answer -------------------------------------------------------------------------------
+
+def forecaster(tmp_path, url, at=10):
+    from forecasting.clock import ManualClock
+    from forecasting.service import ForecastService, ServiceConfig
+    from tests import test_statistical_service as T
+    return ForecastService(ServiceConfig(prometheus_url=url, state_dir=str(tmp_path / "state"), fit_mode="off"),
+                           reader=T.Reader(), clock=ManualClock((T.T0 + at) * 1000))
+
+
+@every_echo
+def test_the_statistical_forecaster_answers_and_logs_nothing_of_the_credentials(hostile, access, said, tmp_path, echo):
+    from fastapi.testclient import TestClient
+    from api import statistical
+    from tests import test_statistical_service as T
+    access(**WITH_TOKEN)
+    s = hostile(echo)
+    app = statistical.create_app({}, service_factory=lambda: forecaster(tmp_path, s.url))
+
+    def ask():
+        with TestClient(app, raise_server_exceptions=False) as client:
+            return [client.post(f"/v2/{what}", json=T.body(T.T0)) for what in ("predict", "history")] + \
+                [client.get(path) for path in ("/health", "/ready", "/metrics")]
+    answers, text = said(ask)
+    if echo["name"] == "a rate without end per minute":                 # per second it is a rate: /v2/history has it
+        assert answers.pop(1).status_code == 200
+    text += "".join(f"{a.status_code} {a.headers} {a.text}\n" for a in answers)
+    assert s.sent("Authorization")[0] == f"Bearer {TOKEN}" and quotes(text) == [], text[:3000]
+    for a in answers[:-3] if words(echo) else ():
+        assert a.status_code in (422, 503) and words(echo) in a.json()["detail"]["message"], a.text
+    assert answers[1].status_code == 200 or not echo.get("accepted"), text[:3000]
+
+
+def test_a_recorded_day_that_is_not_given_again_is_logged_without_the_answer(store, access, said, tmp_path):
+    from tests import test_statistical_service as T
+    access(**WITH_TOKEN)
+    now = [None]                                                        # the answer of the table, or the measured rates
+    s = store(answer=lambda h: Store.measured(h) if now[0] is None else h.wfile.write(wire(now[0], h)))
+    svc = forecaster(tmp_path, s.url)
+    for hours in (0, 23, 25):                                           # a day later the first day is due once more
+        svc.clock.set((T.T0 + hours * 3600 + 10) * 1000)
+        assert svc.history(T.body(T.T0 + hours * 3600))
+    (kept,), logged = svc._histories.values(), 0
+    due = kept._again
+    for echo in PARITY["echoes"]:
+        if "{filler}" in echo.get("answer", ""):
+            continue                                                    # the server's handler fails on a closed connection
+        now[0], kept._again = echo, due
+        _, text = said(svc.maintain)
+        assert quotes(text) == [], text
+        if words(echo):
+            assert "could not be read again" in text and words(echo) in text, text
+            logged += 1
+    assert due and logged > 40
+    svc.close()
+
+
+def test_the_legacy_api_answers_and_logs_nothing_of_the_credentials(hostile, access, said, monkeypatch):
+    import asyncio
+    from fastapi.testclient import TestClient
+    from api import main as api_main
+    monkeypatch.setattr(api_main, "resolve_signal", lambda request, reader, watch: SIG)
+    client = TestClient(api_main.app, raise_server_exceptions=False)
+    access(**WITH_TOKEN)
+    for echo in PARITY["echoes"]:
+        s = hostile(echo)
+        monkeypatch.setattr(api_main, "PROMETHEUS_URL", s.url)
+        monkeypatch.setattr(api_main.vm_collector, "vm_url", s.url)     # the benchmark arms' reader
+        (r, _), text = said(lambda: (client.post("/predict", json=product_body(SIG)),
+                                     asyncio.run(api_main.fetch_metrics_from_vm("web", "shop", "requests"))))
+        assert len(s.seen) == 2 and quotes(text + r.text) == [], (echo["name"], (text + r.text)[:3000])
+        assert r.status_code in (422, 503) and words(echo) in r.json()["detail"], (echo["name"], r.text)
+
+    def fails(**kw):                                                    # as pandas says it
+        raise OverflowError(f"non convertible value {TOKEN} with the unit 's'")
+    monkeypatch.setattr(api_main.vm_collector, "get_istio_request_rate", fails)
+    _, text = said(lambda: asyncio.run(api_main.fetch_metrics_from_vm("web", "shop", "requests")))
+    assert "Failed to fetch metrics from VictoriaMetrics: OverflowError" in text and quotes(text) == [], text
+
+
+def test_the_trainer_logs_nothing_of_the_credentials(hostile, access, said, monkeypatch, tmp_path):
+    from training import train_lstm_from_vm as t
+    from training import train_nginx_test as entry
+    access(**WITH_TOKEN)
+    monkeypatch.setenv("TRAINING_TARGET", "shop/web-pa")
+    monkeypatch.setenv("MODEL_DIR", str(tmp_path / "models"))
+    monkeypatch.setattr(entry, "resolve_autoscaler", lambda reader, ns, name: SIG)
+    monkeypatch.setattr(t, "preflight_history", lambda df, **k: (False, "stop here", df, {}))
+    for echo in PARITY["echoes"]:
+        s = hostile(echo)
+        monkeypatch.setenv("PROMETHEUS_URL", s.url)
+        _, text = said(entry.main)                                      # the autoscaler's query
+        assert len(s.seen) == 1 and quotes(text) == [] and words(echo) in text, (echo["name"], text[:3000])
+        _, text = said(lambda: t.train_requests_only(vm_url=s.url, namespace="shop", workload_name="web", app_name="web",
+                                                     model_dir=tmp_path))           # the built-in one
+        assert len(s.seen) == 2 and quotes(text) == [], (echo["name"], text[:3000])

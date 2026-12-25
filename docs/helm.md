@@ -87,9 +87,11 @@ networkPolicy:
   ignored. A pod starts without the `auth` Secret and reports it; it does not start without the CA Secret.
 - **A refusal names the setting.** When the store answers 401 or 403, `TelemetryAvailable` says "the metrics store
   refused access" and which values to check. The forecaster and the training log say the same.
-- **Nothing leaks.** No token, password or header value is written to a log, a status, an event or the decision ledger.
-  With credentials or headers set, an error does not show the store's own error text (it may repeat the request). To see
-  it, run `status.metricSource.query` yourself.
+- **Nothing leaks.** No token, password or header value is written to a log, a status, an event or the decision ledger, nor
+  given in an answer of the forecasting service. The store, or a proxy in front of it, may repeat the request anywhere in
+  its answer. So with credentials or headers set, an error quotes nothing that came back: it names the kind of problem and
+  the HTTP status, and `TelemetryAvailable` mostly also what to check. To see the store's own words, run
+  `status.metricSource.query` yourself.
 - **Redirects are not followed** with credentials or headers set, because the headers would go to the new address too.
   Set `prometheus.url` to the address that answers (slashes at its end do not matter).
 - **No credentials in the URL.** `https://user:password@host` is refused: it would stand in the pod spec in plain text.
@@ -235,7 +237,8 @@ operator:
   4 = adds the forecast contract v2 settings (`spec.prediction.engine` and the keys after it), `spec.behavior.startup`
   and `status.prediction`; 5 = adds `spec.prediction.families`; 6 = adds `spec.behavior.scaleDown.demandMemorySeconds`;
   7 = adds `spec.behavior.centralForecast` and `status.centralForecast`; 8 = adds `status.centralForecast.history` and
-  `status.centralForecast.days[].historySeconds`.
+  `status.centralForecast.days[].historySeconds`; 9 = adds `status.centralForecast.observedUntil` and, in
+  `status.centralForecast.days[]`, `observedSeconds` and `outageSeconds`.
   While the installed CRD is older than it needs, the operator starts no controller and does not campaign for
   leadership: its liveness probe passes and its readiness probe fails, with the reason in the log.
 - `helm uninstall` keeps the CRD, and with it every PredictiveAutoscaler. Delete the CRD by hand only if you want them

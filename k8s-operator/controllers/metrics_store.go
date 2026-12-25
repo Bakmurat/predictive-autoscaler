@@ -10,7 +10,9 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"log"
 	"maps"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,6 +20,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -30,8 +33,10 @@ import (
 //   - PROMETHEUS_CA_FILE: the CA of an https store, read on every query too. The system roots are then not trusted.
 //   - PROMETHEUS_HEADERS: a JSON object of plain request headers, such as a tenant ID.
 //   - With credentials or headers no redirect is followed: net/http repeats Authorization to the same host, over plain
-//     http too, and every other header to any host. Nor does an error quote the answer's body or its Location, which may
-//     echo the request.
+//     http too, and every other header to any host.
+//   - With credentials or headers no error quotes what came back, in a log, a status or an event: the store, or a proxy in
+//     front of it, may give the request back at any place of its answer. The text of a library's error quotes the answer too,
+//     so a problem is named by its class (storeFailure), the HTTP status and counts.
 //   - User information in PROMETHEUS_URL is refused: the forecasting service never sent it, and the URL is shown in logs.
 
 // maxCredentialBytes bounds one key of the Secret (servers commonly refuse request headers of 8 to 16 KiB).
@@ -63,8 +68,23 @@ type metricsStoreClient struct {
 }
 
 func newMetricsStoreClientFromEnv(timeout time.Duration) *metricsStoreClient {
-	return &metricsStoreClient{authDir: os.Getenv("PROMETHEUS_AUTH_DIR"), caFile: os.Getenv("PROMETHEUS_CA_FILE"),
+	c := &metricsStoreClient{authDir: os.Getenv("PROMETHEUS_AUTH_DIR"), caFile: os.Getenv("PROMETHEUS_CA_FILE"),
 		headers: os.Getenv("PROMETHEUS_HEADERS"), timeout: timeout}
+	if _, done := log.Writer().(unquoted); c.protected() && !done {
+		log.SetOutput(unquoted{log.Writer()})
+	}
+	return c
+}
+
+// unquoted leaves out what a line of the standard logger quotes. net/http writes there, with %q, what a server sends unasked,
+// behind an answer or before the query, and has no setting against it. Nothing but libraries uses that logger here.
+type unquoted struct{ to io.Writer }
+
+var quotation = regexp.MustCompile(`(?s)"(?:[^"\\]|\\.)*(?:"|$)`)
+
+func (w unquoted) Write(line []byte) (int, error) {
+	_, err := w.to.Write(quotation.ReplaceAll(line, []byte(`"(not shown: credentials or headers are configured)"`)))
+	return len(line), err
 }
 
 // protected: requests carry credentials or configured headers.
@@ -87,10 +107,65 @@ func (c *metricsStoreClient) get(ctx context.Context, url string) (*http.Respons
 		return nil, err
 	}
 	client := &http.Client{Timeout: c.timeout, Transport: transport}
-	if c.protected() {
-		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	if !c.protected() {
+		return client.Do(req)
 	}
-	return client.Do(req)
+	client.Transport = noLocation{transport}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, storeFailure(err)
+	}
+	return resp, nil
+}
+
+// noLocation takes the address out of a redirect: the client then returns the redirect itself. With an address it would
+// parse that first, before it asks CheckRedirect, and quote what it cannot parse.
+type noLocation struct{ base http.RoundTripper }
+
+func (t noLocation) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := t.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if resp != nil {
+		resp.Header.Del("Location")
+	}
+	return resp, err
+}
+
+// storeFailure is a failed exchange by its class. err itself is dropped: its text may quote a status line, a header, a name in
+// a certificate or a proxy's refusal. A timeout stays one for timeoutError and errors.Is.
+func storeFailure(err error) error {
+	var (
+		lookup    *net.DNSError
+		number    syscall.Errno
+		authority x509.UnknownAuthorityError
+		host      x509.HostnameError
+		invalid   x509.CertificateInvalidError
+		untrusted *tls.CertificateVerificationError
+	)
+	switch {
+	case stderrors.As(err, &lookup) && lookup.IsTimeout:
+		return fmt.Errorf("name resolution of %s failed: %w", lookup.Name, context.DeadlineExceeded)
+	case stderrors.As(err, &lookup):
+		return stderrors.New("name resolution of " + lookup.Name + " failed")
+	case timeoutError(err):
+		return context.DeadlineExceeded
+	case stderrors.Is(err, context.Canceled):
+		return context.Canceled
+	case stderrors.As(err, &number):
+		return number // the system's words for a number, such as "connection refused"
+	case stderrors.As(err, &authority):
+		return stderrors.New("certificate signed by unknown authority (check prometheus.caSecret)")
+	case stderrors.As(err, &host):
+		return stderrors.New("the certificate is not valid for the host in prometheus.url")
+	case stderrors.As(err, &invalid) && invalid.Reason == x509.Expired:
+		return stderrors.New("the certificate has expired or is not valid yet")
+	case stderrors.As(err, &untrusted):
+		return stderrors.New("the certificate cannot be verified")
+	}
+	return stderrors.New("the connection was cut or refused by a proxy, or the answer is not valid HTTP (check http or https, and the port, in prometheus.url)")
 }
 
 // statusError is a status other than 200 as an error: 401 and 403 name what to check.

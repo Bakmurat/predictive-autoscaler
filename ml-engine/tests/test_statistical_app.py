@@ -1,9 +1,11 @@
 """C2.6: the statistical service's app: benchmark switches refused, the open and protected paths under TokenReview (the
 legacy service's middleware, unchanged), no legacy routes, the allowlisted entrypoint and TLS rotation."""
 
+import gc
 import os
 import sys
 import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -34,6 +36,9 @@ class FakeService:
 
     def history(self, body):
         return {"history": self.predict(body)}
+
+    def loading(self, body):
+        return None
 
     def health(self):
         return {"status": "healthy", "state": "healthy"}
@@ -113,6 +118,64 @@ def test_service_errors_keep_their_status(status, reason, path):
     with c:
         r = c.post(path, json={})
     assert r.status_code == status and r.json()["detail"]["error"] == reason
+
+
+class SlowService(FakeService):
+    """predict() lasts until `go` is set and then ends as it had to when it began; loading() is what the service says
+    about a first read meanwhile."""
+
+    def __init__(self, loading, error=None):
+        super().__init__(error=error)
+        self.go, self._loading = threading.Event(), loading
+
+    def predict(self, body):
+        error = self.error
+        assert self.go.wait(20)
+        self.calls.append(body)
+        if error:
+            raise error
+        return self.answer
+
+    def loading(self, body):
+        return self._loading
+
+
+@pytest.mark.parametrize("end", [None, ServiceError(503, "DataUnavailable", "too slow"),
+                                 RuntimeError("can't start new thread")])
+def test_a_request_that_waits_for_the_first_read_learns_how_far_it_is(monkeypatch, caplog, end):
+    """The operator hangs up after 5 s, the first read of a slow store takes longer: it must hear why, in time. What
+    becomes of the read then is no answer any more: an error nobody foresaw is in the log."""
+    assert 8 * statistical.LOADING_ANSWER_SECONDS < 5        # one worker of the operator asks for all its autoscalers
+    monkeypatch.setattr(statistical, "LOADING_ANSWER_SECONDS", 0.05)
+    text = "history unavailable: the history is being loaded from the metrics store: 6 of 15 days so far"
+    svc = SlowService(ServiceError(503, "DataUnavailable", text), error=end)
+    c, _ = client({"FORECAST_ADMISSION": "1"}, svc)
+    with c:
+        for x in (1, 2):                                     # the job goes on and keeps its slot: the second one gets none
+            r = c.post("/v2/predict", json={"x": x})
+            assert r.status_code == 503 and r.json()["detail"] == {"error": "DataUnavailable", "message": text}
+        assert svc.calls == []
+        svc.go.set()
+        svc.error = None
+        for _ in range(200):                                 # and gives it back when it ends
+            r = c.post("/v2/predict", json={"x": 3})
+            if r.status_code == 200:
+                break
+            time.sleep(0.02)
+        assert r.status_code == 200 and svc.calls == [{"x": 1}, {"x": 3}]
+        gc.collect()
+    assert "never retrieved" not in caplog.text
+    unforeseen = isinstance(end, RuntimeError)
+    assert ("failed after its early answer" in caplog.text) == ("can't start new thread" in caplog.text) == unforeseen
+
+
+def test_any_other_slow_request_is_waited_for(monkeypatch):
+    monkeypatch.setattr(statistical, "LOADING_ANSWER_SECONDS", 0.05)
+    c, svc = client(svc=SlowService(None))
+    with c:
+        threading.Timer(0.3, svc.go.set).start()
+        r = c.post("/v2/predict", json={"x": 1})
+        assert r.status_code == 200 and r.json() == {"ok": True}
 
 
 @pytest.mark.parametrize("path,method", [("/predict", "post"), ("/train", "post"), ("/models", "get"),

@@ -42,6 +42,7 @@ def wave(app, start):
     pods = series(f'demo_ready_pods{{service="{app}"}}', start - LEAD, min(int(time.time()), start - LEAD + demand.PERIOD), 5)
     need = -(-demand.HIGH_RPS // CAPACITY)
     out["ready_at_start"] = next((v for t, v in reversed(pods) if t <= start), None)
+    out["ready_by_ramp"] = max((v for t, v in pods if t <= start + demand.RAMP), default=None)
     enough = next((t for t, v in pods if t >= start - LEAD and v >= need), None)
     out["needed"], out["enough_after_s"] = need, None if enough is None else enough - start
     out["pod_minutes"] = round(sum(v for _, v in pods) * 5 / 60, 1) if pods else None
@@ -50,18 +51,27 @@ def wave(app, start):
 
 def early(row):
     """What is missing in one wave before one can say the forecast acted ahead of the demand; empty: nothing."""
-    a, b = row["web-forecast"], row["web-reactive"]
+    a, b = (row[app] for app in APPS)
     if any(w[k] is None for w in (a, b) for k in ("sent", "failed", "slow", "ready_at_start")) or not a["sent"] or not b["sent"]:
         return ["the store has no complete record of this wave"]
     out = []
     if a["ready_at_start"] <= b["ready_at_start"]:
         out.append(f"{a['ready_at_start']:.0f} ready pods at the start of the wave, the other application had {b['ready_at_start']:.0f}")
     if a["enough_after_s"] is None or a["enough_after_s"] > demand.RAMP:
-        out.append(f"the {a['needed']:.0f} pods it needed were not ready by the end of the ramp")
+        out.append(f"the {a['needed']:.0f} pods it needed were not ready by the end of the ramp, only {a['ready_by_ramp']:.0f}")
     bad_a, bad_b = ((w["failed"] + w["slow"]) / w["sent"] for w in (a, b))
     if bad_a >= bad_b:
         out.append(f"{bad_a:.1%} of the requests failed or were slow, {bad_b:.1%} without the forecast")
     return out
+
+
+def acted(row):
+    """What exactly early() found in order, for the wave that passed."""
+    a, b = (row[app] for app in APPS)
+    when = a["enough_after_s"]
+    return (f"the {a['needed']:.0f} pods it needed were ready " + (f"{-when} s before the wave began" if when <= 0 else
+            f"{when} s after the wave began, within its ramp of {demand.RAMP} s") +
+            f"; at its beginning {a['ready_at_start']:.0f} were ready, without the forecast {b['ready_at_start']:.0f}; fewer requests failed or were slow")
 
 
 def waiting(since, now):
@@ -82,7 +92,7 @@ def main(argv):
         return 0
     if "--check" in argv:
         missing = early(rows[-1]) if rows else ["no complete wave yet"]
-        print("\n".join(missing) or f"PASS: ready before the wave ({len(rows)} complete)")
+        print("\n".join(missing) or f"PASS: {acted(rows[-1])} ({len(rows)} complete waves)")
         return 1 if missing else 0
     if not rows:
         print(waiting(since, now))

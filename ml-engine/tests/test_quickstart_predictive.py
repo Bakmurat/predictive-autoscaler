@@ -3,6 +3,7 @@ the verdict of report.py --check."""
 import copy
 import importlib.util
 import io
+import math
 import os
 import re
 import subprocess
@@ -38,6 +39,16 @@ def test_the_demand_repeats_every_day_and_only_the_noise_differs(monkeypatch):
     start = d.wave_starts(1_800_000_000, 1_800_000_000 + 86400, 300)
     assert len(start) == 48 and all(d.shape(s, 300) == 0 and d.shape(s + d.RAMP, 300) == 1 for s in start)
     assert d.wave_starts(start[0] + 1, start[1] + d.HIGH - 1, 300) == []      # only waves that lie completely inside
+
+
+def test_the_noise_never_changes_how_many_pods_the_demand_needs(monkeypatch):
+    # The check wants the pods today's wave needs, the forecast knows yesterday's. With 130 requests a second (5.2 pods) a
+    # quiet minute needed five and the next one six: the end-to-end run failed at some times of the day and passed at others.
+    d = load("demand", monkeypatch)
+    for pa in yaml.safe_load_all((HERE / "autoscalers.yaml").read_text()):
+        capacity = float(pa["spec"]["metrics"]["requests"]["capacityPerReplica"])
+        for level in (d.LOW_RPS, d.HIGH_RPS):
+            assert len({math.ceil(level * (1 + n) / capacity) for n in (-d.NOISE, 0, d.NOISE)}) == 1, (pa["metadata"]["name"], level)
 
 
 def test_the_generated_history_is_the_integral_of_the_demand(monkeypatch):
@@ -116,7 +127,7 @@ def test_a_failed_run_shows_every_autoscaler_and_the_logs_of_the_services_it_has
 
 
 def wave(**change):
-    good = dict(sent=60000.0, failed=10.0, slow=20.0, ready_at_start=6.0, needed=6.0, enough_after_s=-150, pod_minutes=70.0)
+    good = dict(sent=60000.0, failed=10.0, slow=20.0, ready_at_start=6.0, ready_by_ramp=6.0, needed=6.0, enough_after_s=-150, pod_minutes=70.0)
     return {**good, **change}
 
 
@@ -128,7 +139,7 @@ LATE = dict(failed=9000.0, slow=12000.0, ready_at_start=1.0, enough_after_s=95)
     (LATE, {}, 3),
     (LATE, LATE, 3),
     (dict(enough_after_s=45), LATE, 1),
-    (dict(enough_after_s=None), LATE, 1),
+    (dict(enough_after_s=None, ready_by_ramp=5.0), LATE, 1),
     (dict(ready_at_start=1.0), LATE, 1),
     (dict(failed=9000.0, slow=12000.0), LATE, 1),
     (dict(sent=None), LATE, 1),
@@ -136,7 +147,18 @@ LATE = dict(failed=9000.0, slow=12000.0, ready_at_start=1.0, enough_after_s=95)
 ])
 def test_the_check_passes_only_when_the_forecast_acted_ahead_of_the_wave(monkeypatch, forecast, reactive, problems):
     r = load("report", monkeypatch)
-    assert len(r.early({"web-forecast": wave(**forecast), "web-reactive": wave(**reactive)})) == problems
+    said = r.early({"web-forecast": wave(**forecast), "web-reactive": wave(**reactive)})
+    assert len(said) == problems
+    if forecast.get("ready_by_ramp"):
+        assert said == ["the 6 pods it needed were not ready by the end of the ramp, only 5"]
+
+
+@pytest.mark.parametrize("enough,text", [(-65, "ready 65 s before the wave began"), (0, "ready 0 s before the wave began"),
+                                         (30, "ready 30 s after the wave began, within its ramp of 30 s")])
+def test_the_verdict_says_what_passed_and_no_more(monkeypatch, enough, text):
+    r = load("report", monkeypatch)
+    said = r.acted({"web-forecast": wave(enough_after_s=enough, ready_at_start=5.0), "web-reactive": wave(**LATE)})
+    assert text in said and "at its beginning 5 were ready, without the forecast 1;" in said
 
 
 @pytest.mark.parametrize("since,now,text", [          # 1.8e9 is 08:00:00Z, a wave begins at 08:05:00Z and at 08:35:00Z

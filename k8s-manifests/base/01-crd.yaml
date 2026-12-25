@@ -9,7 +9,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
     controller-gen.kubebuilder.io/version: v0.20.1
   labels:
-    autoscaling.devkuban.com/crd-revision: "8"
+    autoscaling.devkuban.com/crd-revision: "9"
   name: predictiveautoscalers.autoscaling.devkuban.com
 spec:
   group: autoscaling.devkuban.com
@@ -618,7 +618,7 @@ spec:
                   basis:
                     description: |-
                       Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy). A
-                      change starts the evidence again; a longer lead does not.
+                      change starts the evidence again, and the recorded demand is replayed for it; a longer lead does not.
                     type: string
                   days:
                     description: Days holds the current UTC day and the seven before
@@ -647,9 +647,22 @@ spec:
                           format: int64
                           type: integer
                         measuredSeconds:
-                          description: 'MeasuredSeconds is the compared time: the
-                            request rate was measured, and the target was not in an
-                            outage.'
+                          description: |-
+                            MeasuredSeconds is the compared time: the request rate was measured, and the target was not in an outage. The time
+                            from the day's last decision to midnight is left out, because its rate is measured on the next day.
+                          format: int64
+                          type: integer
+                        observedSeconds:
+                          description: |-
+                            ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this evidence,
+                            whether it could be compared or not. A replay never replaces such a day. Absent: the day was replayed, or the
+                            settings changed after an outage of more than 864 seconds, and then the day is no evidence.
+                          format: int64
+                          type: integer
+                        outageSeconds:
+                          description: |-
+                            OutageSeconds is the time in which the operator saw a quarter of the target's pods or more out of service. It is
+                            kept when the settings change.
                           format: int64
                           type: integer
                         replicaSeconds:
@@ -778,12 +791,18 @@ spec:
                     type: boolean
                   message:
                     type: string
+                  observedUntil:
+                    description: |-
+                      ObservedUntil is the time up to which the days hold what the operator observed. No earlier time is added to them
+                      again, also not after a restart on a node whose clock is behind.
+                    format: date-time
+                    type: string
                   reason:
                     description: |-
                       Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
                       ForecastMissing, RateUnavailable, DeadlinePassed (the forecast expired before the write), CadenceTooSlow (decisions
-                      are too far apart to be compared) or NotEvaluated (the target is paused, or there is no lead). The last two keep the
-                      days as they are.
+                      are too far apart to be compared) or NotEvaluated (the target is paused, or there is no lead). The last two compare
+                      nothing and keep the evidence.
                     type: string
                 required:
                 - basis

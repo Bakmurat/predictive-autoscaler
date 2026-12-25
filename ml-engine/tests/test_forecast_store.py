@@ -12,6 +12,7 @@ import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
+from forecasting import store as store_module  # noqa: E402
 from forecasting.clock import ClockError, ManualClock, ReceiptClock  # noqa: E402
 from forecasting.contracts import sha256_hex  # noqa: E402
 from forecasting.maturation import window_outcome  # noqa: E402
@@ -453,6 +454,29 @@ def test_retention_removes_only_old_windows_and_keeps_the_denominators(tmp_path)
     raw.close()
     s.verify()
     assert s.export_manifest()["counts"]["issuances"] == 6
+
+
+def test_two_stores_that_correct_each_other_without_end_do_not_fill_the_journal(tmp_path, monkeypatch):
+    """Two Prometheus replicas behind one Service give slightly different rates for the same time. The newest of these
+    corrections stay, as long as their observations; a journal that is full of them gets its room back in portions."""
+    monkeypatch.setattr(store_module, "CORRECTIONS_KEPT", 100)
+    s = open_store(tmp_path / "j.sqlite", retention_seconds=86400, observation_retention_seconds=2 * 86400,
+                   quota_bytes=256 << 10)
+    times = [T0 - 2 * 86400 + k * 3600 for k in range(1, 49)]
+    s.record_observations("s", [(ts, 1.0, 1) for ts in times], SRC)
+    for k in range(2, 60):                                       # far more than the quota holds
+        s.record_observations("s", [(ts, float(k), k) for ts in times], SRC)
+        s.clock.advance(1000)
+    left = [len(s.corrections("s"))]
+    while len(left) < 3 or left[-1] < left[-2]:
+        s.compact(T0 + 60 + len(left))
+        left.append(len(s.corrections("s")))
+    assert left[0] > 400 and max(a - b for a, b in zip(left, left[1:])) == 100
+    assert s.corrections("s") == [(ts, float(k), k) for k in (57, 58, 59) for ts in times][-100:]
+    s.compact(times[-2] + 2 * 86400)                             # all observations but the last two are too old
+    assert [ts for ts, _, _ in s.observations("s", 0, T0)] == times[-2:]
+    assert s.corrections("s") == [(ts, float(k), k) for k in (57, 58, 59) for ts in times[-2:]]
+    s.verify()
 
 
 def test_the_journal_digest_ignores_row_numbers_but_not_content(tmp_path):

@@ -1121,9 +1121,9 @@ func (r *PredictiveAutoscalerReconciler) postV2(ctx context.Context, path string
 	return raw, nil
 }
 
-// v2FailureReason is the PredictionReady reason for a failed request. The service's registration limit gets its own
-// reason: it is not a data problem and lasts while every registration is in use (until the limit is raised or a
-// registration is freed), so it must not hide among the transient DataUnavailable causes.
+// v2FailureReason is the PredictionReady reason for a failed request. A 503 of the service gets the service's own
+// reason: a history that is too short, an unavailable journal or the registration limit (which lasts while every
+// registration is in use) must not hide among the transient DataUnavailable causes.
 func v2FailureReason(err error) string {
 	var refused *forecastRefusedError
 	var unavailable *forecastServerError
@@ -1132,15 +1132,20 @@ func v2FailureReason(err error) string {
 		return "ForecastRejected"
 	case stderrors.As(err, &refused) && refused.status == http.StatusUnprocessableEntity:
 		return "RequestRefused"
-	case stderrors.As(err, &unavailable) && unavailable.status == http.StatusServiceUnavailable &&
-		v2RefusalCode(unavailable.body) == v2AutoscalerLimitReached:
-		return v2AutoscalerLimitReached
+	case stderrors.As(err, &unavailable) && unavailable.status == http.StatusServiceUnavailable:
+		if code := v2RefusalCode(unavailable.body); v2In(code, v2ServiceErrors) {
+			return code
+		}
 	}
 	return "DataUnavailable"
 }
 
 // v2AutoscalerLimitReached is the service's error code for a request refused at its registration limit (503).
 const v2AutoscalerLimitReached = "AutoscalerLimitReached"
+
+// v2ServiceErrors are the error codes of the service's 503 that are condition reasons (service.py, ServiceError).
+var v2ServiceErrors = []string{"HistoryInsufficient", "DataUnavailable", "IdentityMismatch", "StateUnavailable",
+	"LeadInsufficient", v2AutoscalerLimitReached}
 
 // v2RefusalCode reads the error code of the service's refusal body, {"detail": {"error": "<code>", ...}}; "" for any
 // other body. The code is only ever compared with known constants, never shown as it is.

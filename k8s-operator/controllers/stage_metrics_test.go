@@ -512,7 +512,7 @@ func TestEveryReasonTheOperatorSetsIsExportedByName(t *testing.T) {
 			t.Errorf("the scan no longer finds %s: a reason set this way would be missed", r)
 		}
 	}
-	for _, r := range append(append([]string{}, v2Reasons...), "Unavailable") {
+	for _, r := range append(append([]string{"Unavailable"}, v2Reasons...), v2ServiceErrors...) {
 		found[r] = "the forecast contract"
 	}
 	// The documentation is the second witness: every reason the configuration reference names for a condition is
@@ -652,16 +652,43 @@ func TestAReconcileThatEndsEarlyRemovesTheStagesOfThePreviousOne(t *testing.T) {
 	wantWrites(t, seriesOf(t, scaleWritesTotal, ns, name), map[string]float64{writeApplied: 1})
 }
 
-// The registration limit is told apart from the transient causes, and only by the service's exact code on a 503.
-func TestTheRegistrationLimitHasItsOwnReason(t *testing.T) {
+// The service's own reason for a 503 is the condition's, and only by its exact code: anything else is DataUnavailable.
+func TestTheServicesReasonForA503IsPassedOn(t *testing.T) {
 	limit := `{"detail": {"error": "AutoscalerLimitReached", "message": "the service's registration limit is reached: 8 autoscalers are already registered"}}`
+	coded := func(code string) error {
+		return &forecastServerError{status: 503, body: fmt.Sprintf(`{"detail": {"error": %q, "message": "x"}}`, code)}
+	}
+	// The allowlist is what the service really answers with a 503, no more and no less.
+	answered := map[string]bool{}
+	for _, f := range []string{filepath.Join("forecasting", "service.py"), filepath.Join("api", "statistical.py")} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "ml-engine", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range regexp.MustCompile(`ServiceError\(503, "([A-Za-z]+)"`).FindAllStringSubmatch(string(raw), -1) {
+			answered[m[1]] = true
+		}
+	}
+	for code := range answered {
+		if got := v2FailureReason(coded(code)); got != code || oneOf(got, conditionReasons) != got {
+			t.Errorf("a 503 %s became %s", code, got)
+		}
+	}
+	for _, code := range v2ServiceErrors {
+		if !answered[code] {
+			t.Errorf("the service has no 503 %s", code)
+		}
+	}
 	for _, c := range []struct {
 		err  error
 		want string
 	}{
+		{coded("Ready"), "DataUnavailable"}, // a reason, but not one of a failed request
+		{coded("AuthUnavailable"), "DataUnavailable"},
+		{coded("SomethingNew"), "DataUnavailable"},
+		{coded(""), "DataUnavailable"},
 		{&forecastServerError{status: 503, body: limit}, "AutoscalerLimitReached"},
 		{fmt.Errorf("forecast: %w", &forecastServerError{status: 503, body: limit}), "AutoscalerLimitReached"},
-		{&forecastServerError{status: 503, body: `{"detail": {"error": "StateUnavailable", "message": "x"}}`}, "DataUnavailable"},
 		{&forecastServerError{status: 503, body: `AutoscalerLimitReached`}, "DataUnavailable"}, // not the service's body
 		{&forecastServerError{status: 503, body: `{"detail": "AutoscalerLimitReached"}`}, "DataUnavailable"},
 		{&forecastServerError{status: 503, body: ``}, "DataUnavailable"},
@@ -706,5 +733,38 @@ func TestAnAutoscalerRefusedAtTheServiceLimitSaysSoAndStaysReactive(t *testing.T
 	f.reconcile(t)
 	if c := f.cond(t, "PredictionReady"); c.Reason != "DataUnavailable" {
 		t.Fatalf("an ordinary 503 stays DataUnavailable: %+v", c)
+	}
+}
+
+// What the service says about a request it cannot answer yet reaches the user: its reason, and how far it is.
+func TestV2SaysWhyTheServiceHasNoForecastYet(t *testing.T) {
+	for _, c := range []struct{ code, message string }{
+		{"DataUnavailable", "the history is being loaded from the metrics store: 6 of 15 days so far"},
+		{"HistoryInsufficient", "no forecast family has the history it needs: the rate at 2026-11-05T12:03:00Z, one season " +
+			"before 2026-11-06T12:03:00Z, is not known"},
+		{"StateUnavailable", "the service is at capacity"},
+	} {
+		t.Run(c.code, func(t *testing.T) {
+			f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+			t.Cleanup(func() { forgetConditionMetrics(f.req.Namespace, f.req.Name) })
+			f.stub.mode.Store(v2Mode{Kind: "503 " + c.code, Message: c.message})
+			d := f.reconcile(t)
+			if d.AppliedReplicas != 5 || d.DesiredSource != "reactive" || d.V2.Accepted || d.V2.Verdict != c.code {
+				t.Fatalf("decision: %+v / %+v", d, d.V2)
+			}
+			if got := f.cond(t, "PredictionReady"); got.Status != "False" || got.Reason != c.code || !strings.Contains(got.Message, c.message) {
+				t.Fatalf("PredictionReady: %+v", got)
+			}
+			if p := f.pa(t).Status.Prediction; p.Reason != c.code {
+				t.Fatalf("status.prediction: %+v", p)
+			}
+			reasons := seriesOf(t, conditionReasonGauge, f.req.Namespace, f.req.Name)
+			if reasons["reason="+c.code+",type=PredictionReady"] != 1 {
+				t.Fatalf("the reason must be a metric label of its own: %v", reasons)
+			}
+			if ev := strings.Join(f.events(), "\n"); strings.Contains(ev, "Warning PredictionNotReady") {
+				t.Fatalf("a passing cause is not a warning: %s", ev)
+			}
+		})
 	}
 }

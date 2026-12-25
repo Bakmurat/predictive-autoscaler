@@ -15,11 +15,10 @@ spec:
       source:
         preset: prometheus
         # The form for VictoriaMetrics (docs/configuration.md, "The request-rate query"), with one minute instead of two:
-        # this demo reads its pods every 5 seconds.
+        # this demo reads its pods every 5 seconds, so a pod that was there all the time covers at least 55 of the 60.
         query: >-
           sum(rate(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m])
-          * count_over_time(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m]))
-          / max_over_time(avg(count_over_time(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m]))[10m:15s])
+          * clamp_max(lifetime(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m]) / 55, 1))
           and count(last_over_time(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[30s]))
   prediction:
     enabled: true
@@ -53,8 +52,7 @@ spec:
         preset: prometheus
         query: >-
           sum(rate(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m])
-          * count_over_time(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m]))
-          / max_over_time(avg(count_over_time(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m]))[10m:15s])
+          * clamp_max(lifetime(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m]) / 55, 1))
           and count(last_over_time(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[30s]))
   prediction:
     enabled: true

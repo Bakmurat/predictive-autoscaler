@@ -28,7 +28,8 @@ import (
 // A replay cannot show failed or late requests, operator downtime or samples that had not settled yet, and it applies
 // today's capacity, bounds and startup delay to every past day. The recorded demand is served traffic, selected by the
 // query, so by the workload's name and not its UID. The low rate of an outage is replayed as low demand: the store does not
-// say how many pods were Ready, by which the live evidence leaves that time out (runCentral).
+// say how many pods were Ready, by which the live evidence leaves that time out (runCentral). So what the operator observed
+// itself always comes first (takeHistory).
 
 const (
 	centralHistorySchema = "central-history/v1"
@@ -58,6 +59,8 @@ type centralHistory struct {
 	Start          int64      `json:"start"`
 	RPS            []*float64 `json:"rps"`
 	Base           []*float64 `json:"base_window_max_rps"`
+
+	begin time.Time // the first decision of the evidence it is replayed for (zero: not known), not a part of the answer
 }
 
 // decodeCentralHistory accepts only the history that was asked for: the request's identity, settings and lead, forecasts
@@ -109,8 +112,9 @@ func (h *centralHistory) replay(basis string, p policyParams, startup time.Durat
 		return &centralEvidence{basis: basis, without: newShadowFleet(now, p.Min), with: newShadowFleet(now, p.Min)}
 	}
 	e, gated := fresh(), fresh()
-	var days []replayedDay // all of them: an evidence keeps the last four
+	var days []replayedDay // all of them: an evidence keeps the last eight
 	recorded := map[string]int64{}
+	first := centralDay{date: utcDate(h.begin)} // that day up to the first decision of the evidence
 	from, warm, held := now, int64(math.MaxInt64), ""
 	for i := range h.RPS {
 		t := h.Start + int64(i)*h.Interval
@@ -144,7 +148,13 @@ func (h *centralHistory) replay(basis string, p policyParams, startup time.Durat
 			}
 			days = append(days, d)
 		}
+		if d := e.entry(first.date); d != nil && !now.After(h.begin) {
+			first = *d
+		}
 		held = reason
+	}
+	if d := e.entry(first.date); d != nil {
+		*d = first
 	}
 	for i := range e.days {
 		e.days[i].history = e.days[i].measured
@@ -186,7 +196,8 @@ func historySummary(days []replayedDay, complete int, window int64) string {
 		gated.date = d.gated.date
 		gated.shortage, gated.saved = gated.shortage+d.gated.shortage, gated.saved+d.gated.saved
 		gated.replicaTime, gated.extra = gated.replicaTime+d.gated.replicaTime, gated.extra+d.gated.extra
-		always.saved, always.extra = always.saved+d.evidence.saved, always.extra+d.evidence.extra
+		e := d.evidence.whole() // as it is judged
+		always.saved, always.extra = always.saved+e.saved, always.extra+e.extra
 	}
 	if judged == 0 {
 		return fmt.Sprintf("too little recorded traffic: %d complete UTC days with data in the last %d days, and a day is judged from "+
@@ -204,28 +215,30 @@ func historySummary(days []replayedDay, complete int, window int64) string {
 	return text
 }
 
-// takeHistory puts the replayed days of s where the operator has no evidence of its own: a live day that counts stays, otherwise
-// the replayed one is taken when it counts or measured more. The current day brings its virtual fleets and the time they
-// stand at along. A day comes whole from one of the two, so no interval counts twice.
+// takeHistory puts the replayed days of s where the operator has no record of its own. What it observed stays, whether the day
+// counts or not: the recording does not know that the forecast lost, that the pods were out or that nobody decided. So a day
+// comes from the replay when nothing of it was observed, and the day the evidence began on gets the part before that.
 func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
-	on := func(days []centralDay, date string) *centralDay {
-		if i := slices.IndexFunc(days, func(d centralDay) bool { return d.date == date }); i >= 0 {
-			return &days[i]
-		}
-		return nil
-	}
 	var days []centralDay
 	for i := centralWindowDays; i >= 0; i-- {
-		date := utcDate(now.UTC().AddDate(0, 0, -i))
-		day, replayed := on(e.days, date), on(s.days, date)
-		if replayed != nil && (day == nil || !day.counts() && (replayed.counts() || day.measured < replayed.measured)) {
-			day = replayed
-			if i == 0 {
-				e.without, e.with, e.last, e.lastHadCentral = s.without, s.with, s.last, s.lastHadCentral
+		day := centralDay{date: utcDate(now.UTC().AddDate(0, 0, -i))}
+		if listed := e.entry(day.date); listed != nil {
+			day = *listed
+		}
+		if replayed := s.entry(day.date); replayed != nil && !day.spoiled() {
+			switch {
+			case day.observed == 0 && replayed.measured > day.measured: // not listed, or a shorter replay
+				day = centralDay{date: day.date, outage: day.outage}
+				day.add(*replayed)
+				if i == 0 { // the operator has just begun: its virtual fleets go on from the replayed ones
+					e.without, e.with, e.until = s.without, s.with, s.until
+				}
+			case day.observed > 0 && day.history == 0 && day.date == utcDate(e.begin):
+				day.add(*replayed)
 			}
 		}
-		if day != nil {
-			days = append(days, *day)
+		if day != (centralDay{date: day.date}) {
+			days = append(days, day)
 		}
 	}
 	e.days = days
@@ -238,13 +251,16 @@ func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
 // the whole range) and windows that depend on the range query's step (rate(m), [5i], [1h:]). Stores and versions keep
 // adding functions and modifiers, so these lists say what is known to hold in Prometheus and VictoriaMetrics alike, and
 // everything else is refused. scalar() is not on them: VictoriaMetrics drops it when any later step has a second series.
+// Neither are delta() and idelta(): next to a gap in the samples VictoriaMetrics answers them differently for a range.
+// increase() is on them because the service asks with max_lookback (forecasting/history.py): without it the whole change of a
+// gap falls on the first steps after it. lifetime() is VictoriaMetrics' alone, for the documented query; Prometheus refuses it.
 var (
 	promAtOnce = []string{"sum", "avg", "min", "max", "count", "group", "stddev", "stdvar", "quantile", "topk", "bottomk",
 		"label_replace", "label_join", "round", "abs", "ceil", "floor", "clamp", "clamp_min", "clamp_max",
 		"histogram_quantile", "vector"}
-	promOverTime = []string{"rate", "irate", "increase", "delta", "idelta", "resets", "changes", "sum_over_time",
-		"avg_over_time", "min_over_time", "max_over_time", "last_over_time", "count_over_time", "quantile_over_time",
-		"present_over_time"}
+	promOverTime = []string{"rate", "irate", "increase", "resets", "changes", "sum_over_time", "avg_over_time",
+		"min_over_time", "max_over_time", "last_over_time", "count_over_time", "quantile_over_time", "present_over_time",
+		"lifetime"}
 	promSetOperator = []string{"or", "and", "unless"}
 )
 
@@ -354,6 +370,9 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 		return
 	}
 	s, e := out.Settings, out.central.evidence
+	if e.interrupted || e.until.After(r.now()) {
+		return // the decision takes no part in the comparison, or the clock went back and the days reach further than now
+	}
 	period := v2DecisionInterval(time.Duration(s.UpdateIntervalSeconds)*time.Second, s.SampleIntervalSeconds)
 	if time.Duration(period)*time.Second > centralMaxStep {
 		return // step() would compare nothing
@@ -391,6 +410,7 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 		r.Log.Info("No replay of the recorded demand", "predictiveautoscaler", key, "error", conditionMessage(err.Error()))
 		return
 	}
+	h.begin = e.begin
 	replayed, report := h.replay(e.basis, out.central.policy, time.Duration(out.Binding.Lead.StartupDelaySeconds)*time.Second,
 		period, cost)
 	e.report, e.note = report, ""

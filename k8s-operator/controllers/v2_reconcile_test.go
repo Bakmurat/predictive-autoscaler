@@ -40,8 +40,9 @@ var v2Origin = time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 
 // v2Mode is what the stub service answers.
 type v2Mode struct {
-	Kind  string  // eligible, shadow, collecting, status:<code>, limit, malformed, wrong-epoch
-	Upper float64 // upper window max RPS
+	Kind    string  // eligible, shadow, collecting, status:<code>, limit, 503 <error code>, malformed, wrong-epoch
+	Upper   float64 // upper window max RPS
+	Message string  // of a 503 <error code>
 }
 
 type v2Stub struct {
@@ -53,7 +54,7 @@ type v2Stub struct {
 	history  http.HandlerFunc // answers /v2/history (nil: no test expects such a request)
 }
 
-func (s *v2Stub) set(kind string, upper float64) { s.mode.Store(v2Mode{kind, upper}) }
+func (s *v2Stub) set(kind string, upper float64) { s.mode.Store(v2Mode{Kind: kind, Upper: upper}) }
 
 // v2Wire builds a coherent v2 answer for a request, the way the service would.
 func v2Wire(req v2Request, pa *autoscalerv1alpha1.PredictiveAutoscaler, mode v2Mode, now time.Time) map[string]interface{} {
@@ -90,7 +91,7 @@ func v2Wire(req v2Request, pa *autoscalerv1alpha1.PredictiveAutoscaler, mode v2M
 		"metric_query_sha256": req.MetricQuerySHA256, "contract": metricContract, "settings_sha256": req.SettingsSHA256,
 		"forecast_contract": forecastContractV2, "unit": v2Unit, "issuance_id": "iss-" + req.DecisionOrigin,
 		"issued_at": ms(nowMs), "input_end": v2FormatTS(origin - dt), "input_received_through": ms(nowMs - 500),
-		"fit_cutoff": v2FormatTS(origin - 3600), "model_family": "seasonal_naive", "model_recipe": "seasonal-naive/daily@1",
+		"fit_cutoff": v2FormatTS(origin - 3600), "model_family": "seasonal_naive", "model_recipe": historyRecipe,
 		"artifact_sha256": nil, "calibration_epoch": epoch, "checkpoint_sha256": nil,
 		"decision_origin": v2FormatTS(origin), "window_start": v2FormatTS(origin), "window_end": v2FormatTS(origin + L),
 		"target_timestamps": targets, "sample_interval_seconds": dt, "lead_seconds": L,
@@ -146,6 +147,11 @@ func startV2Stub(t *testing.T, reader client.Reader, clock func() time.Time) *v2
 		case mode.Kind == "limit": // the service's own refusal at its registration limit
 			w.WriteHeader(503)
 			_, _ = w.Write([]byte(`{"detail":{"error":"AutoscalerLimitReached","message":"the service's registration limit is reached"}}`))
+			return
+		case strings.HasPrefix(mode.Kind, "503 "): // the service's own refusal
+			w.WriteHeader(503)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"detail": map[string]string{
+				"error": strings.TrimPrefix(mode.Kind, "503 "), "message": mode.Message}})
 			return
 		case mode.Kind == "malformed":
 			_, _ = w.Write([]byte(`{"predictions":[1,2,3]}`))
@@ -790,6 +796,30 @@ func TestV2SchedulingIsAnchoredToTheDecisionOrigin(t *testing.T) {
 				t.Fatalf("the scheduled decision: requests %d, origin %s", f.stub.requests.Load(), f.stub.last.DecisionOrigin)
 			}
 		})
+	}
+}
+
+// A decision every 120 s on the 60 s grid can start in an odd minute only when it is the first of a process. The next ones are
+// at the multiples of 120 s: a replay of the recorded demand takes the same minutes.
+func TestV2DecisionsFallOnTheMultiplesOfTheInterval(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeRecommend, "3000")
+	setCadence(t, f, 60, 120)
+	for _, c := range []struct {
+		at      int // seconds after 12:00
+		decides bool
+		wait    int // until the next decision
+	}{
+		{70, true, 51}, {100, false, 21}, {121, true, 120}, {181, false, 60}, {241, true, 120}, {365, true, 116}, {425, false, 56}, {481, true, 120},
+	} {
+		requests := f.stub.requests.Load()
+		f.at(c.at)
+		res, err := f.r.Reconcile(context.Background(), f.req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decided := f.stub.requests.Load() > requests; decided != c.decides || res.RequeueAfter != time.Duration(c.wait)*time.Second {
+			t.Errorf("at %d s: decided %v, the next in %s, want %v and %d s", c.at, decided, res.RequeueAfter, c.decides, c.wait)
+		}
 	}
 }
 

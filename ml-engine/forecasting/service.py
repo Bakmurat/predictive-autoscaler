@@ -2,7 +2,9 @@
 
 For a request at decision origin t (all under one journal; nothing is wired to the operator before C2.7):
   1. bind the request to the live autoscaler (forecasting.contracts.bind_request: identity, settings hash, origin);
-  2. read the signal's finalized RPS history (forecasting.history) and record it in the journal (first receipts);
+  2. bring the signal's finalized RPS history up to date (forecasting.history.RollingHistory, kept in memory per
+     registration: a small query in a normal minute; no request waits for the days that maintain() reads again) and
+     record what is new in the journal (first receipts);
   3. close the issued windows that have settled (forecasting.maturation, the fixed truth deadline);
   4. fold new issuances and outcomes into the epoch's state exactly once: per model, its calibration
      (forecasting.calibration) and its evidence ledger (forecasting.trust), plus the paired challenger evidence;
@@ -109,7 +111,7 @@ from forecasting.artifacts import ArtifactRefused, ArtifactStore, Binding, encod
 from forecasting.clock import ReceiptClock
 from forecasting.contracts import FAMILY_MODELS, FORECAST_CONTRACT, UNIT, BoundRequest, ContractRefused, V2Response, \
     bind_request, canonical_json, check_response, format_ms, sha256_hex, validated_profile
-from forecasting.history import HistoryRefused, HistoryUnavailable, RpsGrid, read_rps_history, watermark
+from forecasting.history import HistoryRefused, HistoryUnavailable, RollingHistory, RpsGrid, watermark
 from forecasting.maturation import candidate, issued_outcome
 from forecasting.metrics import ForecastMetrics, RegistryFull, ServiceMetrics, Snapshot, UidConflict, model_samples
 from forecasting.qualification_metrics import QualificationMetrics
@@ -141,6 +143,18 @@ class ServiceError(Exception):
     def __init__(self, status: int, reason: str, message: str):
         super().__init__(message)
         self.status, self.reason, self.message = status, reason, message
+
+
+def observed_series(sig, dt: int) -> str:
+    """The journal's name of the observations: one query on one grid. Not the evidence key: every other lead or setting
+    has a new one, and each would keep a copy of the whole history (a pod that stays pending raises the lead for hours)."""
+    return f"signal:{sig.sha256}:{dt}"
+
+
+def _no_history(e: Exception) -> ServiceError:
+    if isinstance(e, HistoryRefused):
+        return ServiceError(422, "DataUnavailable", f"history refused: {e}")
+    return ServiceError(503, "DataUnavailable", f"history unavailable: {e}")
 
 
 @dataclass(frozen=True)
@@ -218,6 +232,8 @@ class ForecastService:
         self._cluster_uid: Optional[str] = None         # read once it succeeds (a pod never changes cluster)
         self._uppers: Dict = {}                         # (namespace, autoscaler) -> issued bounds of its epoch
         self._costs: Dict = {}                          # (namespace, autoscaler) -> (cache key, costs)
+        self._histories: Dict[Tuple[str, str], RollingHistory] = {}     # (namespace, autoscaler) -> its kept history
+        self._histories_lock = threading.Lock()         # guards the dict only: never held while a store is asked
         self._sweep_lock = threading.Lock()             # one check of a full registry at a time
         self._swept_ms: Optional[int] = None            # when the last one started
         self._sweep_after: Optional[Tuple[str, str]] = None   # the last (namespace, autoscaler) a check looked up
@@ -318,7 +334,22 @@ class ForecastService:
 
     def maintain(self) -> None:
         """One housekeeping pass (the app runs it every few seconds, off the request path): the journal's recovery,
-        when an attempt is due (the schedule is in the module docstring). Never raises for a journal problem."""
+        when an attempt is due (the schedule is in the module docstring), and the recorded days that are due to be read
+        again. Never raises for a problem of the journal or the metrics store."""
+        self._recover_journal()
+        with self._histories_lock:
+            histories = list(self._histories.items())
+        for (namespace, autoscaler), history in histories:      # one query at a time, at most one per autoscaler
+            if self._closing.is_set():
+                return
+            try:
+                history.repeat(receipt_ms=self.clock.now_ms)
+            except (HistoryRefused, HistoryUnavailable) as e:
+                logger.warning("a recorded day of autoscaler %s/%s could not be read again; it stays as it was read "
+                               "before (%s)", namespace, autoscaler, e)
+
+    def _recover_journal(self) -> None:
+        """The journal's part of a housekeeping pass."""
         if not self._recovery_lock.acquire(blocking=False):
             return
         try:
@@ -414,14 +445,12 @@ class ForecastService:
             raise ServiceError(503, "LeadInsufficient", bound.lead_problem)
         s = bound.settings
         try:
-            grid = read_rps_history(self.config.prometheus_url, sig, now=now_ms / 1000,
-                                    interval_s=s.sample_interval_seconds, history_seconds=s.history_days * DAY,
-                                    settlement_s=s.settlement_seconds, fetch=self.fetch,
-                                    receipt_ms=self.clock.now_ms)
-        except HistoryRefused as e:
-            raise ServiceError(422, "DataUnavailable", f"history refused: {e}") from e
-        except HistoryUnavailable as e:
-            raise ServiceError(503, "DataUnavailable", f"history unavailable: {e}") from e
+            # The overlap: a sample of a window's first target counts until the window's end + settlement + grace.
+            grid = self._history(bound, token).read(
+                now=now_ms / 1000, overlap_s=bound.lead.lead_seconds + s.outcome_grace_seconds,
+                receipt_ms=self.clock.now_ms)
+        except (HistoryRefused, HistoryUnavailable) as e:
+            raise _no_history(e) from e
         if not grid.is_fresh(self.clock.now_ms() / 1000, s.settlement_seconds):
             raise ServiceError(503, "DataUnavailable", "the newest finalized observation is too old")
         return bound, grid, token, now_ms
@@ -457,7 +486,8 @@ class ForecastService:
     def history(self, body) -> Dict:
         """The recorded rates on the request's grid, None where there is a gap, and for every origin t on it the
         seasonal-naive window peak that predict() would have answered then, None where it had none. Nothing later than t
-        is read for it."""
+        is read for it. All of it is from what the history holds now: a sample that arrived late counts here for the
+        origins before its arrival too."""
         bound, grid, _, _ = self._read(body)
         sig, s, lead = bound.signal, bound.settings, bound.lead.lead_seconds
         dt, series, newest, base = s.sample_interval_seconds, Series.from_grid(grid), None, []
@@ -490,11 +520,16 @@ class ForecastService:
         ek, t, dt = bound.evidence_key, bound.decision_origin, s.sample_interval_seconds
         window = bound.window
         policy = cal.CalibrationPolicy.from_settings(s, lead.lead_seconds)
-        series_key = "signal:" + ek
-        store.record_observations(series_key, [(ts, v, at) for ts, v, at in zip(grid.timestamps, grid.values,
-                                                                                grid.received_at_ms)
-                                               if v is not None], grid.response_sha256)
+        series_key = observed_series(sig, dt)
         received = {ts: (v, at) for ts, v, at in store.observations(series_key, grid.start, grid.end)}
+        # Only what the journal does not have goes to it: new points, and values that changed after its newest point was
+        # received.
+        newest = max((at for _, at in received.values()), default=0)
+        new = [(ts, v, at) for ts, v, at in zip(grid.timestamps, grid.values, grid.received_at_ms) if v is not None
+               and (ts not in received or (at > newest and v != received[ts][0]))]
+        if new:
+            store.record_observations(series_key, new, grid.response_sha256)
+            received.update((ts, (v, at)) for ts, v, at in store.observations(series_key, new[0][0], new[-1][0]))
         # Close what has settled, then fold everything new into the state exactly once.
         now_s = now_ms // 1000
         for model in RECIPES:
@@ -547,7 +582,8 @@ class ForecastService:
 
     def _recover(self, bound: BoundRequest, policy, state: Optional[Dict] = None) -> Dict:
         """The epoch's state: the latest checkpoint (or `state`) plus every later issuance, then every later outcome,
-        each folded exactly once."""
+        each folded exactly once. The outcome of a window that an earlier version issued under another recipe counts for
+        nothing: the evidence of a renamed recipe starts with its first issuance (_model_state)."""
         store, s, ek = self.store, bound.settings, bound.evidence_key
         if state is None:
             cp = store.latest_checkpoint(ek)
@@ -556,6 +592,8 @@ class ForecastService:
                 # A checkpoint of another calibration method: its scores and its trust are never read as this one's.
                 raise StoreError(f"the epoch's checkpoint has state schema {state.get('schema')!r}, not {STATE_SCHEMA}")
         state = {**state, "models": {k: dict(v) for k, v in state["models"].items()}, "pairs": dict(state["pairs"])}
+        if state["pairs"]["statistical"]["recipes"] != RECIPES:
+            state["pairs"] = self._initial(ek)["pairs"]
         dt = s.sample_interval_seconds
         limits = T.coverage_limits(s.trust, policy.lead_seconds, policy.nominal_bps, len(s.families))
         for iss in store.issuances_after(ek, state["last_issuance_seq"]):
@@ -572,6 +610,9 @@ class ForecastService:
         for o in store.outcomes_after(ek, state["last_outcome_seq"]):
             iss = store.get_issuance_by_id(o.issuance_id)
             rec = T.EvidenceRecord.from_journal(iss, o)
+            state["last_outcome_seq"] = o.seq
+            if rec.cal.recipe != RECIPES[o.model]:
+                continue
             m = self._model_state(state, o.model, rec.cal.recipe, policy, ek, dt)
             m["calibration"] = cal.apply(m["calibration"], rec.cal, policy)
             m["ledger"] = T.note_outcome(m["ledger"], rec, lead_s=policy.lead_seconds,
@@ -579,7 +620,6 @@ class ForecastService:
             state["pairs"]["statistical"] = T.note_pair(state["pairs"]["statistical"], rec,
                                                         lead_s=policy.lead_seconds,
                                                         nominal_miscoverage=policy.nominal_ratio)
-            state["last_outcome_seq"] = o.seq
         return state
 
     # --- forecasting and the bundle ---------------------------------------------------------------------------------
@@ -639,8 +679,8 @@ class ForecastService:
         try:
             points["seasonal_naive"] = {"point_rps": seasonal_naive(series, input_end, targets, ks),
                                         "fit_cutoff": None, "artifact_sha256": None}
-        except KernelUnavailable:
-            pass
+        except KernelUnavailable as e:
+            why = e.message
         fit, sha = (None, None)
         if "statistical" in self._models(bound):        # families: seasonalNaive only never fits or offers E1
             fit, sha = self._fit_for(bound, series, input_end, ks)
@@ -651,7 +691,7 @@ class ForecastService:
             except KernelUnavailable:
                 pass
         if not points:
-            raise ServiceError(503, "HistoryInsufficient", "no forecast family has the history it needs yet")
+            raise ServiceError(503, "HistoryInsufficient", f"no forecast family has the history it needs: {why}")
         first_obs = next(ts for ts, v in zip(grid.timestamps, grid.values) if v is not None)
         scale = self._scale_in_force(state, series, input_end, t, policy)
         cands, inputs = {}, []
@@ -905,7 +945,41 @@ class ForecastService:
                     autoscaler, reason)
         return True
 
+    def _history(self, bound: BoundRequest, token: int) -> RollingHistory:
+        """The registration's kept history, a new one when it is of another query, grid, length or settlement time. None
+        is made for a registration that is gone: _forget has run, or will run after this."""
+        sig, s, name = bound.signal, bound.settings, (bound.signal.namespace, bound.autoscaler_name)
+        with self._histories_lock:
+            if not self.metrics.holds(*name, token):
+                raise ServiceError(503, "IdentityMismatch", "the autoscaler's registration was replaced or released "
+                                   "before its history was read; nothing is issued")
+            wanted = RollingHistory(self.config.prometheus_url, sig, interval_s=s.sample_interval_seconds,
+                                    history_seconds=s.history_days * DAY, settlement_s=s.settlement_seconds,
+                                    fetch=self.fetch)
+            kept = self._histories.get(name)
+            if kept is None or kept.key != wanted.key:
+                kept = self._histories[name] = wanted
+            return kept
+
+    def loading(self, body) -> Optional[ServiceError]:
+        """The answer to the request `body` while it waits for the first read of its history, or for its turn to begin
+        that; None when it waits for neither."""
+        if not isinstance(body, dict):
+            return None
+        with self._histories_lock:
+            kept = dict(self._histories)
+        history = kept.get((str(body.get("namespace")), str(body.get("autoscaler_name"))))
+        if history is not None:
+            e = history.loading()
+        elif others := sum(h.loading() is not None for h in kept.values()):
+            e = HistoryUnavailable(f"the history is loaded after those of other autoscalers ({others})")
+        else:
+            e = None
+        return None if e is None else _no_history(e)
+
     def _forget(self, namespace: str, autoscaler: str) -> None:
+        with self._histories_lock:
+            self._histories.pop((namespace, autoscaler), None)
         with self._lock:
             self._uppers.pop((namespace, autoscaler), None)
             self._costs.pop((namespace, autoscaler), None)
@@ -1000,7 +1074,8 @@ class ForecastService:
         retained = self.store.issuance_seqs(ek, start, end)
         uppers = {o: u for o, u in cached_uppers.items() if retained.get(o) == u[3]}   # what the journal holds now
         lo = min([start] + [u[2] for u in uppers.values() if u[2] is not None])
-        obs = {ts: v for ts, v, _at in self.store.observations("signal:" + ek, lo, end + c)}   # first receipts
+        series = observed_series(bound.signal, dt)
+        obs = {ts: v for ts, v, _at in self.store.observations(series, lo, end + c)}                   # first receipts
         # The controller's input at decision o: the newest observation the issuance at o was computed from (it had
         # been received by then); no issuance, no measurement (the operator holds). The truth only scores.
         controller = {o: obs[u[2]] for o, u in uppers.items() if u[2] in obs}

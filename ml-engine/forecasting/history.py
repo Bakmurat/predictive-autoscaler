@@ -15,7 +15,28 @@ v2 and differs where v2 needs it:
     with no series at all is an all-missing chunk (older chunks may predate the workload), never interpolated.
 Anything else in an answer (several series, partial answers, off-grid, duplicate or unordered times, points outside
 the chunk, negative or non-finite values) refuses the whole read. The transport is the same bounded exchange as v1
-(data.bounded_http) with the same outcome mapping: HistoryRefused (HTTP 422) or HistoryUnavailable (HTTP 503).
+(data.bounded_http) with the same outcome mapping: HistoryRefused (HTTP 422) or HistoryUnavailable (HTTP 503). As in v1
+no error quotes the answer (data.metrics_store says why): a sample is named by its number in the answer.
+
+RollingHistory gives the same grid without reading it again for every request: two requests one grid step apart differ
+by one point. It keeps what it read, per UTC day, and asks for:
+  - each day it does not have, in one query, the newest first. A first read that runs into its deadline keeps the days
+    it got and the next request goes on with the rest. Until all are there the history is unavailable, and the error
+    says how many are. A day without a series is an answer: that day is there, and empty. A request that got not one
+    day is not repeated for REST_FACTOR times as long as it took, or as the deadline when the store refused it: a query
+    that never works must not keep the store busy;
+  - the tail, in one query per new watermark. It begins a little before the newest point asked for so far, because a
+    sample can come later than the settlement time. The caller says for how long that still matters to it (overlap_s):
+    for the service, as long as the sample counts as the truth of an issued window (forecasting.maturation);
+  - a kept day once more, because of still later samples, corrections and backfills: REPEAT_S after it was last asked
+    for whole, or GAP_REPEAT_S after that while a point is missing in it or all of them (a store that has lost sight of
+    its old data for a minute answers without a series, too). What is missing before the first observation, on the day
+    that has it, is no gap. No request waits for this: a request finds at most one day that is due, the one asked for
+    longest ago, and repeat() reads it. If that fails, for whatever reason, the day stays as it is until its next turn.
+So a change of a point older than the overlap shows when its day is read again; everything else is as in a full read.
+received_at_ms is when a point was first received with its present value. response_sha256 is over the bodies of all its
+answers so far, in order (over the hash of a repeat's): it covers what this read received, and also a point that only a
+later request journals.
 """
 
 from __future__ import annotations
@@ -23,11 +44,15 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import sys
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
+
+import numpy as np
 
 from api.identity import CONTRACT, ResolvedSignal
 from data.bounded_http import BodyTooLarge, TransportFailure
@@ -40,10 +65,16 @@ DEADLINE_S = 20.0                 # the whole read, every chunk included
 MAX_CHUNK_BYTES = 8 << 20
 MAX_TOTAL_BYTES = 32 << 20
 MAX_POINTS_PER_CHUNK = 10_080     # 7 days at 1 minute; VictoriaMetrics refuses above 30,000 points per series
+DAY = 86400
+REPEAT_S = DAY                    # a kept day is read again this long after it was last asked for whole ...
+GAP_REPEAT_S = 3600               # ... or this long while a point is missing in it
+REST_FACTOR = 15                  # a first read that got no day: 5 minutes after one that took the whole deadline
+CLOCK_STEP_S = 60                 # a request may be this much older than the newest one (it waited); more: a clock step
 
 Fetch = Callable[..., Tuple[int, bytes]]
 
-__all__ = ["HistoryRefused", "HistoryUnavailable", "RpsGrid", "plan_chunks", "read_rps_history", "watermark"]
+__all__ = ["HistoryRefused", "HistoryUnavailable", "RollingHistory", "RpsGrid", "plan_chunks", "read_rps_history",
+           "watermark"]
 
 
 def _epoch_s(now) -> float:
@@ -82,10 +113,10 @@ class RpsGrid:
     start: int                                  # first grid point (inclusive)
     end: int                                    # last grid point (inclusive): the watermark at read time
     values: Tuple[Optional[float], ...]
-    received_at_ms: Tuple[Optional[int], ...]   # when each observed point's answer arrived; None when missing
+    received_at_ms: Tuple[Optional[int], ...]   # when each observed point was first received so; None when missing
     read_completed_ms: int
     response_sha256: str                        # over the chunk bodies, in order
-    chunks: int
+    chunks: int                                 # queries of this read
 
     @property
     def timestamps(self) -> Tuple[int, ...]:
@@ -125,6 +156,33 @@ def read_rps_history(base_url: str, signal: ResolvedSignal, *, now, interval_s: 
 
     Raises ValueError for unusable parameters, HistoryRefused for an invalid answer, HistoryUnavailable for transport
     failures, the deadline and 5xx/401/403/429 answers."""
+    _check(signal, interval_s, history_seconds, settlement_s)
+    end = watermark(now, interval_s, settlement_s)
+    start = end - history_seconds + interval_s
+    plan = plan_chunks(start, end, interval_s, max_points_per_chunk)
+    n = history_seconds // interval_s
+    values: List[Optional[float]] = [None] * n
+    received: List[Optional[int]] = [None] * n
+    digest, t0, last = hashlib.sha256(), monotonic(), None
+    ask = _asker(base_url, signal, interval_s, digest, t0, fetch=fetch, deadline_s=deadline_s,
+                 max_chunk_bytes=max_chunk_bytes, max_total_bytes=max_total_bytes, monotonic=monotonic,
+                 receipt_ms=receipt_ms)
+    for cstart, cend in plan:
+        samples, at_ms = ask(cstart, cend)
+        for ts, rps in samples:
+            if last is not None and ts <= last:
+                raise HistoryRefused("duplicate or unordered samples")
+            last = ts
+            i = (ts - start) // interval_s
+            values[i], received[i] = rps, at_ms
+    if monotonic() - t0 > deadline_s:
+        raise HistoryUnavailable(f"history read exceeded its {deadline_s:g} s deadline")
+    return RpsGrid(query_sha256=signal.sha256, interval_seconds=interval_s, start=start, end=end,
+                   values=tuple(values), received_at_ms=tuple(received), read_completed_ms=receipt_ms(),
+                   response_sha256=digest.hexdigest(), chunks=len(plan))
+
+
+def _check(signal: ResolvedSignal, interval_s: int, history_seconds: int, settlement_s: int) -> None:
     if not isinstance(signal, ResolvedSignal) or signal.contract != CONTRACT or not signal.query:
         raise ValueError("history needs a resolved signal under the requests-per-second/v1 contract")
     if hashlib.sha256(signal.query.encode("utf-8")).hexdigest() != signal.sha256:
@@ -137,23 +195,28 @@ def read_rps_history(base_url: str, signal: ResolvedSignal, *, now, interval_s: 
                          f"{MAX_HISTORY_DAYS} days")
     if not isinstance(settlement_s, int) or settlement_s < 0:
         raise ValueError("settlement must be a non-negative integer")
-    end = watermark(now, interval_s, settlement_s)
-    start = end - history_seconds + interval_s
-    plan = plan_chunks(start, end, interval_s, max_points_per_chunk)
-    n = history_seconds // interval_s
-    values: List[Optional[float]] = [None] * n
-    received: List[Optional[int]] = [None] * n
-    digest, used, t0, last = hashlib.sha256(), 0, monotonic(), None
-    for cstart, cend in plan:
+
+
+def _asker(base_url: str, signal: ResolvedSignal, interval_s: int, digest, t0: float, *, fetch: Fetch,
+           deadline_s: float, max_chunk_bytes: int, max_total_bytes: int, monotonic: Callable[[], float],
+           receipt_ms: Callable[[], int]) -> Callable[[int, int], Tuple[List[Tuple[int, float]], int]]:
+    """ask(start, end) -> (samples, receipt ms): one range query and its validated answer. The queries of one asker
+    share the deadline that began at t0, the byte budget and the digest."""
+    used = 0
+
+    def ask(cstart: int, cend: int):
+        nonlocal used
         left = deadline_s - (monotonic() - t0)
         if left <= 0:
             raise HistoryUnavailable(f"history read exceeded its {deadline_s:g} s deadline")
         budget = min(max_chunk_bytes, max_total_bytes - used)
         if budget <= 0:
             raise HistoryRefused(f"history exceeds {max_total_bytes} bytes in total")
-        # Fail rather than answer partially: the first parameter is VictoriaMetrics', the second Thanos'.
+        # Fail rather than answer partially: the first parameter is VictoriaMetrics', the second Thanos'. Without the third
+        # one, also VictoriaMetrics', increase() gives all that was counted during an outage of the scrapes to the first
+        # minutes after it: 61 times the rate after an hour (measured), where an instant query, the live one, says twice.
         params = urllib.parse.urlencode({"query": signal.query, "start": cstart, "end": cend, "step": f"{interval_s}s",
-                                         "deny_partial_response": "1", "partial_response": "false"})
+                                         "deny_partial_response": "1", "partial_response": "false", "max_lookback": "5m"})
         try:
             status, body = fetch(f"{base_url.rstrip('/')}/api/v1/query_range?{params}", deadline_s=left,
                                  max_bytes=budget)
@@ -172,29 +235,21 @@ def read_rps_history(base_url: str, signal: ResolvedSignal, *, now, interval_s: 
         digest.update(len(body).to_bytes(8, "big") + body)
         try:
             doc = json.loads(body)
-        except ValueError as e:
-            raise HistoryRefused(f"history answer is not JSON: {e}") from e
-        for ts, rps in _parse_chunk(doc, cstart, cend, interval_s):
-            if last is not None and ts <= last:
-                raise HistoryRefused(f"duplicate or unordered sample at {ts}")
-            last = ts
-            i = (ts - start) // interval_s
-            values[i], received[i] = rps, at_ms
-    if monotonic() - t0 > deadline_s:
-        raise HistoryUnavailable(f"history read exceeded its {deadline_s:g} s deadline")
-    return RpsGrid(query_sha256=signal.sha256, interval_seconds=interval_s, start=start, end=end,
-                   values=tuple(values), received_at_ms=tuple(received), read_completed_ms=receipt_ms(),
-                   response_sha256=digest.hexdigest(), chunks=len(plan))
+        except (ValueError, RecursionError):                      # RecursionError: nested too deep
+            raise HistoryRefused("history answer is not JSON") from None
+        return _parse_chunk(doc, cstart, cend, interval_s), at_ms
+
+    return ask
 
 
 def _number(v) -> bool:
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    """A finite number that fits a float: JSON has integers that do not."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) <= sys.float_info.max
 
 
 def _parse_chunk(doc, lo: int, hi: int, interval_s: int) -> List[Tuple[int, float]]:
     if not isinstance(doc, dict) or doc.get("status") != "success":
-        status = doc.get("status") if isinstance(doc, dict) else type(doc).__name__
-        raise HistoryRefused(f"history query status {status!r}")
+        raise HistoryRefused("history query: the status is not success")
     if doc.get("isPartial"):
         raise HistoryRefused("partial history answer")
     data = doc.get("data")
@@ -207,28 +262,195 @@ def _parse_chunk(doc, lo: int, hi: int, interval_s: int) -> List[Tuple[int, floa
         return []                      # no samples in this chunk: every point in it is missing
     if not isinstance(result[0], dict) or not isinstance(result[0].get("values"), list):
         raise HistoryRefused("series without values")
-    out, last = [], None
-    for sample in result[0]["values"]:
+    out, last, n = [], None, len(result[0]["values"])
+    for i, sample in enumerate(result[0]["values"], 1):
         if not (isinstance(sample, list) and len(sample) == 2):
-            raise HistoryRefused(f"malformed sample {sample!r}")
+            raise HistoryRefused(f"malformed sample ({i} of {n})")
         ts, raw = sample
-        if not _number(ts) or not math.isfinite(ts) or ts != int(ts):
-            raise HistoryRefused(f"malformed sample timestamp {ts!r}")
+        if not _number(ts) or ts != int(ts):
+            raise HistoryRefused(f"malformed sample timestamp ({i} of {n})")
         ts = int(ts)
         if ts % interval_s:
-            raise HistoryRefused(f"sample at {ts} is off the {interval_s} s grid")
+            raise HistoryRefused(f"sample {i} of {n} is off the {interval_s} s grid")
         if not lo <= ts <= hi:
-            raise HistoryRefused(f"sample at {ts} is outside its chunk {lo}..{hi}")
+            raise HistoryRefused(f"sample {i} of {n} is outside its chunk {lo}..{hi}")
         if last is not None and ts <= last:
-            raise HistoryRefused(f"duplicate or unordered sample at {ts}")
+            raise HistoryRefused(f"duplicate or unordered sample ({i} of {n})")
         last = ts
         if not (isinstance(raw, str) or _number(raw)):
-            raise HistoryRefused(f"non-numeric sample {raw!r}")
+            raise HistoryRefused(f"sample {i} of {n} is not a number")
         try:
             rps = float(raw)
-        except (TypeError, ValueError) as e:
-            raise HistoryRefused(f"non-numeric sample {raw!r}") from e
+        except ValueError:
+            raise HistoryRefused(f"sample {i} of {n} is not a number") from None
         if not math.isfinite(rps) or rps < 0:
-            raise HistoryRefused(f"sample {raw!r} is not a finite, non-negative rate")
+            raise HistoryRefused(f"sample {i} of {n} is not a finite, non-negative rate")
         out.append((ts, rps))
     return out
+
+
+@dataclass
+class _Day:
+    """One UTC day of a RollingHistory, on its grid."""
+    values: np.ndarray            # RPS; NaN: missing, or not asked for
+    received: np.ndarray          # epoch ms at which the value was first received (no meaning where it is NaN)
+    since: int                    # the first grid time asked for: a window's first day is read from the window's start
+    asked_s: float                # when it was last asked for whole, also without success
+
+
+class RollingHistory:
+    """One signal's history on one grid, kept between requests (module docstring). One request at a time asks the
+    store; the others for the same history wait for it and find what it got."""
+
+    def __init__(self, base_url: str, signal: ResolvedSignal, *, interval_s: int, history_seconds: int,
+                 settlement_s: int, fetch: Fetch):
+        _check(signal, interval_s, history_seconds, settlement_s)
+        self.base_url, self.signal, self.fetch = base_url, signal, fetch
+        self.interval_s, self.history_seconds, self.settlement_s = interval_s, history_seconds, settlement_s
+        self._lock = threading.Lock()                   # held while a request asks the store
+        self._days: Dict[int, _Day] = {}                # the day's first grid time -> what is kept of it
+        self._newest: Optional[int] = None              # the newest grid time asked for; None: nothing is kept
+        self._latest_s = 0.0                            # the latest wall time of a request
+        self._load_from_s = 0.0                         # no first read before this wall time (the last one got no day)
+        self._again: Optional[Tuple[int, int]] = None   # what repeat() asks for: the first and last time of a day
+        self._digest = hashlib.sha256()
+        self._total = self._missing = 0                 # the days of the window, and those still to be read
+        self._problem: Optional[Exception] = None       # why the last request could not read them
+
+    @property
+    def key(self) -> Tuple[str, int, int, int]:
+        """What the kept points depend on: another query, grid, length or settlement time is another history."""
+        return self.signal.sha256, self.interval_s, self.history_seconds, self.settlement_s
+
+    def loading(self) -> Optional[Exception]:
+        """The error of a request that needs the first read: why the last attempt stopped, and how far it is. None once
+        every day is there. Never waits for a request that is reading."""
+        missing, problem = self._missing, self._problem
+        if not missing:
+            return None
+        far = f"the history is being loaded from the metrics store: {self._total - missing} of {self._total} days so far"
+        return HistoryUnavailable(far) if problem is None else type(problem)(f"{problem}; {far}")
+
+    def read(self, *, now, overlap_s: int, deadline_s: float = DEADLINE_S,
+             monotonic: Callable[[], float] = time.monotonic,
+             receipt_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000) -> RpsGrid:
+        """The finalized history ending at the watermark of `now`, as read_rps_history gives it, with its errors."""
+        now_s, dt = _epoch_s(now), self.interval_s
+        end = watermark(now_s, dt, self.settlement_s)
+        start = end - self.history_seconds + dt
+        ask = self._asker(self._digest, deadline_s, monotonic, receipt_ms)       # its time runs from here
+        if not self._lock.acquire(timeout=deadline_s):
+            raise HistoryUnavailable("another request is still reading this history")
+        try:
+            queries = self._update(ask, start, end, now_s, -(-overlap_s // dt) * dt, monotonic)
+            first = start // DAY * DAY
+            days = [self._days[d] for d in range(first, end + 1, DAY)]
+            window = slice((start - first) // dt, (end - first) // dt + 1)
+            values = np.concatenate([d.values for d in days])[window].tolist()
+            received = np.concatenate([d.received for d in days])[window].tolist()
+            return RpsGrid(query_sha256=self.signal.sha256, interval_seconds=dt, start=start, end=end,
+                           values=tuple(None if v != v else v for v in values),
+                           received_at_ms=tuple(None if v != v else at for v, at in zip(values, received)),
+                           read_completed_ms=receipt_ms(), response_sha256=self._digest.hexdigest(), chunks=queries)
+        finally:
+            self._lock.release()
+
+    def repeat(self, *, deadline_s: float = DEADLINE_S, monotonic: Callable[[], float] = time.monotonic,
+               receipt_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000) -> None:
+        """Read the day again that the last request found due, if there is one. Requests go on meanwhile: what is asked
+        for here ends before their tails begin. An error names the day, and leaves it as it is."""
+        with self._lock:
+            again, self._again = self._again, None
+            if again is None:
+                return
+            lo, hi = again
+            day = self._days[lo // DAY * DAY]
+            day.asked_s = self._latest_s
+        digest = hashlib.sha256()
+        try:
+            samples, at_ms = self._asker(digest, deadline_s, monotonic, receipt_ms)(lo, hi)
+        except (HistoryRefused, HistoryUnavailable) as e:
+            raise type(e)(f"{np.datetime64(lo, 's').astype('datetime64[D]')}: {e}") from e
+        with self._lock:
+            if self._days.get(lo // DAY * DAY) is day:             # not when the history started again meanwhile
+                self._digest.update(digest.digest())
+                self._take(lo, hi, samples, at_ms, self._latest_s)
+
+    def _asker(self, digest, deadline_s: float, monotonic: Callable[[], float], receipt_ms: Callable[[], int]):
+        return _asker(self.base_url, self.signal, self.interval_s, digest, monotonic(), fetch=self.fetch,
+                      deadline_s=deadline_s, max_chunk_bytes=MAX_CHUNK_BYTES, max_total_bytes=MAX_TOTAL_BYTES,
+                      monotonic=monotonic, receipt_ms=receipt_ms)
+
+    def _update(self, ask, start: int, end: int, now_s: float, overlap: int, monotonic: Callable[[], float]) -> int:
+        """Ask for what start..end needs (module docstring); the number of queries."""
+        first, self._again = start // DAY * DAY, None
+        if now_s < self._latest_s - CLOCK_STEP_S or (self._newest is not None and end - self._newest > DAY):
+            # After a clock step nothing kept can be dated; after a pause of more than a day every kept day is due for
+            # its repeat. Either way the history starts again.
+            self._days.clear()
+            self._newest, self._latest_s, self._load_from_s = None, now_s, 0.0
+        self._latest_s = max(self._latest_s, now_s)
+        for day in [d for d in self._days if d < first]:
+            del self._days[day]
+        newest = end if self._newest is None else self._newest
+        queries = self._load(ask, start, newest, now_s, monotonic)
+        if end > newest:
+            tail = max(start, newest + self.interval_s - overlap)
+            self._take(tail, end, *ask(tail, end), now_s)
+            self._again = self._due(start, tail, now_s)
+            queries += 1
+        return queries
+
+    def _load(self, ask, start: int, newest: int, now_s: float, monotonic: Callable[[], float]) -> int:
+        """Ask for the days of start..newest that are not kept; the number of queries."""
+        days = range(newest // DAY * DAY, start // DAY * DAY - 1, -DAY)
+        missing = [d for d in days if d not in self._days or self._days[d].since > max(d, start)]
+        self._total, self._missing, began = len(days), len(missing), monotonic()
+        if missing and now_s < self._load_from_s:
+            raise self.loading()
+        try:
+            for day in missing:
+                lo, hi = max(day, start), min(day + DAY - self.interval_s, newest)
+                self._take(lo, hi, *ask(lo, hi), now_s)
+                self._days[day].asked_s = now_s
+                self._missing -= 1
+        except (HistoryRefused, HistoryUnavailable) as e:
+            self._problem = type(e)(str(e))            # a copy: its traceback would keep the answer in memory
+            if self._missing == len(missing):          # in whole seconds: after a failure at once the next request asks
+                took = DEADLINE_S if isinstance(e, HistoryRefused) else int(monotonic() - began)
+                self._load_from_s = now_s + REST_FACTOR * took
+            raise self.loading() from e
+        self._problem = None
+        return len(missing)
+
+    def _take(self, lo: int, hi: int, samples: List[Tuple[int, float]], at_ms: int, now_s: float) -> None:
+        """A valid answer for lo..hi replaces what is kept there; an unchanged value keeps its first receipt."""
+        dt = self.interval_s
+        got = np.full((hi - lo) // dt + 1, np.nan)
+        for ts, rps in samples:
+            got[(ts - lo) // dt] = rps
+        for d in range(lo // DAY * DAY, hi + 1, DAY):
+            a, b = max(lo, d), min(hi, d + DAY - dt)
+            day = self._days.get(d)
+            if day is None:
+                day = self._days[d] = _Day(np.full(DAY // dt, np.nan), np.zeros(DAY // dt, dtype=np.int64), a, now_s)
+            new, at = got[(a - lo) // dt:(b - lo) // dt + 1], slice((a - d) // dt, (b - d) // dt + 1)
+            day.received[at] = np.where(day.values[at] == new, day.received[at], at_ms)
+            day.values[at] = new
+            day.since = min(day.since, a)
+        self._newest = hi if self._newest is None else max(self._newest, hi)
+
+    def _due(self, start: int, tail: int, now_s: float) -> Optional[Tuple[int, int]]:
+        """The kept day whose repeat is due, as (first, last time to ask for): the one asked for longest ago, the newest
+        of several. A point from `tail` on was asked for just now and will be again: it is not a gap yet."""
+        begun, due, dt = False, [], self.interval_s
+        for d, day in sorted(self._days.items()):
+            lo, hi = max(d, start), min(d + DAY, tail) - dt
+            if lo > hi:
+                continue
+            there = np.isfinite(day.values[(lo - d) // dt:(hi - d) // dt + 1])
+            if not begun and there.any():            # what is missing before the first observation is no gap
+                there, begun = there[there.argmax():], True
+            if now_s - day.asked_s >= (REPEAT_S if there.all() else GAP_REPEAT_S):
+                due.append((day.asked_s, -d, lo, hi))
+        return min(due)[2:] if due else None

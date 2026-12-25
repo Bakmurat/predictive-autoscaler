@@ -53,7 +53,9 @@ VERSION = "0.1.0-preview"
 BENCHMARK_SWITCHES = ("ALLOW_BENCHMARK_EXPERIMENTS", "SEASONAL_EXPERIMENT", "ENSEMBLE_EXPERIMENT",
                       "ENSEMBLE_HISTORY_HOURS", "VALIDITY_MASK", "COLD_START_CRONJOB")
 MAX_BODY = 64 << 10
-MAINTENANCE_SECONDS = 5.0      # how often the service's housekeeping runs (journal recovery, when an attempt is due)
+MAINTENANCE_SECONDS = 5.0      # how often the service's housekeeping runs (journal recovery and recorded days to read
+                               # again, when they are due)
+LOADING_ANSWER_SECONDS = 0.5   # a request that waits for the first read of its history is answered after this long
 
 
 MIN_STATE_QUOTA_BYTES, MAX_STATE_QUOTA_BYTES = 1 << 20, 1 << 40    # FORECAST_STATE_QUOTA_BYTES: 1 MiB to 1 TiB
@@ -179,6 +181,25 @@ def create_app(env: Mapping[str, str] = os.environ, service_factory: Optional[Ca
     def error(status: int, reason: str, message: str) -> JSONResponse:
         return JSONResponse({"detail": {"error": reason, "message": message}}, status_code=status)
 
+    async def run(method, body):
+        """The job's answer. The first read of a history can take longer than the operator waits, 5 s for all its
+        autoscalers together: the caller then hears at once how far it is, also when the first reads of others hold all
+        slots. The work goes on in its slot, so that a later request finds the history."""
+        job = asyncio.ensure_future(admission.run(method, body))
+        done, _ = await asyncio.wait({job}, timeout=LOADING_ANSWER_SECONDS)
+        waits = not done or isinstance(job.exception(), Busy)
+        loading = service().loading(body) if waits else None
+        if loading is None:
+            return await job
+        job.add_done_callback(unheard)
+        raise loading
+
+    def unheard(job):
+        """Nobody waits for this job any more: an error that is no answer would leave no trace."""
+        from forecasting.service import ServiceError
+        if not job.cancelled() and not isinstance(job.exception(), (type(None), Busy, ServiceError)):
+            logger.error("a request failed after its early answer", exc_info=job.exception())
+
     @app.get("/health")
     async def health():
         svc = holder["service"]
@@ -224,7 +245,7 @@ def create_app(env: Mapping[str, str] = os.environ, service_factory: Optional[Ca
             return error(422, "IdentityMismatch", "the request is not JSON")
         try:
             # Rendered as it is: FastAPI's own encoder would first copy the tens of thousands of numbers of a history.
-            return JSONResponse(await admission.run(getattr(service(), method), body))
+            return JSONResponse(await run(getattr(service(), method), body))
         except Busy as e:
             return error(503, "StateUnavailable", str(e))
         except ServiceError as e:

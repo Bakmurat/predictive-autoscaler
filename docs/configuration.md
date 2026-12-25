@@ -127,11 +127,15 @@ ordinary 5 minutes pass after the recovery. A lowered `maxReplicas` is still app
 In every other case the scale-down proceeds: pods that are pending or stuck in a rollout hide no demand, and one
 crash-looping pod in a large fleet blocks nothing. Readiness is the only sign used. When the pods stay Ready, or only a
 few lose readiness, and a slow dependency or a failure in front of them cuts the rate, it still looks like low demand.
-Where the operator may not read the pods, only the second case holds.
+Lost pods count whatever ReplicaSet they belong to, so a rollout in the middle of an outage does not end the hold. When the
+operator cannot read the pods for a moment, what it saw last counts for five minutes. Where it may not read them at all,
+only the second case holds.
 
 **A write that fails is decided again after 15 seconds**, and every 15 seconds while it keeps failing (`scale_error`,
 `Ready=False` with reason `ScalingError`). It does not wait for the next reconcile period or grid origin, and it is a new
-decision on fresh measurements, never a repeat of the old one.
+decision on fresh measurements, never a repeat of the old one. After a timeout, a broken connection or an error of the
+server (5xx) nobody knows whether the write was applied. The waits of an applied one hold then too: the next scale-down
+waits for the cooldown, and pods that may have been added stay for the stabilization window.
 
 **When the current request rate cannot be measured, the replica count is held.** Only a complete, successful answer with
 exactly one finite, non-negative sample counts as a measurement; a failed or partial query, an empty result (no series),
@@ -261,16 +265,17 @@ reference. `x` stands for the counter with its labels, and the times are for a s
 | Metrics store | Query |
 |---|---|
 | Prometheus, Thanos, Mimir and others with Prometheus' engine | `sum(rate(x[2m])) and count(last_over_time(x[30s]))` |
-| VictoriaMetrics | `sum(rate(x[2m]) * count_over_time(x[2m])) / max_over_time(avg(count_over_time(x[2m]))[10m:15s]) and count(last_over_time(x[30s]))` |
+| VictoriaMetrics | `sum(rate(x[2m]) * clamp_max(lifetime(x[2m]) / 105, 1)) and count(last_over_time(x[30s]))` |
 
 **The first part.** The two engines compute `rate` differently for a pod that starts or ends inside the range.
 Prometheus counts it for the part of the range that it covers. VictoriaMetrics divides by the time between the pod's own
 samples and so counts it in full: after a replacement the old and the new pod both count until the range has passed. A
 rollout then reads as up to twice the traffic and a scale-up as somewhat more. The operator adds pods for it, and the
-next day's forecast sees the same peak again. The second form gives each pod the share of the range in which it was
-scraped: its number of samples, divided by the usual number, the highest average of the last ten minutes. In Prometheus
-it reads too low during a rollout. VictoriaMetrics refuses it for more than 17 days in one request
-(`-search.maxPointsSubqueryPerTimeseries`).
+next day's forecast sees the same peak again. The second form counts each pod for the part of the range that its samples
+cover. `lifetime`, a function that only VictoriaMetrics has, is the time from the first to the last of them, in seconds.
+For a pod that was there all the time that is at least the range less one scrape interval, 120 - 15 = 105, and it counts
+in full. So while no pod starts or ends, the number is the one of `sum(rate(x[2m]))`. While pods come and go it is less
+than a tenth off; with a range of only four scrape intervals, up to a quarter.
 
 **The guard**, `and count(last_over_time(x[30s]))`, makes the query answer nothing when the newest sample of the counter
 is older than two scrape intervals: the store is down or behind, nobody scrapes, or the counter has disappeared. Then
@@ -297,8 +302,7 @@ source:
   preset: prometheus
   query: >-
     sum(rate(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[2m])
-    * count_over_time(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[2m]))
-    / max_over_time(avg(count_over_time(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[2m]))[10m:15s])
+    * clamp_max(lifetime(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[2m]) / 105, 1))
     and count(last_over_time(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[30s]))
 ```
 
@@ -468,11 +472,12 @@ lead and the startup budget. The capped value is a budget, not the quantile: bot
 `predictive_autoscaler_prediction_gate{phase}`; `predictive_autoscaler_predicted_rpm` shows `U` (in requests per
 minute) when a v2 forecast was used.
 
-**Scheduling.** v2 decisions are anchored to grid origins: at most one per decision interval `C`, each starting one
-second after its origin, and the next one is requeued for `C` after this decision's origin, net of the time this one
-took. A reconcile triggered in between (a status update, a watch event) decides nothing and keeps that start. Only a
-write that failed, or that a last check stopped, is decided again sooner. When the operator's clock is set back, the next
-reconcile decides at once: it does not wait until the old time is reached again.
+**Scheduling.** v2 decisions are anchored to the grid origins that are multiples of the decision interval `C`: one per
+interval, starting one second after its origin, however long the one before took. Only the first decision of an operator
+process can start in the middle of an interval. With `C` = 120 on the 60-second grid that may be an odd minute; all later
+decisions are in even ones. A reconcile triggered in between (a status update, a watch event) decides nothing and keeps
+that start. Only a write that failed, or that a last check stopped, is decided again sooner. When the operator's clock is
+set back, the next reconcile decides at once: it does not wait until the old time is reached again.
 
 Reading the target's ReplicaSets and pods needs `get`/`list` on `replicasets` and `pods` where the operator scales (the
 chart grants them with the write bindings). Where it may not read them, `ScaleOutBlocked` is `Unknown`
@@ -492,22 +497,27 @@ has evidence of its own:
   virtual fleets write nothing.
 - Per UTC day it adds up the **shortage saved** (demand above ready capacity, in replica-seconds) and the **extra
   replica-time**. Time without a measured rate, without a lead, with the target paused or in an outage (a quarter of its
-  pods or more lost readiness), or more than 150 seconds between two decisions is not compared.
+  pods or more lost readiness), or more than 150 seconds between two decisions is not compared. Neither is the time from
+  the last decision of a day to midnight, because its rate is measured on the next day. So a day is final with its last
+  decision.
 - A complete day is **evidence** when it was measured for at least 90 % and had a forecast for at least half of that time.
   The first day of a new workload is none: there is no day before it to forecast from.
 - On a day the central forecast may be used only if at least three of the seven days before it are evidence, these days
   together satisfy `shortageCost × shortage saved > extra replica-time`, and yesterday alone did not lose more than 1 %
   of the replica-time without the forecast. A week holds one of every weekday, so a quiet weekend, for which yesterday's
-  demand is the wrong forecast, does not keep the forecast out on Tuesday. A day that lost keeps it out of the next one,
-  whatever the week says.
+  demand is the wrong forecast, does not keep the forecast out on Tuesday. A day that lost more than that keeps it out of
+  the next one, whatever the week says.
 - `status.centralForecast` shows the days, whether it is in use and why (`EvidenceCollecting`, `NoNetBenefit`,
   `NotReleased`, `ForecastMissing`, `RateUnavailable`, `DeadlinePassed`, `NotEvaluated` (paused, or no lead),
   `CadenceTooSlow` (decisions more than 150 seconds apart), `NetBenefit`); the ledger has `v2.central`. While evidence is
   collected, the message lists how much of each of the last three days was measured and which of them lacked forecasts;
   with `NoNetBenefit` it says when it was yesterday alone that lost.
-- The days survive an operator restart, a pause of the target and a time without a lead. A change of the target, the
+- The days survive an operator restart, a pause of the target and a time without a lead. A restart changes no verdict: the
+  days are judged by the whole numbers in the status, which are rounded against the forecast. A change of the target, the
   query, the forecast settings, `behavior.startup`, the decision interval or any policy field starts them again. A lead
   that grows with a slow start and comes back does not, and neither does a change of `shortageCost`.
+- No time is counted twice when the operator's clock is set back. Up to an hour, the evidence waits until the clock is
+  where it was. With more, the clock had been ahead: the days after the present one go, and the present one starts again.
 - **No decision uses it by default**: the operator needs `CENTRAL_FORECAST_USE=enabled` (chart:
   `operator.useCentralForecast: true`). Without it the evidence is only collected, every message says so, and the reason is
   `NotReleased` once the evidence is positive.
@@ -520,14 +530,20 @@ one spare replica for two hours.
 
 These days need not pass first. When the metrics store already holds the workload's demand, the operator replays it.
 The forecasting service returns the recorded rates and, for every past grid step, the central forecast it would have
-issued then (`POST /v2/history`). The operator runs both through the same two virtual fleets and the same rule. A
-replayed day counts like a measured one, and a day of evidence that the operator measured itself is never replaced. No
-past forecast reads a later sample, and time without a recorded rate is not compared.
+issued then (`POST /v2/history`). The operator runs both through the same two virtual fleets and the same rule, with
+decisions in the same minutes as live. A replayed day counts like a measured one. No past forecast reads a later sample,
+and time without a recorded rate is not compared.
 
 Four complete UTC days before today are enough, recorded or live: three days of evidence and the day before them, because
 the first day has no yesterday to forecast from and is no evidence itself. With eight or more the whole week counts. The
-evidence is there one decision after the first forecast arrived. Days the operator missed are filled in the same way, for
-example after an outage.
+evidence is there one decision after the first forecast arrived.
+
+**What the operator saw itself comes first.** The recording does not know that the target was paused, that its pods were
+out, or that the forecast lost. So a replay never replaces a day on which the operator was deciding, not even when most of
+the day is missing. It fills the days on which the operator was away all day, and the day on which the evidence began: up
+to its first decision, and from there on it is live. When the settings change, the evidence starts again, and the replay
+fills all its days but one kind: a day on which the operator saw an outage of more than 864 seconds (1 %). Its recorded
+rate is what the pods that were left could serve. Such a day keeps its `outageSeconds` and is no evidence.
 
 **When it asks.** After a decision was applied and published, so that decision never waits for it, and within a
 [wait allowance](#waiting-for-the-forecasting-service-and-the-metrics-backend) of its own, so it uses up no time that
@@ -535,7 +551,8 @@ forecasts need. It asks at first, when a change has started the evidence again, 
 with a longer `prediction.settlementSeconds`) and for a new `shortageCost`. After a failure it asks again ten minutes later,
 after further failures 20, 40 and 80 minutes later, and then every two hours. It waits while a pod has been starting for
 longer than the startup budget: the lead then plans with the age of that pod, which says nothing about the past days. While
-a replay is due, the message of `EvidenceCollecting` says when it comes.
+a replay is due, the message of `EvidenceCollecting` says when it comes. The metrics store does not notice a replay: the
+service has these days [in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
 
 **What it needs.**
 
@@ -546,8 +563,9 @@ a replay is due, the message of `EvidenceCollecting` says when it comes.
   nine or ten judged days.
 - A query that gives for a past time what it gave then. Aggregations, arithmetic and functions over a fixed window do,
   for example `sum(rate(x[2m])) and count(last_over_time(x[30s]))`. `offset`, `@`, `smoothed`, MetricsQL's `range_*` and
-  `running_*` functions, and a window that depends on how the query is asked (`rate(x)`, `rate(x[5i])`) do not. A
-  function or keyword the operator does not know is refused as well.
+  `running_*` functions, and a window that depends on how the query is asked (`rate(x)`, `rate(x[5i])`) do not. Neither
+  do `delta` and `idelta`: next to a gap in the samples VictoriaMetrics answers them differently for a past day. A function
+  or keyword the operator does not know is refused as well.
 
 Without a replay the live days are collected as before. The message of `EvidenceCollecting` says why, and after a failed
 request when the next one is due:
@@ -558,8 +576,8 @@ request when the next one is due:
 | `spec.prediction.historyDays is N and a replay needs at least 5` | Remove the field or raise it. |
 | `the query uses "..."` | Rewrite that part of the query, or wait for four complete live days. |
 | `the forecasting service is older than the operator` | Upgrade the forecasting service. |
-| `the forecasting service did not answer in time`, `the time a decision may wait for the forecasting service was used up` | Reading `historyDays` of this query takes too long. Read fewer days (at least 5), or query a recording rule that already holds them. |
-| `DataUnavailable`, `RequestRefused`, `ForecastRejected`, `AutoscalerLimitReached` | The same failures as for a forecast; the operator's log has the detail. |
+| `the forecasting service did not answer in time`, `the time a decision may wait for the forecasting service was used up` | Nothing if it passes. Otherwise the query is slow in your store, or the service has too little CPU: [expensive queries](#what-the-statistical-service-reads-from-the-metrics-store). |
+| `DataUnavailable`, `StateUnavailable`, `IdentityMismatch`, `LeadInsufficient`, `RequestRefused`, `ForecastRejected`, `AutoscalerLimitReached` | The same failures as for a forecast; the operator's log has the detail. |
 
 **The report.** `status.centralForecast.history` says what the forecast would have done on the recorded days. It is there
 in Recommend mode too, and on an operator that does not release central forecasts. `summary` is one sentence, for
@@ -581,14 +599,17 @@ example (invented numbers):
   was judged with.
 
 In `status.centralForecast.days`, `replicaSeconds` is the replica-time without the forecast, and `historySeconds` the
-replayed part of `measuredSeconds`; a day the operator measured itself has none.
+replayed part of `measuredSeconds`; a day the operator measured itself has none. `observedSeconds` is the time in which the
+operator was deciding for the autoscaler, compared or not: a day that has it is never replaced. `outageSeconds` is the time
+in which the operator saw an outage. `observedUntil`, beside the days, is how far they reach.
 
 **What a replay assumes.** It applies today's capacity, bounds, caps and startup delay to every past day. It reads
-settled samples, while a live decision reads the rate seconds after it was scraped, and it knows no failed or late
-forecast. The recorded demand is traffic that was served, so a past overload shows only what got through, and the low rate
-of a past outage counts as low demand: the store does not say how many pods were Ready. The demand is selected by the
-query, so an earlier Deployment of the same name counts too. And a `shortageCost` chosen after reading the report is
-fitted to its days: decide first what a shortage costs you.
+settled samples, also those that were stored late, while a live decision reads the rate seconds after it was scraped, and
+it knows no failed or late forecast. The recorded demand is traffic that was served, so a past overload shows only what got
+through, and the low rate of an outage that the operator did not see counts as low demand: the store does not say how many
+pods were Ready. The report shows every recorded day like that, also one with an outage that the operator saw. The demand is
+selected by the query, so an earlier Deployment of the same name counts too. And a `shortageCost` chosen after reading the
+report is fitted to its days: decide first what a shortage costs you.
 
 ## Operator environment
 | Variable | Default | Purpose |
@@ -605,8 +626,9 @@ fitted to its days: decide first what a shortage costs you.
 
 The chart sets the `PROMETHEUS_*` variables alike for the operator, the forecasting service and the trainer
 (`prometheus.*`, see [helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca)).
-With `PROMETHEUS_AUTH_DIR` or `PROMETHEUS_HEADERS` set, the operator follows no redirect from the metrics store and does
-not quote its error text. User information in `PROMETHEUS_URL` (`user:password@`) is refused by all three.
+With `PROMETHEUS_AUTH_DIR` or `PROMETHEUS_HEADERS` set, the operator follows no redirect from the metrics store, and none of
+its errors quotes anything that came back, because that may repeat the request. The forecasting service and the trainer
+never do either. User information in `PROMETHEUS_URL` (`user:password@`) is refused by all three.
 
 ## Forecasting service
 | Variable | Default | Purpose |
@@ -633,6 +655,59 @@ Trainings of one autoscaler are serialized with an exclusive `flock` on `lstm_<k
 the candidate's creation to the sidecar's publication (`TRAINING_LOCK_WAIT_S`, default 1800 s). The model filesystem
 must therefore support cross-process `flock`. The base manifests use a ReadWriteOnce volume with the trainer placed on
 the API's node; check `flock` on your storage class before relying on it (same-node placement alone is not that check).
+
+### What the statistical service reads from the metrics store
+
+With engine `statistical` the service needs the last `prediction.historyDays` of your query (14 days by default), one
+point per `prediction.sampleIntervalSeconds` (the step). It keeps them in memory, less than 1 MiB for one autoscaler, and
+asks only for what is new, always in range queries at that step:
+
+| When | What it asks for | With 14 days and a 60-second step |
+|---|---|---|
+| The first request of an autoscaler. Again after a restart of the service, after a day without a request, and after a change of the query, the step, `historyDays` or `settlementSeconds` | Every UTC day, each in one query, the newest day first | 15 queries, 20,160 points together |
+| Every later request | The new points, in one query. It begins the lead plus `outcomeGraceSeconds` earlier, for samples that came late | 1 query of 21 points (600-second lead) |
+| A day that was read in full 24 hours ago, or one hour ago while points are missing in it | That day again, in one query. One day after the other, and at most one for each request | About 15 queries in 24 hours, up to 1,440 points each. 24 for each day with a gap or without any data |
+
+With one decision a minute that is about 51,000 points a day for one autoscaler without gaps. A later correction or
+backfill shows when its day is read again. On the day of the first recorded point, the time before it is not a gap.
+
+No decision waits for a day that is read again. If the store does not give that day, it stays in use as it was read
+before, until its next turn. The service's log names the day and the reason.
+
+**There is no forecast until every day was read once.** Decisions are reactive meanwhile, and `PredictionReady=False`
+(`DataUnavailable`) says how far it is: "the history is being loaded from the metrics store: 6 of 15 days so far". The
+operator gets this answer after half a second. The service goes on reading for up to 20 seconds, and the next request
+goes on with the missing days. It loads four histories at a time; for the others the message says that theirs is loaded
+after those. If the number does not grow, the message says why the last attempt failed. After an attempt that got not one
+day the store has 15 times as long to rest: five minutes after 20 seconds, and also after a query that it refused.
+
+**Expensive queries.** The store evaluates the query once for every step, so a day at a 60-second step costs 1,440
+evaluations. Two limits follow:
+
+- Prometheus refuses a query that needs more than 50 million samples in memory (`--query.max-samples`), and
+  `sum(rate(...))` needs one per series and step. A day at a 60-second step fits up to about 34,000 series.
+- The service waits at most 20 seconds for one day.
+
+While a single day is beyond one of them, the history cannot be loaded: `PredictionReady` stays False, and its message has
+the reason, for example "metrics backend refused the query: HTTP 422". A workload that grows beyond a limit later keeps its
+forecasts, because the service has the days in memory. It loses them with the next restart of the service, until every
+such day is older than `historyDays`.
+
+For both, let the store compute the rate once, in a recording rule:
+
+```yaml
+groups:
+  - name: request-rates
+    interval: 30s                      # at least once per step
+    rules:
+      - record: namespace_service:http_requests:rate2m
+        expr: sum by (namespace, service) (rate(http_requests_total[2m]))
+```
+
+The query is then `namespace_service:http_requests:rate2m{namespace="{{ .Namespace }}",service="{{ .Name }}"}`. A new
+rule has no past. `promtool tsdb create-blocks-from rules` computes it for Prometheus; without it the history starts
+now. Do this before you change the query: the service looks at a day without any data again only after an hour, or after
+its restart. A changed query also starts the evidence for forecasts again.
 
 ## Operator flags
 | Flag | Default | Purpose |

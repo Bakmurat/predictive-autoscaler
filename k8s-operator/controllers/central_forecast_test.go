@@ -17,6 +17,7 @@ import (
 	"github.com/go-logr/logr/funcr"
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -48,11 +49,12 @@ func (f *v2Fixture) evidence(t *testing.T) *centralEvidence {
 	return e
 }
 
+// goodDays are the three days before now, measured whole by the operator itself.
 func goodDays(now time.Time, saved, extra float64) []centralDay {
 	var out []centralDay
 	for i := centralEvidenceDays; i >= 1; i-- {
 		out = append(out, centralDay{date: utcDate(now.AddDate(0, 0, -i)), saved: saved, extra: extra, measured: 86400, forecastPresent: 86400,
-			replicaTime: 2 * 86400})
+			replicaTime: 2 * 86400, observed: 86400})
 	}
 	return out
 }
@@ -327,7 +329,18 @@ func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 			[]string{"1 of the last 7", "3 are needed", "2026-12-21 0 % (24.0 h missing)", "2026-12-22 89 % (2.4 h missing)", "2026-12-23 100 %"},
 			[]string{"2026-12-24", "2026-12-20", "100 % ("}},
 		"nothing yet": {func([]centralDay) []centralDay { return nil }, "EvidenceCollecting",
-			[]string{"0 of the last 7", "2026-12-21 0 %", "2026-12-22 0 %", "2026-12-23 0 %", "without a measured request rate", "a quarter of its pods out of service", "before the autoscaler ran"}, nil},
+			[]string{"0 of the last 7", "2026-12-21 0 %", "2026-12-22 0 %", "2026-12-23 0 %", "without a measured request rate", "a quarter of its pods out of service", "before the autoscaler ran",
+				"while the operator was away"}, nil},
+		"outages before the settings changed": {func(d []centralDay) []centralDay {
+			d[0], d[1].observed, d[1].outage = centralDay{date: d[0].date, outage: 7200}, 0, 865
+			// Under the present settings: that time was not compared, and the rest of the day counts.
+			d[2].outage = 7200
+			// Not more than 1 %: this day was replayed, and it counts too.
+			return append([]centralDay{{date: "2026-12-20", measured: 86340, forecastPresent: 86340, history: 86340, outage: 864}}, d...)
+		}, "EvidenceCollecting",
+			[]string{"2 of the last 7", "2026-12-21 0 % (2.0 h of outage before the settings changed)",
+				"2026-12-22 100 % (0.2 h of outage before the settings changed)", "2026-12-23 100 %"},
+			[]string{"h missing", "2026-12-23 100 % ("}},
 		"days without forecasts": {func(d []centralDay) []centralDay {
 			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 0, 43200, 21600
 			return d
@@ -398,9 +411,9 @@ func TestCentralEvidenceSkipsUnknownTime(t *testing.T) {
 	step(0, f64(1200))
 	step(time.Minute, f64(1200))   // counted
 	step(time.Minute, nil)         // the rate over that minute is unknown
-	step(5*time.Minute, f64(1200)) // a gap: one rate cannot stand for five minutes
+	step(5*time.Minute, f64(1200)) // a gap: one rate cannot stand for five minutes, and nobody decided
 	step(time.Minute, f64(1200))   // counted
-	if len(e.days) != 1 || e.days[0].measured != 120 || e.days[0].extra <= 0 {
+	if len(e.days) != 1 || e.days[0].measured != 120 || e.days[0].observed != 180 || e.days[0].extra <= 0 {
 		t.Fatalf("days: %+v", e.days)
 	}
 }
@@ -576,7 +589,7 @@ func TestAPauseKeepsTheEvidence(t *testing.T) {
 		f.reconcile(t)
 	}
 	st := f.pa(t).Status.CentralForecast
-	if st == nil || st.InUse || st.Reason != "NotEvaluated" || len(st.Days) != 4 || st.Days[3].MeasuredSeconds != 60 {
+	if st == nil || st.InUse || st.Reason != "NotEvaluated" || len(st.Days) != 4 || st.Days[3].MeasuredSeconds != 60 || st.Days[3].ObservedSeconds != 660 {
 		t.Fatalf("while paused: %+v", st)
 	}
 	if c := f.cond(t, "PredictionReady"); c.Status != "False" || c.Reason != "NotEvaluated" {
@@ -587,7 +600,7 @@ func TestAPauseKeepsTheEvidence(t *testing.T) {
 		f.at(10 + 60*i)
 		f.reconcile(t)
 	}
-	if st = f.pa(t).Status.CentralForecast; !st.InUse || len(st.Days) != 4 || st.Days[3].MeasuredSeconds != 120 {
+	if st = f.pa(t).Status.CentralForecast; !st.InUse || len(st.Days) != 4 || st.Days[3].MeasuredSeconds != 120 || st.Days[3].ObservedSeconds != 780 {
 		t.Fatalf("after the resume: %+v", st)
 	}
 }
@@ -613,7 +626,9 @@ func TestAnOutageIsNoEvidence(t *testing.T) {
 				if c := d.V2.Central; d.AppliedReplicas != 7 || d.ForecastStatus != "used" || c.VirtualReplicas != 5 || c.VirtualReplicasWith != 7 {
 					t.Fatalf("minute %d: applied %d, forecast %s, virtual fleets %+v", i, d.AppliedReplicas, d.ForecastStatus, c)
 				}
-				f.wantCentral(t, "in the outage", "NetBenefit", 120)
+				if today := f.wantCentral(t, "in the outage", "NetBenefit", 120).Days[3]; today.OutageSeconds != int64(60*(i-2)) || today.ObservedSeconds != int64(60*i) {
+					t.Fatalf("minute %d: %+v", i, today)
+				}
 			}
 			serve()
 			setReadyPods(t, f.r, f.req, 7)
@@ -636,6 +651,35 @@ func TestAnOutageIsNoEvidence(t *testing.T) {
 			f.reconcile(t)
 			f.wantCentral(t, "with the whole count Ready", "NetBenefit", 360)
 		})
+	}
+}
+
+// The outage is known also from a decision that is not compared (here without a capacity), and it is published then: another
+// process, with other settings, knows of it too.
+func TestAnOutageIsKnownWithoutAComparison(t *testing.T) {
+	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+	serve := serveReplicaSetPods(t, f)
+	withEvidence(t, f)
+	setReplicas(t, f.r, f.req, 7)
+	serve(lostPods(2)...)
+	setReadyPods(t, f.r, f.req, 5)
+	capacity := f.pa(t).Spec.Metrics.Requests.CapacityPerReplica
+	set := func(to *resource.Quantity, max int32, at int) autoscalerv1alpha1.CentralForecastDay {
+		t.Helper()
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			a.Spec.Metrics.Requests.CapacityPerReplica, a.Spec.MaxReplicas = to, max
+		})
+		f.at(at)
+		f.reconcile(t)
+		days := f.pa(t).Status.CentralForecast.Days
+		return days[len(days)-1]
+	}
+	if d := set(nil, 12, 130); d.ObservedSeconds != 120 || d.OutageSeconds != 60 || d.MeasuredSeconds != 60 {
+		t.Fatalf("without a capacity: %+v", d)
+	}
+	f.r.central, f.r.scaleStates = nil, map[string]*scaleState{}
+	if d := set(capacity, 13, 190); d.OutageSeconds != 60 || d.ObservedSeconds != 0 || d.MeasuredSeconds != 0 {
+		t.Fatalf("after a restart with other settings: %+v", d)
 	}
 }
 
@@ -822,7 +866,7 @@ func TestALongerLeadKeepsTheEvidence(t *testing.T) {
 }
 
 // The clock can step back over midnight (a correction, a new leader on a node that is behind). Each date is listed once
-// and in order: status.centralForecast.days is a map by date.
+// and in order: status.centralForecast.days is a map by date. No minute is counted twice.
 func TestCentralEvidenceListsADateOnce(t *testing.T) {
 	midnight := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 	now := midnight
@@ -835,28 +879,31 @@ func TestCentralEvidenceListsADateOnce(t *testing.T) {
 			e.step(r, p, 0, f64(1200), f64(1000))
 		}
 	}
-	want := func(when string, seconds ...float64) {
+	want := func(when string, first time.Time, seconds ...float64) {
 		t.Helper()
 		if len(e.days) != len(seconds) {
 			t.Fatalf("%s: %+v", when, e.days)
 		}
 		for i, d := range e.days {
-			if date := utcDate(midnight.AddDate(0, 0, i-centralEvidenceDays)); d.date != date || d.measured != seconds[i] {
+			if date := utcDate(first.AddDate(0, 0, i)); d.date != date || d.measured != seconds[i] {
 				t.Fatalf("%s: %+v, want %s with %v s", when, e.days, date, seconds[i])
 			}
 		}
 	}
+	first := midnight.AddDate(0, 0, -centralEvidenceDays)
 	run(midnight.Add(time.Minute), 2)
-	want("after midnight", 86400, 86400, 86400, 120)
-	run(midnight.Add(-3*time.Minute), 5) // the clock went back: three minutes of the 24th again, then two of the 25th
-	want("after the step back", 86400, 86400, 86400+180, 240)
-	run(midnight.AddDate(0, 0, -20), 5) // a date that is no longer listed
-	want("a date older than the list", 86400, 86400, 86400+180, 240)
+	want("after midnight", first, 86400, 86400, 86400, 120)
+	run(midnight.Add(-3*time.Minute), 6) // the clock went back: three minutes of the 24th again, then three of the 25th
+	want("after the step back", first, 86400, 86400, 86400, 120)
+	run(midnight.Add(4*time.Minute), 1) // and now there is new time
+	want("past the time it had reached", first, 86400, 86400, 86400, 240)
+	run(midnight.AddDate(0, 0, -20), 5) // the later dates were a clock that was ahead: the evidence begins there
+	want("a date older than the list", midnight.AddDate(0, 0, -20), 300)
 }
 
-// A clock that is a month ahead for two decisions leaves a date that stays the newest one until it comes, also in the published
-// days that a restart continues from. The days in between are recorded all the same, and the date that was wrong is the first
-// to go when the list is full. It must not matter whether there was any evidence before.
+// A clock that is a month ahead for two decisions leaves a date that nobody will reach for a month, also in the published days
+// that a restart continues from. It goes with the first decision on the right clock, and the days after that are recorded whole
+// (but for the last minute of each, which is never compared). It must not matter whether there was any evidence before.
 func TestAClockFarAheadDoesNotStopTheEvidence(t *testing.T) {
 	midnight := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 	now := midnight
@@ -872,25 +919,33 @@ func TestAClockFarAheadDoesNotStopTheEvidence(t *testing.T) {
 		}
 	}
 	for name, days := range map[string][]centralDay{"three days before": goodDays(midnight, 1, 1), "nothing before": nil} {
-		e := evidence(days)
-		run(e, midnight.AddDate(0, 1, 0), 1)
-		if n := len(e.days); n != len(days)+1 || e.days[n-1].date != "2027-01-25" {
-			t.Fatalf("%s: precondition: %+v", name, e.days)
-		}
-		run(e, midnight, 8*1440)
-		if len(e.days) != 8 {
-			t.Fatalf("%s: %+v", name, e.days)
-		}
-		for i, d := range e.days {
-			if date := utcDate(midnight.AddDate(0, 0, i)); d.date != date || d.measured != 86400 {
-				t.Fatalf("%s: day %d is %+v, want %s measured whole", name, i, d, date)
+		for _, restart := range []bool{false, true} {
+			e := evidence(slices.Clone(days))
+			run(e, midnight.AddDate(0, 1, 0), 1)
+			if n := len(e.days); n != len(days)+1 || e.days[n-1].date != "2027-01-25" {
+				t.Fatalf("%s: precondition: %+v", name, e.days)
+			}
+			if restart {
+				e = publishedEvidence(e.status(false, "", ""))
+				e.without, e.with = newShadowFleet(midnight, 1), newShadowFleet(midnight, 1)
+			}
+			run(e, midnight, 8*1440)
+			if len(e.days) != 8 {
+				t.Fatalf("%s, restart %v: %+v", name, restart, e.days)
+			}
+			for i, d := range e.days {
+				if date := utcDate(midnight.AddDate(0, 0, i)); d.date != date || d.measured != 86340 || d.replicaTime != 2*86340 {
+					t.Fatalf("%s, restart %v: day %d is %+v, want %s measured whole", name, restart, i, d, date)
+				}
 			}
 		}
 	}
-	// A clock that is behind takes nothing from the later days, also on a date without an entry (the target was paused).
+	// A clock that is two days behind looks the same: the later days go, and the replay brings back what is missing once it is
+	// right again. The earlier days stay, also when the date itself has no entry (the operator was away).
 	e := evidence(slices.Delete(goodDays(midnight, 1, 1), 1, 2))
+	e.until = midnight
 	run(e, midnight.AddDate(0, 0, -2), 1)
-	if len(e.days) != 3 || e.days[0].measured != 86400 || e.days[1].date != "2026-12-23" || e.days[1].measured != 60 || e.days[2].measured != 86400 {
+	if len(e.days) != 2 || e.days[0].measured != 86400 || e.days[1].date != "2026-12-23" || e.days[1].measured != 60 {
 		t.Fatalf("a clock two days behind: %+v", e.days)
 	}
 }

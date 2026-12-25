@@ -80,13 +80,13 @@ type CentralForecastStatus struct {
 	InUse bool `json:"inUse"`
 	// Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
 	// ForecastMissing, RateUnavailable, DeadlinePassed (the forecast expired before the write), CadenceTooSlow (decisions
-	// are too far apart to be compared) or NotEvaluated (the target is paused, or there is no lead). The last two keep the
-	// days as they are.
+	// are too far apart to be compared) or NotEvaluated (the target is paused, or there is no lead). The last two compare
+	// nothing and keep the evidence.
 	Reason string `json:"reason"`
 	// +optional
 	Message string `json:"message,omitempty"`
 	// Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy). A
-	// change starts the evidence again; a longer lead does not.
+	// change starts the evidence again, and the recorded demand is replayed for it; a longer lead does not.
 	Basis string `json:"basis"`
 	// Days holds the current UTC day and the seven before it, oldest first.
 	// +optional
@@ -94,6 +94,10 @@ type CentralForecastStatus struct {
 	// +listMapKey=date
 	// +kubebuilder:validation:MaxItems=8
 	Days []CentralForecastDay `json:"days,omitempty"`
+	// ObservedUntil is the time up to which the days hold what the operator observed. No earlier time is added to them
+	// again, also not after a restart on a node whose clock is behind.
+	// +optional
+	ObservedUntil *metav1.Time `json:"observedUntil,omitempty"`
 	// History is the same comparison replayed on the demand the metrics store has recorded: what the forecast would have
 	// done on the days before now. Absent until the forecasting service has answered with it.
 	// +optional
@@ -153,7 +157,8 @@ type CentralForecastDay struct {
 	ShortageSavedSeconds int64 `json:"shortageSavedSeconds"`
 	// ExtraReplicaSeconds is the replica-time with the forecast minus the replica-time without it.
 	ExtraReplicaSeconds int64 `json:"extraReplicaSeconds"`
-	// MeasuredSeconds is the compared time: the request rate was measured, and the target was not in an outage.
+	// MeasuredSeconds is the compared time: the request rate was measured, and the target was not in an outage. The time
+	// from the day's last decision to midnight is left out, because its rate is measured on the next day.
 	MeasuredSeconds int64 `json:"measuredSeconds"`
 	// ForecastSeconds is the part of it that had a usable forecast.
 	ForecastSeconds int64 `json:"forecastSeconds"`
@@ -164,6 +169,15 @@ type CentralForecastDay struct {
 	// operator measured the whole day itself.
 	// +optional
 	HistorySeconds int64 `json:"historySeconds,omitempty"`
+	// ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this evidence,
+	// whether it could be compared or not. A replay never replaces such a day. Absent: the day was replayed, or the
+	// settings changed after an outage of more than 864 seconds, and then the day is no evidence.
+	// +optional
+	ObservedSeconds int64 `json:"observedSeconds,omitempty"`
+	// OutageSeconds is the time in which the operator saw a quarter of the target's pods or more out of service. It is
+	// kept when the settings change.
+	// +optional
+	OutageSeconds int64 `json:"outageSeconds,omitempty"`
 }
 
 // ScaleDownBehavior tunes scale-down.
@@ -503,7 +517,7 @@ type PredictiveAutoscalerStatus struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:shortName=pa
-//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=8"
+//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=9"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-options=Prune=false,Delete=false,ServerSideApply=true"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-wave=-1"
 //+kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.targetDeployment.name"

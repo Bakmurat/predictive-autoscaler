@@ -927,8 +927,8 @@ async def fetch_metrics_from_vm(application: str, namespace: str, metric_type: s
 
         return []
 
-    except Exception as e:
-        logger.error(f"Failed to fetch metrics from VictoriaMetrics: {e}")
+    except Exception as e:                      # its text may quote the store's answer (data.metrics_store)
+        logger.error(f"Failed to fetch metrics from VictoriaMetrics: {type(e).__name__}")
         return []
 
 @app.get("/health")

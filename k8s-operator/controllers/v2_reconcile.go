@@ -50,8 +50,9 @@ func v2LeadDecisionInterval(reconcileInterval time.Duration, dt int64) int64 {
 	return v2DecisionInterval(reconcileInterval, dt) + v2ScheduleSlackSeconds
 }
 
-// v2ScheduleOf is the grid origin of a decision started at now, and the decision period, for an autoscaler on the v2
-// path with valid settings (ok false otherwise: the ordinary throttle applies).
+// v2ScheduleOf is the grid origin a decision period containing now starts at, and the period's length C, for an autoscaler
+// on the v2 path with valid settings (ok false otherwise: the ordinary throttle applies). The periods start at the multiples
+// of C, whatever minute the operator started in: the recorded demand is replayed at the same times (centralHistory.replay).
 func v2ScheduleOf(a *autoscalerv1alpha1.PredictiveAutoscaler, reconcileInterval time.Duration, now time.Time) (origin, c int64, ok bool) {
 	if !v2Selected(a) {
 		return 0, 0, false
@@ -60,8 +61,8 @@ func v2ScheduleOf(a *autoscalerv1alpha1.PredictiveAutoscaler, reconcileInterval 
 	if err != nil {
 		return 0, 0, false
 	}
-	dt := s.SampleIntervalSeconds
-	return now.Unix() / dt * dt, v2DecisionInterval(reconcileInterval, dt), true
+	c = v2DecisionInterval(reconcileInterval, s.SampleIntervalSeconds)
+	return now.Unix() / c * c, c, true
 }
 
 // v2Wait is the requeue delay to the next decision: v2ScheduleOffset after the grid origin next, net of now.

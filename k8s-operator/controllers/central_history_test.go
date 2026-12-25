@@ -46,7 +46,8 @@ func recordedDemand(t0 int64, days, turn int, gaps bool) *centralHistory {
 }
 
 // naiveBase is the seasonal-naive window peak at every origin of h as the service defines it: the maximum one day before
-// the window, none when one of its samples is missing or the newest settled sample is too old.
+// the window, none when one of its samples is missing (the service bridges a gap of five minutes) or the newest settled
+// sample is too old.
 func naiveBase(h *centralHistory, settlement int64) []*float64 {
 	dt, base := h.Interval, make([]*float64, len(h.RPS))
 	at := func(i int64) *float64 {
@@ -79,7 +80,7 @@ func between(h *centralHistory, from, to int64) *centralHistory {
 	return &c
 }
 
-// liveSteps feeds point i of h to e as a decision one second after its origin.
+// liveSteps feeds point i of h to e as a decision at its origin (Reconcile starts one second later).
 type liveSteps struct {
 	h   *centralHistory
 	now time.Time
@@ -94,7 +95,7 @@ func newLiveSteps(h *centralHistory) *liveSteps {
 
 func (l *liveSteps) at(i int) int64 {
 	ts := l.h.Start + int64(i)*l.h.Interval
-	l.now = time.Unix(ts+1, 0).UTC()
+	l.now = time.Unix(ts, 0).UTC()
 	return ts
 }
 
@@ -112,8 +113,8 @@ func (l *liveSteps) step(e *centralEvidence, i int) {
 
 var historyT0 = time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC).Unix()
 
-// historyRecipe is the model of testdata/central-history.json.
-const historyRecipe = "seasonal-naive/daily/v1"
+// historyRecipe is the model of testdata/central-history.json, and of the stubs that answer for the service.
+const historyRecipe = "seasonal-naive/daily/v2"
 
 // An operator installed on day 7 that replays the recorded days holds the evidence of one that had run all along, whatever
 // the counts they started at, and gives its verdict at every later decision: at any hour, with gaps, and when the forecast
@@ -177,6 +178,35 @@ func TestReplayEqualsLiveEvidence(t *testing.T) {
 	}
 }
 
+// Codex's probe: a pulse of one minute at half past every hour, and one decision every 120 s on the 60 s grid. In even minutes it
+// is seen, and the forecast pays; in odd ones it is not, and the forecast only costs. An operator that starts in an odd minute
+// goes over to the even ones with its second decision, so it sees what the replay sees, and both say the same.
+func TestLiveAndReplayDecideInTheSameMinutes(t *testing.T) {
+	h := &centralHistory{Start: historyT0, Interval: 60, LeadSeconds: historyLead}
+	for i := 0; i < 10*1440; i++ {
+		h.RPS = append(h.RPS, f64(map[bool]float64{false: 15, true: 80}[i%60 == 30]))
+	}
+	h.Base = naiveBase(h, 120)
+	replayed, _ := h.replay("b", historyPolicy, historyStartup, 120, 60)
+	a, sixty := &autoscalerv1alpha1.PredictiveAutoscaler{}, int32(60)
+	a.Spec.Prediction.Engine, a.Spec.Prediction.SampleIntervalSeconds = autoscalerv1alpha1.EngineStatistical, &sixty
+	for minute := int64(0); minute < 4; minute++ {
+		l := newLiveSteps(h)
+		l.now = time.Unix(historyT0+60*minute+10, 0).UTC()
+		live := l.fleets(1)
+		for i := minute; i < int64(len(h.RPS)); i = (l.now.Unix() - historyT0) / 60 {
+			l.step(live, int(i))
+			origin, c, _ := v2ScheduleOf(a, 120*time.Second, l.now) // the next decision as Reconcile plans it
+			l.now = l.now.Add(v2Wait(l.now, origin+c))
+		}
+		end := time.Unix(historyT0+10*86400+300, 0)
+		_, want, text := replayed.verdict(end, 60)
+		if _, reason, detail := live.verdict(end, 60); reason != want || want != "NetBenefit" {
+			t.Errorf("begun in minute %d: %s (%s), replayed %s (%s)", minute, reason, detail, want, text)
+		}
+	}
+}
+
 // testdata/central-history.json is an answer of the real service, written and checked by
 // ml-engine/tests/test_statistical_service.py. The operator accepts it for the request it was made for, its forecasts are
 // the ones defined above wherever the day before was recorded whole, and its replay is what the same points give decision
@@ -221,13 +251,13 @@ func TestReplayOfTheServicesAnswer(t *testing.T) {
 			t.Errorf("day %s: replayed %+v, live %+v", r.date, r, d)
 		}
 	}
-	if want := "2 judged days up to 2026-11-18: the forecast would have been allowed on 2; shortage 256 -> 184 replica-minutes, " +
-		"replica-time +2.8 %; used on every judged day it would have paid from a shortageCost of 10 on"; report.Summary != want {
+	if want := "2 judged days up to 2026-11-18: the forecast would have been allowed on 2; shortage 235 -> 171 replica-minutes, " +
+		"replica-time +2.8 %; used on every judged day it would have paid from a shortageCost of 11 on"; report.Summary != want {
 		t.Errorf("summary:\n%s\nwant\n%s", report.Summary, want)
 	}
-	// These figures were also computed with ml-engine/forecasting/policy_sim.py (replay and _Pods).
-	want := autoscalerv1alpha1.CentralForecastHistoryDay{Date: "2026-11-17", Reason: "NetBenefit", MeasuredSeconds: 86160,
-		ForecastUsedSeconds: 84360, ShortageSeconds: 7596, ShortageWithForecastSeconds: 5466, ReplicaSeconds: 738960, ReplicaWithForecastSeconds: 760800}
+	// These figures were also computed with ml-engine/forecasting/policy_sim.py (replay and _Pods), second by second.
+	want := autoscalerv1alpha1.CentralForecastHistoryDay{Date: "2026-11-17", Reason: "NetBenefit", MeasuredSeconds: 86040,
+		ForecastUsedSeconds: 84240, ShortageSeconds: 7104, ShortageWithForecastSeconds: 5214, ReplicaSeconds: 738120, ReplicaWithForecastSeconds: 759720}
 	if len(report.Days) != 7 || report.Days[4] != want {
 		t.Errorf("report days: %+v\nwant the fifth to be %+v", report.Days, want)
 	}
@@ -249,12 +279,12 @@ func historyBinding(t *testing.T) v2Binding {
 		Lead: autoscalerv1alpha1.PredictionLead{Seconds: 600}, Origin: time.Date(2026, 11, 19, 12, 0, 0, 0, time.UTC).Unix()}
 }
 
-// Each day of the report is judged and replayed from what was recorded before its end.
+// Each day of the report is judged and replayed from what was recorded on it and before: it is final with its last minute.
 func TestReportHasNoHindsight(t *testing.T) {
 	h := recordedDemand(historyT0, 12, 7, true)
 	_, whole := h.replay("b", historyPolicy, historyStartup, 60, 60)
 	for days := 6; days < 12; days++ {
-		_, cut := between(h, historyT0, historyT0+int64(days)*86400).replay("b", historyPolicy, historyStartup, 60, 60)
+		_, cut := between(h, historyT0, historyT0+int64(days)*86400-60).replay("b", historyPolicy, historyStartup, 60, 60)
 		if !reflect.DeepEqual(cut.Days, whole.Days[:len(cut.Days)]) || len(cut.Days) != days-1 {
 			t.Fatalf("the first %d days read later samples:\n%+v\n%+v", days, cut.Days, whole.Days)
 		}
@@ -411,58 +441,56 @@ func TestHistoryNeverCountsTimeTwice(t *testing.T) {
 	}
 }
 
-func TestCompleteLiveDaysAreKept(t *testing.T) {
+// What the operator observed is never replaced, however little it is; what it did not observe comes from the replay. The day the
+// evidence began on gets the part before its first decision, once.
+func TestObservedDaysAreKept(t *testing.T) {
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
-	live := func(today float64) *centralEvidence {
-		d := func(date string, measured float64) centralDay {
-			return centralDay{date: date, saved: -5, measured: measured, forecastPresent: measured / 2}
-		}
-		return &centralEvidence{last: now, with: shadowFleet{count: 7}, days: []centralDay{d("2026-11-26", 86400),
-			d("2026-12-01", centralMinMeasured), d("2026-12-02", centralMinMeasured-1), d("2026-12-04", today)}}
+	day := func(date string, saved, measured, history, observed float64) centralDay {
+		return centralDay{date: date, saved: saved, measured: measured, forecastPresent: measured, history: history, observed: observed}
 	}
 	replayed := func() *centralEvidence {
-		d := func(date string, measured float64) centralDay {
-			return centralDay{date: date, saved: 9, measured: measured, forecastPresent: measured}
+		s := &centralEvidence{with: shadowFleet{count: 3}, until: now.Add(-2 * time.Minute)}
+		for _, date := range []string{"2026-11-28", "2026-11-29", "2026-11-30", "2026-12-01", "2026-12-02", "2026-12-03"} {
+			s.days = append(s.days, day(date, 9, 80000, 80000, 0))
 		}
-		return &centralEvidence{last: now.Add(-2 * time.Minute), with: shadowFleet{count: 3}, days: []centralDay{
-			d("2026-12-01", 86400), d("2026-12-02", 86400), d("2026-12-03", 100), d("2026-12-04", 43080)}}
+		s.days = append(s.days, day("2026-12-04", 9, 43080, 43080, 0))
+		return s
 	}
-	for _, tc := range []struct {
-		today float64
-		saved []float64 // 12-01 to 12-04
-		count int32
-		last  time.Time
+	const today = "2026-12-04"
+	first, live := day(today, 9, 43080, 43080, 0), day(today, -5, 3000, 0, 3600)
+	both := day(today, 4, 46080, 43080, 3600)
+	for name, tc := range map[string]struct {
+		begin       time.Time
+		today, want centralDay
+		count       int32 // of the virtual fleet: 7 is the operator's own, 3 the replayed one
 	}{
-		{43200, []float64{-5, 9, 9, -5}, 7, now}, // the operator measured more of today: its fleets go on
-		{43080, []float64{-5, 9, 9, -5}, 7, now},
-		{43079, []float64{-5, 9, 9, 9}, 3, now.Add(-2 * time.Minute)}, // the recording holds more: the fleets come from it too
+		"with the first decision":           {now, centralDay{}, first, 3},
+		"an hour later":                     {now.Add(-time.Hour), live, both, 7},
+		"a second time":                     {now.Add(-time.Hour), both, both, 7},
+		"the evidence began on another day": {now.AddDate(0, 0, -9), live, live, 7},
+		"or before a restart":               {time.Time{}, live, live, 7},
 	} {
-		e := live(tc.today)
-		e.takeHistory(replayed(), now)
-		var saved []float64
-		for _, d := range e.days {
-			saved = append(saved, d.saved)
+		e := &centralEvidence{begin: tc.begin, last: now, until: now, with: shadowFleet{count: 7}, days: []centralDay{
+			day("2026-11-26", 1, 86340, 0, 86340), // older than the week
+			day("2026-11-28", -5, 1, 0, 1),        // one second is a record too
+			day("2026-11-29", -5, 0, 0, 86340),    // paused, or without a rate, all day
+			day("2026-11-30", 2, 86340, 86340, 0), // a longer replay than this one
+			day("2026-12-01", 2, 40000, 40000, 0), // a shorter one
+			{date: "2026-12-03", outage: 865},     // out of service before the settings changed; 12-02 is not listed
+		}}
+		if tc.today.date != "" {
+			e.days = append(e.days, tc.today)
 		}
-		if !reflect.DeepEqual(saved, tc.saved) || e.with.count != tc.count || !e.last.Equal(tc.last) {
-			t.Errorf("today %v s: %+v", tc.today, e)
+		e.takeHistory(replayed(), now)
+		want := []centralDay{day("2026-11-28", -5, 1, 0, 1), day("2026-11-29", -5, 0, 0, 86340), day("2026-11-30", 2, 86340, 86340, 0),
+			day("2026-12-01", 9, 80000, 80000, 0), day("2026-12-02", 9, 80000, 80000, 0), {date: "2026-12-03", outage: 865}, tc.want}
+		if !reflect.DeepEqual(e.days, want) || e.with.count != tc.count || !e.last.Equal(now) || e.until.Equal(now) != (tc.count == 7) {
+			t.Errorf("%s:\n%+v\nwant\n%+v\nfleet %d, until %s", name, e.days, want, e.with.count, e.until)
 		}
 	}
 	empty := &centralEvidence{last: now}
 	if empty.takeHistory(&centralEvidence{}, now); len(empty.days) != 0 || !empty.last.Equal(now) {
 		t.Errorf("nothing recorded, nothing taken: %+v", empty)
-	}
-	// The forecasting service was down for most of a day that was measured whole: the recording says what it would have
-	// forecast. A replayed day without forecasts has nothing to add.
-	for _, has := range []bool{true, false} {
-		e, s := live(43200), replayed()
-		e.days[1].measured, e.days[1].forecastPresent = 86400, 43199
-		if !has {
-			s.days[0].forecastPresent = 0
-		}
-		e.takeHistory(s, now)
-		if got := e.entry("2026-12-01").saved == 9; got != has {
-			t.Errorf("replayed day with forecasts %v: replaced %v (%+v)", has, got, e.days)
-		}
 	}
 }
 
@@ -516,8 +544,9 @@ func TestNotReplayable(t *testing.T) {
 		`quantile_over_time(0.9, a[ 90s ])`:                                         "",
 		`sum(a) / on (n) group_left(p) max by (n) (b) - ignoring(x) group_right c`:  "",
 		`clamp_max(round(label_replace(rate(a[1m]), "x", '$1', "y", "(.*)")), 1e9)`: "",
-		`histogram_quantile(0.5, sum by (le) (increase(a[1m]))) unless b and c`:     "",
-		`topk(1, -a)`: "",
+		`histogram_quantile(0.5, sum by (le) (rate(a[1m]))) unless b and c`:         "",
+		`topk(1, -a)`:                "",
+		`sum(increase(a[2m])) / 120`: "",
 
 		`sum(rate(a[5m] offset -5m))`:                            "offset",
 		`sum(rate(a[5m] OFFSET -5m))`:                            "OFFSET",
@@ -545,6 +574,8 @@ func TestNotReplayable(t *testing.T) {
 		`max_over_time(a[1h:])`:                                  "[1h:]",
 		`sum(a[5m])`:                                             "[5m]",
 		`a[5m]`:                                                  "[5m]",
+		`delta(a[2m])`:                                           "delta",
+		`IDELTA(a[2m])`:                                          "IDELTA",
 		`sum(a))`:                                                ")",
 		`sum(\x61)`:                                              `\`,
 		`sum("a)`:                                                `"`,
@@ -559,8 +590,8 @@ func TestNotReplayable(t *testing.T) {
 			t.Errorf("%s(): refused for %q", f, got)
 		}
 	}
-	for _, f := range strings.Fields("rate irate increase delta idelta resets changes sum_over_time avg_over_time min_over_time " +
-		"max_over_time last_over_time count_over_time quantile_over_time present_over_time") {
+	for _, f := range strings.Fields("rate irate increase resets changes sum_over_time avg_over_time min_over_time max_over_time " +
+		"last_over_time count_over_time quantile_over_time present_over_time lifetime") {
 		if got, bare := notReplayable(f+"(a[5m])"), notReplayable(f+"(a)"); got != "" || bare != f+"() without a range" {
 			t.Errorf("%s(): refused for %q, without a range for %q", f, got, bare)
 		}

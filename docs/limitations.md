@@ -25,10 +25,12 @@ production-ready. Known limits, most important first:
 5. **Deployments only.** StatefulSets and other kinds with a scale subresource are not supported.
 6. **The central forecast knows a daily pattern only** (engine `statistical`, `behavior.centralForecast`; a preview, off
    by default). It is yesterday's traffic at the same time: Monday is predicted from Sunday and Saturday from Friday.
-   After a quiet weekend it adds nothing on Monday, and on Saturday it adds pods nobody needs and then stays out on
-   Sunday. Holidays, trends and single events are not known. The reactive rule applies on all these days, and `prediction.predictiveExtra` limits the pods a wrong
-   forecast adds. The check compares calculated pod counts, not latency, and the method was tuned offline on public
-   traces; it is not validated for any release. How to use it: [predictive-scaling.md](predictive-scaling.md).
+   With quiet weekends it adds nothing on Monday, and on Saturday it can add pods nobody needs. Holidays, trends and
+   single events are not known. The reactive rule applies on all these days. `prediction.predictiveExtra` limits the pods
+   a wrong forecast asks for, the scale-down waits hold them for some time after it, and after a day on which it lost
+   more than 1 % of the pod time it stays out for a day. The check compares calculated pod counts, not latency, and the
+   method was tuned offline on public traces; it is not validated for any release. How to use it:
+   [predictive-scaling.md](predictive-scaling.md).
 7. **One workload per trainer** (engine `legacyLstm`). The training CronJob trains for one PredictiveAutoscaler
    (`TRAINING_TARGET`), on its compiled query. A workload without a model gets no forecast (422) and runs reactive-only.
    Models are keyed by namespace and name. Models from earlier versions carry no query provenance and must be retrained

@@ -145,6 +145,10 @@ func (in *CentralForecastStatus) DeepCopyInto(out *CentralForecastStatus) {
 		*out = make([]CentralForecastDay, len(*in))
 		copy(*out, *in)
 	}
+	if in.ObservedUntil != nil {
+		in, out := &in.ObservedUntil, &out.ObservedUntil
+		*out = (*in).DeepCopy()
+	}
 	if in.History != nil {
 		in, out := &in.History, &out.History
 		*out = new(CentralForecastHistory)

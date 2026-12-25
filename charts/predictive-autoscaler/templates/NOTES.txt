@@ -5,8 +5,9 @@ New autoscalers run in Recommend mode: they publish recommendations and change n
 {{- if $stat }}
 spec.mode: Active on each one.
 
-Forecasts come from the statistical engine. There is no training: for every decision the forecasting service reads the
-autoscaler's request history from your metrics store. An autoscaler uses a forecast only with all of these:
+Forecasts come from the statistical engine. There is no training: the forecasting service loads the autoscaler's request
+history from your metrics store once, and then asks only for what is new. An autoscaler uses a forecast only with all of
+these:
   spec.prediction.engine: statistical
   spec.prediction.sampleIntervalSeconds: 60 and spec.prediction.updateIntervalSeconds: 60 (the defaults are too slow)
   spec.behavior.startup.fallbackDelaySeconds      how long a new pod takes until it is Ready

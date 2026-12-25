@@ -11,6 +11,10 @@ store_get is the one way this code reads the store. The operator follows the sam
 Redirects are never followed (bounded_get does not know them), so nothing is sent to another address. User information
 in the URL is refused: it was never sent, and the URL is shown in logs. No credential or header value is ever part of an
 error; http.client would quote a value it cannot send, so every value is checked here first.
+
+Nor is anything that came back: the store, or a proxy in front of it, may give the request's headers back at any place of
+its answer. A failed exchange is named by its class (data.bounded_http), and whoever reads an answer describes what is wrong
+with it in words of its own, with the HTTP status and with counts: never a sample, a time, a field or a parser's text.
 """
 
 from __future__ import annotations
@@ -23,7 +27,7 @@ import re
 import ssl
 from typing import Dict, Optional, Tuple
 
-from data.bounded_http import TransportFailure, bounded_get
+from data.bounded_http import TransportFailure, UnknownAuthority, bounded_get
 
 MAX_CREDENTIAL_BYTES = 16 << 10     # one key of the Secret (servers commonly refuse request headers of 8 to 16 KiB)
 MAX_HEADER_VALUE = 1024
@@ -49,7 +53,10 @@ def store_get(url: str, *, deadline_s: float, max_bytes: int) -> Tuple[int, byte
     if "@" in url:                  # the query itself is encoded, so an @ comes from PROMETHEUS_URL
         raise StoreNotUsable("prometheus.url holds user information (an @); put the credentials in the Secret of "
                              "prometheus.auth.existingSecret")
-    return bounded_get(url, headers=_headers(), deadline_s=deadline_s, max_bytes=max_bytes, ssl_context=_ca_context(url))
+    try:
+        return bounded_get(url, headers=_headers(), deadline_s=deadline_s, max_bytes=max_bytes, ssl_context=_ca_context(url))
+    except UnknownAuthority as e:
+        raise UnknownAuthority(f"{e} (check prometheus.caSecret)") from None
 
 
 def status_problem(status: int) -> str:

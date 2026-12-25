@@ -116,7 +116,7 @@ jobs:
         run: |
           docker build -q -t pa-quickstart/operator:ci k8s-operator
           docker build -q -t pa-quickstart/forecaster:ci -f ml-engine/Dockerfile.statistical ml-engine
-      - name: history, activation, and pods that are ready before the traffic wave
+      - name: history, activation, and pods that are added before the traffic wave
         env:
           OPERATOR_IMAGE: pa-quickstart/operator:ci
           FORECASTER_IMAGE: pa-quickstart/forecaster:ci

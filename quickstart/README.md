@@ -13,7 +13,7 @@ There are three ways to run it, each on its own cluster:
 
 | Command | What it shows | Time |
 |---|---|---|
-| `quickstart/kind.sh up --predictive` | **pods that are ready before the demand**, beside the same application without a forecast | about 30 minutes |
+| `quickstart/kind.sh up --predictive` | **pods that are added before the demand**, beside the same application without a forecast | about 30 minutes |
 | `quickstart/kind.sh up` | a plain install, recommendations, then reactive scaling | about 5 minutes |
 | `quickstart/kind.sh up --synthetic-history` | the older engine that trains a model | up to 35 minutes |
 
@@ -33,7 +33,7 @@ quickstart/kind.sh down
 
 This run uses the light statistical engine: no TensorFlow, no training. Two copies of one small web application get the
 same requests at the same moments. One pod serves about 40 requests a second and no more, a new pod needs 45 seconds before
-it is ready, and twice an hour the demand jumps from 15 to 130 requests a second for eight minutes. The two autoscalers
+it is ready, and twice an hour the demand jumps from 15 to 140 requests a second for eight minutes. The two autoscalers
 are the same except for one block, `behavior.centralForecast`:
 
 - `web-reactive` scales on the measured request rate. It notices the jump when it has happened, and until the new pods

@@ -7,10 +7,12 @@ the autoscaler and the patches (schema and CEL rules) is tested on a real one:
 k8s-operator/controllers/docs_envtest_test.go."""
 
 import json
+import os
 import re
 import shutil
 import subprocess
 import textwrap
+from functools import partial
 from pathlib import Path
 
 import pytest
@@ -226,8 +228,8 @@ def test_the_autoscaler_survives_the_helm_chart_of_an_application(tmp_path):
 
 X, GUARD = r"(?P<x>[^\[\]]+)", r" and count\(last_over_time\((?P=x)\[(?P<guard>\w+)\]\)\)"
 PROMETHEUS = rf"sum\(rate\({X}\[(?P<range>\w+)\]\)\){GUARD}"
-VICTORIAMETRICS = (rf"sum\(rate\({X}\[(?P<range>\w+)\]\) \* count_over_time\((?P=x)\[(?P=range)\]\)\)"
-                   rf" / max_over_time\(avg\(count_over_time\((?P=x)\[(?P=range)\]\)\)\[10m:15s\]\){GUARD}")
+VICTORIAMETRICS = (rf"sum\(rate\({X}\[(?P<range>\w+)\]\) \* clamp_max\(lifetime\((?P=x)\[(?P=range)\]\) / (?P<covered>\d+), 1\)\)"
+                   rf"{GUARD}")
 REAL_ZERO = PROMETHEUS + r" or \(0 \* sum\(up\{[^}]*\} == 1\) unless count\(last_over_time\((?P=x)\[1h\]\)\)\)"
 QUERY_PAGES = ["predictive-scaling.md", "getting-started.md", "user-guide.md", "configuration.md"]
 
@@ -253,6 +255,8 @@ def test_every_sample_query_is_one_of_the_two_guarded_forms(name):
     for q in queries:
         (m,) = [m for m in (re.fullmatch(f, q) for f in forms) if m] or pytest.fail(q)
         assert seconds(m["range"]) >= 2 * seconds(m["guard"]), q          # four scrape intervals and two
+        if "covered" in m.groupdict():                                      # the range less one scrape interval
+            assert int(m["covered"]) == seconds(m["range"]) - seconds(m["guard"]) // 2, q
     assert "vector(0)" in prose(PAGE)                                      # the warning
     assert not [b for lang in ("yaml", "sh", "promql") for b in blocks(DOCS / name, lang) if "vector(0)" in b]
 
@@ -272,19 +276,23 @@ def test_the_two_times_follow_the_scrape_interval():
         assert seconds(m["range"]) >= 4 * 15 and seconds(m["guard"]) == 2 * 15, q
 
 
-def promtool(tmp_path, interval, series, asked):
-    """Asks Prometheus' own engine: series as in promtool's unit tests, and for each (query, second) the values expected."""
-    if not shutil.which("promtool"):
-        pytest.skip("promtool not found")
+def engine(tool, tmp_path, interval, series, asked):
+    """Asks a store's own engine: series as in promtool's unit tests, and for each (query, second) the values expected."""
+    if not shutil.which(tool):
+        assert os.environ.get("PROMQL_ENGINES_REQUIRED") != "1", f"{tool} not found"
+        pytest.skip(f"{tool} not found")
+    victoria = tool == "vmalert-tool"
+    (tmp_path / "none.yaml").write_text("groups: [{name: none, rules: [{record: unused, expr: vector(1)}]}]")     # vmalert-tool wants one
     f = tmp_path / "t.yaml"
-    f.write_text(json.dumps({"fuzzy_compare": True, "tests": [{
+    f.write_text(json.dumps({**({"rule_files": ["none.yaml"]} if victoria else {"fuzzy_compare": True}), "tests": [{
         "interval": f"{interval}s", "input_series": [{"series": k, "values": v} for k, v in series.items()],
-        "promql_expr_test": [{"expr": q, "eval_time": f"{at}s", "exp_samples": [{"labels": "{}", "value": v} for v in want]}
-                             for q, at, want in asked]}]}))
-    p = subprocess.run(["promtool", "test", "rules", str(f)], capture_output=True, text=True, timeout=60)
+        "metricsql_expr_test" if victoria else "promql_expr_test": [
+            {"expr": q, "eval_time": f"{at}s", "exp_samples": [{"labels": "{}", "value": v} for v in want]} for q, at, want in asked]}]}))
+    p = subprocess.run([tool, *(["unittest", "--files"] if victoria else ["test", "rules"]), str(f)], capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stdout + p.stderr
 
 
+promtool, vmalert = partial(engine, "promtool"), partial(engine, "vmalert-tool")
 LABELS = 'namespace="shop",service="web"'
 
 
@@ -303,21 +311,55 @@ def test_the_first_form_answers_the_rate_or_nothing_and_never_a_false_zero(tmp_p
     promtool(tmp_path, interval, counter("a", rate + " stale") | counter("b", rate + " stale") | up, asked)
 
 
-def test_the_form_for_victoriametrics_equals_the_rate_at_a_quiet_time(tmp_path):
-    (first,), (second,) = [[q for q in sample_queries(PAGE) if re.fullmatch(f, q) and "shop" in q] for f in (PROMETHEUS, VICTORIAMETRICS)]
-    series = {f'http_requests_total{{{LABELS},pod="{p}"}}': f"0+{n}x40" for p, n in (("a", 150), ("b", 30), ("c", 0))}
-    promtool(tmp_path, 15, series, [(first, 600, [12]), (second, 600, [12]), (second, 630, [])])
+def pod(name, every, phase, end, rate, start=0, stop=10**9, lost=None):
+    """The counter of one pod, scraped every so many seconds, on a grid of 5 seconds; `lost`: the moment of a failed scrape."""
+    count, out = 0, []
+    for at in range(0, end + 1, 5):
+        count += 5 * rate(at) if start <= at < stop else 0
+        out.append("stale" if at == stop else str(count) if start <= at < stop and at % every == phase and at != lost else "_")
+    return {f'http_requests_total{{{LABELS},pod="{name}"}}': " ".join(out)}
 
 
-@pytest.mark.parametrize("interval,usual", [(15, 8), (30, 4), (60, 2)])
-def test_the_form_for_victoriametrics_knows_the_usual_number_of_samples(tmp_path, interval, usual):
-    """All pods are replaced at the same moment. A minute later no pod has a whole range of samples, and a form that
-    divided by the most that any of them has would read up to twice the traffic."""
+def for_victoriametrics(every, range_, guard):
+    """The page's query, with the two times and the number changed as the page says."""
     (query,) = [q for q in sample_queries(PAGE) if re.fullmatch(VICTORIAMETRICS, q)]
-    divisor = re.search(r" / (max_over_time\(.*?\[10m:15s\]\)) and ", query)[1]
-    n = 600 // interval
-    series = {f'http_requests_total{{{LABELS},pod="old"}}': f"0+150x{n} stale", f'http_requests_total{{{LABELS},pod="new"}}': f"_x{n + 1} 0+150x{n}"}
-    promtool(tmp_path, interval, series, [(divisor, at, [usual]) for at in (600, 660, 720, 900)])
+    m = re.fullmatch(VICTORIAMETRICS, query)
+    return query.replace(f"[{m['range']}]", f"[{range_}s]").replace(f"[{m['guard']}]", f"[{guard}s]").replace(f"/ {m['covered']},", f"/ {range_ - every},")
+
+
+# How often the pods are scraped, the range and the guard: the page's own, then those of its table, then the quickstart's.
+SCRAPES = [(15, 120, 30), (15, 60, 30), (30, 120, 60), (60, 240, 120), (5, 60, 30)]
+
+
+@pytest.mark.parametrize("every,range_,guard", SCRAPES)
+def test_the_form_for_victoriametrics_is_the_rate_while_no_pod_starts_or_ends(tmp_path, every, range_, guard):
+    """Exactly, at every moment, also while a failed scrape passes through the range. Too low would mean too few pods."""
+    end, lost = 600 + 3 * range_, 600 + range_
+    series = pod("a", every, 0, end, lambda at: 10, lost=lost) | pod("b", every, every - 5, end, lambda at: 2) | pod("c", every, 0, end, lambda at: 0)
+    query, plain = for_victoriametrics(every, range_, guard), f"sum(rate(http_requests_total{{{LABELS}}}[{range_}s]))"
+    vmalert(tmp_path, 5, series, [(q, at, [12]) for at in range(lost - range_, lost + 2 * range_, 5) for q in (query, plain)]
+            + [(query, end + guard + 5, [])])                                 # and no answer when the store gets nothing any more
+
+
+@pytest.mark.parametrize("every,range_,guard", SCRAPES)
+@pytest.mark.parametrize("change", ["all replaced", "half removed", "twice as many"])
+def test_the_form_for_victoriametrics_while_pods_come_and_go(tmp_path, change, every, range_, guard):
+    """The traffic stays at 40 requests a second. The store's own rate reads up to twice as much when every pod is replaced."""
+    at, end = 600, 600 + range_ + 60
+    before, after = {"all replaced": (4, 4), "half removed": (4, 2), "twice as many": (2, 4)}[change]
+    series = {}
+    for k in range(4):
+        phase = 5 * k % every
+        if change == "all replaced":
+            series |= pod(f"old{k}", every, phase, end, lambda t: 10, stop=at) | pod(f"new{k}", every, (phase + 5) % every, end, lambda t: 10, start=at)
+        else:
+            series |= pod(f"p{k}", every, phase, end, lambda t: 40 / (before if t < at else after), start=0 if k < before else at,
+                          stop=10**9 if k < after else at)
+    query, times = for_victoriametrics(every, range_, guard), range(at, end, 5)
+    off = 0.1 if range_ >= 8 * every else 0.25
+    vmalert(tmp_path, 5, series, [(f"abs(({query}) / 40 - 1) <= bool {off}", t, [1]) for t in times])
+    if change == "all replaced":
+        vmalert(tmp_path, 5, series, [(f"max_over_time((sum(rate(http_requests_total{{{LABELS}}}[{range_}s])) / 40)[{end - at}s:5s]) >= bool 1.9", end, [1])])
 
 
 def test_the_reference_gives_each_store_its_own_form():

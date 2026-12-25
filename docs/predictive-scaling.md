@@ -36,9 +36,10 @@ long to start that scaling after the rise is too late.
 
 **It does not help** with these. The reactive rule still scales them:
 
-- **A weekly pattern.** Today is always predicted from yesterday: Monday from Sunday, Saturday from Friday. On Monday
-  morning the forecast is too low and adds nothing. On Saturday it adds pods that nobody needs, up to your limit, and
-  then stays out on Sunday. From Tuesday to Friday it helps.
+- **A weekly pattern.** Today is always predicted from yesterday: Monday from Sunday, Saturday from Friday. When the
+  weekends are quiet, Monday's forecast is too low and adds nothing. Saturday's can add pods that nobody needs, up to
+  your limit, and when they cost more than 1 % of the day's pod time the forecast stays out on Sunday. On the other days
+  yesterday looked like today.
 - **A sudden, single event**, such as a campaign or a news item. Yesterday did not have it.
 - **Traffic without a pattern.**
 
@@ -95,22 +96,24 @@ uses `[1m]` and has no guard. With a slower scrape, write the Istio query yourse
 
 **VictoriaMetrics needs another first line.** Its `rate` counts a pod that has just ended and the pod that replaces it
 both in full. Every rollout would look like more traffic, up to twice as much, and the operator would add pods for it.
-This form counts each pod only for the part of the range in which it was scraped: its number of samples, divided by the
-usual number, which is the highest average of the last ten minutes.
+This form counts each pod only for the part of the range that its samples cover:
 
 ```promql
 sum(rate(http_requests_total{namespace="shop",service="web"}[2m])
-    * count_over_time(http_requests_total{namespace="shop",service="web"}[2m]))
-  / max_over_time(avg(count_over_time(http_requests_total{namespace="shop",service="web"}[2m]))[10m:15s])
+    * clamp_max(lifetime(http_requests_total{namespace="shop",service="web"}[2m]) / 105, 1))
   and count(last_over_time(http_requests_total{namespace="shop",service="web"}[30s]))
 ```
 
-Change `[2m]` and `[30s]` as above, and leave `[10m:15s]` as it is. Use this form only there: Prometheus, Thanos and
-Mimir count like this by themselves. Check it when no pod starts or ends: it must give the same number as
-`sum(rate(...[2m]))` alone.
+Change `[2m]` and `[30s]` as above. `105` is the range less one scrape interval, in seconds: 120 - 15. Use this form only
+there: Prometheus, Thanos and Mimir count like this by themselves, and they do not know `lifetime`. Check it when no pod
+starts or ends: it must give the same number as `sum(rate(...[2m]))` alone. If it gives less, `105` is too large for your
+range and scrape interval, and the operator would keep too few pods.
 
 **Never write a bare `or vector(0)`.** It also answers `0` when the scrape is broken. The operator would take an outage
 of your monitoring for a time without traffic, and remove pods.
+
+**Thousands of series?** Your store then works hard for every answer. Let it compute the rate once, in a recording rule,
+and query that ([expensive queries](configuration.md#what-the-statistical-service-reads-from-the-metrics-store)).
 
 Run the query in your store before you go on. Look at the value now, and at the last four days.
 
@@ -183,8 +186,9 @@ defaults, 2 pods and 50 %, are too small for a steep rise.
 pods in 40 minutes adds 4 pods in ten minutes: `maxReplicas: 4`. At its start 4 pods run, and 4 more are 100 %:
 `maxPercent: 100`.
 
-This is also the most that a wrong forecast can cost: 4 idle pods at a time. If you keep `minReplicas` far above what
-the traffic needs, the forecast adds nothing.
+This is also the most that a wrong forecast can ask for at a time: 4 idle pods. They leave as slowly as all others, so
+some can still run ten or twenty minutes after the forecast was gone. If you keep `minReplicas` far above what the traffic
+needs, the forecast adds nothing.
 
 ### The other limits
 
@@ -336,11 +340,14 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 | `NotReleased` | It would pay, but the operator may not use it. | Set `operator.useCentralForecast: true` and upgrade the release. The evidence stays. |
 | `NotEvaluated` | The Deployment is paused at 0 replicas, or a setting is missing. | Read the message. |
 | `CadenceTooSlow` | Decisions are too far apart to be judged. | Set `prediction.sampleIntervalSeconds` and `prediction.updateIntervalSeconds` to 60. |
-| `ForecastMissing` | It pays, but there is no forecast for this minute, often because yesterday's data has a gap at this time. | Nothing if it passes. Otherwise look for the gap in your store. |
+| `HistoryInsufficient` | There is no forecast for this minute, because the traffic of one day earlier is not known. Less than a day is recorded, or yesterday has a gap of more than five minutes at this time. The message names the first missing minute. | Nothing if it passes. Otherwise look for the gap in your store. If there is none, the store had no data when the forecasting service read that day: the service reads it again after an hour, or at once when you restart it. |
+| `ForecastMissing` | It pays, but the forecast for this minute came too late to act on, or its time is ahead of the operator's. | Nothing if it passes. Otherwise compare the clocks of your nodes. |
 | `RateUnavailable` | The request rate cannot be measured now. | See `TelemetryAvailable`. |
 | `DeadlinePassed` | The forecast was too old when the pods were to be written. | Nothing: the operator decides again within seconds. |
 | `LeadInsufficient` | There is no start time to plan with, or a pod has been starting for very long. | Set `behavior.startup.fallbackDelaySeconds`, or look at the pod. |
-| `DataUnavailable`, `RequestRefused` | The forecasting service did not answer, could not read the history, or refused the request. | Read the message, which also says when the installed service runs the other engine, and the service's log. |
+| `DataUnavailable`, `RequestRefused` | At first: "the history is being loaded from the metrics store: 6 of 15 days so far". Later: the forecasting service did not answer, could not read the history, or refused the request. | Wait while the number grows. Otherwise read the message, which also says when the installed service runs the other engine, and the service's log. |
+| `StateUnavailable` | The forecasting service cannot write its journal, because its volume is full or damaged. Or it is starting, or busy with other autoscalers. | Nothing if it passes within minutes. The journal needs you: see "Journal failures and recovery" in [helm.md](helm.md#statistical-forecaster-profile-preview). |
+| `IdentityMismatch` | The forecasting service could not read this autoscaler from the Kubernetes API, or the autoscaler was replaced in that moment. | Nothing if it passes. Otherwise read the message, and check that `networkPolicy.kubeAPI` lets the service reach the API. |
 | `AutoscalerLimitReached` | The forecasting service already serves as many autoscalers as it is set up for, 8 by default. | Raise `forecaster.statistical.maxAutoscalers` ([with its resources](helm.md#statistical-forecaster-profile-preview)). |
 
 The [user guide](user-guide.md#6-read-its-status) explains every other condition and reason.
@@ -362,17 +369,23 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 
 - `saved`: missing pods times seconds that the forecast would have avoided.
 - `extra`: idle pods times seconds that it would have added.
-- `measured`: the seconds of the day that were compared. A whole day has 86,400, and 77,760 are enough.
+- `measured`: the seconds of the day that were compared. A whole day has about 86,340, for its last minute is left out,
+  and 77,760 are enough.
 - `forecast`: the seconds of these with a forecast. Half is enough. The first day of a new application has none.
 - The last line is today. It counts from tomorrow on.
 - A day with `historySeconds` was replayed from your store; without, the operator watched it itself. It replays when you
-  create the autoscaler, when you change its settings, and for days it missed. After a change the forecast is out until
-  then, usually for a minute. The message says when the replay comes.
+  create the autoscaler, when you change its settings, and for days it missed whole. The day of the change itself is
+  replayed up to that minute and watched from then on. After a change the forecast is out until the replay, usually for a
+  minute. The message says when it comes.
+- A day the operator watched is never replaced, even if hours of it are missing: your store does not know that the
+  Deployment was paused or its pods were out. `outageSeconds` is how long a quarter of the pods or more were out. If you
+  change the settings after more than 864 seconds of that, the day is not replayed either, and does not count.
 
-Divide the sum of `extra` over the complete days that count by that of `saved`. The forecast pays when `shortageCost` is
-above the result, unless yesterday alone lost more than 1 % of the pod time: then it stays out for a day. If `saved` is 0 on every day, the forecast has nothing to offer here: there is no daily rise, your
-pods start fast enough, `minReplicas` already covers it, or `prediction.predictiveExtra` is too small. This compares pod
-counts. It does not measure latency.
+Divide the sum of `extra` over the complete days that count by that of `saved`. The forecast pays when `shortageCost`
+is above the result, unless yesterday alone lost more than 1 % of the pod time: then it stays out for a day. If
+`saved` is 0 on every day, the forecast has nothing to offer here: there is no daily rise, your pods start fast
+enough, `minReplicas` already covers it, or `prediction.predictiveExtra` is too small. This compares pod counts. It
+does not measure latency.
 
 ## 6. Switch to Active
 
@@ -422,14 +435,14 @@ The alerts named here are the ones from section 6.
 
 | What happens | What the autoscaler does |
 |---|---|
-| The forecasting service is down, slow or restarting | The reactive rule scales, from the next decision on. One decision waits for it for at most five seconds. |
-| Yesterday's data has a gap | No forecast for those minutes. The reactive rule scales. |
-| The forecast is wrong, for example because yesterday had a single event | At most `prediction.predictiveExtra` pods too many, never too few for the traffic now. After a day on which it lost, it stays out of the next one, and it comes back only while the last week pays. |
+| The forecasting service is down, slow or restarting | The reactive rule scales, from the next decision on. One decision waits for it for at most five seconds. After a restart the service first reads the recorded days again. |
+| Yesterday's data has a gap | Up to five minutes: the forecast takes the higher of the two rates around it. Longer: no forecast for those minutes, and the reactive rule scales. |
+| The forecast is wrong, for example because yesterday had a single event | It asks for at most `prediction.predictiveExtra` pods too many, and never for fewer than the traffic needs now. These pods leave after the usual waits. After a day on which it lost more than 1 % of the pod time it stays out of the next one, and it is used only while the last week pays. |
 | **The metrics store is down or behind, the counter has disappeared, or the query answers nothing for another reason** | **The pod count is held.** More traffic is not followed until the rate can be measured again. `TelemetryAvailable=False`, and an alert after ten minutes. This needs the guard in the query (section 3). |
-| The Deployment's pods lose readiness | No pod is removed while a quarter of them or more are out, or while the ready ones are no more than the measured rate needs (`ScaleDownReadiness=True`): the low rate then does not mean low demand. |
+| The Deployment's pods lose readiness | No pod is removed while a quarter of them or more are out, or while the ready ones are no more than the measured rate needs (`ScaleDownReadiness=True`): the low rate then does not mean low demand. While a quarter or more are out, the time does not count for or against the forecast. |
 | New pods cannot be scheduled, or a quota is reached | `ScaleOutBlocked=True`, and an alert after ten minutes. |
 | The traffic needs more than `maxReplicas` | The count stays at `maxReplicas`. `ScalingLimited=True`, and an alert after ten minutes. |
-| The operator is down or restarts | Nothing is scaled until it is back. The evidence continues, and no pod is removed in the first ten minutes. |
+| The operator is down or restarts | Nothing is scaled until it is back, and no pod is removed in the first ten minutes. The evidence continues. A day that the operator missed whole is replayed from your store. A day of which it missed more than a tenth does not count. |
 | Someone creates an HPA for the same Deployment | The operator stops writing and names it in `status.conflicts`. `ConflictDetected=True`, and an alert after five minutes. |
 
 ## 8. Coming from an HPA or KEDA

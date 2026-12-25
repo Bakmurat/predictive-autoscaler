@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -208,9 +209,9 @@ func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 	}
 }
 
-// What the operator publishes about the central forecast is accepted by the API server: a reason without any evidence
-// yet, and the days after the clock stepped back over midnight. It keys the days by date, so a date in the list twice
-// would cost the autoscaler its whole status.
+// What the operator publishes about the central forecast is accepted by the API server and stored whole: a reason without any
+// evidence yet, and the days after the clock stepped back over midnight. It keys the days by date, so a date in the list
+// twice would cost the autoscaler its whole status.
 func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	f, _, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -236,7 +237,7 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
 	e := &centralEvidence{without: newShadowFleet(now, 1), with: newShadowFleet(now, 1), days: goodDays(now, 1, 1)}
 	for _, minutes := range []int{0, 1, -5, 1, 1, 1, 1, 1, 1} {
-		now = now.Add(time.Duration(minutes) * time.Minute)
+		now, e.outage = now.Add(time.Duration(minutes)*time.Minute), minutes == 1
 		e.step(r, policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, f64(1200), nil)
 	}
 	update := func(st *autoscalerv1alpha1.CentralForecastStatus) error {
@@ -245,8 +246,11 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		return f.c.Status().Update(ctx, pa)
 	}
 	st := e.status(false, "EvidenceCollecting", "")
-	if err := update(st); err != nil || len(st.Days) != 4 {
+	if err := update(st); err != nil || len(st.Days) != 4 || st.Days[3].OutageSeconds != 120 {
 		t.Fatalf("after the clock stepped back: %v, %+v", err, st.Days)
+	}
+	if again := publishedEvidence(read().Status.CentralForecast); !again.until.Equal(now) || !reflect.DeepEqual(again.status(false, "EvidenceCollecting", "").Days, st.Days) {
+		t.Fatalf("after a restart: %+v until %s, was %+v until %s", again.days, again.until, st.Days, now)
 	}
 	st.Days[2].Date = st.Days[3].Date
 	if err := update(st); err == nil {
@@ -353,7 +357,7 @@ func TestEnvtestCentralHistoryIsStored(t *testing.T) {
 	if string(got) != string(want) || len(st.History.Days) != 28 {
 		t.Fatalf("stored report (%d days)\n%s\nwant\n%s", len(st.History.Days), got, want)
 	}
-	if len(st.Days) != 8 || st.Days[0].HistorySeconds != 86400 || st.Days[0].ReplicaSeconds < 86400 || st.Reason != "NotReleased" {
+	if len(st.Days) != 8 || st.Days[0].HistorySeconds != 86340 || st.Days[0].ReplicaSeconds < 86340 || st.Reason != "NotReleased" {
 		t.Fatalf("stored evidence: %+v", st)
 	}
 }

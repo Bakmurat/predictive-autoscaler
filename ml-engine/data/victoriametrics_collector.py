@@ -65,15 +65,15 @@ class VictoriaMetricsCollector:
                 raise TransportFailure(status_problem(status))
             result = json.loads(body)
 
-            if result.get("status") != "success":
-                logger.error(f"Query failed: {result.get('errorType')}")
-                return {"status": "error", "data": {"result": []}}
-            
-            return result
+            if isinstance(result, dict) and result.get("status") == "success":
+                return result
+            logger.error("Query failed: the status is not success")
 
-        except (TransportFailure, BodyTooLarge, ValueError) as e:
+        except (TransportFailure, BodyTooLarge) as e:
             logger.error(f"VictoriaMetrics query failed: {e}")
-            return {"status": "error", "data": {"result": []}}
+        except (ValueError, RecursionError):        # its text may quote the answer (data.metrics_store)
+            logger.error("VictoriaMetrics query failed: the answer is not JSON")
+        return {"status": "error", "data": {"result": []}}
 
     def get_cpu_usage(
         self,
@@ -315,7 +315,6 @@ class VictoriaMetricsCollector:
         
         if not df.empty:
             logger.info(f"Collected {len(df)} request rate data points")
-            logger.info(f"Request rate range: {df['value'].min():.0f} - {df['value'].max():.0f} req/min")
         
         return df
 
@@ -349,8 +348,6 @@ class VictoriaMetricsCollector:
         # Convert to percentage of baseline
         # e.g., 5000 rpm / 10000 baseline = 50%
         df['value'] = (df['value'] / baseline_rpm) * 100
-        
-        logger.info(f"Request rate percentage range: {df['value'].min():.1f}% - {df['value'].max():.1f}%")
         
         return df
 

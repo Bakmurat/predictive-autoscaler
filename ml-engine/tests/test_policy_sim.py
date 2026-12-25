@@ -256,7 +256,8 @@ CENTRAL = FIXTURE.with_name("central-evidence-parity.json")
 
 @pytest.mark.parametrize("i", range(3))
 def test_the_operators_central_evidence_is_this_simulators(i):
-    """The operator accumulates the evidence step by step; replay and window_costs recompute each day from outside."""
+    """The operator accumulates the evidence step by step; replay and window_costs recompute each day from outside. The last
+    minute of a day is not compared: its rate is measured on the next day."""
     c = json.loads(CENTRAL.read_text())[i]
     k, rpm, central, startup, day = c["policy"], c["rpm"], c["central_rps"], c["startup_seconds"], 86400
     p = P.PolicyParams(k["Min"], k["Max"], k["CapacityRPM"], k["HeadroomPercent"], k["MaxExtraReplicas"], k["MaxExtraPercent"],
@@ -265,8 +266,8 @@ def test_the_operators_central_evidence_is_this_simulators(i):
     totals = []
     for uppers in ([None] * len(rpm), central):
         d = P.replay(p, [P.Step(60 * j, r, u) for j, (r, u) in enumerate(zip(rpm, uppers))], 1)
-        w = [P.window_costs(d, 1, truth, 60, p.capacity_rpm / 60, startup, 0, end) for end in (day, 2 * day)]
-        totals.append([(w[0][x], w[1][x] - w[0][x]) for x in ("shortage", "replica_time")])
+        w = [P.window_costs(d, 1, truth, 60, p.capacity_rpm / 60, startup, 0, end) for end in (day - 60, day, 2 * day - 60)]
+        totals.append([(w[0][x], w[2][x] - w[1][x]) for x in ("shortage", "replica_time")])
     without, with_ = totals
     for n in range(2):
         assert without[0][n] - with_[0][n] == pytest.approx(c["saved"][n], abs=2e-3)

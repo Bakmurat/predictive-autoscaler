@@ -98,6 +98,17 @@ type scaleState struct {
 	replayWall   time.Time
 }
 
+// wrote starts the timers of a write from one count to another at now: after it was applied, and also when its outcome is not
+// known (writeUnknown). It may have been applied then, and the next decision, seconds later, must not remove more pods as if
+// nothing had happened.
+func (s *scaleState) wrote(from, to int32, now time.Time) {
+	if to > from {
+		s.lastScaleUp, s.belowCurrentSince = now, time.Time{}
+	} else {
+		s.lastScaleDown, s.overrideActive = now, false // the override ends with a scale-down (per D-12)
+	}
+}
+
 // PredictiveAutoscalerReconciler reconciles a PredictiveAutoscaler object.
 // It is the SINGLE SOURCE OF TRUTH for deployment replicas, combining:
 //   - Predictive baseline: ML predictions within lead-time window
@@ -323,9 +334,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	// The same value the forecast settings bind (v2Settings.UpdateIntervalSeconds): one definition of the cadence.
 	reconcileInterval := time.Duration(v2EffectiveUpdateInterval(autoscaler.Spec.Prediction.UpdateIntervalSeconds)) * time.Second
-	// Forecast v2 decisions are anchored to grid origins: at most one decision per decision interval C (the reconcile
-	// interval rounded up to the grid), started one second after its origin, whatever triggers the reconcile (a status
-	// update, a watch event) and however long the previous one took. Deleting the throttle entry (a fast retry) releases it.
+	// Forecast v2 decisions are anchored to grid origins, the multiples of the decision interval C (the reconcile interval
+	// rounded up to the grid): at most one decision per interval, started one second after its origin, whatever triggers the
+	// reconcile (a status update, a watch event) and however long the previous one took. Only the first decision may start
+	// in the middle of one. Deleting the throttle entry (a fast retry) releases it.
 	// A last origin in the future is no reason to wait: the clock was corrected, and what it was ahead can be hours.
 	v2Origin, v2C, v2Scheduled := v2ScheduleOf(&autoscaler, reconcileInterval, r.now())
 	if v2Scheduled {
@@ -526,8 +538,9 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	var v2PeakRPS float64 // the forecast peak the predictive term was formed from
 	centralSet := useV2 && autoscaler.Spec.CentralForecast() != nil
 	if centralSet {
+		outage := inOutage(deployment.Status.ReadyReplicas, startup.Lost, currentReplicas)
 		if reason, detail := centralGap(v2out, capacityOK && autoscaler.Status.MetricSource != nil, paused); reason != "" {
-			v2out.central = r.interruptCentral(key, reason, detail)
+			v2out.central = r.interruptCentral(key, &autoscaler, reason, detail, outage)
 		} else {
 			var rate *float64
 			if needMeasured {
@@ -537,8 +550,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 				Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM, HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(),
 				MaxExtraReplicas: v2out.Settings.ExtraMaxReplicas, MaxExtraPercent: v2out.Settings.ExtraMaxPercent,
 				DemandMemorySeconds:     autoscaler.Spec.ScaleDownDemandMemorySeconds(),
-				DecisionIntervalSeconds: int32(decisionInterval / time.Second)}, currentReplicas, rate,
-				inOutage(deployment.Status.ReadyReplicas, startup.Lost, currentReplicas))
+				DecisionIntervalSeconds: int32(decisionInterval / time.Second)}, currentReplicas, rate, outage)
 		}
 		if !r.CentralForecastUse {
 			v2out.central.Detail += centralNotReleased
@@ -808,10 +820,15 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			if errors.IsConflict(err) {
 				return stale(err)
 			}
-			attempt(writeFailure(err), to)
+			failure := writeFailure(err)
+			attempt(failure, to)
+			if failure == writeUnknown {
+				state.wrote(currentReplicas, to, r.now())
+			}
 			return true, err
 		}
 		attempt(writeApplied, to)
+		state.wrote(currentReplicas, to, r.now())
 		return true, nil
 	}
 
@@ -877,8 +894,6 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			r.recordDecision(dec, "scale_up", desiredReplicas)
 			stabilized, applied = desiredReplicas, desiredReplicas
 			r.event(&autoscaler, "Normal", "ScaledUp", fmt.Sprintf("Scaled %s from %d to %d", deployment.Name, currentReplicas, desiredReplicas))
-			state.lastScaleUp = r.now()
-			state.belowCurrentSince = time.Time{} // reset scale-down timer
 			log.Info("Scaled deployment", "from", currentReplicas, "to", desiredReplicas)
 		}
 
@@ -930,8 +945,6 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 				r.recordDecision(dec, "scale_down", target)
 				stabilized, applied = target, target
 				r.event(&autoscaler, "Normal", "ScaledDown", fmt.Sprintf("Scaled %s from %d to %d (calculated %d)", deployment.Name, currentReplicas, target, desiredReplicas))
-				state.lastScaleDown = r.now()
-				state.overrideActive = false // clear override after scale-down completes (per D-12)
 				log.Info("Scaled deployment", "from", currentReplicas, "to", target)
 			}
 		} else {
@@ -1133,9 +1146,13 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 		return 0, r.metricsStore().statusError(resp)
 	}
 
+	// No error from here on quotes the answer, nor what the JSON parser or the transport says of it: it may give back the
+	// request's credentials (metrics_store.go).
 	var vmResp VMInstantQueryResponse
-	if err := json.NewDecoder(resp.Body).Decode(&vmResp); err != nil {
-		return 0, fmt.Errorf("failed to decode VM response: %w", err)
+	if err := json.NewDecoder(resp.Body).Decode(&vmResp); timeoutError(err) {
+		return 0, fmt.Errorf("the VM response did not end in time: %w", context.DeadlineExceeded)
+	} else if err != nil {
+		return 0, stderrors.New("failed to decode VM response: it was cut off or is not the JSON of a query answer (check prometheus.url)")
 	}
 
 	// Only a complete, successful answer with exactly one finite, non-negative sample is a measurement. Anything else
@@ -1143,13 +1160,13 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 	// metrics outage. A workload whose request counter exists but sees no traffic returns one series with value 0 (a real
 	// zero); when scraping stops, rate(...[1m]) returns no series, which is unavailable.
 	if vmResp.Status != "success" {
-		return 0, fmt.Errorf("%w: status %q", errMetricsUnavailable, vmResp.Status)
+		return 0, fmt.Errorf("%w: the status is not success", errMetricsUnavailable)
 	}
 	if vmResp.IsPartial {
 		return 0, fmt.Errorf("%w: partial response", errMetricsUnavailable)
 	}
 	if vmResp.Data.ResultType != "vector" {
-		return 0, fmt.Errorf("%w: resultType %q, want vector", errMetricsUnavailable, vmResp.Data.ResultType)
+		return 0, fmt.Errorf("%w: the answer is not a vector", errMetricsUnavailable)
 	}
 	if n := len(vmResp.Data.Result); n == 0 {
 		return 0, errNoSeries
@@ -1166,16 +1183,16 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 	}
 
 	rps, err := strconv.ParseFloat(valueStr, 64)
-	if err != nil {
-		return 0, fmt.Errorf("%w: failed to parse the rate value '%s': %v", errMetricsUnavailable, valueStr, err)
+	if stderrors.Is(err, strconv.ErrSyntax) {
+		return 0, fmt.Errorf("%w: the value is not a number", errMetricsUnavailable)
 	}
-	if math.IsNaN(rps) || math.IsInf(rps, 0) || rps < 0 {
-		return 0, fmt.Errorf("%w: value %q is not a finite, non-negative rate", errMetricsUnavailable, valueStr)
+	if err != nil || math.IsNaN(rps) || math.IsInf(rps, 0) || rps < 0 {
+		return 0, fmt.Errorf("%w: the value is not a finite, non-negative rate", errMetricsUnavailable)
 	}
 
 	rpm := rps * 60 // the one RPS → RPM conversion in the operator (contract requests-per-second/v1)
 	if math.IsInf(rpm, 0) {
-		return 0, fmt.Errorf("%w: value %q overflows when converted to requests per minute", errMetricsUnavailable, valueStr)
+		return 0, fmt.Errorf("%w: the value overflows when converted to requests per minute", errMetricsUnavailable)
 	}
 	return rpm, nil
 }
