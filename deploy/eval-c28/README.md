@@ -185,8 +185,8 @@ points to the restore.
 ## The demonstration stage
 
 "Predictive scaling on live synthetic diurnal traffic" (`LIVE-DEMO-PLAN.md` sections 5 and 6): two fixture targets
-under their own run id, fed the same finite schedule (28 days of the ordinary diurnal program, each day with its own
-predeclared seed) by one continuous generator. It shows a running system.
+under their own run id, fed the same finite schedule (28 days of one program, each day with its own predeclared seed) by
+one continuous generator. It shows a running system.
 It is not real business demand, not a comparison result, and it earns no confirmation or qualification credit for the
 study. It is a stage of these tools (`harness/c28/demo.py`, `demo_reduce.py`, `load/c28-demo.js`,
 `staging/prepare.py` with `prepare.stage: "demonstration"`), with no experiment-only field and no dummy value.
@@ -217,8 +217,15 @@ experiment (`full_validation_problems`).
 | `min_lead_seconds` | Exactly `600`: with the cadence, risk 1000 bps and `["seasonalNaive"]` this is the ONE forecast profile that was qualified (`ml-engine/forecasting/contracts.py` `VALIDATED_PROFILES`). Any other lead is refused. It is rendered as `spec.prediction.minLeadSeconds`; without it the s20 startup profile would let the operator select a 180 s lead, which was never qualified. |
 | `schedule_origin_utc` | ONE UTC midnight (`YYYY-MM-DDT00:00:00Z`), set once at the start of history. Every reader bins from it. |
 | `peak_multiple` | `9`, the ordinary program's peak in units of c. |
-| `program` | `{kind: "ordinary", seed, days}`: a FINITE schedule of `days` whole UTC days from the origin (an integer 1..28; exactly 28 for a demonstration, fewer only render as a smoke). `seed` is the BASE seed: day d (0-based) is `schedule.program("ordinary", seed + d)`, so the seeds are consecutive and predeclared, and none of them (`seed` … `seed + days − 1`) may be a tuning or confirmation seed of the comparison. No day repeats: every day has its own ±5 % per-minute perturbation. After the last day the generator sends nothing. |
+| `program` | `{kind, seed, days}`; `kind` is `"ordinary"` (the slow daily cycle) or `"recurring"` (see below): a FINITE schedule of `days` whole UTC days from the origin (an integer 1..28; exactly 28 for a demonstration, fewer only render as a smoke). `seed` is the BASE seed: day d (0-based) is `schedule.program(kind, seed + d)`, so the seeds are consecutive and predeclared, and none of them (`seed` … `seed + days − 1`) may be a tuning or confirmation seed of the comparison. No day repeats: every day has its own ±5 % per-minute perturbation. After the last day the generator sends nothing. |
 | `generator` | `{image, k6_version, resources, segment_hours, remote_write_url}`: the reviewed k6 image by digest (`sha256:70af91f8…`, any mirror repository), `0.57.0`, requests at most limits, a whole number of days in hours (24 … 672), an http(s) URL without user-info. The memory limit must cover the estimate of `demo-sizing`. |
+
+**The recurring program.** The ordinary day rises by one replica in half an hour: a rule on the measured rate follows it
+without a shortage, so it can show that a forecast does no harm, not what a forecast is for. The recurring day has five
+rises of four to six replicas within one minute, at about the same times every day (each start drifts by up to three
+minutes, each level by up to 8 %), and one rise of 15 minutes at a time that only the day's own seed decides. Yesterday
+shows the first kind and says nothing about the second. It is synthetic and was made for this purpose; it is not
+business demand, and a result on it says nothing about another workload.
 
 Unknown fields are refused; so is any `<...>` or `__...__` placeholder in a consumed field.
 
@@ -286,7 +293,7 @@ non-empty fault schedule, the residency audit and the reservation gate in every 
 - **Program: a finite schedule of 28 days.** `python -m c28 demo-plan --params P` writes its configuration
   (`c28-demo-generator/v2`): the origin, `days`, the seed of every day (`seeds`, consecutive from `program.seed`) and
   `per_minute_days`, one row per day with the intended arrivals of each of its 1,440 minutes,
-  `round(u × capacity_per_replica_rps × 60)` of that day's own ordinary program, the same for every target. Python is
+  `round(u × capacity_per_replica_rps × 60)` of that day's own program, the same for every target. Python is
   the only source of the numbers: the script reads the table and never draws a random number. Minute
   m = floor((t − origin) / 60 s), day d = floor(m / 1440) (whole UTC days from the one origin), count
   `per_minute_days[d][m − 1440 d]`. The day comes from the clock and the origin, so a restart never changes it.
