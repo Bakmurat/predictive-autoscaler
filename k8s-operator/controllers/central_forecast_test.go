@@ -9,11 +9,13 @@ import (
 	"math/rand"
 	"os"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/go-logr/logr/funcr"
+	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -246,6 +248,11 @@ func TestCentralVerdict(t *testing.T) {
 		"three days of the week":                 {days(func(d []centralDay) { d[0].date = "2026-12-17" }), 1000, true, "NetBenefit"},
 		"a day older than the week":              {days(func(d []centralDay) { d[0].date = "2026-12-16" }), 1000, false, "EvidenceCollecting"},
 		"nothing yet":                            {&centralEvidence{}, 1000, false, "EvidenceCollecting"},
+		"a day without a forecast":               {days(func(d []centralDay) { d[0].forecastPresent = 0 }), 1000, false, "EvidenceCollecting"},
+		"forecasts for half of the measured time": {days(func(d []centralDay) { d[0].measured, d[0].forecastPresent = 80000, 40000 }), 1000, true,
+			"NetBenefit"},
+		"forecasts for less than half of it": {days(func(d []centralDay) { d[0].measured, d[0].forecastPresent = 80000, 39999 }), 1000, false,
+			"EvidenceCollecting"},
 	} {
 		if use, reason, _ := tc.e.verdict(now, tc.cost); use != tc.use || reason != tc.reason {
 			t.Errorf("%s: %v %s, want %v %s", name, use, reason, tc.use, tc.reason)
@@ -295,6 +302,7 @@ func TestCentralVerdictTakesTheWeekAndYesterday(t *testing.T) {
 			if d.measured == 0 {
 				d.measured = 86400
 			}
+			d.forecastPresent = d.measured
 			if d.replicaTime == 0 {
 				d.replicaTime = fleet
 			}
@@ -307,7 +315,7 @@ func TestCentralVerdictTakesTheWeekAndYesterday(t *testing.T) {
 	}
 }
 
-// What the user reads: which day falls short and by how much, and that a forecast that was not there cannot have paid.
+// What the user reads: which day falls short, of measured time or of forecasts, and by how much.
 func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 	now := time.Date(2026, 12, 24, 0, 0, 5, 0, time.UTC)
 	for name, tc := range map[string]struct {
@@ -319,15 +327,17 @@ func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 			[]string{"1 of the last 7", "3 are needed", "2026-12-21 0 % (24.0 h missing)", "2026-12-22 89 % (2.4 h missing)", "2026-12-23 100 %"},
 			[]string{"2026-12-24", "2026-12-20", "100 % ("}},
 		"nothing yet": {func([]centralDay) []centralDay { return nil }, "EvidenceCollecting",
-			[]string{"0 of the last 7", "2026-12-21 0 %", "2026-12-22 0 %", "2026-12-23 0 %", "without a measured request rate", "before the autoscaler ran"}, nil},
-		"no benefit, forecasts missing": {func(d []centralDay) []centralDay {
+			[]string{"0 of the last 7", "2026-12-21 0 %", "2026-12-22 0 %", "2026-12-23 0 %", "without a measured request rate", "a quarter of its pods out of service", "before the autoscaler ran"}, nil},
+		"days without forecasts": {func(d []centralDay) []centralDay {
 			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 0, 43200, 21600
 			return d
-		}, "NoNetBenefit", []string{"replica-minutes of shortage saved", "forecasts were missing for 75 %", "54.0 of 72.0 h"}, nil},
+		}, "EvidenceCollecting",
+			[]string{"1 of the last 7", "2026-12-21 100 % (no forecast for 24.0 h)", "2026-12-23 100 % (no forecast for 18.0 h)", "the day before has no data"},
+			[]string{"2026-12-22 100 % ("}},
 		"no benefit, forecasts for half of the time": {func(d []centralDay) []centralDay {
 			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 43200, 43200, 43200
 			return d
-		}, "NoNetBenefit", []string{"replica-minutes of shortage saved"}, []string{"missing"}},
+		}, "NoNetBenefit", []string{"replica-minutes of shortage saved"}, []string{"missing", "no forecast"}},
 	} {
 		e := &centralEvidence{days: tc.edit(goodDays(now, 0, 0))}
 		_, reason, detail := e.verdict(now, 1)
@@ -502,6 +512,54 @@ func TestAnExpiredCentralForecastIsNotUsed(t *testing.T) {
 	}
 }
 
+// The evidence is published as it is judged: over the measured days of the last seven, with whether a decision may use it.
+func TestTheCentralEvidenceIsExported(t *testing.T) {
+	f := centralHarness(t, autoscalerv1alpha1.ModeRecommend, "3000", 120)
+	ns, name := f.req.Namespace, f.req.Name
+	t.Cleanup(func() { forgetConditionMetrics(ns, name) })
+	f.r.CentralForecastUse = true
+	f.stub.set("shadow", 100)
+	want := func(when string, inUse, days float64, sums ...float64) {
+		t.Helper()
+		wantOnly(t, when+": in use", seriesOf(t, centralInUseGauge, ns, name), "", inUse)
+		wantOnly(t, when+": days", seriesOf(t, centralDaysGauge, ns, name), "", days)
+		if len(sums) == 0 { // no measured day: a sum of 0 would say that nothing was saved
+			wantAbsent(t, when+": saved", seriesOf(t, centralSavedGauge, ns, name))
+			wantAbsent(t, when+": extra", seriesOf(t, centralExtraGauge, ns, name))
+			return
+		}
+		wantOnly(t, when+": saved", seriesOf(t, centralSavedGauge, ns, name), "", sums[0])
+		wantOnly(t, when+": extra", seriesOf(t, centralExtraGauge, ns, name), "", sums[1])
+	}
+	f.reconcile(t)
+	want("first decision", 0, 0)
+	f.evidence(t).days = goodDays(f.now, 600, 60000)
+	f.evidence(t).days[0].measured = 0.89 * 86400 // a day that does not count is not in the sums
+	f.at(70)
+	f.reconcile(t)
+	want("two measured days", 0, 2, 1200, 120000)
+	f.evidence(t).days[0].measured = 86400
+	f.at(130)
+	f.reconcile(t)
+	want("three measured days", 1, 3, 1800, 180000)
+	scaleTo(t, f, 0)
+	f.at(190)
+	f.reconcile(t)
+	want("paused", 0, 3, 1800, 180000)
+	scaleTo(t, f, 5)
+	a := f.pa(t)
+	a.Spec.Behavior.CentralForecast = nil
+	if err := f.r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	f.at(250)
+	f.reconcile(t)
+	for what, g := range map[string]*prometheus.GaugeVec{"in use": centralInUseGauge, "days": centralDaysGauge,
+		"saved": centralSavedGauge, "extra": centralExtraGauge} {
+		wantAbsent(t, "no longer configured: "+what, seriesOf(t, g, ns, name))
+	}
+}
+
 // A pause for maintenance must not cost three days of evidence: the days stay published and in memory, the paused time is
 // not compared, and the comparison goes on after the resume.
 func TestAPauseKeepsTheEvidence(t *testing.T) {
@@ -531,6 +589,53 @@ func TestAPauseKeepsTheEvidence(t *testing.T) {
 	}
 	if st = f.pa(t).Status.CentralForecast; !st.InUse || len(st.Days) != 4 || st.Days[3].MeasuredSeconds != 120 {
 		t.Fatalf("after the resume: %+v", st)
+	}
+}
+
+// Two of seven pods stop serving and the rate counted at the others collapses. The operator holds the count, and the evidence
+// does not take the collapse for a fall and a rise of the demand: both virtual fleets hold and the time is not compared. The
+// forecast may raise the decision as before. In Recommend mode, which holds nothing, the evidence is the same.
+func TestAnOutageIsNoEvidence(t *testing.T) {
+	for _, mode := range []string{autoscalerv1alpha1.ModeActive, autoscalerv1alpha1.ModeRecommend} {
+		t.Run(mode, func(t *testing.T) {
+			f := centralHarness(t, mode, "3000", 120)
+			serve := serveReplicaSetPods(t, f)
+			withEvidence(t, f)
+			setReplicas(t, f.r, f.req, 7)
+			f.at(130)
+			f.reconcile(t)
+			serve(lostPods(2)...)
+			setReadyPods(t, f.r, f.req, 5)
+			vmServer(t, rateBody(t, "600"), 200)
+			for i := 3; i < 48; i++ {
+				f.at(10 + 60*i)
+				d := f.reconcile(t)
+				if c := d.V2.Central; d.AppliedReplicas != 7 || d.ForecastStatus != "used" || c.VirtualReplicas != 5 || c.VirtualReplicasWith != 7 {
+					t.Fatalf("minute %d: applied %d, forecast %s, virtual fleets %+v", i, d.AppliedReplicas, d.ForecastStatus, c)
+				}
+				f.wantCentral(t, "in the outage", "NetBenefit", 120)
+			}
+			serve()
+			setReadyPods(t, f.r, f.req, 7)
+			vmServer(t, rateBody(t, "3000"), 200)
+			for i := 48; i < 50; i++ {
+				f.at(10 + 60*i)
+				f.reconcile(t)
+			}
+			f.wantCentral(t, "after it", "NetBenefit", 240)
+			// One of seven is a crash loop and no outage: the rate of the others is compared.
+			serve(lostPods(1)...)
+			setReadyPods(t, f.r, f.req, 6)
+			f.at(10 + 60*50)
+			f.reconcile(t)
+			f.wantCentral(t, "with one pod lost", "NetBenefit", 300)
+			// So it is while the whole count is Ready, however many extra pods of a rollout are not.
+			serve(lostPods(2)...)
+			setReadyPods(t, f.r, f.req, 7)
+			f.at(10 + 60*51)
+			f.reconcile(t)
+			f.wantCentral(t, "with the whole count Ready", "NetBenefit", 360)
+		})
 	}
 }
 
@@ -678,7 +783,8 @@ func TestAnIncompleteConfigurationKeepsTheEvidence(t *testing.T) {
 }
 
 // A pod that waits for a node raises the lead a grid step at a time. The lead basis stays, and so does the evidence: the
-// forecast is not switched off in the middle of the scale-out it is for. Another startup configuration starts again.
+// forecast is not switched off in the middle of the scale-out it is for. Once the pod has started the lead is the usual one
+// again: it is not frozen as for the bound. Another startup configuration starts again.
 func TestALongerLeadKeepsTheEvidence(t *testing.T) {
 	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
 	serve := serveReplicaSetPods(t, f)
@@ -698,6 +804,9 @@ func TestALongerLeadKeepsTheEvidence(t *testing.T) {
 	f.reconcile(t)
 	if st := f.wantCentral(t, "the pod started", "NetBenefit", 420); st.Basis != basis {
 		t.Fatalf("basis %.8s, was %.8s", st.Basis, basis)
+	}
+	if p := f.pa(t).Status.Prediction; p.Lead.Seconds != lead || p.FrozenLeadSeconds != lead {
+		t.Fatalf("one slow start must not lengthen the look-ahead for good: %d s (frozen %d), was %d s", p.Lead.Seconds, p.FrozenLeadSeconds, lead)
 	}
 	a := f.pa(t)
 	one := int32(1)
@@ -743,6 +852,47 @@ func TestCentralEvidenceListsADateOnce(t *testing.T) {
 	want("after the step back", 86400, 86400, 86400+180, 240)
 	run(midnight.AddDate(0, 0, -20), 5) // a date that is no longer listed
 	want("a date older than the list", 86400, 86400, 86400+180, 240)
+}
+
+// A clock that is a month ahead for two decisions leaves a date that stays the newest one until it comes, also in the published
+// days that a restart continues from. The days in between are recorded all the same, and the date that was wrong is the first
+// to go when the list is full. It must not matter whether there was any evidence before.
+func TestAClockFarAheadDoesNotStopTheEvidence(t *testing.T) {
+	midnight := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	now := midnight
+	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
+	p := policyParams{Min: 1, Max: 12, CapacityRPM: 600, MaxExtraReplicas: 2, MaxExtraPercent: 50}
+	evidence := func(days []centralDay) *centralEvidence {
+		return &centralEvidence{without: newShadowFleet(midnight, 1), with: newShadowFleet(midnight, 1), days: days}
+	}
+	run := func(e *centralEvidence, from time.Time, minutes int) {
+		for i := 0; i <= minutes; i++ {
+			now = from.Add(time.Duration(i) * time.Minute)
+			e.step(r, p, 0, f64(1200), f64(1000))
+		}
+	}
+	for name, days := range map[string][]centralDay{"three days before": goodDays(midnight, 1, 1), "nothing before": nil} {
+		e := evidence(days)
+		run(e, midnight.AddDate(0, 1, 0), 1)
+		if n := len(e.days); n != len(days)+1 || e.days[n-1].date != "2027-01-25" {
+			t.Fatalf("%s: precondition: %+v", name, e.days)
+		}
+		run(e, midnight, 8*1440)
+		if len(e.days) != 8 {
+			t.Fatalf("%s: %+v", name, e.days)
+		}
+		for i, d := range e.days {
+			if date := utcDate(midnight.AddDate(0, 0, i)); d.date != date || d.measured != 86400 {
+				t.Fatalf("%s: day %d is %+v, want %s measured whole", name, i, d, date)
+			}
+		}
+	}
+	// A clock that is behind takes nothing from the later days, also on a date without an entry (the target was paused).
+	e := evidence(slices.Delete(goodDays(midnight, 1, 1), 1, 2))
+	run(e, midnight.AddDate(0, 0, -2), 1)
+	if len(e.days) != 3 || e.days[0].measured != 86400 || e.days[1].date != "2026-12-23" || e.days[1].measured != 60 || e.days[2].measured != 86400 {
+		t.Fatalf("a clock two days behind: %+v", e.days)
+	}
 }
 
 // The forecast's window ends while the fresh Scale is read. The write is refused, and nothing that is published still

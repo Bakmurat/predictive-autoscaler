@@ -5,6 +5,7 @@ tests pin what the chart promises in its rendered objects."""
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -32,11 +33,11 @@ def _merge(a, b):
     return out
 
 
-def helm(values, tmp_path, release="pa", check=True):
+def helm(values, tmp_path, release="pa", check=True, chart=CHART):
     f = tmp_path / f"values-{abs(hash(json.dumps(values, sort_keys=True)))}.yaml"
     f.write_text(yaml.safe_dump(values))
     try:
-        p = subprocess.run(["helm", "template", release, str(CHART), "-n", NS, "--include-crds", "--kube-version", "1.35.0",
+        p = subprocess.run(["helm", "template", release, str(chart), "-n", NS, "--include-crds", "--kube-version", "1.35.0",
                             "-f", str(f)], capture_output=True, text=True, timeout=60)
     except OSError as e:
         if os.environ.get("CI"):
@@ -807,7 +808,7 @@ def test_alert_rules_are_opt_in_and_identical_for_both_rule_engines(render):
         "PredictiveAutoscalerNotReady", "PredictiveAutoscalerTelemetryUnavailable",
         "PredictiveAutoscalerForecastUnavailable", "PredictiveAutoscalerConflict", "PredictiveAutoscalerNotScaling",
         "PredictiveAutoscalerScaleOutBlocked", "PredictiveAutoscalerAtMaximum", "PredictiveAutoscalerModelStale",
-        "PredictiveAutoscalerOperatorDown", "PredictiveAutoscalerForecasterDown",
+        "PredictiveAutoscalerNotDeciding", "PredictiveAutoscalerOperatorDown", "PredictiveAutoscalerForecasterDown",
         "PredictiveAutoscalerForecastJournalUnhealthy"}
     journal = next(r for r in rules if r["alert"] == "PredictiveAutoscalerForecastJournalUnhealthy")
     assert journal["for"] == "15m" and journal["expr"] == (
@@ -846,6 +847,36 @@ def test_every_alert_duration_is_a_documented_value(render):
         assert f"`{key}` {defaults[key]}" in row, row
 
 
+def test_the_age_of_the_last_decision_is_a_documented_value(render):
+    def expr(alerts):
+        (rule,) = by_kind(render({"metrics": {"alerts": {"prometheusRule": {"enabled": True}, **alerts}}}), "PrometheusRule")
+        return next(r["expr"] for r in rule["spec"]["groups"][0]["rules"] if r["alert"] == "PredictiveAutoscalerNotDeciding")
+    assert "> 600)" in expr({}) and "> 1800)" in expr({"decisionStaleMinutes": 30})
+    row = next(line for line in (ROOT / "docs" / "helm.md").read_text().splitlines()
+               if line.startswith("| `PredictiveAutoscalerNotDeciding` |"))
+    assert "`decisionStaleMinutes` 10" in row and "updateIntervalSeconds" in row
+
+
+MONITORING = {"metrics": {"serviceMonitor": {"enabled": True}, "vmServiceScrape": {"enabled": True},
+                          "alerts": {"prometheusRule": {"enabled": True}, "vmRule": {"enabled": True}}}}
+
+
+def test_metrics_labels_are_on_every_object_a_monitoring_operator_selects_by_label(render):
+    # kube-prometheus-stack loads only objects with the label release: <its release name>, and says nothing about others.
+    kinds = {"ServiceMonitor": 2, "VMServiceScrape": 2, "PrometheusRule": 1, "VMRule": 1}
+    labels = {"release": "kps", "example.com/team": "platform"}
+    plain, labelled = render(MONITORING), render(_merge(MONITORING, {"metrics": {"labels": labels}}))
+    for kind, n in kinds.items():
+        before, after = by_kind(plain, kind), by_kind(labelled, kind)
+        assert len(before) == len(after) == n
+        for a, b in zip(before, after):
+            assert b["metadata"]["labels"] == {**a["metadata"]["labels"], **labels} and a["spec"] == b["spec"], kind
+    others = [[d for d in docs if d["kind"] not in (*kinds, "Secret", "Deployment")] for docs in (plain, labelled)]
+    assert others[0] == others[1] and "kps" not in json.dumps(others)
+    for bad in ({"release": 1}, {"release": None}, ["release"], "kps"):
+        assert render({"metrics": {"labels": bad}}, check=False).returncode != 0, bad
+
+
 def test_both_scrapes_keep_the_workload_namespace_label(render):
     # The operator and the forecasting service both label series with the workload's namespace, which may differ from
     # the installation's (a workload in "shop", the chart in "pa-system"): honorLabels keeps it as `namespace` instead
@@ -864,7 +895,8 @@ def test_both_scrapes_keep_the_workload_namespace_label(render):
 
 @pytest.mark.parametrize("bad", [{"notReadyFor": "15 minutes"}, {"modelStaleHours": 0}, {"modelStaleHours": 1.5},
                                  {"journalFor": "soon"}, {"notScalingFor": "10 min"}, {"scaleOutBlockedFor": 10},
-                                 {"atMaximumFor": ""}, {"unknown": 1}])
+                                 {"atMaximumFor": ""}, {"decisionStaleMinutes": 0}, {"decisionStaleMinutes": "10m"},
+                                 {"unknown": 1}])
 def test_alert_values_are_validated(render, bad):
     p = render({"metrics": {"alerts": bad}}, check=False)
     assert p.returncode != 0
@@ -873,7 +905,6 @@ def test_alert_values_are_validated(render, bad):
 def _render_notes(tmp_path, values, upgrade=False):
     """NOTES.txt rendered offline: helm never renders NOTES in `helm template` and `helm install --dry-run` needs a
     cluster, so a copy of the chart serves it as an ordinary template (--show-only)."""
-    import shutil
     chart = tmp_path / "chart"
     if not chart.exists():
         shutil.copytree(CHART, chart)
@@ -913,6 +944,20 @@ def test_notes_on_upgrade_explain_the_crd_and_install_notes_do_not(tmp_path):
     up = _render_notes(tmp_path, BASE, upgrade=True)
     assert "Helm never upgrades the CRD" in up and "at\nleast the required one" in up and "--kubeconfig <file> --context <context>" in up
     assert "Helm never upgrades the CRD" not in _render_notes(tmp_path, BASE)
+    # Whoever installed the released chart has no charts/ folder; and an image built again under its old tag replaces no pod.
+    version = yaml.safe_load((CHART / "Chart.yaml").read_text())["version"]
+    assert f"helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version {version} | kubectl " in up
+    assert up.count("apply --server-side --force-conflicts -f ") == 2
+    assert "Pods are replaced only when" in up and "images.*.tag" in up
+    assert "Pods are replaced only when" not in _render_notes(tmp_path, BASE)
+
+
+def test_the_notes_say_which_label_a_prometheus_operator_may_want(tmp_path):
+    hint = "metrics.labels"
+    for on in ({"serviceMonitor": {"enabled": True}}, {"alerts": {"prometheusRule": {"enabled": True}}}):
+        assert hint in _render_notes(tmp_path, _merge(BASE, {"metrics": on}))
+        assert hint not in _render_notes(tmp_path, _merge(BASE, {"metrics": {**on, "labels": {"release": "kps"}}}))
+    assert hint not in _render_notes(tmp_path, BASE)
 
 
 # --- the statistical forecaster profile (C2.6) ---------------------------------------------------------------------
@@ -1298,10 +1343,33 @@ def test_the_schema_and_the_components_accept_the_same_store_headers(render):
     assert render({"prometheus": {"headers": {f"X-{i}": "v" for i in range(17)}}}, check=False).returncode != 0
 
 
+def test_the_schema_accepts_the_store_urls_that_every_component_accepts(render):
+    for case in STORE_PARITY["urls"]:
+        url = "http://prom.monitoring:9090" + case["url"]
+        docs = render({"prometheus": {"url": url}})
+        assert _operator_env(docs)["PROMETHEUS_URL"] == _forecaster_env(docs)["PROMETHEUS_URL"] == url, case
+
+
 def test_an_upgrade_that_reuses_values_from_before_these_settings_renders_as_before(tmp_path):
     # helm upgrade --reuse-values keeps the old chart's defaults, which have no prometheus.auth at all.
     docs = helm(_merge(BASE, {"prometheus": {"auth": None, "caSecret": None, "headers": None}}), tmp_path)
     assert _store_access(docs) == {c: {} for c in ("operator", "forecaster", "trainer")}
+
+
+@pytest.mark.parametrize("extra", [
+    {}, MONITORING, {"prometheus": STORE_ALL}, {**STAT, "operator": {"useCentralForecast": True}},
+    _merge(MONITORING, {"metrics": {"labels": {"release": "kps"}, "alerts": {"decisionStaleMinutes": 30, "atMaximumFor": "20m"}}}),
+    {"dashboards": {"enabled": True}, "operator": {"forecastLedger": {"enabled": True}}},
+], ids=["defaults", "monitoring", "store access", "statistical", "new values", "dashboard and ledger"])
+def test_an_upgrade_that_reuses_the_values_of_the_previous_chart_renders_as_a_fresh_one(tmp_path, extra):
+    # helm upgrade --reuse-values puts the old release's values, defaults included, in the place of this chart's values.yaml:
+    # a value added since has no default at all. Without one a rule had no duration, and three alerts fired at once.
+    values = _merge(BASE, _merge({"forecaster": {"tls": {"source": "existingSecret", "existingSecret": "tls"}}}, extra))
+    fresh, notes = helm(values, tmp_path), _render_notes(tmp_path, values, upgrade=True)
+    shutil.copy(ROOT / "ml-engine" / "tests" / "fixtures" / "chart-values-f7807fa.yaml", tmp_path / "chart" / "values.yaml")
+    assert _render_notes(tmp_path, values, upgrade=True) == notes
+    (tmp_path / "chart" / "templates" / "notes-under-test.yaml").unlink()
+    assert helm(values, tmp_path, chart=tmp_path / "chart") == fresh
 
 
 def test_notes_warn_about_credentials_over_plain_http(tmp_path):

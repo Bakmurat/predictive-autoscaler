@@ -2,8 +2,13 @@
 the verdict of report.py --check."""
 import copy
 import importlib.util
+import io
 import os
+import re
+import subprocess
 import sys
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -50,6 +55,66 @@ def test_the_generated_history_is_the_integral_of_the_demand(monkeypatch):
     assert values == sorted(values)                                            # a counter
 
 
+def test_a_pod_that_does_not_answer_loses_only_its_own_sample(monkeypatch):
+    # The autoscalers' query counts the samples of each pod: one slow pod must not thin out the others'.
+    t = load("traffic", monkeypatch)
+    lines, slow = [], threading.Event()
+    monkeypatch.setattr(t, "store", lines.extend)
+    monkeypatch.setattr(t.socket, "getaddrinfo", lambda host, *a, **k: [(0, 0, 0, "", (f"10.0.0.{i}", 8000)) for i in (1, 2, 3)])
+
+    def urlopen(url, timeout):
+        if "10.0.0.2" in url:
+            assert slow.wait(5), "the pods are read one after the other"
+            raise OSError("timed out")
+        if "10.0.0.3" in url:
+            slow.set()                                                         # only reached while the second one hangs
+        return io.BytesIO(b'demo_requests_total{namespace="demo",service="web"} 7\n')
+
+    monkeypatch.setattr(t.urllib.request, "urlopen", urlopen)
+    with ThreadPoolExecutor(4) as pool:
+        t.APPS[:] = ["web"]
+        t.count["web"] = dict(sent=1)
+        t.scrape(pool)
+    assert [re.search(r'pod="([^"]+)"', x)[1] for x in lines if x.startswith("demo_requests_total")] == ["10.0.0.1", "10.0.0.3"]
+    assert any(x.startswith('demo_ready_pods{service="web"} 3 ') for x in lines)
+
+
+def test_the_samples_keep_their_rhythm_however_long_a_round_takes(monkeypatch):
+    t = load("traffic", monkeypatch)
+    clock, rounds = [1_800_000_001.0], []
+
+    async def sleep(seconds):
+        clock[0] += seconds
+
+    async def to_thread(f, *args):
+        rounds.append(clock[0])
+        if len(rounds) == 4:
+            raise KeyboardInterrupt                                            # the end of this test
+        clock[0] += 3.2                                                        # a slow round
+
+    monkeypatch.setattr(t.time, "time", lambda: clock[0])
+    monkeypatch.setattr(t.asyncio, "sleep", sleep)
+    monkeypatch.setattr(t.asyncio, "to_thread", to_thread)
+    with pytest.raises(KeyboardInterrupt):
+        t.measure().send(None)
+    assert [round(b - a, 6) for a, b in zip(rounds, rounds[1:])] == [t.STEP] * 3 and rounds[0] % t.STEP == 0
+
+
+@pytest.mark.parametrize("predictive,trainer", [("1", False), ("0", True)])
+def test_a_failed_run_shows_every_autoscaler_and_the_logs_of_the_services_it_has(tmp_path, predictive, trainer):
+    # kind.sh's own diagnose(), with a kubectl whose every call fails: it must still get to the end.
+    script = (HERE.parent / "kind.sh").read_text()
+    body = re.search(r"^diagnose\(\) \{\n.*?^\}\n", script, re.M | re.S)[0]
+    (tmp_path / "predictive").write_text(predictive + "\n")
+    p = subprocess.run(["bash", "-euo", "pipefail", "-c", 'log() { :; }; k() { echo "$*"; return 1; }\n' + body + "diagnose"],
+                       env={**os.environ, "STATE": str(tmp_path), "NS": "pa"}, capture_output=True, text=True, timeout=30)
+    assert p.returncode == 0, p.stderr
+    calls = p.stdout.splitlines()
+    assert "-n demo get pa -o yaml" in calls                                   # no name: the runs' autoscalers differ
+    logs = [re.search(r"app\.kubernetes\.io/component=(\w+)", c)[1] for c in calls if " logs " in c]
+    assert logs == ["operator", "forecaster"] + ["trainer"] * trainer
+
+
 def wave(**change):
     good = dict(sent=60000.0, failed=10.0, slow=20.0, ready_at_start=6.0, needed=6.0, enough_after_s=-150, pod_minutes=70.0)
     return {**good, **change}
@@ -72,6 +137,17 @@ LATE = dict(failed=9000.0, slow=12000.0, ready_at_start=1.0, enough_after_s=95)
 def test_the_check_passes_only_when_the_forecast_acted_ahead_of_the_wave(monkeypatch, forecast, reactive, problems):
     r = load("report", monkeypatch)
     assert len(r.early({"web-forecast": wave(**forecast), "web-reactive": wave(**reactive)})) == problems
+
+
+@pytest.mark.parametrize("since,now,text", [          # 1.8e9 is 08:00:00Z, a wave begins at 08:05:00Z and at 08:35:00Z
+    (0, 100, "No complete wave yet. The next one starts at 08:05:00Z (in 3 min)"),
+    (0, 300, "The first wave began at 08:05:00Z and ends at 08:13:00Z."),
+    (0, 300 + 480 + 59, "The first wave began at 08:05:00Z and ends at 08:13:00Z."),
+    (400, 500, "No complete wave yet. The next one starts at 08:35:00Z (in 26 min)"),      # Active since the middle of one
+])
+def test_a_running_wave_is_not_announced_as_the_next_one(monkeypatch, since, now, text):
+    r = load("report", monkeypatch)
+    assert r.waiting(1_800_000_000 + since, 1_800_000_000 + now).startswith(text)
 
 
 def cluster(phase):

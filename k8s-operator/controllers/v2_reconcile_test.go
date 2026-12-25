@@ -793,6 +793,36 @@ func TestV2SchedulingIsAnchoredToTheDecisionOrigin(t *testing.T) {
 	}
 }
 
+// A node starts with a clock that is an hour ahead and is corrected after the first decision. The next reconcile decides, a
+// scale-up does not wait for the hour, and every grid step has one decision again, on the corrected clock.
+func TestV2AClockThatGoesBackStopsNoDecision(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000") // needs 5
+	run := func() (replicas int32, requests int32) {
+		t.Helper()
+		before := f.stub.requests.Load()
+		if _, err := f.r.Reconcile(context.Background(), f.req); err != nil {
+			t.Fatal(err)
+		}
+		return *targetOf(t, f).Spec.Replicas, f.stub.requests.Load() - before
+	}
+	f.at(3601)
+	run()
+	setReplicas(t, f.r, f.req, 1)
+	for _, c := range []struct {
+		at       int
+		replicas int32
+		requests int32
+	}{
+		{70, 5, 1}, {71, 5, 0}, {290, 5, 0}, // corrected: decided at once, and then not again on the same origin
+		{301, 5, 1}, {330, 5, 0}, {601, 5, 1},
+	} {
+		f.at(c.at)
+		if replicas, requests := run(); replicas != c.replicas || requests != c.requests {
+			t.Fatalf("at %d s: %d replicas and %d decisions, want %d and %d", c.at, replicas, requests, c.replicas, c.requests)
+		}
+	}
+}
+
 // The lead covers the decision interval the scheduler actually keeps: C plus the start offset and jitter.
 // The lead is the grid-rounded larger of the configured minimum (spec.prediction.minLeadSeconds) and what startup,
 // decision interval and allowance need. The minimum lengthens the window only: the published startup budget stays

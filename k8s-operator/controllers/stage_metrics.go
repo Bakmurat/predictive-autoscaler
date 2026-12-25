@@ -3,6 +3,7 @@ package controllers
 import (
 	stderrors "errors"
 	"sync"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -34,6 +35,11 @@ var (
 		Name: "predictive_autoscaler_decision_action",
 		Help: "What the last decision did (scale_up, a hold, recommend, target_not_allowed, ...): one series with value 1",
 	}, []string{"namespace", "autoscaler", "action"})
+
+	lastDecisionGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "predictive_autoscaler_last_decision_timestamp_seconds",
+		Help: "When the last decision was completed, whatever it was: a write, a hold, a recommendation (Unix seconds)",
+	}, stageLabels)
 
 	calculatedReplicasGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_calculated_replicas",
@@ -97,6 +103,23 @@ var (
 		Name: "predictive_autoscaler_prediction_valid_until_timestamp_seconds",
 		Help: "Until when the last verified forecast may authorize a write (Unix seconds)",
 	}, stageLabels)
+
+	centralInUseGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "predictive_autoscaler_central_forecast_in_use",
+		Help: "1 while the central forecast may raise the decision, 0 while it may not (absent without spec.behavior.centralForecast)",
+	}, stageLabels)
+	centralDaysGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "predictive_autoscaler_central_forecast_evidence_days",
+		Help: "Measured UTC days among the last seven: those the central forecast is judged by today",
+	}, stageLabels)
+	centralSavedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "predictive_autoscaler_central_forecast_shortage_saved_replica_seconds",
+		Help: "Shortage the central forecast saved on those days, in the comparison of two virtual fleets on the measured rate (negative: it caused some)",
+	}, stageLabels)
+	centralExtraGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "predictive_autoscaler_central_forecast_extra_replica_seconds",
+		Help: "Replica-time the central forecast added on those days, in the same comparison (negative: it needed less)",
+	}, stageLabels)
 )
 
 // Outcomes of a write attempt (scaleWritesTotal's result label).
@@ -154,7 +177,8 @@ func init() {
 	metrics.Registry.MustRegister(modeGauge, conditionReasonGauge, decisionActionGauge, calculatedReplicasGauge,
 		requestedReplicasGauge, appliedReplicasGauge, appliedTimestampGauge, targetReplicasGauge, targetReadyReplicasGauge,
 		scaleWritesTotal, capacityPerReplicaGauge, selectedFamilyGauge, usedFamilyGauge, predictionLeadGauge,
-		predictionIssuedGauge, predictionWindowStartGauge, predictionWindowEndGauge, predictionValidUntilGauge)
+		predictionIssuedGauge, predictionWindowStartGauge, predictionWindowEndGauge, predictionValidUntilGauge,
+		centralInUseGauge, centralDaysGauge, centralSavedGauge, centralExtraGauge, lastDecisionGauge)
 }
 
 func oneOf(v string, allowed []string) string {
@@ -226,6 +250,7 @@ func clearReconcileStages(ns, name string) {
 		g.DeletePartialMatch(fixed)
 	}
 	forgetPredictionWindow(ns, name)
+	forgetCentral(ns, name)
 }
 
 // stageReplicas is one reconcile's replica count at each stage. requested is nil when the write path intended
@@ -315,15 +340,38 @@ func forgetPredictionWindow(ns, name string) {
 	}
 }
 
+// recordCentral publishes whether the central forecast may be used now and what the verdict is formed from. e is nil until
+// a decision took part in the comparison: then there is no evidence to publish.
+func recordCentral(ns, name string, inUse bool, e *centralEvidence, now time.Time) {
+	forgetCentral(ns, name)
+	centralInUseGauge.WithLabelValues(ns, name).Set(map[bool]float64{true: 1}[inUse])
+	if e == nil {
+		return
+	}
+	w := e.window(now)
+	centralDaysGauge.WithLabelValues(ns, name).Set(float64(w.measuredDays))
+	if w.measuredDays > 0 {
+		centralSavedGauge.WithLabelValues(ns, name).Set(w.sum.saved)
+		centralExtraGauge.WithLabelValues(ns, name).Set(w.sum.extra)
+	}
+}
+
+func forgetCentral(ns, name string) {
+	for _, g := range []*prometheus.GaugeVec{centralInUseGauge, centralDaysGauge, centralSavedGauge, centralExtraGauge} {
+		g.DeleteLabelValues(ns, name)
+	}
+}
+
 // forgetStageMetrics removes every series of a deleted autoscaler.
 func forgetStageMetrics(ns, name string) {
 	fixed := prometheus.Labels{"namespace": ns, "autoscaler": name}
 	for _, g := range []*prometheus.GaugeVec{modeGauge, conditionReasonGauge, decisionActionGauge, calculatedReplicasGauge,
 		requestedReplicasGauge, appliedReplicasGauge, appliedTimestampGauge, targetReplicasGauge, targetReadyReplicasGauge,
-		capacityPerReplicaGauge} {
+		capacityPerReplicaGauge, lastDecisionGauge} {
 		g.DeletePartialMatch(fixed)
 	}
 	scaleWritesTotal.DeletePartialMatch(fixed)
 	forgetPredictionWindow(ns, name)
+	forgetCentral(ns, name)
 	appliedOwner.Delete(ns + "/" + name)
 }

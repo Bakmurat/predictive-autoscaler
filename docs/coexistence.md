@@ -71,7 +71,9 @@ sync and the workload flaps between their answers.
   namespace), so only one pod of an installation reconciles at a time, even during a rolling update. Installations
   whose watched namespaces overlap coordinate only if they share the Lease namespace
   (`--leader-election-namespace`); separate default namespaces do not coordinate them. Outside a cluster, pass
-  `--leader-election-namespace`, or `--leader-elect=false` for a single local run.
+  `--leader-election-namespace`, or `--leader-elect=false` for a single local run. An API server that is away for up to
+  40 s, for example during an upgrade, does not restart the operator. After a crash the next pod waits until the Lease of
+  the old one runs out, at most a minute; after a normal stop it starts at once.
 
 ## Planned
 - Watching HPAs and ScaledObjects, so that a new conflict is reported at once.
@@ -102,12 +104,15 @@ Never leave both active. The example in `examples/nginx-test/nginx-test-keda-fal
 `myapptwo` example is a KEDA-only workload (no PredictiveAutoscaler) and is therefore active.
 
 ## Checklist before creating a PredictiveAutoscaler
+In this order, the commands show an HPA on the Deployment (KEDA creates one too), KEDA's objects with their `paused`
+annotation, a VPA (it changes requests and recreates pods), and another PredictiveAutoscaler:
+
 ```bash
 NS=shop; DEPLOY=web-frontend
-kubectl -n $NS get hpa -o wide | grep -w "$DEPLOY"                    # any HPA on it (KEDA creates one too)
-kubectl -n $NS get scaledobjects.keda.sh -o yaml | grep -B2 -A8 "name: $DEPLOY"   # KEDA objects and their paused annotation
-kubectl -n $NS get vpa -o wide 2>/dev/null | grep -w "$DEPLOY"         # VPA (requests/recreation)
-kubectl get pa -A | grep -w "$DEPLOY"                                 # another PredictiveAutoscaler
+kubectl -n $NS get hpa -o wide | grep -w "$DEPLOY"
+kubectl -n $NS get scaledobjects.keda.sh -o yaml | grep -B2 -A8 "name: $DEPLOY"
+kubectl -n $NS get vpa -o wide 2>/dev/null | grep -w "$DEPLOY"
+kubectl get pa -A | grep -w "$DEPLOY"
 ```
 After creating it, `kubectl -n $NS describe pa <name>` shows the operator's own view: the `ConflictDetected` and
 `VPAInterference` conditions and their events.

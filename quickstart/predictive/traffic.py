@@ -12,6 +12,7 @@ import socket
 import sys
 import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import demand
 
@@ -20,9 +21,9 @@ APPS = os.environ.get("APPS", "web-forecast,web-reactive").split(",")
 HOSTS = os.environ.get("HOSTS", "{app}.demo.svc:8000")
 PODS = os.environ.get("PODS", "{app}-pods.demo.svc")
 PHASE = int(os.environ["PHASE"])                   # the second within the period at which a wave starts
-DAYS = int(os.environ.get("DAYS", "5"))
+DAYS = int(os.environ.get("DAYS", "9"))             # one to look back on, a week that judges, and the day so far
 SLOW_SECONDS, TIMEOUT_SECONDS = 0.5, 5.0
-STEP = 15                                          # seconds between two samples of a counter
+STEP = 5                                           # seconds between two samples of a counter, generated or read
 count = {a: dict(sent=0, ok=0, slow=0, failed=0) for a in APPS}
 
 
@@ -99,7 +100,17 @@ async def drive():
             t.add_done_callback(tasks.discard)
 
 
-def scrape():
+def counters(ip):
+    """One pod's own counters, or nothing: a pod that does not answer loses its sample, the others keep theirs."""
+    try:
+        with urllib.request.urlopen(f"http://{ip}:8000/metrics", timeout=2) as r:
+            return r.read(4096).decode()
+    except OSError as e:
+        print(f"scrape {ip}: {e}", flush=True)
+        return ""
+
+
+def scrape(pool):
     """Every ready pod's counters, how many pods are ready, and the client's own counts."""
     now = int(time.time() * 1000)
     lines = [f'demo_client_{k}_total{{service="{a}"}} {v} {now}' for a in APPS for k, v in count[a].items()]
@@ -109,24 +120,21 @@ def scrape():
         except OSError:
             ips = []
         lines.append(f'demo_ready_pods{{service="{a}"}} {len(ips)} {now}')
-        for ip in ips:
-            try:
-                with urllib.request.urlopen(f"http://{ip}:8000/metrics", timeout=2) as r:
-                    text = r.read(4096).decode()
-                pod = ',pod="' + ip + '"}'
-                lines += [m.replace("}", pod) + f" {now}" for m in text.split("\n") if m]
-            except OSError as e:
-                print(f"scrape {ip}: {e}", flush=True)
+        for ip, text in zip(ips, pool.map(counters, ips)):
+            pod = ',pod="' + ip + '"}'
+            lines += [m.replace("}", pod) + f" {now}" for m in text.split("\n") if m]
     store(lines)
 
 
 async def measure():
-    while True:
-        try:
-            await asyncio.to_thread(scrape)
-        except OSError as e:
-            print(f"store: {e}", flush=True)
-        await asyncio.sleep(5)
+    """At fixed times, however long a round takes: the autoscalers' query counts the samples."""
+    with ThreadPoolExecutor(16) as pool:
+        while True:
+            await asyncio.sleep(STEP - time.time() % STEP)
+            try:
+                await asyncio.to_thread(scrape, pool)
+            except OSError as e:
+                print(f"store: {e}", flush=True)
 
 
 async def main():

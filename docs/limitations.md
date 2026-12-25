@@ -6,6 +6,10 @@ production-ready. Known limits, most important first:
 1. **Holds during metrics outages.** Without a measured request rate the operator holds the current replica count (see
    configuration.md, Decision rule), so a real load change during a monitoring outage is not followed until metrics return.
    Only the bounds are still enforced. There is no scale-to-zero: a target at 0 replicas is paused, not managed.
+   The count is also held while the store is behind or the request counter has disappeared, if the query has its
+   [guard](configuration.md#the-request-rate-query). The guard does not notice a store that is less than two scrape
+   intervals behind, or scrapes that fail for many pods for a long time: the rate then reads too low, and pods are
+   removed.
 2. **Only known scalers are detected.** In `Active` mode the operator refuses to scale while one of these targets the
    Deployment: an HPA, an unpaused KEDA ScaledObject, or another Active PredictiveAutoscaler. It does not detect other
    writers (CI jobs, `kubectl scale`, GitOps applying `replicas`), and the check is not atomic. A write is refused if

@@ -39,6 +39,7 @@ type policyDecision struct {
 // replay harness (replayV2) and the central forecast's evidence both decide through it, and
 // TestV2ReplayMatchesReconcile and TestV2TimedReplayMatchesReconcile hold it to Reconcile. One rule of Reconcile has no
 // counterpart here: a virtual fleet has no pods that lose readiness, so the readiness hold (readinessFloor) is not modelled.
+// The evidence leaves the time of such an outage out instead (runCentral).
 func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyParams, current int32, rpm, upperRPS *float64) policyDecision {
 	d := policyDecision{}
 	measured := rpm != nil

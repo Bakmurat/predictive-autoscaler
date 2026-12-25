@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -65,6 +66,58 @@ func TestScalingLimitedInBothModes(t *testing.T) {
 				t.Fatalf("one Warning when it becomes True and no other event: %s", ev)
 			}
 		})
+	}
+}
+
+// In the evening the demand moves 3 % around what maxReplicas serves, so the condition turns True every few minutes. That is
+// one thing to know, not one for each time: the event comes at most once an hour, for each autoscaler. The condition and its
+// metric still follow every decision.
+func TestDemandAroundTheMaximumWarnsOnceAnHour(t *testing.T) {
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "7200")
+	reqs := fleet(t, r, req, 2)
+	now := v2Origin
+	r.Clock = func() time.Time { return now }
+	limited := func(from, to int) map[string]int {
+		t.Helper()
+		events := map[string]int{}
+		for minute := from; minute < to; minute += 5 {
+			now = v2Origin.Add(time.Duration(minute) * time.Minute)
+			short := minute%10 == 0
+			vmServer(t, rateBody(t, map[bool]string{true: "7416", false: "6984"}[short]), 200) // 12 replicas serve 7200
+			for _, q := range reqs {
+				runRPMReconcile(t, r, q, path)
+				if c := condition(t, r, q.NamespacedName, "ScalingLimited"); (c.Status == "True") != short {
+					t.Fatalf("minute %d: %+v", minute, c)
+				}
+				for _, ev := range drain(rec) {
+					if strings.Contains(ev, "Warning ScalingLimited ") {
+						events[q.Name]++
+					}
+				}
+			}
+		}
+		return events
+	}
+	for _, step := range []struct{ from, to, events int }{{0, 30, 1}, {30, 60, 0}, {60, 90, 1}, {90, 120, 0}, {120, 150, 1}} {
+		got := limited(step.from, step.to)
+		for _, q := range reqs {
+			if got[q.Name] != step.events {
+				t.Fatalf("minutes %d to %d: %d events for %s, want %d", step.from, step.to, got[q.Name], q.Name, step.events)
+			}
+		}
+	}
+	// A deleted autoscaler is forgotten: the next one of its name warns at once.
+	a := getPA(t, r, req)
+	if err := r.Delete(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, req)
+	a.ResourceVersion, a.Status = "", autoscalerv1alpha1.PredictiveAutoscalerStatus{}
+	if err := r.Create(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if got := limited(150, 160); got[req.Name] != 1 || got[reqs[1].Name] != 0 {
+		t.Fatalf("after one was created again: %v", got)
 	}
 }
 

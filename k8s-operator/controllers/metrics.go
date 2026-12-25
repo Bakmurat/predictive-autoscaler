@@ -1,9 +1,12 @@
 package controllers
 
 import (
+	"sync"
+
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
@@ -180,6 +183,40 @@ var (
 	)
 )
 
+// targetMetrics are the metrics labelled with the target (application) and not with the autoscaler.
+var targetMetrics = []interface{ DeletePartialMatch(prometheus.Labels) int }{predictedReplicasGauge,
+	actualNeededReplicasGauge, predictionErrorPercentGauge, sanityRejectionsTotal, overestimateOverridesTotal,
+	overestimateStreakGauge, predictedRpmGauge, currentRpmGauge, forecastRpmGauge, forecastTargetTsGauge,
+	forecastIssuedTsGauge, forecastStepMinutesGauge, modelTrainedTsGauge, modelTrainingCutoffTsGauge, modelInfoGauge,
+	scaleEventsTotal, desiredReplicasGauge}
+
+// targetOfAutoscaler remembers every autoscaler's target ("namespace/autoscaler" -> types.NamespacedName): once the
+// autoscaler is gone, or has another target, nothing else says whose series targetMetrics still hold.
+var targetOfAutoscaler sync.Map
+
+// recordTarget removes the targetMetrics series of the target the autoscaler had before, if it has another one now
+// (target "": the autoscaler is gone) and no other autoscaler publishes them too.
+func recordTarget(ns, name, target string) {
+	key, now := ns+"/"+name, types.NamespacedName{Namespace: ns, Name: target}
+	before, had := targetOfAutoscaler.Swap(key, now)
+	if target == "" {
+		targetOfAutoscaler.Delete(key)
+	}
+	if !had || before == any(now) {
+		return
+	}
+	shared := false
+	targetOfAutoscaler.Range(func(_, other any) bool {
+		shared = other == before
+		return !shared
+	})
+	if !shared {
+		for _, m := range targetMetrics {
+			m.DeletePartialMatch(prometheus.Labels{"namespace": ns, "application": before.(types.NamespacedName).Name})
+		}
+	}
+}
+
 // conditionMetricTypes are the condition types exported by conditionGauge (every type updateStatus sets).
 var conditionMetricTypes = []string{
 	"Ready", "TelemetryAvailable", "ForecastAvailable", "ConflictDetected", "VPAInterference", "ScalingActive",
@@ -212,9 +249,10 @@ func recordConditionMetrics(ns, name, mode string, forecasting bool, conds []met
 	}
 }
 
-// forgetConditionMetrics removes every per-autoscaler series of a deleted autoscaler that carries its namespace and
-// name: conditions, forecasting-enabled, the forecast v2 series and the stage series.
+// forgetConditionMetrics removes every series of a deleted autoscaler: those that carry its name (conditions,
+// forecasting-enabled, the forecast v2 series and the stage series) and those of its target.
 func forgetConditionMetrics(ns, name string) {
+	recordTarget(ns, name, "")
 	conditionGauge.DeletePartialMatch(prometheus.Labels{"namespace": ns, "autoscaler": name})
 	forecastingEnabledGauge.DeleteLabelValues(ns, name)
 	forgetV2Metrics(ns, name)

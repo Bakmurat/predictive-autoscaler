@@ -20,38 +20,42 @@ credentials, a tenant header or a private CA has its own values
 `prometheus` query works without a service mesh. KEDA is optional.
 
 ```sh
-docker build -t <registry>/predictive-autoscaler-operator:dev k8s-operator
-docker build -t <registry>/predictive-autoscaler-ml-api:dev ml-engine
-docker push <registry>/predictive-autoscaler-operator:dev
-docker push <registry>/predictive-autoscaler-ml-api:dev
+TAG=$(git rev-parse --short=12 HEAD)
+docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
+docker build -t <registry>/predictive-autoscaler-ml-api:$TAG ml-engine
+docker push <registry>/predictive-autoscaler-operator:$TAG
+docker push <registry>/predictive-autoscaler-ml-api:$TAG
+echo $TAG
 ```
 
 The `statistical` engine runs its own image, without TensorFlow, instead of `ml-api`:
 
 ```sh
 docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
-  -t <registry>/predictive-autoscaler-forecaster-statistical:dev ml-engine
-docker push <registry>/predictive-autoscaler-forecaster-statistical:dev
+  -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
+docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
 ```
 
-Build for your nodes' architecture. The trainer and the forecasting service of the default engine use the same image. The
-quickstart loads local images into kind and requires no registry.
+The tag is the commit, so every version has its own: an upgrade under the same tag would replace no pod. Build for your
+nodes' architecture (`--platform linux/amd64`, for example). For a private registry, set `images.pullSecrets`. The
+trainer and the forecasting service of the default engine use the same image. The quickstart loads local images into
+kind and requires no registry.
 
 ## 2. Install the chart
 
-Create `my-values.yaml`, replacing the registry, metrics address and network selectors with your own:
+Create `my-values.yaml`, replacing the registry, the tag (what `echo` printed), the metrics address and the network
+selectors with your own:
 
 ```yaml
 images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: dev}
-  forecaster: {repository: <registry>/predictive-autoscaler-ml-api, tag: dev}
+  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
+  forecaster: {repository: <registry>/predictive-autoscaler-ml-api, tag: "<tag>"}
 prometheus:
-  url: http://prometheus-server.monitoring.svc:9090
+  url: http://prometheus-server.monitoring.svc:80   # its Service and port; kube-prometheus-stack: ...-prometheus, port 9090
 networkPolicy:
   prometheus:
     namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
-    podSelector: {matchLabels: {app: prometheus}}
-    ports: [9090]
+    ports: [9090]                                   # the port of the pods behind it
 training:
   targets:
     - {namespace: shop, name: web-pa, schedule: "0 */6 * * *"}
@@ -89,12 +93,16 @@ spec:
       capacityPerReplica: "40"
       source:
         preset: prometheus
-        query: 'sum(rate(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[2m]))'
+        query: >-
+          sum(rate(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[2m]))
+          and count(last_over_time(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[30s]))
   prediction: {enabled: true, leadTimeMinutes: 15, horizonMinutes: 60, updateIntervalSeconds: 60}
 ```
 
 Adapt the metric and labels to your scrape. The query must return exactly one finite, non-negative series, in
-**requests per second for this Deployment**. `{{ .Name }}` is the Deployment name: use the actual Service label if it
+**requests per second for this Deployment**. Its two times are for a scrape every 15 seconds, and VictoriaMetrics needs
+another first line: [the query, step by step](predictive-scaling.md#the-query).
+`{{ .Name }}` is the Deployment name: use the actual Service label if it
 differs. Set `capacityPerReplica` (requests per second, decimals allowed) from a load test of one replica within its
 SLO ([how](configuration.md#measuring-capacityperreplica)); 40 above is an example, not measured capacity. There is no
 default: without it the autoscaler calculates nothing and holds the count (`CapacityConfigured=False`).

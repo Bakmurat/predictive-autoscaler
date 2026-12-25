@@ -16,8 +16,9 @@ images:
   pullPolicy: IfNotPresent
   pullSecrets: []  # [{name: regcred}]
 
-# The Prometheus-compatible query API (Prometheus, VictoriaMetrics vmselect, Thanos Query, ...): required.
-# Example: http://prometheus-server.monitoring.svc.cluster.local:80
+# The Prometheus-compatible query API (Prometheus, VictoriaMetrics vmselect, Thanos Query, ...): required. The name and the
+# port of its Service, not of its pods. Example: http://prometheus-server.monitoring.svc.cluster.local:80
+# (kube-prometheus-stack: the Service named ...-prometheus, port 9090)
 prometheus:
   url: ""
   # Access to a store that needs it, for every component that reads it (operator, forecaster, trainer). See docs/helm.md
@@ -174,7 +175,8 @@ networkPolicy:
     # true: the standard API allow is left out and a CiliumNetworkPolicy allows these ports to the kube-apiserver
     # entity only (needs Cilium and its CRDs; cidrs must stay empty). See docs/helm.md
     cilium: false
-  # Where Prometheus is: at least one selector or ipBlock is required when networkPolicy.enabled.
+  # Where Prometheus is: at least one selector or ipBlock is required when networkPolicy.enabled. The ports are those of
+  # its pods, which can differ from the port in prometheus.url.
   prometheus:
     namespaceSelector: {}
     podSelector: {}
@@ -185,6 +187,9 @@ networkPolicy:
 metrics:
   serviceMonitor: {enabled: false, interval: 30s}   # Prometheus Operator
   vmServiceScrape: {enabled: false, interval: 30s}  # VictoriaMetrics Operator
+  # Labels for the scrape objects above and the rule objects below. An operator loads only the objects its selectors
+  # match, and reports no other: kube-prometheus-stack, by default, those with the label release: <its release name>.
+  labels: {}
   # Alert rules on the operator's predictive_autoscaler_condition and model metrics plus the two scrape targets (the
   # rules expect the scrape objects above: job = the Service name). One kind per rule engine.
   alerts:
@@ -197,8 +202,9 @@ metrics:
     conflictFor: 5m                    # Active and ConflictDetected=True (another replica writer; nothing is written)
     notScalingFor: 10m                 # Active and ScalingActive=False (a failed check, a target that is not allowed, ...)
     scaleOutBlockedFor: 10m            # ScaleOutBlocked=True (unschedulable pods, a quota); longer than a node takes to join
-    atMaximumFor: 10m                  # ScalingLimited=True (the demand needs more than maxReplicas)
+    atMaximumFor: 10m                  # ScalingLimited=True half of the last ten minutes (needs more than maxReplicas)
     modelStaleHours: 26                # served model's training cutoff older than this
+    decisionStaleMinutes: 10           # the operator is up, its last decision older than this (keep above updateIntervalSeconds)
     absentFor: 10m                     # a scrape target down or missing
     journalFor: 15m                    # the statistical forecaster's journal unhealthy (it retries by itself first)
 

@@ -59,7 +59,7 @@ class VictoriaMetricsCollector:
                 "end": int(end_time.timestamp()),
                 "step": step,
             })
-            status, body = store_get(f"{self.vm_url}/api/v1/query_range?{params}", deadline_s=QUERY_TIMEOUT_S,
+            status, body = store_get(f"{self.vm_url.rstrip('/')}/api/v1/query_range?{params}", deadline_s=QUERY_TIMEOUT_S,
                                      max_bytes=MAX_RESPONSE_BYTES)
             if status != 200:
                 raise TransportFailure(status_problem(status))

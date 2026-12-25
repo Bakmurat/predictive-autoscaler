@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -15,22 +16,28 @@ import (
 
 func TestReadinessFloor(t *testing.T) {
 	for _, tc := range []struct {
-		name                          string
-		ready, reactive, current, max int32
-		want                          int32
+		name                                string
+		ready, lost, reactive, current, max int32
+		want                                int32
 	}{
-		{"no pod Ready, no rate", 0, 0, 10, 12, 10},
-		{"no pod Ready, a rate is still counted", 0, 3, 10, 12, 10},
-		{"the ready pods are saturated", 2, 2, 10, 12, 10},
-		{"the ready pods are overloaded", 2, 3, 10, 12, 10},
-		{"more ready pods than the need: pending pods hide no demand", 4, 3, 10, 12, 0},
-		{"one ready pod and a measured zero", 1, 0, 10, 12, 0},
-		{"every pod Ready", 10, 2, 10, 12, 0},
-		{"every pod Ready and all of them needed", 10, 10, 10, 12, 0},
-		{"a rollout's extra pods are Ready too", 12, 12, 10, 12, 0},
-		{"a lowered maximum still applies", 0, 0, 10, 6, 6},
+		{"no pod Ready, no rate", 0, 0, 0, 10, 12, 10},
+		{"no pod Ready, a rate is still counted", 0, 0, 3, 10, 12, 10},
+		{"the ready pods are saturated", 2, 0, 2, 10, 12, 10},
+		{"the ready pods are overloaded", 2, 0, 3, 10, 12, 10},
+		{"more ready pods than the need: pending pods hide no demand", 4, 0, 3, 10, 12, 0},
+		{"one ready pod and a measured zero", 1, 0, 0, 10, 12, 0},
+		{"every pod Ready", 10, 0, 2, 10, 12, 0},
+		{"every pod Ready and all of them needed", 10, 0, 10, 10, 12, 0},
+		{"a rollout's extra pods are Ready too", 12, 0, 12, 10, 12, 0},
+		{"a lowered maximum still applies", 0, 0, 0, 10, 6, 6},
+		{"half of the pods stopped serving, the others serve less than usual", 10, 10, 9, 20, 40, 20},
+		{"a quarter of the pods, whatever the rate says", 15, 5, 0, 20, 40, 20},
+		{"fewer than a quarter: the rate decides", 16, 4, 3, 20, 40, 0},
+		{"one crash-looping pod of twenty", 19, 1, 3, 20, 40, 0},
+		{"a pod too many has lost readiness: the count is Ready", 4, 1, 1, 4, 12, 0},
+		{"a lowered maximum still applies in such an outage", 10, 10, 9, 20, 12, 12},
 	} {
-		if got := readinessFloor(tc.ready, tc.reactive, tc.current, tc.max); got != tc.want {
+		if got := readinessFloor(tc.ready, tc.lost, tc.reactive, tc.current, tc.max); got != tc.want {
 			t.Errorf("%s: floor %d, want %d", tc.name, got, tc.want)
 		}
 	}
@@ -129,6 +136,67 @@ func TestSaturatedSurvivorsAreNotScaledDown(t *testing.T) {
 		if d := f.after(t, time.Minute); d.Action != "hold_not_ready" || d.AppliedReplicas != 10 || d.ReactiveReplicas != 2 {
 			t.Fatalf("minute %d: %+v", i+1, d)
 		}
+	}
+}
+
+// lostPods are n pods that served for weeks and stopped being Ready ten minutes before the harness's clock starts.
+func lostPods(n int) []podSpec {
+	var out []podSpec
+	for i := 0; i < n; i++ {
+		out = append(out, podSpec{name: fmt.Sprintf("lost-%d", i), hash: "h", createdAgo: 30 * 24 * time.Hour, readyAfter: 20 * time.Second,
+			lostReadyAgo: 10 * time.Minute})
+	}
+	return out
+}
+
+// A slow dependency takes some pods out of service, and the others serve 80 % of what they usually do. Their rate looks like
+// spare capacity, but the demand still needs every pod: while a quarter of them or more stopped serving, none is removed.
+func TestAnOutageThatSlowsTheOtherPodsRemovesNone(t *testing.T) {
+	for _, tc := range []struct {
+		lost  int
+		rpm   string // of the pods that are left
+		count int32  // after an hour
+	}{
+		{5, "2400", 10}, {3, "3360", 10},
+		{2, "3840", 8}, {1, "1000", 2}, // fewer: the rate decides, as when one pod crash-loops
+	} {
+		t.Run(fmt.Sprintf("%d of 10", tc.lost), func(t *testing.T) {
+			f := readinessHarness(t)
+			serveReplicaSetPods(t, &v2Fixture{r: f.r, req: f.req})(lostPods(tc.lost)...)
+			f.becomes(t, 10-tc.lost, tc.rpm)
+			held := tc.count == 10
+			var d decisionRecord
+			for i := 0; i < 60; i++ {
+				if d = f.after(t, time.Minute); (d.Action == "hold_not_ready") != held {
+					t.Fatalf("minute %d: %+v", i+1, d)
+				}
+			}
+			if d.AppliedReplicas != tc.count {
+				t.Fatalf("after an hour: %+v, want %d", d, tc.count)
+			}
+			status, reason, message := f.condition(t)
+			if !held {
+				if status != "False" || reason != "NotHolding" {
+					t.Fatalf("ScaleDownReadiness: %s %s", status, reason)
+				}
+				return
+			}
+			if want := fmt.Sprintf("%d of 10 pods were Ready and are not now", tc.lost); status != "True" || reason != "TargetNotReady" ||
+				!strings.Contains(message, want) || !strings.Contains(message, "holding 10") {
+				t.Fatalf("ScaleDownReadiness: %s %s %q", status, reason, message)
+			}
+			// The pods are back: an ordinary stabilization window, then the scale-down.
+			serveReplicaSetPods(t, &v2Fixture{r: f.r, req: f.req})()
+			f.becomes(t, 10, "600")
+			for i := 0; i < 5; i++ {
+				if d = f.after(t, time.Minute); d.Action != "hold_stabilizing" {
+					t.Fatalf("minute %d after the outage: %+v", i+1, d)
+				}
+			}
+			if d = f.after(t, time.Minute); d.Action != "scale_down" {
+				t.Fatalf("after the window: %+v", d)
+			}
+		})
 	}
 }
 

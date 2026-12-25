@@ -38,6 +38,16 @@ func init() {
 // so both can run side by side during the API-group migration without one blocking the other (docs/upgrading.md).
 const leaderElectionID = "predictive-autoscaler.autoscaling.devkuban.com"
 
+// An operator that cannot renew its Lease within the renew deadline ends itself, and the next process starts with an empty
+// memory: it holds every scale-down until it has seen enough again. The usual 10 s are less than an API server is away
+// during an upgrade or a slow moment of etcd. The price: after a crash (a normal stop releases the Lease) the next process
+// waits up to a minute, about one decision.
+var (
+	leaderLeaseDuration = 60 * time.Second
+	leaderRenewDeadline = 40 * time.Second
+	leaderRetryPeriod   = 5 * time.Second
+)
+
 func main() {
 	var metricsAddr string
 	var enableLeaderElection bool
@@ -74,6 +84,9 @@ func main() {
 		LeaderElection:          enableLeaderElection,
 		LeaderElectionID:        leaderElectionID,
 		LeaderElectionNamespace: leaderElectionNamespace,
+		LeaseDuration:           &leaderLeaseDuration,
+		RenewDeadline:           &leaderRenewDeadline,
+		RetryPeriod:             &leaderRetryPeriod,
 		// The manager exits right after it stops, so releasing the Lease on shutdown is safe and hands over at once.
 		LeaderElectionReleaseOnCancel: true,
 	}

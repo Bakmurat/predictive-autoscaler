@@ -269,8 +269,10 @@ carries the release and its namespace. */}}
 {{- $cutoff := printf "predictive_autoscaler_model_training_cutoff_timestamp_seconds{%s}" $op -}}
 {{- $issued := printf "predictive_autoscaler_forecast_issued_timestamp_seconds{%s}" $op -}}
 {{- $base := dict "pa_release" .Release.Name "pa_release_namespace" $ns -}}
+{{- /* A target at 0 replicas is somebody's choice and serves nothing: no rate and no forecast are normal then. */ -}}
+{{- $notPaused := printf "unless on (namespace, autoscaler) (%s == 1)" (printf $reason "ScalingActive" "TargetPaused") -}}
 {{- /* No forecast used (forecasting enabled), split by why: a reactive fallback, or a hold for a missing capacity. */ -}}
-{{- $noForecast := printf "((%s == 0) unless on (namespace, autoscaler) (max by (namespace, autoscaler) (predictive_autoscaler_forecasting_enabled{%s}) == 0))" (printf $cond "ForecastAvailable" "True") $op -}}
+{{- $noForecast := printf "((%s == 0) unless on (namespace, autoscaler) (max by (namespace, autoscaler) (predictive_autoscaler_forecasting_enabled{%s}) == 0) %s)" (printf $cond "ForecastAvailable" "True") $op $notPaused -}}
 {{- $noCapacity := printf $cond "CapacityConfigured" "False" -}}
 {{- /* Normal states of a central forecast that is not used. They excuse the reactive fallback only: without a capacity
        nothing is scaled, whatever the forecast's reason. */ -}}
@@ -278,13 +280,20 @@ carries the release and its namespace. */}}
 {{- /* Active, and not scaling for a reason no other alert covers: a paused target is somebody's choice, a conflict and
        an unmeasured rate (a hold, or the bounds enforced meanwhile) have their own. */ -}}
 {{- $notScaling := printf "(%s == 1) and on (namespace, autoscaler) (%s == 1) unless on (namespace, autoscaler) (%s == 1) unless on (namespace, autoscaler) ((%s == 1) and on (namespace, autoscaler) (%s == 0))" (printf $cond "ScalingActive" "False") $active (printf $reason "ScalingActive" "TargetPaused|Conflict") (printf $reason "ScalingActive" "TelemetryHold|BoundsEnforced") (printf $cond "TelemetryAvailable" "True") -}}
+{{- /* Demand around the maximum turns the condition on and off with every decision, so the share of the last ten minutes
+       counts: half (0.45 allows for one sample more or less at the edges). */ -}}
+{{- $atMaximum := printf "avg_over_time((%s)[10m:30s]) > 0.45" (printf $cond "ScalingLimited" "True") -}}
+{{- /* Not while Ready is False, which has its own alert. abs: an operator whose clock was set back waits until the time of
+       its last decision comes again. */ -}}
+{{- $staleMinutes := int ($a.decisionStaleMinutes | default 10) -}}
+{{- $notDeciding := printf "(abs(time() - max by (namespace, autoscaler) (predictive_autoscaler_last_decision_timestamp_seconds{%s})) > %d) unless on (namespace, autoscaler) (%s == 0)" $op (mul $staleMinutes 60) (printf $cond "Ready" "True") -}}
 {{- $rules := list
   (dict "alert" "PredictiveAutoscalerNotReady" "for" $a.notReadyFor "severity" "warning"
         "expr" (printf "%s == 0" (printf $cond "Ready" "True"))
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: reconcile failing"
         "description" "Ready has not been True for the alert's duration; see the autoscaler's conditions and events.")
   (dict "alert" "PredictiveAutoscalerTelemetryUnavailable" "for" $a.telemetryFor "severity" "warning"
-        "expr" (printf "%s == 0" (printf $cond "TelemetryAvailable" "True"))
+        "expr" (printf "(%s == 0) %s" (printf $cond "TelemetryAvailable" "True") $notPaused)
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: request rate unavailable, replica count held"
         "description" "The operator cannot measure the target's request rate and holds the current replica count.")
   (dict "alert" "PredictiveAutoscalerForecastUnavailable" "for" $a.forecastFor "severity" "info"
@@ -304,13 +313,17 @@ carries the release and its namespace. */}}
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: a scale-out cannot complete"
         "description" "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), so the replica count was raised and the capacity did not follow. The condition's message names the pod or the error: free or add node capacity, or raise the quota.")
   (dict "alert" "PredictiveAutoscalerAtMaximum" "for" $a.atMaximumFor "severity" "warning"
-        "expr" (printf "%s == 1" (printf $cond "ScalingLimited" "True"))
+        "expr" $atMaximum
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: needs more than maxReplicas"
-        "description" "The demand needs more replicas than spec.maxReplicas allows (ScalingLimited=True), so this autoscaler stays short of it. Raise maxReplicas if the cluster and what the workload depends on can take it, or check capacityPerReplica.")
+        "description" "At least half of the time, the demand needs more replicas than spec.maxReplicas allows (ScalingLimited=True), so this autoscaler stays short of it. Raise maxReplicas if the cluster and what the workload depends on can take it, or check capacityPerReplica.")
   (dict "alert" "PredictiveAutoscalerModelStale" "for" "15m" "severity" "warning"
         "expr" (printf "max by (namespace, application) ((time() - %s > %d) and (%s > 0) and (time() - %s < 3600))" $cutoff (mul (int $a.modelStaleHours) 3600) $cutoff $issued)
         "summary" "{{ $labels.namespace }}/{{ $labels.application }}: served model is stale"
         "description" (printf "Forecasts in the last hour came from a model whose training cutoff is older than %d h; check the training CronJob." (int $a.modelStaleHours)))
+  (dict "alert" "PredictiveAutoscalerNotDeciding" "for" "2m" "severity" "critical"
+        "expr" $notDeciding
+        "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: the operator runs, but has stopped deciding"
+        "description" (printf "The operator answers its scrape, but its last decision for this autoscaler is more than %d minutes old, or in the future because its clock was changed. Nothing is scaled or recommended meanwhile, and the autoscaler's other metrics and conditions are those of that decision. Read the operator's log, check the clock of its node and restart the operator pod. An autoscaler whose spec.prediction.updateIntervalSeconds is longer than that needs a higher metrics.alerts.decisionStaleMinutes." $staleMinutes))
   (dict "alert" "PredictiveAutoscalerOperatorDown" "for" $a.absentFor "severity" "critical"
         "expr" (printf "absent(up{%s} == 1)" $op)
         "summary" "predictive-autoscaler operator not scraped"
@@ -329,7 +342,8 @@ carries the release and its namespace. */}}
 {{- range $rules }}
     - alert: {{ .alert }}
       expr: {{ .expr | quote }}
-      for: {{ .for }}
+      {{- /* The default: after helm upgrade --reuse-values, a duration that is new in this chart has no value. */}}
+      for: {{ .for | default "10m" }}
       labels: {{- merge (dict "severity" .severity) $base ($a.labels | default dict) | toYaml | nindent 8 }}
       annotations:
         summary: {{ .summary | quote }}

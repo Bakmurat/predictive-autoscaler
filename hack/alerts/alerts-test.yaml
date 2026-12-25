@@ -84,6 +84,7 @@ tests:
       - {eval_time: 25m, alertname: PredictiveAutoscalerNotScaling, exp_alerts: []}
       - {eval_time: 25m, alertname: PredictiveAutoscalerScaleOutBlocked, exp_alerts: []}
       - {eval_time: 25m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}
+      - {eval_time: 25m, alertname: PredictiveAutoscalerNotDeciding, exp_alerts: []}
       - {eval_time: 25m, alertname: PredictiveAutoscalerOperatorDown, exp_alerts: []}
 
   - name: forecast unavailable after two hours, never for disabled forecasting or another installation
@@ -198,6 +199,50 @@ tests:
         exp_alerts:
           - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: late, fallback: reactive}
             exp_annotations: {summary: "shop/late: no forecast used", description: *why}
+
+  - name: a target paused at 0 replicas alerts neither for its rate nor for its forecast; the durations start when it resumes
+    # night is paused until minute 180 and has no rate and no forecast afterwards either; free has no capacity as well.
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="night", type="TelemetryAvailable", status="True"}'
+        values: '0x320'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="night", type="ForecastAvailable", status="True"}'
+        values: '0x320'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="night"}'
+        values: '1x320'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="night", type="ForecastAvailable", reason="Unavailable"}'
+        values: '1x320'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="night", type="ScalingActive", reason="TargetPaused"}'
+        values: '1x180 stale'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="night", type="ScalingActive", reason="TelemetryHold"}'
+        values: '_x181 1x139'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="free", type="TelemetryAvailable", status="True"}'
+        values: '0x320'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="free", type="ForecastAvailable", status="True"}'
+        values: '0x320'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="free"}'
+        values: '1x320'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="free", type="CapacityConfigured", status="False"}'
+        values: '1x320'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="free", type="ScalingActive", reason="TargetPaused"}'
+        values: '1x320'
+    alert_rule_test:
+      - {eval_time: 179m, alertname: PredictiveAutoscalerTelemetryUnavailable, exp_alerts: []}
+      - {eval_time: 179m, alertname: PredictiveAutoscalerForecastUnavailable, exp_alerts: []}
+      - {eval_time: 190m, alertname: PredictiveAutoscalerTelemetryUnavailable, exp_alerts: []}
+      - eval_time: 192m
+        alertname: PredictiveAutoscalerTelemetryUnavailable
+        exp_alerts:
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: night}
+            exp_annotations:
+              summary: "shop/night: request rate unavailable, replica count held"
+              description: "The operator cannot measure the target's request rate and holds the current replica count."
+      - {eval_time: 300m, alertname: PredictiveAutoscalerForecastUnavailable, exp_alerts: []}
+      - eval_time: 302m
+        alertname: PredictiveAutoscalerForecastUnavailable
+        exp_alerts:
+          - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: night, fallback: reactive}
+            exp_annotations: {summary: "shop/night: no forecast used", description: *why}
 
   - name: an Active autoscaler that stopped scaling fires, except where another alert or a pause already explains it
     # check and foreign never write; pay has no capacity, so only its bounds are enforced. Silent: idle (paused at 0),
@@ -334,8 +379,86 @@ tests:
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: api}
             exp_annotations:
               summary: "shop/api: needs more than maxReplicas"
-              description: "The demand needs more replicas than spec.maxReplicas allows (ScalingLimited=True), so this autoscaler stays short of it. Raise maxReplicas if the cluster and what the workload depends on can take it, or check capacityPerReplica."
-      - {eval_time: 17m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}
+              description: &short "At least half of the time, the demand needs more replicas than spec.maxReplicas allows (ScalingLimited=True), so this autoscaler stays short of it. Raise maxReplicas if the cluster and what the workload depends on can take it, or check capacityPerReplica."
+      - {eval_time: 22m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}   # less than half of the last ten minutes
+
+  - name: demand around maxReplicas fires when at least half of the time is short, and a short peak does not
+    # evening is short every second minute from 11 to 69, steady from 11 on. Silent: peak (nine minutes from 21), some (three
+    # of ten minutes), moved (six minutes from 21, until another operator pod takes over and the demand is met).
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="evening", type="ScalingLimited", status="True"}'
+        values: '0x10 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 1 0 0x20'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="steady", type="ScalingLimited", status="True"}'
+        values: '0x10 1x80'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="peak", type="ScalingLimited", status="True"}'
+        values: '0x20 1x8 0x60'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="some", type="ScalingLimited", status="True"}'
+        values: '0 0 1 0 0 0 1 0 0 1 0 0 1 0 0 0 1 0 0 1 0 0 1 0 0 0 1 0 0 1 0 0 1 0 0 0 1 0 0 1 0 0 1 0 0 0 1 0 0 1 0 0 1 0 0 0 1 0 0 1 0 0 1 0 0 0 1 0 0 1 0 0 1 0 0 0 1 0 0 1 0 0 1 0 0 0 1 0 0 1'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="moved", type="ScalingLimited", status="True"}'
+        values: '0x20 1x5 stale'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.12:8080", pod="pa-op-2", namespace="shop", autoscaler="moved", type="ScalingLimited", status="True"}'
+        values: '_x27 0x60'
+    alert_rule_test:
+      - {eval_time: 25m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}
+      - eval_time: 27m
+        alertname: PredictiveAutoscalerAtMaximum
+        exp_alerts:
+          - &steady
+            exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: steady}
+            exp_annotations: {summary: "shop/steady: needs more than maxReplicas", description: *short}
+      - eval_time: 31m
+        alertname: PredictiveAutoscalerAtMaximum
+        exp_alerts:
+          - *steady
+          - &evening
+            exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: evening}
+            exp_annotations: {summary: "shop/evening: needs more than maxReplicas", description: *short}
+      - {eval_time: 33m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: [*steady, *evening]}
+      - {eval_time: 35m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: [*steady, *evening]}
+      - {eval_time: 69m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: [*steady, *evening]}
+      - {eval_time: 72m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: [*steady]}
+
+  - name: an operator that runs and has stopped deciding fires; a slow cadence, a failing reconcile and a new autoscaler do not
+    # The last decision of stuck was at minute 5, until it decides again at 41. back: its clock was an hour ahead and was set
+    # back at 5, so its last decision lies in the future. Silent: slow (every five minutes, the default), failing (Ready is
+    # False, which has an alert), new (no decision yet), and another installation.
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="stuck"}'
+        values: '0+60x5 300x34 2460+60x18'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="stuck", type="Ready", status="True"}'
+        values: '1x59'
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="back"}'
+        values: '3600+60x5 3900x53'
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="slow"}'
+        values: '0x4 300x4 600x4 900x4 1200x4 1500x4 1800x4 2100x4 2400x4 2700x4 3000x4 3300x4'
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="failing"}'
+        values: '0x59'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="failing", type="Ready", status="True"}'
+        values: '0x59'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="new", type="Ready", status="True"}'
+        values: '1x59'
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="web"}'
+        values: '0x59'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: PredictiveAutoscalerNotDeciding, exp_alerts: []}
+      - eval_time: 17m
+        alertname: PredictiveAutoscalerNotDeciding
+        exp_alerts:
+          - &back
+            exp_labels: {severity: critical, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: back}
+            exp_annotations:
+              summary: "shop/back: the operator runs, but has stopped deciding"
+              description: &stopped "The operator answers its scrape, but its last decision for this autoscaler is more than 10 minutes old, or in the future because its clock was changed. Nothing is scaled or recommended meanwhile, and the autoscaler's other metrics and conditions are those of that decision. Read the operator's log, check the clock of its node and restart the operator pod. An autoscaler whose spec.prediction.updateIntervalSeconds is longer than that needs a higher metrics.alerts.decisionStaleMinutes."
+      - eval_time: 19m
+        alertname: PredictiveAutoscalerNotDeciding
+        exp_alerts:
+          - *back
+          - exp_labels: {severity: critical, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: stuck}
+            exp_annotations: {summary: "shop/stuck: the operator runs, but has stopped deciding", description: *stopped}
+      - {eval_time: 42m, alertname: PredictiveAutoscalerNotDeciding, exp_alerts: [*back]}
+      - {eval_time: 59m, alertname: PredictiveAutoscalerNotDeciding, exp_alerts: []}
 
   - name: model staleness fires while a stale model serves and recovers after retraining or when forecasts stop
     interval: 1m

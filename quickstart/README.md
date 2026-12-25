@@ -21,15 +21,18 @@ There are three ways to run it, each on its own cluster:
 
 ```sh
 export PA_QUICKSTART_STATE="$HOME/.local/state/pa-predictive"
-quickstart/kind.sh up --predictive   # about five minutes; both autoscalers start in Recommend mode
-quickstart/kind.sh active            # let both scale their application
-quickstart/kind.sh compare           # what each of them did in every traffic wave so far; repeat it later
+quickstart/kind.sh up --predictive
+quickstart/kind.sh active
+quickstart/kind.sh compare
 quickstart/kind.sh stop
 quickstart/kind.sh down
 ```
 
-It runs the light statistical engine: no TensorFlow, no training. Two copies of one small web application get the same
-requests at the same moments. One pod serves about 40 requests a second and no more, a new pod needs 45 seconds before
+`up` takes about five minutes, and both autoscalers start in Recommend mode. `active` lets both scale their application.
+`compare` shows what each of them did in every traffic wave so far: repeat it later.
+
+This run uses the light statistical engine: no TensorFlow, no training. Two copies of one small web application get the
+same requests at the same moments. One pod serves about 40 requests a second and no more, a new pod needs 45 seconds before
 it is ready, and twice an hour the demand jumps from 15 to 130 requests a second for eight minutes. The two autoscalers
 are the same except for one block, `behavior.centralForecast`:
 
@@ -37,9 +40,9 @@ are the same except for one block, `behavior.centralForecast`:
   are ready requests wait or fail.
 - `web-forecast` may also act on yesterday's demand at the same time, so its pods start about four minutes earlier.
 
-A new cluster has no past, so the script first writes five days of **generated** history with the same demand. The
+A new cluster has no past, so the script first writes nine days of **generated** history with the same demand. The
 operator then replays those days with and without the forecast and uses the forecast only because it paid; `up` waits
-until that is decided and prints the result. The first wave comes about 14 minutes after the installation. `compare`
+until that is decided and prints the result: on how many days it would have been allowed, and what it would have saved. The first wave comes about 14 minutes after the installation. `compare`
 counts failed and slow requests as the client saw them, the pods that were ready when the wave began, and the pod time
 each copy used. `compare --check` waits for the next complete wave and fails unless the forecast's pods were there
 first.
@@ -66,9 +69,12 @@ points with the default model, subject to sequence and gap checks) and a complet
 the reactive recommendation works.
 
 ```sh
-quickstart/kind.sh active  # explicitly allow this demo's operator to write /scale
-quickstart/kind.sh stop    # return to Recommend, retaining the current replica count
+quickstart/kind.sh active
+quickstart/kind.sh stop
 ```
+
+`active` explicitly allows this demo's operator to write `/scale`. `stop` returns to Recommend and retains the current
+replica count.
 
 `active` waits for the applied count to match the calculation and for all demo replicas to become Ready. This fresh
 path demonstrates reactive scaling. It does not pretend a forecast already exists.
@@ -109,7 +115,8 @@ quickstart/kind.sh down
 This deliberately deletes **only the recorded local cluster**, including its metrics and model volume. The script
 checks its saved Docker node identity; other clusters and images are kept. State and diagnostic logs remain private
 in the state directory. Choose a new state directory for a new run. Existing state is never overwritten or adopted.
-An installation failure leaves its cluster for inspection; inspect `last-check.log`, pod events and trainer logs.
+An installation failure leaves its cluster for inspection. The script prints the pods, the autoscalers and the last
+lines of the operator's and the forecasting service's logs; look also at `last-check.log` and the pod events.
 No automatic broad Docker prune or cleanup runs. If kind fails before any node can be recorded, inspect the printed
 unique name with `kind get clusters` and Docker before manually removing that failed run.
 

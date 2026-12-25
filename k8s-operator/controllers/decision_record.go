@@ -61,8 +61,8 @@ type decisionRecord struct {
 	// ScaleDownDemandPeakRPM is the highest rate in the demand memory the floor was taken at (only with
 	// spec.behavior.scaleDown.demandMemorySeconds above 0).
 	ScaleDownDemandPeakRPM *float64 `json:"scale_down_demand_peak_rpm,omitempty"`
-	// ReadyReplicas is the target's Ready pods (Active scale-down decisions only): with some of them not Ready, and no more
-	// Ready ones than reactive_replicas, the scale-down is held (hold_not_ready).
+	// ReadyReplicas is the target's Ready pods (Active scale-down decisions only). The scale-down is held (hold_not_ready)
+	// when some pods are not Ready and the Ready ones are no more than reactive_replicas, or when a quarter lost readiness.
 	ReadyReplicas *int32 `json:"ready_replicas,omitempty"`
 	// ForecastContract is window-max-rps/v1 on the forecast v2 path (engine statistical), absent on the v1 path; V2
 	// links the forecast by issuance ID and records its acceptance or rejection and the capped predictive term.

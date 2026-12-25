@@ -89,10 +89,10 @@ spec:
                       shortageCost:
                         description: |-
                           ShortageCost is the price of being short: how many replica-minutes of idle capacity one replica-minute of
-                          shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the measured
-                          days of the week before it (at least three), shortageCost x (shortage saved) exceeds the replica-time it added, and
-                          yesterday alone did not lose more than 1 % of the replica-time. 120 means that being one replica short for a minute
-                          is as bad as keeping one spare replica for two hours.
+                          shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the days of
+                          the week before it that are evidence (at least three), shortageCost x (shortage saved) exceeds the replica-time it
+                          added, and yesterday alone did not lose more than 1 % of the replica-time. 120 means that being one replica short for
+                          a minute is as bad as keeping one spare replica for two hours.
                         format: int32
                         maximum: 100000
                         minimum: 1
@@ -624,8 +624,9 @@ spec:
                     description: Days holds the current UTC day and the seven before
                       it, oldest first.
                     items:
-                      description: CentralForecastDay is one UTC day of the comparison,
-                        in replica-seconds.
+                      description: |-
+                        CentralForecastDay is one UTC day of the comparison, in replica-seconds. A complete day is evidence when it was measured
+                        for at least 90 % of its 86400 seconds and had a forecast for at least half of that time.
                       properties:
                         date:
                           type: string
@@ -646,8 +647,9 @@ spec:
                           format: int64
                           type: integer
                         measuredSeconds:
-                          description: MeasuredSeconds is the compared time (the request
-                            rate was measured); a day counts from 90 % of 86400.
+                          description: 'MeasuredSeconds is the compared time: the
+                            request rate was measured, and the target was not in an
+                            outage.'
                           format: int64
                           type: integer
                         replicaSeconds:
@@ -700,7 +702,7 @@ spec:
                             reason:
                               description: |-
                                 Reason is the verdict for the day, taken from the week before it: NetBenefit (the forecast was allowed), NoNetBenefit,
-                                or EvidenceCollecting (fewer than three days of that week are measured).
+                                or EvidenceCollecting (fewer than three days of that week are evidence).
                               type: string
                             replicaSeconds:
                               description: ReplicaSeconds is the replica-time without
@@ -974,7 +976,8 @@ spec:
                     description: |-
                       FrozenLeadSeconds is the longest lead selected for LeadBasis. A later selection never goes below it, also after
                       a period without a lead, a rollout or an operator restart. A shorter lead needs a new LeadBasis, that is a
-                      change of one of the fields it fingerprints; there is no other reset.
+                      change of one of the fields it fingerprints; there is no other reset. With spec.behavior.centralForecast nothing is
+                      frozen: the lead follows the startup budget, also when a slow start is over, and this is the last one.
                     format: int32
                     type: integer
                   gateCoverageBps:
@@ -1033,8 +1036,8 @@ spec:
                     description: |-
                       LeadBasis fingerprints what the lead was frozen for: the forecast settings (SettingsSHA256),
                       spec.behavior.startup (fallbackDelaySeconds, minimumDelaySeconds, actuationAllowanceSeconds) and the decision
-                      interval (spec.prediction.updateIntervalSeconds on the sample grid). The lead never shrinks automatically while
-                      it is unchanged.
+                      interval (spec.prediction.updateIntervalSeconds on the sample grid). Without spec.behavior.centralForecast the lead
+                      never shrinks automatically while it is unchanged.
                     type: string
                   model:
                     description: Model is the selected model family.

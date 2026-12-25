@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -139,7 +140,7 @@ func TestAFreshInstallUsesTheForecastFromTheRecordedDemand(t *testing.T) {
 }
 
 // Whatever goes wrong with the request, the live evidence goes on as if nobody had asked, the message says why in the
-// operator's own words, and the service is asked again after ten minutes and not before.
+// operator's own words and when the next try is, and the service is asked again after ten minutes and not before.
 func TestAFailedHistoryRequestChangesOnlyTheMessage(t *testing.T) {
 	answer := func(code int, body string) func(http.ResponseWriter, *http.Request) {
 		return func(w http.ResponseWriter, _ *http.Request) {
@@ -173,7 +174,8 @@ func TestAFailedHistoryRequestChangesOnlyTheMessage(t *testing.T) {
 			rec.fail, rec.edit = tc.fail, tc.edit
 			for m := 0; m < 12; m++ {
 				st, d := f.decide(t, m)
-				noted := strings.HasSuffix(st.Message, "; no replay of the recorded demand: "+tc.why)
+				next := []string{"12:10", "12:30"}[m/11] // asked again at 12:10, and after the second failure twenty minutes later
+				noted := strings.HasSuffix(st.Message, fmt.Sprintf("; no replay of the recorded demand: %s; the next try is after %s UTC", tc.why, next))
 				if st.Reason != "EvidenceCollecting" || noted != (m > 0) || strings.Contains(st.Message, "\n") || st.History != nil ||
 					d.AppliedReplicas != 5 || d.V2.Request != "answered" {
 					t.Fatalf("minute %d: %+v, applied %d", m, st, d.AppliedReplicas)
@@ -211,7 +213,9 @@ func TestNoHistoryIsAskedForThatCannotBeReplayed(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, tc.edit)
 			for m := 0; m < 3; m++ {
-				f.decide(t, m)
+				if st, _ := f.decide(t, m); strings.Contains(st.Message, "is replayed") {
+					t.Fatalf("minute %d announces a replay that cannot come: %q", m, st.Message)
+				}
 			}
 			st := f.pa(t).Status.CentralForecast
 			if rec.asked.Load() != 0 || st.Reason != "EvidenceCollecting" || !strings.Contains(st.Message, tc.why) || strings.Contains(st.Message, "SECRET") ||
@@ -252,20 +256,74 @@ func TestNoHistoryIsAskedForThatCannotBeReplayed(t *testing.T) {
 	}
 }
 
-// A request that found the wait allowance used up was not sent: the next decision tries again.
+// A request that found its wait allowance used up was not sent: the next decision tries again.
 func TestAHistoryRequestThatWasNotSentIsTriedAgainAtOnce(t *testing.T) {
 	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, nil)
-	clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
-	f.r.forecastWait = waitAllowance{policy: &waitPolicy{Request: 5 * time.Second, Fleet: time.Hour, Key: time.Hour, Minimum: 3 * time.Second},
-		now: func() time.Time { clock.t = clock.t.Add(3 * time.Second); return clock.t }} // the forecast takes three of the five seconds
+	f.r.historyWait = waitAllowance{policy: &historyWaitPolicy}
+	f.r.historyWait.charge("another autoscaler", historyWaitPolicy.Request)
 	f.decide(t, 0)
-	f.r.forecastWait = waitAllowance{}
+	f.r.historyWait = waitAllowance{}
 	st, d := f.decide(t, 1)
 	if rec.asked.Load() != 1 || d.V2.Request != "answered" || !strings.Contains(st.Message, "the time a decision may wait for the forecasting service was used up") {
 		t.Fatalf("asked %d, %+v", rec.asked.Load(), st)
 	}
 	if st, _ = f.decide(t, 2); st.Reason != "NetBenefit" {
 		t.Fatalf("%+v", st)
+	}
+}
+
+// The history of the first of four autoscalers is never answered. Its request comes after its decision and draws on an
+// allowance of its own, so the others get their forecasts in the same minute. (They shared the forecasts' allowance: nobody
+// behind it was asked for a forecast every time it tried.)
+func TestAHangingHistoryRequestTakesNoForecastFromTheOthers(t *testing.T) {
+	shortWaits(t, waitPolicy{Request: time.Second, Fleet: time.Hour, Key: time.Hour, Minimum: 100 * time.Millisecond})
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, nil)
+	reqs := fleet(t, f.r, f.req, 4)
+	hung := 0
+	rec.fail = func(w http.ResponseWriter, req *http.Request) {
+		if requestName(req) != f.req.Name {
+			w.WriteHeader(404)
+			return
+		}
+		hung++
+		<-req.Context().Done()
+	}
+	for _, q := range reqs {
+		if d := runRPMReconcile(t, f.r, q, f.path); d.Application != q.Name || d.V2 == nil || d.V2.Request != "answered" {
+			t.Fatalf("%s: the forecast request was %+v", q.Name, d.V2)
+		}
+	}
+	if hung != 1 || f.r.historyWait.waited < time.Second || f.r.forecastWait.waited > time.Second || f.r.historyWait.policy != &historyWaitPolicy {
+		t.Fatalf("setup: %d requests hung; the history waited %s, the forecasts %s", hung, f.r.historyWait.waited, f.r.forecastWait.waited)
+	}
+}
+
+// Whatever fails once usually fails again (an older service, a query too heavy to read): the time between two requests
+// doubles from ten minutes to at most two hours. An answer starts it again.
+func TestRepeatedFailuresOfTheHistoryRequestWaitLonger(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, nil) // noon
+	rec.fail = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) }
+	f.decide(t, 0)
+	for i, due := range []int{10, 30, 70, 150, 270, 390, 510} { // 10, 20, 40, 80, 120, 120 and 120 minutes later
+		if f.decide(t, due-1); rec.asked.Load() != int32(1+i) {
+			t.Fatalf("minute %d: asked %d times, want %d", due-1, rec.asked.Load(), 1+i)
+		}
+		if f.decide(t, due); rec.asked.Load() != int32(2+i) {
+			t.Fatalf("minute %d: asked %d times, want %d", due, rec.asked.Load(), 2+i)
+		}
+	}
+	rec.fail = nil
+	if f.decide(t, 630); rec.asked.Load() != 9 {
+		t.Fatalf("asked %d times", rec.asked.Load())
+	}
+	if st, _ := f.decide(t, 631); st.History == nil {
+		t.Fatalf("setup: the history arrived: %+v", st)
+	}
+	rec.fail = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) }
+	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Behavior.CentralForecast.ShortageCost = 5000 })
+	f.decide(t, 640)
+	if f.decide(t, 650); rec.asked.Load() != 11 {
+		t.Fatalf("after an answer the first failure waits ten minutes again: asked %d times", rec.asked.Load())
 	}
 }
 
@@ -290,13 +348,14 @@ func TestAShortRecordingCountsAsFarAsItGoes(t *testing.T) {
 		len(st.Days) != 3 || st.Days[0].Date != "2026-11-04" || st.Days[1].HistorySeconds != 86400 {
 		t.Fatalf("%+v, applied %d", st, d.AppliedReplicas)
 	}
-	if want := "too little recorded traffic: 2 complete UTC days with data in the last 14 days, and a day is judged from 5 on: one to look back on, 3 as evidence and the day itself"; st.History.Summary != want {
+	if want := "too little recorded traffic: 2 complete UTC days with data in the last 14 days, and a day is judged from 5 on: one to look back on, 3 as evidence, each with a forecast for at least half of it, and the day itself"; st.History.Summary != want {
 		t.Fatalf("%s\nwant %s", st.History.Summary, want)
 	}
 }
 
-// With complete evidence the history is asked for again on the first decision of a UTC day and for another price. It fills
-// the days before the operator ran; the days it measured itself are never touched.
+// With complete evidence the history is asked for again once every UTC day, as soon as it can end in that day (five minutes
+// after midnight), and for another price. It fills the days before the operator ran; the days it measured itself are never
+// touched.
 func TestTheHistoryIsRefreshedEveryDay(t *testing.T) {
 	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, nil) // noon
 	rec.fail = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(404) }
@@ -326,32 +385,98 @@ func TestTheHistoryIsRefreshedEveryDay(t *testing.T) {
 	if st, _ = f.decide(t, 21); rec.asked.Load() != 3 || st.History.ShortageCost != 5000 || !untouched(st.Days[4:7]) {
 		t.Fatalf("the report at another price: asked %d: %+v", rec.asked.Load(), st)
 	}
-	if f.decide(t, 719); rec.asked.Load() != 3 {
-		t.Fatal("one minute before midnight")
+	for m := 719; m < 725; m++ { // midnight is minute 720; an answer would still end yesterday
+		if f.decide(t, m); rec.asked.Load() != 3 {
+			t.Fatalf("asked at minute %d", m)
+		}
 	}
-	f.decide(t, 721)
-	if st, _ = f.decide(t, 722); rec.asked.Load() != 4 || utcDate(st.History.To.Time) != "2026-11-06" || len(st.Days) != 8 || !untouched(st.Days[3:6]) ||
-		st.Days[6].HistorySeconds != 86340 {
+	f.decide(t, 725)
+	if st, _ = f.decide(t, 726); rec.asked.Load() != 4 || utcDate(st.History.To.Time) != "2026-11-07" || len(st.Days) != 8 || !untouched(st.Days[3:6]) ||
+		st.Days[6].HistorySeconds != 86400 {
 		t.Fatalf("after midnight: asked %d: %+v", rec.asked.Load(), st)
 	}
-	f.decide(t, 731) // the first answer ended before midnight
-	if st, _ = f.decide(t, 1441); rec.asked.Load() != 5 || utcDate(st.History.To.Time) != "2026-11-07" {
-		t.Fatalf("once more, then not again that day: asked %d: %+v", rec.asked.Load(), st.History.To)
+	for _, m := range []int{735, 736, 1000, 1441, 2159, 2164} {
+		if f.decide(t, m); rec.asked.Load() != 4 {
+			t.Fatalf("asked a second time that day, at minute %d", m)
+		}
+	}
+	if f.decide(t, 2165); rec.asked.Load() != 5 {
+		t.Fatalf("the next day: asked %d", rec.asked.Load())
+	}
+	// Samples that count as final only later move the daily request too: an answer must end in the new day.
+	settlement := int32(600)
+	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Prediction.SettlementSeconds = &settlement })
+	f.decide(t, 2180)
+	if f.decide(t, 3612); rec.asked.Load() != 6 {
+		t.Fatalf("with a settlement of ten minutes: asked %d by 00:12", rec.asked.Load())
+	}
+	if f.decide(t, 3613); rec.asked.Load() != 7 {
+		t.Fatalf("with a settlement of ten minutes: asked %d by 00:13", rec.asked.Load())
+	}
+	if f.decide(t, 3630); rec.asked.Load() != 7 {
+		t.Fatalf("with a settlement of ten minutes: asked %d by 00:30", rec.asked.Load())
 	}
 }
 
-// A new basis starts the evidence again and may be replayed again, but it asks no more often than the old one did.
-func TestANewBasisAsksNoMoreOften(t *testing.T) {
-	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, nil)
-	f.decide(t, 0)
-	for m := 1; m < 10; m++ {
-		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.MaxReplicas++ })
-		if st, _ := f.decide(t, m); rec.asked.Load() != 1 || st.Reason != "EvidenceCollecting" || st.History != nil {
-			t.Fatalf("minute %d: asked %d, %+v", m, rec.asked.Load(), st)
+// A new basis starts the evidence again. Tuned twice within ten minutes, the autoscaler is without evidence for one decision
+// each time: the replay for the old basis does not delay the one for the new. A request that failed is not repeated sooner for
+// it. While a replay is due, the message says when it comes.
+func TestANewBasisIsReplayedAtOnceUnlessTheLastRequestFailed(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, nil)
+	tune := func() { f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.MaxReplicas++ }) }
+	want := func(m int, asked int32, reason, message string) {
+		t.Helper()
+		st, d := f.decide(t, m)
+		if rec.asked.Load() != asked || st.Reason != reason || !strings.HasSuffix(st.Message, message) || (st.History != nil) != (reason == "NetBenefit") ||
+			(reason == "NetBenefit" && (!st.InUse || d.AppliedReplicas != 7)) {
+			t.Fatalf("minute %d: asked %d, applied %d, %+v; want %d, %s and %q", m, rec.asked.Load(), d.AppliedReplicas, st, asked, reason, message)
 		}
 	}
-	f.decide(t, 10)
-	if st, _ := f.decide(t, 11); rec.asked.Load() != 2 || st.Reason != "NetBenefit" || st.History == nil {
+	const due = "; the recorded demand is replayed with the next forecast"
+	want(0, 1, "EvidenceCollecting", due)
+	want(1, 1, "NetBenefit", "")
+	tune()
+	want(2, 2, "EvidenceCollecting", due)
+	want(3, 2, "NetBenefit", "")
+	tune()
+	rec.fail = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }
+	want(4, 3, "EvidenceCollecting", due)
+	want(5, 3, "EvidenceCollecting", "; no replay of the recorded demand: DataUnavailable; the next try is after 12:14 UTC")
+	rec.fail = nil
+	for m := 6; m < 14; m++ {
+		tune()
+		want(m, 3, "EvidenceCollecting", "; the recorded demand is replayed after 12:14 UTC")
+	}
+	want(14, 4, "EvidenceCollecting", "; the recorded demand is replayed after 12:14 UTC")
+	want(15, 4, "NetBenefit", "")
+	// A restart continues from the published evidence: nothing is due, and nothing is announced.
+	f.r.central, f.r.scaleStates = nil, map[string]*scaleState{}
+	want(16, 4, "NetBenefit", "")
+	f.evidence(t).days = nil
+	if st, _ := f.decide(t, 17); st.Reason != "EvidenceCollecting" || strings.Contains(st.Message, "the recorded demand") {
+		t.Fatalf("nothing is due: %+v", st)
+	}
+}
+
+// One pod has been waiting ten minutes for a node when a replay is due. For this decision its age is the startup budget, but it
+// is no measure for the past days, and a replayed day stays for a week: the replay waits until no start takes longer than usual.
+func TestTheReplayWaitsForASlowStart(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, nil)
+	serve := serveReplicaSetPods(t, f)
+	serve(podSpec{name: "stuck", hash: "h", createdAgo: 10 * time.Minute, unschedulable: true})
+	for m := 0; m < 3; m++ {
+		st, _ := f.decide(t, m)
+		if rec.asked.Load() != 0 || st.Reason != "EvidenceCollecting" || *f.pa(t).Status.Prediction.Startup.DelaySeconds != int32(610+60*m) {
+			t.Fatalf("minute %d: asked %d, %+v", m, rec.asked.Load(), st)
+		}
+		if m > 0 && !strings.HasSuffix(st.Message, fmt.Sprintf("; the recorded demand is replayed when the pod that has been starting for %d s is Ready or gone", 550+60*m)) {
+			t.Fatalf("minute %d: %q", m, st.Message)
+		}
+	}
+	serve(podSpec{name: "young", hash: "h", createdAgo: -170 * time.Second}) // an ordinary start does not delay it
+	f.decide(t, 3)
+	st, _ := f.decide(t, 4)
+	if rec.asked.Load() != 1 || st.Reason != "NetBenefit" || st.History.StartupDelaySeconds != 120 {
 		t.Fatalf("asked %d, %+v", rec.asked.Load(), st)
 	}
 }

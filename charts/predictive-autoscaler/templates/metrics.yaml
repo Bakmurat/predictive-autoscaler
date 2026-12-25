@@ -6,7 +6,11 @@ kind: {{ $kind }}
 metadata:
   name: {{ include "pa.fullname" $ }}-{{ $component }}
   namespace: {{ $.Release.Namespace }}
-  labels: {{- include "pa.labels" $ | nindent 4 }}
+  labels:
+    {{- include "pa.labels" $ | nindent 4 }}
+    {{- with $.Values.metrics.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
 spec:
   selector:
     matchLabels:

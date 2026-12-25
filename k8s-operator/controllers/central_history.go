@@ -20,22 +20,27 @@ import (
 )
 
 // Evidence from history. The metrics store often holds days of the workload's demand before anybody asks for a central
-// forecast, so its evidence (central_forecast.go) need not wait for three live days. The forecasting service returns the
+// forecast, so its evidence (central_forecast.go) need not wait for days of its own. The forecasting service returns the
 // recorded rates and, for every past grid origin, the central forecast it would have issued then (POST /v2/history).
 // Nothing is decided there: replay feeds both through the live evidence's own step() and verdict() on the recorded
 // times, so a replayed day is what the operator would have measured had it been running.
 //
 // A replay cannot show failed or late requests, operator downtime or samples that had not settled yet, and it applies
 // today's capacity, bounds and startup delay to every past day. The recorded demand is served traffic, selected by the
-// query, so by the workload's name and not its UID.
+// query, so by the workload's name and not its UID. The low rate of an outage is replayed as low demand: the store does not
+// say how many pods were Ready, by which the live evidence leaves that time out (runCentral).
 
 const (
 	centralHistorySchema = "central-history/v1"
 	// centralHistoryMinDays covers the current day, the evidence days that are needed and the day before those: the
 	// seasonal-naive forecast of a day is the demand of the day before it.
 	centralHistoryMinDays = centralEvidenceDays + 2
-	centralHistoryRetry   = 10 * time.Minute
-	centralHistoryBytes   = 4 << 20 // 28 days at 60 s stay below 2 MiB
+	// Between two requests: ten minutes, doubled by every further failure in a row up to two hours.
+	centralHistoryRetry    = 10 * time.Minute
+	centralHistoryMaxRetry = 2 * time.Hour
+	// centralHistoryMargin after the settlement time of midnight's sample every answer ends in the new day, on any grid.
+	centralHistoryMargin = 3 * time.Minute
+	centralHistoryBytes  = 4 << 20 // 28 days at 60 s stay below 2 MiB
 )
 
 // centralHistory is a POST /v2/history answer (ForecastService.history in ml-engine/forecasting/service.py). Point i is
@@ -185,7 +190,8 @@ func historySummary(days []replayedDay, complete int, window int64) string {
 	}
 	if judged == 0 {
 		return fmt.Sprintf("too little recorded traffic: %d complete UTC days with data in the last %d days, and a day is judged from "+
-			"%d on: one to look back on, %d as evidence and the day itself", complete, window, centralHistoryMinDays, centralEvidenceDays)
+			"%d on: one to look back on, %d as evidence, each with a forecast for at least half of it, and the day itself",
+			complete, window, centralHistoryMinDays, centralEvidenceDays)
 	}
 	text := fmt.Sprintf("%d judged day%s up to %s: the forecast would have been allowed on %d; shortage %.0f -> %.0f "+
 		"replica-minutes, replica-time %+.1f %%", judged, map[bool]string{false: "s"}[judged == 1], gated.date, allowed,
@@ -198,8 +204,8 @@ func historySummary(days []replayedDay, complete int, window int64) string {
 	return text
 }
 
-// takeHistory puts the replayed days of s where the operator has no complete day of its own: a live day that counts as
-// evidence stays, otherwise the day that measured more does. The current day brings its virtual fleets and the time they
+// takeHistory puts the replayed days of s where the operator has no evidence of its own: a live day that counts stays, otherwise
+// the replayed one is taken when it counts or measured more. The current day brings its virtual fleets and the time they
 // stand at along. A day comes whole from one of the two, so no interval counts twice.
 func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
 	on := func(days []centralDay, date string) *centralDay {
@@ -212,7 +218,7 @@ func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
 	for i := centralWindowDays; i >= 0; i-- {
 		date := utcDate(now.UTC().AddDate(0, 0, -i))
 		day, replayed := on(e.days, date), on(s.days, date)
-		if replayed != nil && (day == nil || day.measured < min(centralMinMeasured, replayed.measured)) {
+		if replayed != nil && (day == nil || !day.counts() && (replayed.counts() || day.measured < replayed.measured)) {
 			day = replayed
 			if i == 0 {
 				e.without, e.with, e.last, e.lastHadCentral = s.without, s.with, s.last, s.lastHadCentral
@@ -334,10 +340,15 @@ func historyProblem(err error) string {
 	return v2FailureReason(err)
 }
 
-// seedCentral asks for the history and replays it: at first, on the first decision of every UTC day (a recorded day is
-// complete then, also one the operator missed) and for a new shortageCost. It runs after the decision was applied and
-// published, so that decision does not wait for it, and it draws on the same wait allowance as every request to the
-// service. Whatever fails changes only the message; the live evidence goes on as before.
+// nextHistoryTry is when a request that failed at asked is repeated, for the message.
+func nextHistoryTry(asked time.Time, retry time.Duration) string {
+	return asked.Add(retry).UTC().Format("15:04") + " UTC"
+}
+
+// seedCentral asks for the history and replays it: for new evidence, once every UTC day (from 00:05 on with the default
+// settlement: a recorded day is complete then, also one the operator missed) and for a new shortageCost. It runs after the
+// decision was applied and published, so that decision does not wait for it, and it draws on a wait allowance of its own, so
+// no other autoscaler's forecast does either. Whatever fails changes only the message; the live evidence goes on as before.
 func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome) {
 	if out == nil || out.central == nil || out.central.evidence == nil || out.Response == nil {
 		return
@@ -353,16 +364,30 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 		return
 	}
 	now, cost := r.now(), a.Spec.Behavior.CentralForecast.ShortageCost
-	fresh := e.report != nil && e.report.ShortageCost == cost && utcDate(e.report.To.Time) == utcDate(now)
-	if fresh || now.Sub(e.asked) < centralHistoryRetry {
+	fresh := false
+	if e.report != nil && e.report.ShortageCost == cost {
+		to := utcDate(e.report.To.Time)
+		fresh = to == utcDate(now) || to == utcDate(now.Add(-time.Duration(s.SettlementSeconds)*time.Second-centralHistoryMargin))
+	}
+	if fresh || now.Sub(e.asked) < max(e.retry, centralHistoryRetry) {
+		return
+	}
+	if p := out.startup.PendingSeconds; p != nil && *p >= out.Binding.Lead.StartupDelaySeconds {
+		// The startup budget is the age of one slow start. It is no measure for the past days, and a replayed day stays a week.
+		e.note = fmt.Sprintf("the recorded demand is replayed when the pod that has been starting for %d s is Ready or gone", *p)
 		return
 	}
 	h, err := r.fetchCentralHistory(ctx, key, *out.Binding, out.Response.ModelRecipe)
-	if !stderrors.Is(err, errNotAsked) { // nothing was sent: the next decision tries again
-		e.asked = now
+	again := "the next decision tries again" // nothing was sent
+	switch {
+	case err == nil:
+		e.asked, e.retry = now, 0
+	case !stderrors.Is(err, errNotAsked):
+		e.asked, e.retry = now, min(max(2*e.retry, centralHistoryRetry), centralHistoryMaxRetry)
+		again = "the next try is after " + nextHistoryTry(now, e.retry)
 	}
 	if err != nil {
-		e.note = none + historyProblem(err)
+		e.note = none + historyProblem(err) + "; " + again
 		r.Log.Info("No replay of the recorded demand", "predictiveautoscaler", key, "error", conditionMessage(err.Error()))
 		return
 	}
@@ -377,7 +402,10 @@ func (r *PredictiveAutoscalerReconciler) fetchCentralHistory(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	fctx, answered, err := r.forecastContext(ctx, key)
+	if r.historyWait.policy == nil {
+		r.historyWait.policy = &historyWaitPolicy
+	}
+	fctx, answered, err := r.historyWait.bounded(ctx, key, "the forecasting service")
 	if err != nil {
 		return nil, err
 	}

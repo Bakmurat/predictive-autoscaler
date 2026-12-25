@@ -55,11 +55,12 @@ class Store:
     """A loopback query_range that records the requests. answer(handler) overrides the normal answer."""
 
     def __init__(self, answer=None, certificate=None):
-        self.seen, store = [], self
+        self.seen, self.paths, store = [], [], self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self):
                 store.seen.append(self.headers)
+                store.paths.append(self.path.partition("?")[0])
                 (answer or store.measured)(self)
 
             def log_message(self, *a):
@@ -187,6 +188,15 @@ def test_headers_that_are_not_one_map_are_refused(store, access, raw, error):
     with pytest.raises(HistoryUnavailable) as e:
         v1(s.url)
     assert str(e.value).endswith(PARITY["not_usable"] + PARITY[error]) and s.seen == []
+
+
+@every_reader
+@pytest.mark.parametrize("case", PARITY["urls"], ids=lambda c: c["name"])
+def test_every_reader_follows_the_parity_table_of_the_urls(store, access, caplog, reader, case):
+    # Prometheus answers a doubled slash with a redirect, which no reader follows.
+    s = store()
+    assert read(reader, s.url + case["url"], caplog)[0]
+    assert s.paths == [case["base"] + "/api/v1/query_range"]
 
 
 @every_reader

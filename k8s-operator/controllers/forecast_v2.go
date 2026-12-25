@@ -382,7 +382,7 @@ func (s v2Settings) canonical() map[string]interface{} {
 		"history_days": s.HistoryDays, "horizon_seconds": s.HorizonSeconds, "min_lead_seconds": s.MinLeadSeconds,
 		"update_interval_seconds": s.UpdateIntervalSeconds,
 		"settlement_seconds":      s.SettlementSeconds,
-		"outcome_grace_seconds": s.OutcomeGraceSeconds, "risk": s.riskMap(), "calibration": s.calibrationMap(),
+		"outcome_grace_seconds":   s.OutcomeGraceSeconds, "risk": s.riskMap(), "calibration": s.calibrationMap(),
 		"trust":            s.trustMap(),
 		"predictive_extra": map[string]interface{}{"max_replicas": s.ExtraMaxReplicas, "max_percent": s.ExtraMaxPercent},
 		"families":         s.Families,
@@ -1040,7 +1040,7 @@ type v2Outcome struct {
 	Cached      bool
 	published   autoscalerv1alpha1.PredictionStatus // what prepareV2 published (lead and its basis)
 	startup     *autoscalerv1alpha1.StartupStatus
-	leadProblem string // why there is no lead
+	leadProblem string          // why there is no lead
 	central     *centralOutcome // the central forecast's part (nil unless spec.behavior.centralForecast is set and evaluated)
 }
 

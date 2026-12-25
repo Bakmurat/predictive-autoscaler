@@ -65,10 +65,10 @@ type BehaviorConfig struct {
 // the measured demand through its own policy, with and without the central forecast, and compares them per UTC day.
 type CentralForecastBehavior struct {
 	// ShortageCost is the price of being short: how many replica-minutes of idle capacity one replica-minute of
-	// shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the measured
-	// days of the week before it (at least three), shortageCost x (shortage saved) exceeds the replica-time it added, and
-	// yesterday alone did not lose more than 1 % of the replica-time. 120 means that being one replica short for a minute
-	// is as bad as keeping one spare replica for two hours.
+	// shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the days of
+	// the week before it that are evidence (at least three), shortageCost x (shortage saved) exceeds the replica-time it
+	// added, and yesterday alone did not lose more than 1 % of the replica-time. 120 means that being one replica short for
+	// a minute is as bad as keeping one spare replica for two hours.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100000
 	ShortageCost int32 `json:"shortageCost"`
@@ -129,7 +129,7 @@ type CentralForecastHistory struct {
 type CentralForecastHistoryDay struct {
 	Date string `json:"date"`
 	// Reason is the verdict for the day, taken from the week before it: NetBenefit (the forecast was allowed), NoNetBenefit,
-	// or EvidenceCollecting (fewer than three days of that week are measured).
+	// or EvidenceCollecting (fewer than three days of that week are evidence).
 	Reason string `json:"reason"`
 	// MeasuredSeconds is the compared time (a request rate is recorded).
 	MeasuredSeconds int64 `json:"measuredSeconds"`
@@ -145,14 +145,15 @@ type CentralForecastHistoryDay struct {
 	ReplicaWithForecastSeconds int64 `json:"replicaWithForecastSeconds"`
 }
 
-// CentralForecastDay is one UTC day of the comparison, in replica-seconds.
+// CentralForecastDay is one UTC day of the comparison, in replica-seconds. A complete day is evidence when it was measured
+// for at least 90 % of its 86400 seconds and had a forecast for at least half of that time.
 type CentralForecastDay struct {
 	Date string `json:"date"`
 	// ShortageSavedSeconds is the shortage without the forecast minus the shortage with it (negative: it did worse).
 	ShortageSavedSeconds int64 `json:"shortageSavedSeconds"`
 	// ExtraReplicaSeconds is the replica-time with the forecast minus the replica-time without it.
 	ExtraReplicaSeconds int64 `json:"extraReplicaSeconds"`
-	// MeasuredSeconds is the compared time (the request rate was measured); a day counts from 90 % of 86400.
+	// MeasuredSeconds is the compared time: the request rate was measured, and the target was not in an outage.
 	MeasuredSeconds int64 `json:"measuredSeconds"`
 	// ForecastSeconds is the part of it that had a usable forecast.
 	ForecastSeconds int64 `json:"forecastSeconds"`

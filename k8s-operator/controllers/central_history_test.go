@@ -309,15 +309,44 @@ func TestTheFirstRecordedDayIsNoEvidence(t *testing.T) {
 	}
 }
 
+// Live a new workload's first day counts as little as in a replay: it was measured, but there was nothing to forecast from.
+// Whichever way the days came, the first four complete ones are needed, and both give the same verdict on every day.
+func TestANewWorkloadNeedsFourDaysLiveAndReplayed(t *testing.T) {
+	h := recordedDemand(historyT0, 7, never, false)
+	l := newLiveSteps(h)
+	l.at(0)
+	live := l.fleets(1)
+	for i := range h.RPS {
+		ts := l.at(i)
+		l.step(live, i)
+		if i%1440 != 10 {
+			continue
+		}
+		replayed, _ := between(h, historyT0, ts-120).replay("b", historyPolicy, historyStartup, 60, 60)
+		want := map[bool]string{true: "EvidenceCollecting", false: "NetBenefit"}[i/1440 < 4]
+		_, reason, detail := live.verdict(l.now, 60)
+		if _, again, text := replayed.verdict(l.now, 60); reason != want || again != want {
+			t.Errorf("after %d complete days: live %s (%s), replayed %s (%s), want %s", i/1440, reason, detail, again, text, want)
+		}
+	}
+}
+
 func TestHistorySummary(t *testing.T) {
 	h := recordedDemand(historyT0, 14, never, false)
 	summary := func(days, cost int32) string {
 		_, r := between(h, historyT0, historyT0+int64(days)*86400).replay("b", historyPolicy, historyStartup, 60, cost)
 		return r.Summary
 	}
-	if got, want := summary(4, 60), "too little recorded traffic: 4 complete UTC days with data in the last 4 days, and a day is judged from "+
-		"5 on: one to look back on, 3 as evidence and the day itself"; got != want {
+	const needs = ", and a day is judged from 5 on: one to look back on, 3 as evidence, each with a forecast for at least half of it, and the day itself"
+	if got, want := summary(4, 60), "too little recorded traffic: 4 complete UTC days with data in the last 4 days"+needs; got != want {
 		t.Errorf("%s\nwant %s", got, want)
+	}
+	// Complete days without forecasts (a store with many short gaps) are no evidence, and the sentence does not call them enough.
+	gaps := between(h, historyT0, historyT0+8*86400)
+	gaps.Base = make([]*float64, len(gaps.RPS))
+	_, r := gaps.replay("b", historyPolicy, historyStartup, 60, 60)
+	if want := "too little recorded traffic: 8 complete UTC days with data in the last 8 days" + needs; r.Summary != want {
+		t.Errorf("%s\nwant %s", r.Summary, want)
 	}
 	if got := summary(5, 60); !strings.HasPrefix(got, "1 judged day up to 2026-12-05: the forecast would have been allowed on 1; shortage ") {
 		t.Error(got)
@@ -385,13 +414,15 @@ func TestHistoryNeverCountsTimeTwice(t *testing.T) {
 func TestCompleteLiveDaysAreKept(t *testing.T) {
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	live := func(today float64) *centralEvidence {
-		return &centralEvidence{last: now, with: shadowFleet{count: 7}, days: []centralDay{{date: "2026-11-26", measured: 86400},
-			{date: "2026-12-01", saved: -5, measured: centralMinMeasured}, {date: "2026-12-02", saved: -5, measured: centralMinMeasured - 1},
-			{date: "2026-12-04", saved: -5, measured: today}}}
+		d := func(date string, measured float64) centralDay {
+			return centralDay{date: date, saved: -5, measured: measured, forecastPresent: measured / 2}
+		}
+		return &centralEvidence{last: now, with: shadowFleet{count: 7}, days: []centralDay{d("2026-11-26", 86400),
+			d("2026-12-01", centralMinMeasured), d("2026-12-02", centralMinMeasured-1), d("2026-12-04", today)}}
 	}
 	replayed := func() *centralEvidence {
 		d := func(date string, measured float64) centralDay {
-			return centralDay{date: date, saved: 9, measured: measured}
+			return centralDay{date: date, saved: 9, measured: measured, forecastPresent: measured}
 		}
 		return &centralEvidence{last: now.Add(-2 * time.Minute), with: shadowFleet{count: 3}, days: []centralDay{
 			d("2026-12-01", 86400), d("2026-12-02", 86400), d("2026-12-03", 100), d("2026-12-04", 43080)}}
@@ -419,6 +450,19 @@ func TestCompleteLiveDaysAreKept(t *testing.T) {
 	empty := &centralEvidence{last: now}
 	if empty.takeHistory(&centralEvidence{}, now); len(empty.days) != 0 || !empty.last.Equal(now) {
 		t.Errorf("nothing recorded, nothing taken: %+v", empty)
+	}
+	// The forecasting service was down for most of a day that was measured whole: the recording says what it would have
+	// forecast. A replayed day without forecasts has nothing to add.
+	for _, has := range []bool{true, false} {
+		e, s := live(43200), replayed()
+		e.days[1].measured, e.days[1].forecastPresent = 86400, 43199
+		if !has {
+			s.days[0].forecastPresent = 0
+		}
+		e.takeHistory(s, now)
+		if got := e.entry("2026-12-01").saved == 9; got != has {
+			t.Errorf("replayed day with forecasts %v: replaced %v (%+v)", has, got, e.days)
+		}
 	}
 }
 

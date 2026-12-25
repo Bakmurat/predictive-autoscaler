@@ -320,12 +320,13 @@
       "properties": {
         "serviceMonitor": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "interval": {"type": "string"}}},
         "vmServiceScrape": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "interval": {"type": "string"}}},
+        "labels": {"type": "object", "additionalProperties": {"type": "string"}},
         "alerts": {"type": "object", "additionalProperties": false, "properties": {
           "prometheusRule": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}}},
           "vmRule": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}}},
           "labels": {"type": "object", "additionalProperties": {"type": "string"}},
           "notReadyFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "telemetryFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "forecastFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "conflictFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "notScalingFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "scaleOutBlockedFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "atMaximumFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "absentFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "journalFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"},
-          "modelStaleHours": {"type": "integer", "minimum": 1}}}
+          "modelStaleHours": {"type": "integer", "minimum": 1}, "decisionStaleMinutes": {"type": "integer", "minimum": 1}}}
       }
     },
     "dashboards": {

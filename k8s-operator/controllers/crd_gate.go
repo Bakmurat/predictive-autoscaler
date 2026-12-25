@@ -35,6 +35,12 @@ const (
 	// 8: status.centralForecast.history and days[].historySeconds (an older CRD would prune them)
 )
 
+// applyCRD is what to do about an older CRD. --force-conflicts, because Helm created the CRD as another field manager:
+// without it the apply stops on a conflict and changes nothing.
+const applyCRD = "apply this release's CRD, and the operator starts by itself: " +
+	"kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/ (without the repository: " +
+	"helm show crds <chart> --version <version> | kubectl apply --server-side --force-conflicts -f -)"
+
 // CRDName is the operator's own CRD.
 var CRDName = "predictiveautoscalers." + autoscalerv1alpha1.GroupVersion.Group
 
@@ -56,16 +62,14 @@ func CheckCRDRevision(ctx context.Context, rd client.Reader, required int) error
 	}
 	raw, ok := crd.GetLabels()[CRDRevisionLabel]
 	if !ok {
-		return fmt.Errorf("CRD %s has no %s label: apply this release's CRD (charts/predictive-autoscaler/crds/) first",
-			CRDName, CRDRevisionLabel)
+		return fmt.Errorf("CRD %s has no %s label: %s", CRDName, CRDRevisionLabel, applyCRD)
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 {
 		return fmt.Errorf("CRD %s has a malformed %s label %q", CRDName, CRDRevisionLabel, raw)
 	}
 	if n < required {
-		return fmt.Errorf("CRD %s is revision %d and this operator needs %d: apply this release's CRD "+
-			"(kubectl apply --server-side -f charts/predictive-autoscaler/crds/) before upgrading", CRDName, n, required)
+		return fmt.Errorf("CRD %s is revision %d and this operator needs %d: %s", CRDName, n, required, applyCRD)
 	}
 	return nil
 }

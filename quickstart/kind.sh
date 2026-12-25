@@ -66,8 +66,13 @@ guard() {
 diagnose() {
   log "Demo retained in $STATE; inspect with quickstart/kind.sh status (same PA_QUICKSTART_STATE)."
   k get pods -A -o wide || true
-  k -n demo get pa web-pa -o yaml || true
-  k -n "$NS" logs -l app.kubernetes.io/component=trainer --tail=30 || true
+  k -n demo get pa -o yaml || true
+  local c components="operator forecaster"
+  [ "$(cat "$STATE/predictive" 2>/dev/null)" = 1 ] || components+=" trainer"      # the statistical engine has none
+  for c in $components; do
+    log "Last lines of the $c:"
+    k -n "$NS" logs -l "app.kubernetes.io/component=$c" --tail=30 || true
+  done
 }
 wait_for() {
   local seconds=$1 description=$2; shift 2

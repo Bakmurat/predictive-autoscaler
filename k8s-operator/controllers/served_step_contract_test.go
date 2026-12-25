@@ -9,8 +9,8 @@ import (
 	"strings"
 	"testing"
 
-	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
 
 // The API-to-operator contract for served forecast steps (Codex C-86 / D-108).

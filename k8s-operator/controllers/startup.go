@@ -40,7 +40,7 @@ import (
 //
 // The same observation surfaces scale-outs that cannot complete: pods of the current ReplicaSet the scheduler cannot
 // place (Unschedulable) and pods the ReplicaSet cannot create (the Deployment's ReplicaFailure condition, for example an
-// exceeded quota).
+// exceeded quota). And it counts the target's pods that lost readiness, for the scale-down hold (scale_down_readiness.go).
 
 const (
 	startupMinSamples    = 20
@@ -80,6 +80,7 @@ type startupObservation struct {
 	ReadError   string // why not
 	Unresolved  bool   // the reads worked, but the current ReplicaSet could not be identified with certainty
 	SampleCount int
+	Lost        int32  // the target's pods that were Ready and are not now (lostReadiness)
 	P90         *int64 // seconds, with at least startupMinSamples samples
 	Pending     *int64 // age of the oldest pod of the current ReplicaSet that has never been Ready, seconds
 	// PendingEvidence says how that pod was classified: pendingNeverReady or pendingUncertain ("" without one).
@@ -207,31 +208,35 @@ func sameTemplate(rs *appsv1.ReplicaSet, dep *appsv1.Deployment) bool {
 
 // currentReplicaSet is the Deployment's ReplicaSet for its current template: controlled by the Deployment, at the
 // Deployment's revision (when it records one) and with the Deployment's pod template. Exactly one must match; otherwise
-// the answer is nil (uncertain).
-func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, dep *appsv1.Deployment, sel labels.Selector) (*appsv1.ReplicaSet, error) {
+// the answer is nil (uncertain). owned holds the UIDs of all the Deployment's ReplicaSets.
+func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, dep *appsv1.Deployment, sel labels.Selector) (found *appsv1.ReplicaSet, owned map[types.UID]bool, err error) {
 	var list appsv1.ReplicaSetList
 	lctx, cancel := context.WithTimeout(ctx, startupListTimeout)
-	err := r.reader().List(lctx, &list, client.InNamespace(dep.Namespace), client.MatchingLabelsSelector{Selector: sel})
+	err = r.reader().List(lctx, &list, client.InNamespace(dep.Namespace), client.MatchingLabelsSelector{Selector: sel})
 	cancel()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	revision := dep.Annotations[revisionAnnotation]
-	var found *appsv1.ReplicaSet
+	owned = map[types.UID]bool{}
 	for i := range list.Items {
 		rs := &list.Items[i]
-		if rs.DeletionTimestamp != nil || !controlledBy(rs, dep.UID) || !sameTemplate(rs, dep) {
+		if !controlledBy(rs, dep.UID) {
+			continue
+		}
+		owned[rs.UID] = true
+		if rs.DeletionTimestamp != nil || !sameTemplate(rs, dep) {
 			continue
 		}
 		if revision != "" && rs.Annotations[revisionAnnotation] != revision {
 			continue
 		}
 		if found != nil {
-			return nil, nil // two candidates: uncertain
+			return nil, nil, nil // two candidates: uncertain
 		}
 		found = rs
 	}
-	return found, nil
+	return found, owned, nil
 }
 
 // observeStartup updates the target's samples from its current ReplicaSet's pods and reports the startup budget inputs
@@ -259,8 +264,9 @@ func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key
 		err = fmt.Errorf("the Deployment has an empty selector")
 	}
 	var rs *appsv1.ReplicaSet
+	var owned map[types.UID]bool
 	if err == nil {
-		rs, err = r.currentReplicaSet(ctx, dep, sel)
+		rs, owned, err = r.currentReplicaSet(ctx, dep, sel)
 	}
 	var pods corev1.PodList
 	if err == nil && rs != nil {
@@ -276,6 +282,7 @@ func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key
 		obs.ReadError = "the Deployment's current ReplicaSet could not be identified (none or several at its revision and template)"
 	default:
 		obs.Observable = true
+		obs.Lost = lostReadiness(pods.Items, owned, tr.seenReady)
 		if tr.rsUID != rs.UID { // a rollout or rollback: per-replica startup may have changed with the template
 			tr.rsUID, tr.samples, tr.seenReady, tr.starting = rs.UID, map[types.UID]startupSample{}, nil, nil
 		}

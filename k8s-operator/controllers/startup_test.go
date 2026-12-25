@@ -455,6 +455,46 @@ func TestStartupTemplateChangeDiscardsTheSamples(t *testing.T) {
 	}
 }
 
+// Lost counts the target's pods that were Ready and are not now, whatever their age and the ReplicaSet they belong to: an
+// outage in the middle of a rollout takes the old pods too. Pods that never served, and those on their way out, do not count.
+func TestStartupCountsThePodsThatLostReadiness(t *testing.T) {
+	lost := podSpec{hash: "h2", createdAgo: time.Hour, readyAfter: 20 * time.Second, lostReadyAgo: 10 * time.Minute}
+	for name, tc := range map[string]struct {
+		edit func(*podSpec)
+		want int32
+	}{
+		"an hour old":                     {func(*podSpec) {}, 1},
+		"eight days old":                  {func(p *podSpec) { p.createdAgo = 8 * 24 * time.Hour }, 1},
+		"a month old":                     {func(p *podSpec) { p.createdAgo = 30 * 24 * time.Hour }, 1},
+		"crash-looping after it served":   {func(p *podSpec) { p.restarts = 7 }, 1},
+		"of the ReplicaSet before":        {func(p *podSpec) { p.hash = "h1" }, 1},
+		"Ready":                           {func(p *podSpec) { p.lostReadyAgo = 0 }, 0},
+		"never Ready":                     {func(p *podSpec) { p.readyAfter, p.lostReadyAgo = 0, 0 }, 0},
+		"never Ready in a month":          {func(p *podSpec) { p.createdAgo, p.readyAfter, p.lostReadyAgo = 30*24*time.Hour, 0, 0 }, 0},
+		"without proof that it served":    {func(p *podSpec) { p.readyAfter, p.lostReadyAgo, p.bareNotReady = 0, 0, true }, 0},
+		"terminating":                     {func(p *podSpec) { p.terminating = true }, 0},
+		"evicted":                         {func(p *podSpec) { p.phase = corev1.PodFailed }, 0},
+		"of another owner":                {func(p *podSpec) { p.hash = "" }, 0},
+		"of a ReplicaSet it does not own": {func(p *podSpec) { p.hash = "h7" }, 0},
+	} {
+		pod := lost
+		pod.name = "web-a"
+		tc.edit(&pod)
+		obs := startupReconciler(t, startupPod(pod)).observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+		if !obs.Observable || obs.Lost != tc.want {
+			t.Errorf("%s: %+v, want %d", name, obs, tc.want)
+		}
+	}
+	// A pod this process saw Ready needs no proof from its status.
+	served := startupReconciler(t, startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, readyAfter: 20 * time.Second}))
+	served.observeStartup(context.Background(), "k", startupDeployment(), startupNow.Add(-time.Minute))
+	now := startupReconciler(t, startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, bareNotReady: true}))
+	now.startupTrackers = served.startupTrackers
+	if obs := now.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Lost != 1 {
+		t.Errorf("seen Ready a minute ago: %+v, want 1", obs)
+	}
+}
+
 func TestStartupUnreadablePodsAreReportedNotGuessed(t *testing.T) {
 	r := startupReconciler(t)
 	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
@@ -463,7 +503,7 @@ func TestStartupUnreadablePodsAreReportedNotGuessed(t *testing.T) {
 		},
 	})
 	obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
-	if obs.Observable || !strings.Contains(obs.ReadError, "forbidden") || obs.SampleCount != 0 {
+	if obs.Observable || !strings.Contains(obs.ReadError, "forbidden") || obs.SampleCount != 0 || obs.Lost != 0 {
 		t.Fatalf("observation: %+v", obs)
 	}
 }

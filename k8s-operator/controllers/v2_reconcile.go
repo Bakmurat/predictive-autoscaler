@@ -95,7 +95,10 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 			"minimum": cfg.Minimum, "allowance": cfg.Allowance, "decision_interval": c})
 		// The lead basis is the only reset of the frozen lead: a change of the settings fingerprint, of
 		// spec.behavior.startup or of the decision interval starts a new one, chosen from the current budget. Nothing
-		// else shortens the lead (no decay, no rollout, no operator restart: the value is kept in status).
+		// else shortens the lead (no decay, no rollout, no operator restart: the value is kept in status). It is frozen for
+		// the upper bound, whose calibration starts again with every other lead. The central forecast has its own
+		// evidence, whose basis leaves the lead out (centralBasis): there the lead always follows the current budget, or
+		// one slow start would make every later forecast look further ahead, and cost more, for good.
 		frozen := int64(0)
 		if prev := a.Status.Prediction; prev != nil && prev.LeadBasis == want.LeadBasis {
 			frozen = int64(prev.FrozenLeadSeconds)
@@ -109,7 +112,7 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 			// The larger of what startup, decision interval and allowance need and the configured minimum lead, on the
 			// grid. The startup budget d is published as measured or configured: the minimum never alters it.
 			lead := v2AutomaticLead(d, c, cfg.Allowance, s.SampleIntervalSeconds, s.MinLeadSeconds)
-			if frozen > lead {
+			if frozen > lead && a.Spec.CentralForecast() == nil {
 				lead = frozen // never shorten automatically within one basis
 			}
 			if lead > s.HorizonSeconds {

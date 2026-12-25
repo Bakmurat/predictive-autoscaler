@@ -297,7 +297,8 @@ func TestAnEmptyAnswerSaysWhatToCheck(t *testing.T) {
 				!strings.HasPrefix(c.Message, errMetricsUnavailable.Error()+": ") || !strings.Contains(c.Message, "series, want exactly one") {
 				t.Fatalf("the hold and its message stay: %s %+v", d.Action, c)
 			}
-			if strings.Contains(c.Message, hint) != tc.hint || strings.Contains(c.Message, wayOut) != tc.wayOut {
+			if strings.Contains(c.Message, hint) != tc.hint || strings.Contains(c.Message, "the counter has disappeared") != tc.hint ||
+				strings.Contains(c.Message, wayOut) != tc.wayOut {
 				t.Fatalf("message: %s", c.Message)
 			}
 		})

@@ -1,5 +1,5 @@
 {
-  "description": "What the metrics store clients send or refuse for each content of the mounted Secret and each prometheus.headers. Written by hand. Read by k8s-operator/controllers/metrics_store_test.go, ml-engine/tests/test_metrics_store.py and ml-engine/tests/test_chart.py, so the operator, the forecaster, the trainer and the chart's schema cannot drift apart.",
+  "description": "What the metrics store clients send or refuse for each content of the mounted Secret and each prometheus.headers, and the path they ask for each prometheus.url. Written by hand. Read by k8s-operator/controllers/metrics_store_test.go, ml-engine/tests/test_metrics_store.py and ml-engine/tests/test_chart.py, so the operator, the forecaster, the trainer and the chart's schema cannot drift apart.",
   "not_usable": "metrics store client not usable: ",
   "refused": {"401": "the metrics store refused access (HTTP 401 Unauthorized); check the credentials (chart value prometheus.auth.existingSecret) and, if the store has tenants, the tenant header (prometheus.headers)", "403": "the metrics store refused access (HTTP 403 Forbidden); check the credentials (chart value prometheus.auth.existingSecret) and, if the store has tenants, the tenant header (prometheus.headers)"},
   "max_credential_bytes": 16384,
@@ -10,6 +10,13 @@
   "user_information": "prometheus.url holds user information (an @); put the credentials in the Secret of prometheus.auth.existingSecret",
   "headers_twice": "prometheus.headers names a header twice (header names ignore case)",
   "headers_not_a_map": "prometheus.headers is not a map of text values",
+  "urls": [
+    {"name": "no path", "url": "", "base": ""},
+    {"name": "a final slash", "url": "/", "base": ""},
+    {"name": "a path", "url": "/select/0/prometheus", "base": "/select/0/prometheus"},
+    {"name": "a path with a final slash", "url": "/prometheus/", "base": "/prometheus"},
+    {"name": "a path with several final slashes", "url": "/prometheus///", "base": "/prometheus"}
+  ],
   "credentials": [
     {"name": "a token", "files": {"token": "tok.en-1_~+/=="}, "authorization": "Bearer tok.en-1_~+/=="},
     {"name": "a token with a final line end", "files": {"token": "tok-1\n"}, "authorization": "Bearer tok-1"},

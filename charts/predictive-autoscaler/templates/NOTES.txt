@@ -13,8 +13,8 @@ autoscaler's request history from your metrics store. An autoscaler uses a forec
   spec.behavior.centralForecast.shortageCost      how many idle replica-minutes one replica-minute of shortage is worth
   spec.metrics.requests.capacityPerReplica        requests per second one replica serves
 and only on days for which the measured days of the last week, at least three, say that it pays (condition
-PredictionReady). With four complete UTC days of history in the store that can be within minutes, otherwise after three
-days. Until then, and on every other day, the reactive rule applies.
+PredictionReady). With four complete UTC days of history in the store that can be within minutes, otherwise once four
+such days have passed. Until then, and on every other day, the reactive rule applies.
 {{- if .Values.operator.useCentralForecast }}
 
 operator.useCentralForecast is true: on those days the forecast may raise the decision.
@@ -49,6 +49,11 @@ Grafana dashboard "Predictive Autoscaler — Help & Overview ({{ .Release.Namesp
 ConfigMap {{ include "pa.fullname" . }}-dashboards; the Grafana dashboard sidecar must watch this namespace (or all
 namespaces). Its first panel is the Help / User Guide.
 {{- end }}
+{{- if and (or .Values.metrics.serviceMonitor.enabled .Values.metrics.alerts.prometheusRule.enabled) (not .Values.metrics.labels) }}
+
+Prometheus Operator: it loads only the ServiceMonitors and PrometheusRules that its selectors match, and reports no
+other. kube-prometheus-stack by default needs metrics.labels: {release: <its release name>}.
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 
 NetworkPolicies are on: they only work with a CNI that enforces them.
@@ -56,10 +61,13 @@ NetworkPolicies are on: they only work with a CNI that enforces them.
 {{- if .Release.IsUpgrade }}
 
 Upgrade: Helm never upgrades the CRD in crds/. If this version ships a newer CRD, apply it first (to the cluster
-this release is in):
+this release is in), from a checkout or from the released chart:
   kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
+  helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version {{ .Chart.Version }} | kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f -
 The operator logs the CRD revision it found and the one it requires, and waits until the installed revision is at
 least the required one.
+Pods are replaced only when their settings, images.*.tag or images.*.digest changed: an image that was built again
+under the same tag is not used. Look at their age: kubectl -n {{ .Release.Namespace }} get pods
 {{- end }}
 {{- if and (.Values.prometheus.auth).existingSecret (hasPrefix "http://" .Values.prometheus.url) }}
 

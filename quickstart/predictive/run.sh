@@ -22,7 +22,7 @@ p_install() {
   wait_for 180 "metrics store ready" k -n monitoring rollout status deploy/vm --timeout=5s
   for a in $APPS; do wait_for 240 "$a ready" k -n demo rollout status "deploy/$a" --timeout=5s; done
   p_live() { k -n monitoring logs deploy/traffic | grep -q 'live traffic starts'; }
-  wait_for 300 "five generated days of history imported, live traffic started" p_live
+  wait_for 300 "nine generated days of history imported, live traffic started" p_live
   api_ep="$(k get endpointslices -n default kubernetes -o jsonpath='{.endpoints[0].addresses[0]}')"
   api_port="$(k get endpointslices -n default kubernetes -o jsonpath='{.ports[0].port}')"
   python3 - "$OPERATOR_IMAGE" "$FORECASTER_IMAGE" "$api_ep" "$api_port" > "$STATE/values.json" <<'PY'

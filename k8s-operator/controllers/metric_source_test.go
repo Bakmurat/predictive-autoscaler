@@ -87,6 +87,75 @@ func TestQueryTemplatesAllowOnlyTheTwoSubstitutions(t *testing.T) {
 	}
 }
 
+// An autoscaler inside an application's Helm chart: Helm fills in {{ .Namespace }} and {{ .Name }} itself, with nothing.
+// namespace="" selects every series without that label, so the query answers, for example 0, and the workload went to
+// minReplicas with TelemetryAvailable=True. Only an equality with an empty value is refused: != "" and the regular
+// expressions are ordinary filters, and what stands inside a string is no matcher.
+func TestAnEmptyEqualityMatcherIsRefused(t *testing.T) {
+	compile := func(q string) error {
+		_, err := compileMetricQuery(&autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: q}, "shop", "web")
+		return err
+	}
+	for q, matcher := range map[string]string{
+		"sum(rate(http_requests_total{namespace=\"\",service=\"\"}[2m]))\nor 0 * sum(up{namespace=\"\",service=\"\"} == 1)": `namespace=""`,
+		`sum(rate(x{code!="",service=""}[1m]))`:                                           `service=""`,
+		`sum(rate(x{ service = '' }[1m]))`:                                                `service = ''`,
+		"sum(rate(x{a=\"b\",\n  service=``}[1m]))":                                        "service=``",
+		`sum(rate(istio_requests_total{destination_workload="web",reporter=""}[1m]))`:     `reporter=""`,
+		`sum(rate(x{path="a\"b",service=""}[1m]))`:                                        `service=""`,
+		`sum(rate(x{service="{{ .Name }}"}[1m])) or 0 * sum(up{namespace="", job="a"})`:   `namespace=""`,
+		`sum(rate(x{service="{{ .Name }}"}[1m])) / on() sum(rate(y{_a1=""}[1m])) * 1 + 0`: `_a1=""`,
+	} {
+		err := compile(q)
+		if err == nil || !stderrors.Is(err, errInvalidMetricQuery) {
+			t.Errorf("%s: must be refused as an invalid metric query, got %v", q, err)
+			continue
+		}
+		for _, want := range []string{"the matcher " + matcher + " ", "Helm", `{{ "{{ .Namespace }}" }}`, `{{ "{{ .Name }}" }}`} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("%s: %q does not say %q", q, err, want)
+			}
+		}
+	}
+	for _, q := range []string{
+		`sum(rate(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[2m])) or 0 * sum(up{namespace="{{ .Namespace }}",service="{{ .Name }}"} == 1)`,
+		`sum(rate(x{service="web",code!=""}[2m]))`,
+		`sum(rate(x{service="web", container != ''}[2m]))`,
+		`sum(rate(x{service="web",pod=~"",zone!~""}[2m]))`,
+		`sum(rate(x{service="web",path="/a,b=''"}[2m]))`,
+		`sum(rate(x{service="web",path='{a=""}'}[2m]))`,
+		`sum(rate(x{service="web",path="\"",code=" "}[2m]))`,
+		`sum(label_replace(rate(x{service="web"}[2m]), "a", "", "b", ""))`,
+	} {
+		if err := compile(q); err != nil {
+			t.Errorf("%s: %v", q, err)
+		}
+	}
+}
+
+func TestAQueryEmptiedByHelmWritesNothing(t *testing.T) {
+	r, req, _, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "0") // the store answers 0: minReplicas
+	setReplicas(t, r, req, 6)
+	a := getPA(t, r, req)
+	a.Spec.Metrics.Requests.Source = &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
+		Query: `sum(rate(http_requests_total{namespace="",service=""}[2m]))`}
+	if err := r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	r.Clock = func() time.Time { return now }
+	for i := 0; i < 30; i++ {
+		reconcileOnce(t, r, req)
+		now = now.Add(time.Minute)
+	}
+	if n := replicasOf(t, r, req.NamespacedName); n != 6 {
+		t.Fatalf("the workload went from 6 to %d replicas on a query of nothing", n)
+	}
+	if c := condition(t, r, req.NamespacedName, "Ready"); c.Status != "False" || c.Reason != "InvalidMetricQuery" || !strings.Contains(c.Message, "Helm") {
+		t.Fatalf("Ready: %+v", c)
+	}
+}
+
 func TestQueryValuesAreEscapedAndTheHashCoversTheExactBytes(t *testing.T) {
 	src := &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: `x{n="{{ .Name }}"}`}
 	c, err := compileMetricQuery(src, "shop", `we"b\x`)

@@ -26,6 +26,11 @@ Each run uploads a `release-inventory-X.Y.Z` artifact (version, source commit, i
 1. Set `version` and `appVersion` in `charts/predictive-autoscaler/Chart.yaml` to `X.Y.Z` (the workflow refuses a tag
    that differs from either), update `docs/upgrading.md`, and merge to `main` with every CI check green (the workflow
    checks them on the tagged commit itself).
+
+   **For the first release**, these pages still say that nothing is published and that images are built from source:
+   `README.md`, `docs/getting-started.md`, `docs/helm.md`, `docs/limitations.md`, `docs/predictive-scaling.md` and
+   `docs/user-guide.md`. Give the `helm install oci://...` command [below](#installing-a-release) there instead, in the
+   same change: a newcomer reads the pages at the tag. The first section of `docs/upgrading.md` builds images as well.
 2. Optional dry run: run the `release` workflow by hand with `version: X.Y.Z`. It runs the gate, builds the three images
    and checks the packaged chart, and pushes nothing.
 3. Tag and push: `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.

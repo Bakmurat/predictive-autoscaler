@@ -1,6 +1,48 @@
 # Upgrading
 
+## Every upgrade
+
+The sections below say what changed. The steps are always the same:
+
+1. **Build the new checkout's images under a new tag**, and push them. The commit is a good tag. With the tag you
+   already run, Helm reports success and changes nothing: no pod is replaced, and the old version goes on.
+
+   ```sh
+   TAG=$(git rev-parse --short=12 HEAD)
+   docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
+   docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
+     -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
+   docker push <registry>/predictive-autoscaler-operator:$TAG
+   docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
+   echo $TAG
+   ```
+
+   The second image is for `forecaster.engine: statistical`. The default engine uses
+   [another one](getting-started.md#1-prepare-metrics-and-images).
+2. **Write the new tag** into both `tag:` entries of `my-values.yaml`.
+3. **Apply the CRD, then upgrade the release.** Helm never upgrades a CRD, and the new operator waits, unready, for the
+   revision it needs.
+
+   ```sh
+   kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
+   helm --kubeconfig <file> --kube-context <context> upgrade pa charts/predictive-autoscaler \
+     -n predictive-autoscaler -f my-values.yaml --wait --timeout 6m
+   ```
+4. **Check that the pods were replaced.** The operator and the forecasting service must be Ready, and their images must
+   end in the new tag:
+
+   ```sh
+   kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler get pods \
+     -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
+   ```
+
 ## Evidence from history for the central forecast (CRD revision 8)
+
+**Before you apply this CRD, look at the autoscalers that set `behavior.centralForecast`.** Revision 8 accepts it only
+with `prediction.engine: statistical`, `prediction.sampleIntervalSeconds: 60` and `prediction.updateIntervalSeconds: 60`
+(up to 120 each). Revision 7 took it without them. An autoscaler like that goes on running, but the API server then
+refuses every change of its spec that does not set all three as well, even `mode: Recommend`. So set them first. The
+evidence collected under revision 7 no longer counts, and starts again.
 
 Revision 8 adds `status.centralForecast.history` and, in `status.centralForecast.days[]`, `historySeconds` and
 `replicaSeconds`: the evidence for a central forecast can come from the demand the metrics store already holds
@@ -9,8 +51,13 @@ before the operator, as for every revision: an older one would drop these fields
 revision 8 is installed. The forecasting service needs this release too (`POST /v2/history`); with an older one the live
 days are collected as before, and the message says so.
 
-**The verdict takes the last seven days** instead of three, needs at least three of them measured, and keeps the forecast
-out of a day after one on which it lost ([configuration.md](configuration.md#central-forecast-preview)).
+**The verdict takes the last seven days** instead of three, and keeps the forecast out of a day after one on which it
+lost. It needs at least three days that were measured and had a forecast for at least half of the time, so the first day
+of a new workload no longer counts ([configuration.md](configuration.md#central-forecast-preview)).
+
+**The look-ahead comes back after a slow start** when `spec.behavior.centralForecast` is set. Until now it kept the
+longest value it ever had. An autoscaler that still looks further ahead than its pods need returns to the shorter time
+with the first decision after the upgrade.
 
 **An autoscaler may start predicting minutes after the upgrade.** This concerns only an autoscaler that has all four:
 `spec.mode: Active`, `spec.behavior.centralForecast`, `prediction.families: [seasonalNaive]`, and an operator installed
@@ -25,16 +72,16 @@ Revision 7 adds `spec.behavior.centralForecast` and `status.centralForecast`
 ([configuration.md](configuration.md#central-forecast-preview)). Apply the CRD before the operator, as for every
 revision. Nothing changes for an autoscaler that does not set it, and no decision uses a central forecast unless the
 operator is installed with `operator.useCentralForecast: true`. An autoscaler that sets it needs engine `statistical` and
-the intervals named there; the API server refuses it otherwise.
+the intervals named there; from revision 8 on the API server refuses it otherwise.
 
 ## A target that cannot serve is not scaled down (behaviour change)
 
-In Active mode a scale-down is now held while some of the target's pods are not Ready and the Ready ones are no more than
-the measured rate needs ([configuration.md](configuration.md#decision-rule)); earlier versions followed the collapsed
-rate down to `minReplicas`. A replica write that fails is decided again after 15 seconds instead of at the next decision.
-With a demand memory, a gap in the measurements starts its time again, as an operator restart does. Metrics queries now
-also ask Thanos Query to fail rather than answer partially. `ScaleDownReadiness` and `ScalingLimited` are new conditions.
-No CRD change.
+In Active mode a scale-down is now held while a quarter of the target's pods or more have lost readiness, and while some
+are not Ready and the Ready ones are no more than the measured rate needs
+([configuration.md](configuration.md#decision-rule)); earlier versions followed the collapsed rate down to `minReplicas`.
+A replica write that fails is decided again after 15 seconds instead of at the next decision. With a demand memory, a gap
+in the measurements starts its time again, as an operator restart does. Metrics queries now also ask Thanos Query to fail
+rather than answer partially. `ScaleDownReadiness` and `ScalingLimited` are new conditions. No CRD change.
 
 ## Demand memory for scale-down (CRD revision 6)
 

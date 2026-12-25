@@ -22,15 +22,22 @@ import (
 //	  and refills completely in                     waitPolicy.Fleet    30 s (the shortest decision cadence)
 //	each autoscaler's own allowance holds at most   waitPolicy.Request   5 s
 //	  and refills completely in                     waitPolicy.Key      60 s
+//	after a timeout it leaves the others at least   waitPolicy.Reserve   1 s of the fleet allowance
 //	a request is sent only with at least            waitPolicy.Minimum   250 ms of both allowances left
 //
 // A request's deadline is the smaller of the two allowances. So all requests to one service together wait, in any
 // window of W seconds, at most 5 s + W/6 (10 s in a 30 s round that starts with a full allowance, 5 s per 30 s
 // sustained), plus at most one request's overrun past its deadline, which is charged too and repaid before the next
-// request is sent. That holds for any number of autoscalers and any mix of answers. The autoscaler's own allowance is
-// for fairness: one whose requests hang can take the whole fleet allowance once, then only what its own allowance has
-// regained (half in 30 s), which leaves the rest to the others. Recovery needs no special state: answers that come
-// quickly cost little, both allowances refill with time, and the next request gets a full deadline again.
+// request is sent. That holds for any number of autoscalers and any mix of answers. A request for the recorded demand
+// (central_history.go) has a third allowance: it may take seconds every day, and no forecast shall pay for that.
+//
+// The autoscaler's own allowance and the reserve are for fairness: one whose requests hang can take the whole fleet
+// allowance once. Its own allowance alone does not stop it after that: at one decision a minute it is full again every
+// time. So after a request that ran out of its deadline an autoscaler gets no more than the fleet allowance less the
+// reserve, until one of its requests ends in time. One second, because a query that hung and now needs up to 4 s still
+// comes back by itself; with two seconds one that needs more than 3 s never would. Otherwise recovery needs no special
+// state: answers that come quickly cost little, both allowances refill with time, and the next request gets a full deadline
+// again.
 //
 // The figures are sized, not guaranteed, for about 20 autoscalers on one operator: 20 answers of 250 ms each are one
 // round's refill. With more autoscalers, or slower answers, some requests of a round are not sent; that is the price
@@ -64,20 +71,25 @@ type waitPolicy struct {
 	Request time.Duration // the longest one request waits, and what each allowance holds when full
 	Fleet   time.Duration // the fleet allowance refills completely in this time
 	Key     time.Duration // an autoscaler's own allowance refills completely in this time
+	Reserve time.Duration // what an autoscaler whose last request ran out of its deadline leaves of the fleet allowance
 	Minimum time.Duration // with less than this left, no request is sent
 }
 
 // Variables so that tests can shorten them; production never changes them.
 var (
 	forecastWaitPolicy = waitPolicy{Request: 5 * time.Second, Fleet: time.Duration(minReconcileSeconds) * time.Second,
-		Key: time.Minute, Minimum: 250 * time.Millisecond}
+		Key: time.Minute, Reserve: time.Second, Minimum: 250 * time.Millisecond}
 	metricsWaitPolicy = forecastWaitPolicy
+	// The recorded demand takes the longest of all, and a failed request already waits ten minutes and longer: no reserve.
+	historyWaitPolicy = waitPolicy{Request: 5 * time.Second, Fleet: time.Duration(minReconcileSeconds) * time.Second,
+		Key: time.Minute, Minimum: 250 * time.Millisecond}
 )
 
 // waitBucket is one allowance: what is left, as of at. Negative after an overrun: it is repaid before more is granted.
 type waitBucket struct {
 	left time.Duration
 	at   time.Time
+	late bool // an autoscaler's own: its last request ran out of its deadline (see grant)
 }
 
 func (b *waitBucket) refill(now time.Time, full, period time.Duration) {
@@ -132,15 +144,17 @@ func (a *waitAllowance) bucket(key string, now time.Time) *waitBucket {
 	return b
 }
 
-// grant is the deadline one request of the autoscaler key may have now: the smaller of the fleet's and its own
-// allowance. ok is false when that is below the minimum: the request is then not sent.
+// grant is the deadline one request of the autoscaler key may have now: the smaller of its own allowance and the fleet's,
+// less the reserve when its last request ran out of its deadline. ok is false when that is below the minimum: the request
+// is then not sent.
 func (a *waitAllowance) grant(key string) (time.Duration, bool) {
 	now := a.clock()
 	a.fleet.refill(now, a.policy.Request, a.policy.Fleet)
-	d := a.bucket(key, now).left
-	if a.fleet.left < d {
-		d = a.fleet.left
+	own, fleet := a.bucket(key, now), a.fleet.left
+	if own.late {
+		fleet -= a.policy.Reserve
 	}
+	d := min(own.left, fleet)
 	return d, d >= a.policy.Minimum
 }
 
@@ -184,7 +198,9 @@ func (a *waitAllowance) bounded(ctx context.Context, key, service string) (conte
 		if err == nil && late {
 			err = context.DeadlineExceeded // completed, but after the deadline: a timeout, not a delivery
 		}
-		if !timeoutError(err) {
+		timedOut := timeoutError(err)
+		a.bucket(key, a.clock()).late = timedOut
+		if !timedOut {
 			return err // answered (also with an error status) or failed at once; the time it took is charged all the same
 		}
 		return fmt.Errorf("%s did not answer within %s; the decision does not wait longer: %w", service,
@@ -211,6 +227,10 @@ func (r *PredictiveAutoscalerReconciler) measureRPM(ctx context.Context, key, qu
 		return 0, fmt.Errorf("%w: %v", errMetricsUnavailable, err)
 	}
 	rpm, err := r.queryCurrentRPM(mctx, query)
+	if timeoutError(err) { // dropped packets look like a slow store; said before the error itself, whose long URL ends an event
+		err = fmt.Errorf("if it never answers, check the port in prometheus.url, and that the NetworkPolicy allows the store "+
+			"(chart value networkPolicy.prometheus: its pods and their own port): %w", err)
+	}
 	if err = done(err); err != nil {
 		return 0, err // also a sample that arrived after the deadline: it is not a measurement of this decision
 	}

@@ -64,6 +64,16 @@ def early(row):
     return out
 
 
+def waiting(since, now):
+    """What to say before the first complete wave: one that is running is not the next one."""
+    at = lambda t: time.strftime("%H:%M:%SZ", time.gmtime(t))
+    start = now - (now - PHASE) % demand.PERIOD
+    if start >= since and now <= start + demand.HIGH + 60:
+        return f"The first wave began at {at(start)} and ends at {at(start + demand.HIGH)}. Its numbers are here a minute after that."
+    start += demand.PERIOD
+    return f"No complete wave yet. The next one starts at {at(start)} (in {(start - now) // 60} min) and takes {demand.HIGH // 60} minutes."
+
+
 def main(argv):
     since, now = int(argv[0]), int(time.time())
     rows = [{"start": s, **{a: wave(a, s) for a in APPS}} for s in demand.wave_starts(since, now - 60, PHASE)]
@@ -75,9 +85,7 @@ def main(argv):
         print("\n".join(missing) or f"PASS: ready before the wave ({len(rows)} complete)")
         return 1 if missing else 0
     if not rows:
-        nxt = now + (PHASE - now) % demand.PERIOD
-        print(f"No complete wave yet. The next one starts at {time.strftime('%H:%M:%SZ', time.gmtime(nxt))} "
-              f"(in {(nxt - now) // 60} min) and takes {demand.HIGH // 60} minutes.")
+        print(waiting(since, now))
         return 0
     f = "{:<10} {:<14} {:>9} {:>9} {:>9} {:>14} {:>16} {:>10}"
     print(f.format("wave", "application", "requests", "failed", "slow", "ready at start", "enough pods", "pod time"))

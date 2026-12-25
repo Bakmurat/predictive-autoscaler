@@ -56,41 +56,85 @@ long to start that scaling after the rise is too late.
 - **A default storage class** for one 2 GiB volume (ReadWriteOnce).
 - **History, if you have it.** With at least four complete UTC days of this counter in the store the forecast can act
   within minutes: one day for the forecast to look back on, and three to judge it. With less, the operator collects the
-  evidence live, and the forecast can act after three complete UTC days at the earliest.
+  missing days live, and the forecast can act once there are four.
 
 ## 3. Choose the numbers
 
 ### The query
 
-The query must return **exactly one number: the requests per second that arrive at this Deployment**.
+The query must return **exactly one number: the requests per second that arrive at this Deployment**. For Prometheus:
 
 ```promql
 sum(rate(http_requests_total{namespace="shop",service="web"}[2m]))
-  or 0 * sum(up{namespace="shop",service="web"} == 1)
+  and count(last_over_time(http_requests_total{namespace="shop",service="web"}[30s]))
 ```
 
-**The range**, `[2m]` here, must be at least four times your scrape interval:
+**The first line is the rate** of all pods together, over the last two minutes. **The second line is a guard.** It never
+changes the number. But when your store has no sample of the counter from the last 30 seconds, the whole query answers
+nothing. To the operator that means "not known": it keeps the pod count, and an alert follows after ten minutes. Without
+the guard, a store that falls behind would show less and less traffic, and the operator would remove pods under full
+load. A counter from an ingress controller or a mesh works as well: write it, with its own labels, in both lines.
 
-| Scrape interval | Smallest range |
-|---|---|
-| 15 s | `[1m]` |
-| 30 s | `[2m]` |
-| 60 s | `[4m]` |
+**Both times depend on how often your pods are scraped.** The sample is for every 15 seconds. This is how many samples
+your store got from one pod in ten minutes:
 
-`rate` needs two samples inside the range. With a 60-second scrape and `[1m]` there is only one, and Prometheus returns
-nothing. With four times the interval the query survives two failed scrapes in a row. A longer range is smoother but
-sees a rise later. The built-in `istio` preset uses `[1m]`: with a scrape slower than 15 seconds, write the Istio query
-yourself with a longer range.
+```promql
+max(count_over_time(http_requests_total{namespace="shop",service="web"}[10m]))
+```
 
-**The second line keeps a real zero.** Many applications create the counter with the first request, so after a quiet
-restart there is no counter at all. An empty answer means "not known" to the operator: it keeps the pod count, and the
-time does not count as measured. The second line answers `0` instead, but only while at least one pod is scraped
-(`up == 1`). Use the labels under which your scrape stores `up` for these pods.
+| Samples | Scraped every | Range, `[2m]` above | Guard, `[30s]` above |
+|---|---|---|---|
+| 40 | 15 s | at least `[1m]` | `[30s]` |
+| 20 | 30 s | at least `[2m]` | `[1m]` |
+| 10 | 60 s | at least `[4m]` | `[2m]` |
+
+The range is at least four scrape intervals: `rate` needs two samples, and a scrape can fail. A longer range is smoother
+but sees a rise later. The guard is two scrape intervals, so one failed scrape is no outage. The built-in `istio` preset
+uses `[1m]` and has no guard. With a slower scrape, write the Istio query yourself
+([how](configuration.md#the-request-rate-query)).
+
+**VictoriaMetrics needs another first line.** Its `rate` counts a pod that has just ended and the pod that replaces it
+both in full. Every rollout would look like more traffic, up to twice as much, and the operator would add pods for it.
+This form counts each pod only for the part of the range in which it was scraped: its number of samples, divided by the
+usual number, which is the highest average of the last ten minutes.
+
+```promql
+sum(rate(http_requests_total{namespace="shop",service="web"}[2m])
+    * count_over_time(http_requests_total{namespace="shop",service="web"}[2m]))
+  / max_over_time(avg(count_over_time(http_requests_total{namespace="shop",service="web"}[2m]))[10m:15s])
+  and count(last_over_time(http_requests_total{namespace="shop",service="web"}[30s]))
+```
+
+Change `[2m]` and `[30s]` as above, and leave `[10m:15s]` as it is. Use this form only there: Prometheus, Thanos and
+Mimir count like this by themselves. Check it when no pod starts or ends: it must give the same number as
+`sum(rate(...[2m]))` alone.
 
 **Never write a bare `or vector(0)`.** It also answers `0` when the scrape is broken. The operator would take an outage
 of your monitoring for a time without traffic, and remove pods.
 
 Run the query in your store before you go on. Look at the value now, and at the last four days.
+
+If it answers nothing, run its parts alone, in this order:
+
+1. `http_requests_total{namespace="shop",service="web"}`: nothing means a wrong label. Leave out one label after the
+   other until lines appear, and read the right ones there.
+2. `sum(rate(...[2m]))`: nothing means that the range is too short for your scrape interval.
+3. `count(last_over_time(...[30s]))`: nothing means that the guard's time is too short for it, or that your store is
+   behind.
+
+**Does your store get its samples by remote write**, as Thanos Receive, Mimir and hosted stores do? Then ask it a few
+times for the age of its newest sample, in seconds:
+
+```promql
+time() - max(timestamp(http_requests_total{namespace="shop",service="web"}))
+```
+
+The smallest answer is the usual delay. If it is more than half your scrape interval, the query reads too low or answers
+nothing: [change it](configuration.md#a-store-that-is-always-behind).
+
+**Does your application create the counter only with its first request?** After a restart at a quiet time the query then
+answers nothing until somebody calls, and the count is held. That is safe. If it lasts for hours, there is a
+[form with a real zero](configuration.md#a-real-zero), which has its price.
 
 ### What one pod can serve
 
@@ -120,7 +164,7 @@ operator has watched 20 starts within seven days, it uses what it measured itsel
 
 `prediction.minLeadSeconds` is the shortest time the forecast looks ahead. Pods are added for the highest rate expected
 within it. `600`, ten minutes, is a good start. More means more idle time before each rise. The operator looks further
-ahead by itself when your pods need longer to start.
+ahead by itself while your pods need longer to start.
 
 ### What a missing pod costs
 
@@ -152,28 +196,37 @@ the traffic needs, the forecast adds nothing.
 ## 4. Install and create the autoscaler
 
 No release is published yet, so build the two images from a checkout. Every command names the kubeconfig and the
-context, so that nothing lands on the wrong cluster: replace `<file>`, `<context>` and `<registry>`.
+context, so that nothing lands on the wrong cluster: replace `<file>`, `<context>` and `<registry>`, and `<tag>` with
+what the last command here prints. It is the commit, so that every version gets a tag of its own.
 
 ```sh
-docker build -t <registry>/predictive-autoscaler-operator:dev k8s-operator
+TAG=$(git rev-parse --short=12 HEAD)
+docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
 docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
-  -t <registry>/predictive-autoscaler-forecaster-statistical:dev ml-engine
-docker push <registry>/predictive-autoscaler-operator:dev
-docker push <registry>/predictive-autoscaler-forecaster-statistical:dev
+  -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
+docker push <registry>/predictive-autoscaler-operator:$TAG
+docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
+echo $TAG
 ```
+
+- **Your nodes have another CPU than your computer**, for example an Apple laptop? Add `--platform linux/amd64`, or your
+  nodes' platform, to both `docker build` commands. Otherwise the pods stop with `exec format error`.
+- **The registry is private?** First create the namespace `predictive-autoscaler` and, in it, a
+  [pull Secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/). Then name the
+  Secret in the values: `images.pullSecrets: [{name: regcred}]`.
 
 `my-values.yaml`:
 
 ```yaml
 images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: dev}
-  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical, tag: dev}
+  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
+  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical, tag: "<tag>"}
 prometheus:
-  url: http://prometheus-server.monitoring.svc:9090     # your store's query API, without /api/v1
+  url: http://prometheus-server.monitoring.svc:80       # your store's query API, without /api/v1: its Service and port
+                                                        # kube-prometheus-stack: the Service named ...-prometheus, port 9090
 networkPolicy:
   prometheus:                                           # the pods behind that address
     namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
-    podSelector: {matchLabels: {app: prometheus}}
     ports: [9090]                                       # the port of the pod, which can differ from the Service's
 forecaster:
   engine: statistical                                   # the forecasting service without training
@@ -185,6 +238,9 @@ operator:
 helm --kubeconfig <file> --kube-context <context> install pa charts/predictive-autoscaler \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
+
+The address is the name and the port of the Service in front of your store.
+`kubectl --kubeconfig <file> --context <context> -n monitoring get svc` lists them.
 
 Do not set `training.targets`: it belongs to the other engine, and the chart refuses it here. With Argo CD, read
 [helm.md](helm.md#argo-cd) first: the default certificate does not work there. If the command times out, look at the two
@@ -208,7 +264,7 @@ spec:
         preset: prometheus
         query: >-
           sum(rate(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[2m]))
-          or 0 * sum(up{namespace="{{ .Namespace }}",service="{{ .Name }}"} == 1)
+          and count(last_over_time(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[30s]))
   prediction:
     engine: statistical
     families: [seasonalNaive]
@@ -243,6 +299,10 @@ spec:
 kubectl --kubeconfig <file> --context <context> apply -f web-pa.yaml
 ```
 
+- **With VictoriaMetrics**, write the other form of the query ([section 3](#the-query)) here.
+- **In the Helm chart of your application**, write the plain names, `shop` and `web`, or `{{ "{{ .Namespace }}" }}` and
+  `{{ "{{ .Name }}" }}`. Helm fills in the short form itself, with nothing, and the query then asks for other things.
+
 ## 5. Read the status
 
 ```sh
@@ -254,8 +314,16 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 
 1. **`Ready=True`**: the operator found the Deployment and could compile the query.
 2. **`CapacityConfigured=True`**: the message names the requests per second you set.
-3. **`TelemetryAvailable=True`**: the query returns one number. If it is False, run the query in
-   `status.metricSource.query` yourself. An empty answer is a wrong label or a range that is too short (section 3).
+3. **`TelemetryAvailable=True`**: the query returns one number. If it is False, read the message:
+   - "the query matched nothing": run the query in `status.metricSource.query` yourself, part by part
+     ([section 3](#the-query)).
+   - "the metrics backend did not answer within 5s": the operator cannot reach your store, even if you can. The port in
+     `prometheus.url` is not the port of the Service, or `networkPolicy.prometheus` does not allow the store's pods and
+     their port. This shows the pods' labels and both ports:
+
+     ```sh
+     kubectl --kubeconfig <file> --context <context> -n monitoring get svc <name> -o jsonpath='{.spec.selector} {.spec.ports}{"\n"}'
+     ```
 4. **`Calculated`** in the first command: the pods this autoscaler would run now. Compare it with what you run. If it is
    far off, `capacityPerReplica` or the query is wrong. Nothing below can repair that.
 5. **`PredictionReady`**: whether a forecast may raise the decision today. `True` with reason `NetBenefit` is the goal.
@@ -263,7 +331,7 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 | Reason of `PredictionReady` | Means | What to do |
 |---|---|---|
 | `NetBenefit` | **The forecast is in use today.** In Recommend mode it raises only the recommendation. | Nothing. |
-| `EvidenceCollecting` | Fewer than three of the last seven complete UTC days are measured for at least 90 %. | Wait. The message lists how much of the last three was measured, and why no recorded days could be used. If hours are missing every day, the query returns nothing at those times: add the line that keeps a real zero (section 3). |
+| `EvidenceCollecting` | Fewer than three of the last seven complete UTC days count. A day counts when it was measured for at least 90 % and had a forecast for at least half of that time. | Wait. The message lists what the last three days lack. It also says when the recorded days are replayed, or why they cannot be. If hours are missing every day, the query answers nothing at those times: run its parts for such an hour (section 3). For a counter that is only there with traffic, there is a [form with a real zero](configuration.md#a-real-zero). |
 | `NoNetBenefit` | The forecast would have cost more than it saved, over the measured days of the last week or yesterday alone. | Nothing has to be done: the reactive rule scales. Look at the days below. |
 | `NotReleased` | It would pay, but the operator may not use it. | Set `operator.useCentralForecast: true` and upgrade the release. The evidence stays. |
 | `NotEvaluated` | The Deployment is paused at 0 replicas, or a setting is missing. | Read the message. |
@@ -289,17 +357,19 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 and adds up the difference. It keeps the last seven days and today:
 
 ```sh
-kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpath='{range .status.centralForecast.days[*]}{.date} saved={.shortageSavedSeconds} extra={.extraReplicaSeconds} measured={.measuredSeconds}{"\n"}{end}'
+kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpath='{range .status.centralForecast.days[*]}{.date} saved={.shortageSavedSeconds} extra={.extraReplicaSeconds} measured={.measuredSeconds} forecast={.forecastSeconds}{"\n"}{end}'
 ```
 
 - `saved`: missing pods times seconds that the forecast would have avoided.
 - `extra`: idle pods times seconds that it would have added.
-- `measured`: the seconds of the day that count. A whole day has 86,400, and 77,760 are enough.
+- `measured`: the seconds of the day that were compared. A whole day has 86,400, and 77,760 are enough.
+- `forecast`: the seconds of these with a forecast. Half is enough. The first day of a new application has none.
 - The last line is today. It counts from tomorrow on.
 - A day with `historySeconds` was replayed from your store; without, the operator watched it itself. It replays when you
-  create the autoscaler, when you change its settings, and for days it missed.
+  create the autoscaler, when you change its settings, and for days it missed. After a change the forecast is out until
+  then, usually for a minute. The message says when the replay comes.
 
-Divide the sum of `extra` over the measured complete days by the sum of `saved`. The forecast pays when `shortageCost` is
+Divide the sum of `extra` over the complete days that count by that of `saved`. The forecast pays when `shortageCost` is
 above the result, unless yesterday alone lost more than 1 % of the pod time: then it stays out for a day. If `saved` is 0 on every day, the forecast has nothing to offer here: there is no daily rise, your
 pods start fast enough, `minReplicas` already covers it, or `prediction.predictiveExtra` is too small. This compares pod
 counts. It does not measure latency.
@@ -323,16 +393,26 @@ are added at once. Pods are removed slowly, and not in the first ten minutes aft
 Recommend mode stays valid.
 
 **Switch the alerts on** before you rely on it. With the Prometheus Operator, add this to `my-values.yaml` and upgrade
-the release:
+the release. The `networkPolicy` block is the one from section 4 with `metricsFrom` added: put it in the place of the
+old one.
 
 ```yaml
 metrics:
+  labels: {release: <name of your kube-prometheus-stack release>}   # leave this line out without kube-prometheus-stack
   serviceMonitor: {enabled: true}
   alerts: {prometheusRule: {enabled: true}}
 networkPolicy:
+  prometheus:
+    namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+    ports: [9090]
   metricsFrom:                                          # who may scrape the operator and the forecasting service
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
 ```
+
+With its default values, kube-prometheus-stack loads only objects that carry the label of its own release, and reports no
+others. `helm --kubeconfig <file> --kube-context <context> list -A` shows its name. **Check that it worked:** after a few
+minutes the page `/rules` of your Prometheus lists the group `predictive-autoscaler`, and
+`up{job="pa-predictive-autoscaler-operator-metrics"}` is 1.
 
 What each alert means and what to do: [user guide, Alerts](user-guide.md#alerts).
 
@@ -345,8 +425,8 @@ The alerts named here are the ones from section 6.
 | The forecasting service is down, slow or restarting | The reactive rule scales, from the next decision on. One decision waits for it for at most five seconds. |
 | Yesterday's data has a gap | No forecast for those minutes. The reactive rule scales. |
 | The forecast is wrong, for example because yesterday had a single event | At most `prediction.predictiveExtra` pods too many, never too few for the traffic now. After a day on which it lost, it stays out of the next one, and it comes back only while the last week pays. |
-| **The metrics store is down, or the query returns nothing** | **The pod count is held.** More traffic is not followed until the rate can be measured again. `TelemetryAvailable=False`, and an alert after ten minutes. |
-| The Deployment's pods lose readiness | No pod is removed while too few are ready to serve the demand (`ScaleDownReadiness=True`): the low rate then does not mean low demand. |
+| **The metrics store is down or behind, the counter has disappeared, or the query answers nothing for another reason** | **The pod count is held.** More traffic is not followed until the rate can be measured again. `TelemetryAvailable=False`, and an alert after ten minutes. This needs the guard in the query (section 3). |
+| The Deployment's pods lose readiness | No pod is removed while a quarter of them or more are out, or while the ready ones are no more than the measured rate needs (`ScaleDownReadiness=True`): the low rate then does not mean low demand. |
 | New pods cannot be scheduled, or a quota is reached | `ScaleOutBlocked=True`, and an alert after ten minutes. |
 | The traffic needs more than `maxReplicas` | The count stays at `maxReplicas`. `ScalingLimited=True`, and an alert after ten minutes. |
 | The operator is down or restarts | Nothing is scaled until it is back. The evidence continues, and no pod is removed in the first ten minutes. |

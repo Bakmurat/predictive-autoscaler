@@ -45,7 +45,12 @@ type metricsStoreParity struct {
 	UserInformation    string            `json:"user_information"`
 	HeadersTwice       string            `json:"headers_twice"`
 	HeadersNotAMap     string            `json:"headers_not_a_map"`
-	Credentials        []struct {
+	URLs               []struct {
+		Name string `json:"name"`
+		URL  string `json:"url"`  // what follows the store's host and port in prometheus.url
+		Base string `json:"base"` // the path the query API is asked under
+	} `json:"urls"`
+	Credentials []struct {
 		Name          string            `json:"name"`
 		Files         map[string]string `json:"files"`
 		Authorization string            `json:"authorization"`
@@ -68,8 +73,8 @@ func readMetricsStoreParity(t *testing.T) metricsStoreParity {
 	if err := json.Unmarshal(raw, &p); err != nil {
 		t.Fatal(err)
 	}
-	if len(p.Credentials) < 20 || len(p.Headers) < 30 || p.NotUsable == "" {
-		t.Fatalf("the parity table is incomplete: %d credentials, %d headers", len(p.Credentials), len(p.Headers))
+	if len(p.Credentials) < 20 || len(p.Headers) < 30 || len(p.URLs) < 5 || p.NotUsable == "" {
+		t.Fatalf("the parity table is incomplete: %d credentials, %d headers, %d urls", len(p.Credentials), len(p.Headers), len(p.URLs))
 	}
 	return p
 }
@@ -210,6 +215,30 @@ func TestTheStoreHeadersFollowTheParityTable(t *testing.T) {
 		if _, err := measure(storeAt(t, "http://127.0.0.1:1", map[string]string{"PROMETHEUS_HEADERS": raw})); err == nil ||
 			!strings.HasSuffix(err.Error(), p.NotUsable+want) {
 			t.Fatalf("%s: %v, want %q", raw, err, want)
+		}
+	}
+}
+
+// Prometheus answers a path with a doubled slash with a redirect, which is followed only without credentials and headers: a
+// prometheus.url copied with its final slash stopped every measurement as soon as one of them was set.
+func TestAFinalSlashOfTheStoreURLIsIgnored(t *testing.T) {
+	for _, tc := range readMetricsStoreParity(t).URLs {
+		for name, env := range map[string]map[string]string{
+			"no access settings": nil,
+			"a token":            {"PROMETHEUS_AUTH_DIR": secretDir(t, map[string]string{"token": "tok-1"})},
+			"a header":           {"PROMETHEUS_HEADERS": `{"X-Scope-OrgID":"team-a"}`},
+		} {
+			t.Run(tc.Name+"/"+name, func(t *testing.T) {
+				seen := &storeSeen{}
+				srv := httptest.NewServer(measuring(seen))
+				t.Cleanup(srv.Close)
+				if rpm, err := measure(storeAt(t, srv.URL+tc.URL, env)); err != nil || rpm != 60 {
+					t.Fatalf("rate %v, error %v", rpm, err)
+				}
+				if len(seen.reqs) != 1 || seen.reqs[0].URL.Path != tc.Base+"/api/v1/query" {
+					t.Fatalf("%d requests, the first for %s, want one for %s/api/v1/query", len(seen.reqs), seen.reqs[0].URL.Path, tc.Base)
+				}
+			})
 		}
 	}
 }

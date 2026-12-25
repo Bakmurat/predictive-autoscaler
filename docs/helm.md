@@ -21,7 +21,8 @@ the cluster's version itself.
 
 ```yaml
 prometheus:
-  url: http://prometheus-server.monitoring.svc:80   # Prometheus, VictoriaMetrics vmselect, Thanos Query, ...
+  url: http://prometheus-server.monitoring.svc:80   # Prometheus, VictoriaMetrics vmselect, Thanos Query, ...: its Service
+                                                     # and port (kube-prometheus-stack: ...-prometheus, port 9090)
                                                      # credentials, tenant header, private CA: see the next section
 networkPolicy:
   prometheus:                                        # where Prometheus runs (or set networkPolicy.enabled: false)
@@ -56,12 +57,13 @@ the credential out of your shell history:
 ```sh
 kubectl --kubeconfig <file> --context <context> create namespace predictive-autoscaler
 kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler create secret generic metrics-store \
-  --from-file=token=./token              # or: --from-file=username=./username --from-file=password=./password
+  --from-file=token=./token
 kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler create secret generic metrics-store-ca \
   --from-file=ca.crt=./ca.crt
 ```
 
-Then the values:
+For a user name and a password, give `--from-file=username=./username --from-file=password=./password` in place of the
+token. Then the values:
 
 ```yaml
 prometheus:
@@ -89,7 +91,7 @@ networkPolicy:
   With credentials or headers set, an error does not show the store's own error text (it may repeat the request). To see
   it, run `status.metricSource.query` yourself.
 - **Redirects are not followed** with credentials or headers set, because the headers would go to the new address too.
-  Set `prometheus.url` to the address that answers.
+  Set `prometheus.url` to the address that answers (slashes at its end do not matter).
 - **No credentials in the URL.** `https://user:password@host` is refused: it would stand in the pod spec in plain text.
 - **Use `https`** for a store outside the cluster. With an `http` URL the credentials travel unencrypted; this is
   allowed for a store inside the cluster, and the install notes say so.
@@ -208,6 +210,8 @@ operator:
 
   ```
   kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
+  # from a release, without a checkout:
+  helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z | kubectl apply --server-side --force-conflicts -f -
   ```
 
   `--force-conflicts` is needed because Helm created the CRD with another field manager; without it the apply stops on
@@ -339,8 +343,10 @@ The forecasting service and the trainer share the model volume.
 - **No trainers:** fits run inside the service on a bounded worker (one process, 30 s, 384 MiB address space); the
   training CronJobs are not rendered, and `training.targets` with this engine is refused.
 - **Switching:** the Deployment, Service and operator URL stay the same in both profiles, and each profile's claim is
-  kept (`helm.sh/resource-policy: keep`) when the other one is installed, so an upgrade to `statistical` and a rollback
-  to `legacyLstm` both find their volume again.
+  kept (`helm.sh/resource-policy: keep`) when the other one is installed, so both engines find their volume again. Go
+  back to `legacyLstm` with `helm upgrade -f <your old values>`. `helm rollback` needs Helm 3.22 or later for this:
+  earlier versions stop with `no PersistentVolumeClaim with the name ... found`, mark the release failed and change
+  nothing.
 - **Checks:** `hack/sbom-check-statistical.py` checks the pinned requirements and the Dockerfile offline (part of the
   test suite); with `--image <ref>` it lists the built image's packages and shared libraries and imports the service
   with TensorFlow blocked (needs docker: a release gate). `hack/statistical-envelope.py` estimates memory, CPU, latency
@@ -507,10 +513,24 @@ Operator) scrapes the operator (port 8080) and the forecasting service (port 800
 `exported_namespace` even for a workload outside the chart's namespace. Both add `pa_install_namespace`, the namespace
 the chart is installed in; together with `job` (the Service name) it identifies one installation.
 
+**A monitoring operator loads only the objects that its selectors match, and reports no other.** `metrics.labels` puts
+labels on all of them, the scrape objects and the rule objects. kube-prometheus-stack with its default values needs its
+own release name there; without it nothing is scraped, and no alert exists:
+
+```yaml
+metrics:
+  labels: {release: <release name of your kube-prometheus-stack>}
+```
+
+Then look in Prometheus: `up{job="pa-predictive-autoscaler-operator-metrics"}` is 1 (for a release named `pa`), and the
+page with the rules lists the group `predictive-autoscaler`.
+
 The operator exports every autoscaler's conditions as `predictive_autoscaler_condition{namespace, autoscaler, type,
 status}`: 1 for the current status (`True`, `False` or `Unknown`), 0 for the other two, in the style of
 kube-state-metrics. `predictive_autoscaler_forecasting_enabled{namespace, autoscaler}` is 1 unless
-`spec.prediction.enabled` is false. The series are removed with the autoscaler.
+`spec.prediction.enabled` is false. All series of an autoscaler are removed with it. Those labelled with the target
+(`application`) instead of the autoscaler are removed too when it gets another target; they stay while a second autoscaler
+has the same target.
 
 ### Dashboard
 
@@ -535,13 +555,14 @@ installation's metrics (its `job` and `pa_install_namespace`), and every alert c
 | Alert | Fires when | Default `for` | Severity |
 |---|---|---|---|
 | `PredictiveAutoscalerNotReady` | `Ready` is not True (reconciles fail) | `notReadyFor` 15m | warning |
-| `PredictiveAutoscalerTelemetryUnavailable` | the request rate cannot be measured, so the replica count is held | `telemetryFor` 10m | warning |
-| `PredictiveAutoscalerForecastUnavailable` | no forecast is used. Legacy engine: expected until the first training has enough history. Statistical engine: the forecasting service or its data is missing, or the forecast is not trusted. Never for `spec.prediction.enabled: false`, nor while a central forecast is not used for a normal reason (`EvidenceCollecting`, `NoNetBenefit`, `NotReleased`, `NotEvaluated`). Label `fallback`: `reactive` (decisions use the measured rate) or `capacity_hold` (no per-replica capacity: nothing is forecast or calculated and the count is held; set `capacityPerReplica`) | `forecastFor` 2h | info |
+| `PredictiveAutoscalerTelemetryUnavailable` | the request rate cannot be measured, so the replica count is held. Never for a target paused at 0 replicas | `telemetryFor` 10m | warning |
+| `PredictiveAutoscalerForecastUnavailable` | no forecast is used. Legacy engine: expected until the first training has enough history. Statistical engine: the forecasting service or its data is missing, or the forecast is not trusted. Never for `spec.prediction.enabled: false` or a target paused at 0 replicas, nor while a central forecast is not used for a normal reason (`EvidenceCollecting`, `NoNetBenefit`, `NotReleased`, `NotEvaluated`). Label `fallback`: `reactive` (decisions use the measured rate) or `capacity_hold` (no per-replica capacity: nothing is forecast or calculated and the count is held; set `capacityPerReplica`) | `forecastFor` 2h | info |
 | `PredictiveAutoscalerConflict` | another replica writer targets the Deployment of an autoscaler in mode `Active`, so the operator writes nothing. Never in Recommend mode: running beside an HPA to compare the two is a normal use | `conflictFor` 5m | warning |
 | `PredictiveAutoscalerNotScaling` | mode `Active`, but `ScalingActive` is False: the replica count does not follow the demand (`CheckFailed`, `TargetNotAllowed`, `CapacityMissing`, a failing reconcile). Never for a paused target, a conflict or a missing request rate, which the alerts above cover | `notScalingFor` 10m | warning |
 | `PredictiveAutoscalerScaleOutBlocked` | pods of the target cannot be scheduled or created (`ScaleOutBlocked`) | `scaleOutBlockedFor` 10m | warning |
-| `PredictiveAutoscalerAtMaximum` | the demand needs more than `maxReplicas` (`ScalingLimited`) | `atMaximumFor` 10m | warning |
+| `PredictiveAutoscalerAtMaximum` | the demand needed more than `maxReplicas` in at least half of the last ten minutes (`ScalingLimited`). A lasting shortage fires it after about 15 minutes, demand around the maximum a little later | `atMaximumFor` 10m | warning |
 | `PredictiveAutoscalerModelStale` | forecasts in the last hour came from a model whose training cutoff is older than `modelStaleHours` (26) | 15m | warning |
+| `PredictiveAutoscalerNotDeciding` | the operator is scraped, but its last decision for the autoscaler (`predictive_autoscaler_last_decision_timestamp_seconds`) is older than `decisionStaleMinutes` 10, or lies in the future because its clock was changed. Never while `Ready` is False. With `spec.prediction.updateIntervalSeconds` above 600, raise the value | 2m | critical |
 | `PredictiveAutoscalerOperatorDown` | no operator scrape target is up (down or missing); a healthy scrape does not prove reconciles succeed, which `NotReady` covers | `absentFor` 10m | critical |
 | `PredictiveAutoscalerForecasterDown` | no forecaster scrape target is up | `absentFor` 10m | warning |
 | `PredictiveAutoscalerForecastJournalUnhealthy` | the statistical forecaster's journal has been unhealthy (`predictive_autoscaler_forecaster_journal_unhealthy_since_seconds` present) although the service retries by itself; never with `forecaster.engine: legacyLstm` | `journalFor` 15m | warning |
