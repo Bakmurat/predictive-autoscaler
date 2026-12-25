@@ -14,6 +14,9 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
 
@@ -125,8 +128,9 @@ func TestAFreshInstallUsesTheForecastFromTheRecordedDemand(t *testing.T) {
 	if d := st.Days[7]; d.MeasuredSeconds != 43200 || d.HistorySeconds != 43080 || d.ObservedSeconds != 120 {
 		t.Fatalf("today goes on live: %+v", d)
 	}
-	// A restart continues from the published days and report, and has nothing to ask.
+	// A restart continues from the published days and report, and has nothing to ask. The minute over it is observed, not compared.
 	f.r.central, f.r.scaleStates = nil, map[string]*scaleState{}
+	st.Days[7].ObservedSeconds = 180
 	if again, _ := f.decide(t, 3); !again.InUse || !reflect.DeepEqual(again.Days, st.Days) || !reflect.DeepEqual(again.History, st.History) || rec.asked.Load() != 1 {
 		t.Fatalf("after a restart: asked %d, %+v", rec.asked.Load(), again)
 	}
@@ -544,6 +548,283 @@ func TestNoHistoryIsAskedForWhileTheEvidenceStands(t *testing.T) {
 	}
 	if st, _ := f.decide(t, 53); st.History.ShortageCost != 140 || st.Reason != "NetBenefit" {
 		t.Fatalf("%+v", st)
+	}
+}
+
+// Codex's probe: for its first twenty minutes a new autoscaler has no lead, and the operator sees two of its seven pods out of
+// service. The pods come back, another process takes over, and the next day there is a lead. That day would be the third one with
+// a profit, but its recorded rate is what five pods could serve. It changes nothing when the operator is restarted again and again
+// in the outage, or when its clock is far ahead for two minutes after it.
+func TestAnOutageBeforeTheFirstLeadIsNoEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		outage, restart, ahead int // minutes: how long, how often (0: not once) and how far (0: the clock is right)
+		reason                 string
+	}{
+		{20, 0, 0, "EvidenceCollecting"}, {16, 5, 0, "EvidenceCollecting"}, {20, 1, 0, "EvidenceCollecting"},
+		{20, 0, 90, "EvidenceCollecting"}, {20, 0, 125, "EvidenceCollecting"}, {20, 3, 720, "EvidenceCollecting"},
+		{14, 0, 0, "NetBenefit"}, {14, 3, 720, "NetBenefit"}, // 14 minutes are less than 1 % of the day
+	} {
+		f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			five := int32(5)
+			a.Spec.Prediction.HistoryDays, a.Spec.Behavior.Startup = &five, nil
+		})
+		serve := serveReplicaSetPods(t, f)
+		setReplicas(t, f.r, f.req, 7)
+		serve(lostPods(2)...)
+		setReadyPods(t, f.r, f.req, 5)
+		restart := func() { f.r.central, f.r.startupTrackers, f.r.scaleStates = nil, nil, map[string]*scaleState{} }
+		for m := 0; m <= tc.outage; m++ {
+			if tc.restart > 0 && m%tc.restart == 0 {
+				restart()
+			}
+			st, _ := f.decide(t, m)
+			if m == 0 {
+				if len(st.Days) != 0 || st.ObservedFrom == nil || !st.ObservedFrom.Time.Equal(f.now) {
+					t.Fatalf("the first decision: %+v", st)
+				}
+				continue
+			}
+			want := autoscalerv1alpha1.CentralForecastDay{Date: "2026-11-06", ObservedSeconds: int64(60 * m), OutageSeconds: int64(60 * m)}
+			if st.Reason != "NotEvaluated" || st.Basis != "" || len(st.Days) != 1 || st.Days[0] != want || !st.ObservedUntil.Time.Equal(f.now) {
+				t.Fatalf("minute %d without a lead: %+v", m, st)
+			}
+		}
+		serve()
+		setReadyPods(t, f.r, f.req, 7)
+		for m := tc.outage + 1; tc.ahead > 0 && m <= tc.outage+70; m++ { // an hour later the operator knows which clock is right
+			wrong := 0
+			if m <= tc.outage+2 {
+				wrong = tc.ahead
+			}
+			f.decide(t, m+wrong)
+		}
+		restart()
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			a.Spec.Behavior.Startup = &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: int32Ptr(120)}
+		})
+		st, _ := f.decide(t, 1440)
+		if want := (autoscalerv1alpha1.CentralForecastDay{Date: "2026-11-06", OutageSeconds: int64(60 * tc.outage)}); st.Basis == "" ||
+			!st.ObservedFrom.Time.Equal(f.now) || len(st.Days) != 1 || st.Days[0] != want {
+			t.Fatalf("%+v: the first basis begins with the outage: %+v", tc, st)
+		}
+		st, d := f.decide(t, 1441)
+		replayed := map[string]int64{}
+		for _, day := range st.Days {
+			replayed[day.Date] = day.HistorySeconds
+			if day.Date == "2026-11-06" && (day.OutageSeconds != int64(60*tc.outage) || day.ObservedSeconds != 0) {
+				t.Errorf("%+v: %+v", tc, day)
+			}
+		}
+		if rec.asked.Load() != 1 || st.Reason != tc.reason || (d.DesiredReplicas == 7) != (tc.reason == "NetBenefit") || replayed["2026-11-05"] != 86340 ||
+			(replayed["2026-11-06"] == 86340) != (tc.reason == "NetBenefit") {
+			t.Errorf("%+v: %d are asked for, %+v", tc, d.DesiredReplicas, st)
+		}
+		if excluded := strings.Contains(st.Message, "2026-11-06 0 % (0.3 h of outage before this evidence began)"); excluded != (tc.reason != "NetBenefit") {
+			t.Errorf("%+v: %q", tc, st.Message)
+		}
+	}
+}
+
+// An outage belongs to a workload. When the autoscaler gets another Deployment and with it another query, what the first one went
+// through is not held against the second, and its day is replayed. The recording of the same query has the outage in it, whatever
+// Deployment is behind it now, and so has another query of the same Deployment.
+func TestAnOutageStaysWithItsWorkload(t *testing.T) {
+	const query = "sum(rate(requests_total[2m]))"
+	own := &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: query}
+	for name, tc := range map[string]struct {
+		before, after *autoscalerv1alpha1.MetricSource // nil: the preset, which names the Deployment
+		retarget      bool
+		kept          bool
+	}{
+		"another Deployment":                       {nil, nil, true, false},
+		"another Deployment behind the same query": {own, own, true, true},
+		"another query of the same Deployment":     {nil, own, false, true},
+	} {
+		for _, first := range []bool{true, false} { // before the first lead, and after it
+			for _, restart := range []bool{false, true} {
+				f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+					a.Spec.Metrics.Requests.Source = tc.before
+					if first {
+						a.Spec.Behavior.Startup = nil
+					}
+				})
+				rec.fail = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }
+				serve := serveReplicaSetPods(t, f)
+				setReplicas(t, f.r, f.req, 7)
+				dep := targetOf(t, f)
+				other := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: dep.Name + "-other", Namespace: dep.Namespace, UID: "other"}, Spec: *dep.Spec.DeepCopy()}
+				if err := f.r.Create(context.Background(), other); err != nil {
+					t.Fatal(err)
+				}
+				serve(lostPods(2)...)
+				setReadyPods(t, f.r, f.req, 5)
+				for m := 0; m <= 20; m++ {
+					f.decide(t, m)
+				}
+				serve()
+				setReadyPods(t, f.r, f.req, 7)
+				f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+					a.Spec.Metrics.Requests.Source = tc.after
+					a.Spec.Behavior.Startup = &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: int32Ptr(120)}
+					if tc.retarget {
+						a.Spec.TargetDeployment.Name = other.Name
+					}
+				})
+				if restart {
+					f.r.central, f.r.startupTrackers, f.r.scaleStates = nil, nil, map[string]*scaleState{}
+				}
+				rec.fail = nil
+				f.decide(t, 30) // the pause after the failed request is over
+				st, _ := f.decide(t, 31)
+				today := st.Days[len(st.Days)-1]
+				if want := map[bool]int64{true: 1200}[tc.kept]; today.Date != "2026-11-06" || today.OutageSeconds != want || (today.HistorySeconds == 0) != tc.kept ||
+					st.Days[0].HistorySeconds != 86340 {
+					t.Errorf("%s, before the first lead %v, restart %v: %+v", name, first, restart, today)
+				}
+			}
+		}
+	}
+}
+
+// The API server refuses every write, so the reconcile ends early each time. What the evidence saw meanwhile, here an outage, is
+// published all the same: another process would replay the day otherwise. And the recorded demand is asked for, as the first message
+// says.
+func TestTheEvidenceIsPublishedWhileTheWriteFails(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, nil)
+	serve := serveReplicaSetPods(t, f)
+	setReplicas(t, f.r, f.req, 7)
+	serve(lostPods(2)...)
+	setReadyPods(t, f.r, f.req, 5)
+	vmServer(t, rateBody(t, "6000"), 200) // needs ten
+	failingScaleWrites(f.r, -1)
+	for m := 0; m <= 20; m++ {
+		st, d := f.decide(t, m)
+		if d.Action != "scale_error" || f.cond(t, "Ready").Reason != "ScalingError" || st == nil || st.Basis != f.evidence(t).basis || rec.asked.Load() != 1 {
+			t.Fatalf("minute %d: %s, asked %d, %+v", m, d.Action, rec.asked.Load(), st)
+		}
+		if m == 0 {
+			if st.Reason != "EvidenceCollecting" || !strings.HasSuffix(st.Message, "the recorded demand is replayed with the next forecast") {
+				t.Fatalf("the first decision: %+v", st)
+			}
+			continue
+		}
+		if today := st.Days[len(st.Days)-1]; st.Reason != "NetBenefit" || st.History == nil || len(st.Days) != 8 || today.Date != "2026-11-06" ||
+			today.ObservedSeconds != int64(60*m) || today.OutageSeconds != int64(60*m) {
+			t.Fatalf("minute %d: %+v", m, st)
+		}
+	}
+	serve() // the outage is over, and the demand too: the refused write is a scale-down now
+	setReadyPods(t, f.r, f.req, 7)
+	vmServer(t, rateBody(t, "600"), 200)
+	refused := 0
+	for m := 21; m <= 35; m++ {
+		st, d := f.decide(t, m)
+		if d.Action == "scale_error" {
+			refused++
+		}
+		if today := st.Days[len(st.Days)-1]; !st.ObservedUntil.Time.Equal(f.now) || today.ObservedSeconds != int64(60*m) || today.OutageSeconds != 1200 {
+			t.Fatalf("minute %d: %s, %+v", m, d.Action, st)
+		}
+	}
+	if refused < 3 { // the windows, and then the cooldown after each: nobody knows whether it was applied
+		t.Fatalf("setup: %d scale-downs were refused", refused)
+	}
+}
+
+// Codex's probe: an operator comes back a minute after midnight. The replay ends before midnight, so it fills yesterday and nothing
+// of today. Then the clock is set back by five minutes, or by days. Yesterday is there whole and does not grow, also not for another
+// process that knows only the status, and no date is listed twice.
+func TestAReplayedDayDoesNotGrowWhenTheClockGoesBack(t *testing.T) {
+	for _, back := range []int{5, 720, 2150} { // minutes: into yesterday, to its noon, and to the day before
+		for _, restart := range []bool{false, true} {
+			f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, nil) // noon of 2026-11-06
+			rec.fail = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }
+			f.decide(t, 0)
+			f.decide(t, 1)
+			f.r.central, f.r.scaleStates, rec.fail = nil, map[string]*scaleState{}, nil
+			f.decide(t, 2161)
+			yesterday := func(st *autoscalerv1alpha1.CentralForecastStatus) (day autoscalerv1alpha1.CentralForecastDay) {
+				dates := map[string]bool{}
+				for _, d := range st.Days {
+					if dates[d.Date] {
+						t.Fatalf("back by %d min, restart %v: %s is listed twice: %+v", back, restart, d.Date, st.Days)
+					}
+					if dates[d.Date] = true; d.Date == "2026-11-07" {
+						day = d
+					}
+				}
+				return day
+			}
+			var st *autoscalerv1alpha1.CentralForecastStatus
+			for m := 2161 - back; m < 2161-back+4; m++ {
+				if st, _ = f.decide(t, m); restart && m == 2161-back {
+					f.r.central = nil
+				}
+				if d := yesterday(st); d.HistorySeconds != 86340 || d.MeasuredSeconds != 86340 || d.ObservedSeconds != 0 || d.OutageSeconds != 0 {
+					t.Fatalf("back by %d min, restart %v, at %s: %+v", back, restart, f.now, st)
+				}
+			}
+			if want := time.Date(2026, 11, 8, 0, 0, 0, 0, time.UTC); !st.ObservedUntil.Time.Equal(want) {
+				t.Fatalf("back by %d min, restart %v: the days reach until %s, want %s", back, restart, st.ObservedUntil, want)
+			}
+			if back == 5 { // and the new day begins with its first second
+				f.decide(t, 2160)
+				st, _ := f.decide(t, 2161)
+				if n := len(st.Days); st.Days[n-1].Date != "2026-11-08" || st.Days[n-1].ObservedSeconds != 70 || yesterday(st).MeasuredSeconds != 86340 {
+					t.Fatalf("restart %v, the new day: %+v", restart, st.Days)
+				}
+			}
+		}
+	}
+}
+
+// evidenceBasis is the identity that the evidence of a has: with the present rule's name, or (old) as it was before rules had one.
+func evidenceBasis(a *autoscalerv1alpha1.PredictiveAutoscaler, old bool) string {
+	id := map[string]interface{}{"schema": "central-forecast-evidence/v3", "policy_schema": v2PolicySchema,
+		"target_uid": a.Status.MetricSource.TargetUID, "query_sha256": a.Status.MetricSource.SHA256,
+		"settings_sha256": a.Status.Prediction.SettingsSHA256, "lead_basis": a.Status.Prediction.LeadBasis,
+		"min": int64(a.Spec.MinReplicas), "max": int64(a.Spec.MaxReplicas), "capacity_rpm": v2FormatRPS(600), "headroom_percent": int64(10),
+		"demand_memory_seconds": int64(0), "max_extra_replicas": int64(2), "max_extra_percent": int64(50)}
+	if old {
+		id["schema"] = "central-forecast-evidence/v2"
+		delete(id, "policy_schema")
+	}
+	return v2Hash(id)
+}
+
+// The operator is upgraded, and its scale-down rule is another one. What the forecast cost under the old rule says nothing: the days
+// that paid go, also those that were watched. They are replayed under the new rule, but for the one with an outage.
+func TestEvidenceOfTheOldRuleStartsAgain(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, nil)
+	f.decide(t, 0)
+	f.evidence(t).days = goodDays(f.now, 600, 60000)
+	f.evidence(t).days[0].outage = 900
+	if st, _ := f.decide(t, 1); st.Reason != "NetBenefit" || !st.InUse {
+		t.Fatalf("setup: %+v", st)
+	}
+	a := f.pa(t)
+	if a.Status.CentralForecast.Basis != evidenceBasis(a, false) {
+		t.Fatal("the basis is not the rule and every input of it")
+	}
+	a.Status.CentralForecast.Basis = evidenceBasis(a, true)
+	if err := f.r.Status().Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	f.r.central, f.r.scaleStates = nil, map[string]*scaleState{}
+	scaleTo(t, f, 5)
+	st, d := f.decide(t, 2)
+	if want := (autoscalerv1alpha1.CentralForecastDay{Date: "2026-11-03", OutageSeconds: 900}); st.Reason != "EvidenceCollecting" || st.InUse ||
+		d.DesiredReplicas != 5 || st.Basis == a.Status.CentralForecast.Basis || st.History != nil || len(st.Days) != 1 || st.Days[0] != want {
+		t.Fatalf("the first decision after the upgrade: %d are asked for, %+v", d.DesiredReplicas, st)
+	}
+	st, _ = f.decide(t, 3)
+	if rec.asked.Load() != 2 || st.Reason != "NetBenefit" || len(st.Days) != 8 || !strings.HasPrefix(st.Message, "6 measured days") {
+		t.Fatalf("asked %d, %+v", rec.asked.Load(), st)
+	}
+	for i, d := range st.Days[:7] {
+		if whole := d.HistorySeconds == 86340 && d.ShortageSavedSeconds != 600; d.ObservedSeconds != 0 || whole == (d.Date == "2026-11-03") {
+			t.Errorf("day %d: %+v", i, d)
+		}
 	}
 }
 

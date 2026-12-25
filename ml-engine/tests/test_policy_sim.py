@@ -34,6 +34,12 @@ def test_the_fixture_is_large_and_exercises_the_policy():
     assert sum(d["cap_binding"] for d in decisions) >= 20
 
 
+def test_both_sides_name_the_same_rule():
+    """The operator's evidence and the costs here are kept apart by the rule's name (Go v2PolicySchema). A changed rule needs a
+    new one, or evidence of the old rule goes on under the new one."""
+    assert json.loads(FIXTURE.read_text())["policy_schema"] == P.POLICY_SCHEMA
+
+
 @pytest.mark.parametrize("i", range(81))
 def test_the_python_replay_matches_the_operators_decisions(i):
     c = cases()[i]
@@ -59,6 +65,16 @@ def test_a_demand_memory_holds_the_recent_peak_and_a_fresh_one_holds_everything(
     assert got[:20] == [3] * 20 and min(plain[:20]) == 1         # an incomplete memory keeps the count
     assert got[25:50] == [5] * 25                                # held 1200 s, then the 300 s scale-down window
     assert got[-1] == 1 and plain[25:32].count(5) == 7 and plain[40] == 1
+
+
+def test_what_was_asked_for_holds_pods_for_five_minutes_and_adds_none():
+    """Go TestWhatWasAskedForAddsNoPodsAndEnds; a minute before: the clock was set back."""
+    for after, current, want in ((0, 12, 10), (0, 10, 9), (0, 6, 6), (299, 10, 9), (300, 10, 8), (-60, 10, 8)):
+        state = P._State(-3600)
+        state.below_since = -3600
+        state.ask(0, 9)
+        state.ask(after, 5)
+        assert P._scale_down_target(state, after, current, 5) == want, (after, current)
 
 
 def test_the_policy_fingerprint_changes_only_with_a_demand_memory():

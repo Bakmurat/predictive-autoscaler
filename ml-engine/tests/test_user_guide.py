@@ -213,6 +213,15 @@ def test_the_docs_index_and_the_readme_link_the_guide():
     assert "(docs/user-guide.md)" in "\n".join((ROOT / "README.md").read_text().splitlines()[:10])
 
 
+@pytest.mark.parametrize("name", ["configuration", "helm", "upgrading", "user-guide"])
+def test_five_minutes_are_not_all_that_a_wrong_forecast_costs(name):
+    """What a decision asked for stays for five minutes, and then its pods go step by step. Whoever reads of the five
+    minutes reads the rest, too."""
+    text = " ".join((ROOT / "docs" / f"{name}.md").read_text().split())
+    (after,) = re.findall(r"(?:of the last (?:5|five) minutes asked for|asked for stays? for five minutes)(.{300})", text)
+    assert "step by step" in after, after
+
+
 def test_every_metric_the_guide_names_is_exported_by_the_operator():
     named = set(re.findall(r"predictive_autoscaler_[a-z0-9_]*[a-z0-9]", GUIDE.read_text()))
     exported = operator_metric_names() | forecaster_metric_names()

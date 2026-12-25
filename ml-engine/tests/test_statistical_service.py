@@ -939,8 +939,9 @@ def test_a_lab_answer_never_outlives_its_qualification(tmp_path):
 
 
 def test_costs_follow_late_truth_receipts_and_survive_a_restart(tmp_path, monkeypatch):
-    # Codex r2 on #27: the cost cache must be bound to every replay input, not just the pair count and span.
-    pa = policy_pa()
+    # Codex r2 on #27: the cost cache must be bound to every replay input, not just the pair count and span. The truth is what
+    # was observed with this autoscaler's settlement, not with the default one.
+    pa = policy_pa(settlementSeconds=60)
     svc, out = drive(tmp_path, pa, 130, until=lambda b: bool(b["costs"]))
     last = out[-1][1]
     assert last["costs"], "the run reached the cost replay"
@@ -998,6 +999,76 @@ def test_a_lead_that_grows_keeps_one_copy_of_the_observations(tmp_path):
         sizes.append(len(svc.store.observations(observed(svc), 0, 10 ** 11)))
     assert len(epochs) == 9 and sizes == [days * 86400 // DT + i for i in range(9)]
     svc.close()
+
+
+class Settling:
+    """Autoscalers of one query on one grid that differ in settlementSeconds, asked one after the other `after` seconds after
+    every origin. The store shows 1 RPS for the first two minutes after a time and 100 RPS from then on."""
+
+    def __init__(self, path, *settlements, after=10):
+        self.path, self.clock, self.after = path, ManualClock(T0 * 1000), after
+        self.pas = {f"pa-{s}": pa_object(dict(PREDICTION, settlementSeconds=s), uid=f"uid-{s}") for s in settlements}
+        self.start()
+
+    def get(self, path):
+        return self.pas.get(path.rsplit("/", 1)[1], {"metadata": {"uid": "dep-uid"}})
+
+    def start(self):
+        self.store = Backend(value=lambda t: 100.0 if self.clock.now_ms() / 1000 >= t + 120 else 1.0)
+        self.svc, _ = make(self.path, reader=self, clock=self.clock, store_id="journal-1", backend=self.store)
+
+    def run(self, origins):
+        for i in origins:
+            for name, pa in self.pas.items():
+                self.clock.set(max(self.clock.now_ms(), (T0 + i * DT + self.after) * 1000))
+                self.svc.predict(dict(body(T0 + i * DT, c.resolve_settings(pa).fingerprint()), autoscaler_name=name,
+                                      autoscaler_uid=pa["metadata"]["uid"]))
+
+    def truths(self, settlement):
+        """{decision origin: the measured peak its window was scored with, None when it was not} for one of them."""
+        ek = c.bind_request(dict(body(T0, c.resolve_settings(self.pas[f"pa-{settlement}"]).fingerprint()),
+                                 autoscaler_name=f"pa-{settlement}", autoscaler_uid=f"uid-{settlement}"), self,
+                            watch=CLUSTER_WIDE, now_ms=T0 * 1000 + 10_000).evidence_key
+        return {self.svc.store.get_issuance_by_id(o.issuance_id).key.decision_origin: o.payload().get("y_window_max_rps")
+                for o in self.svc.store.outcomes_after(ek, 0)}
+
+
+@pytest.mark.parametrize("after", [10, 40, 100])                         # so each settlement is told from the next one once
+@pytest.mark.parametrize("order", [(0, 30, 60, 120), (120, 60, 30, 0)])
+@pytest.mark.parametrize("restart", [None, 5])
+def test_the_truth_of_one_settlement_is_not_anothers(tmp_path, order, restart, after):
+    """Codex's probe: the autoscaler that takes every sample at once journaled its 1 RPS first, and the one that waits for the
+    settled 100 RPS was scored with it. A sample is final for each at its own time, also in another process."""
+    together = Settling(tmp_path / "together", *order, after=after)
+    alone = {s: Settling(tmp_path / f"alone-{s}", s, after=after) for s in order}
+    for one in (together, *alone.values()):
+        one.run(range(restart or 0))
+        if restart:
+            one.svc.close()
+            one.start()
+        one.run(range(restart or 0, 12))
+    for s in order:
+        got, want = together.truths(s), 1.0 if s <= after else 100.0
+        assert got == alone[s].truths(s) and len(got) >= 7 and set(got.values()) == {want}, (s, got)
+
+
+def test_observations_from_before_the_settlement_was_part_of_their_name_are_not_used(tmp_path, monkeypatch):
+    """They hold what the first of several autoscalers received, whatever its settlement was. So a sample that the store has lost
+    since then is missing, and the one window with it has no truth."""
+    import forecasting.service as service_module
+    run = Settling(tmp_path, 0, 120)
+    with monkeypatch.context() as m:
+        m.setattr(service_module, "observed_series", lambda sig, *_: f"signal:{sig.sha256}:{DT}")
+        run.svc.close()
+        run.start()
+        run.run(range(3))
+        run.svc.close()
+    run.start()                                                          # the new version on the same volume
+    assert {v for _, v, _ in run.svc.store.observations(f"signal:{SHA}:{DT}", T0, 10 ** 11)} == {1.0}
+    run.store.missing = {T0 + DT}
+    run.run(range(3, 12))
+    truths = run.truths(120)
+    assert truths.pop(T0) is None and len(truths) >= 6 and set(truths.values()) == {100.0}, truths
 
 
 def history_pa(dt=300, lead=1200, days=3):

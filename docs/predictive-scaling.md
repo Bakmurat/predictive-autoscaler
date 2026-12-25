@@ -378,9 +378,10 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
   create the autoscaler, when you change its settings, and for days it missed whole. The day of the change itself is
   replayed up to that minute and watched from then on. After a change the forecast is out until the replay, usually for a
   minute. The message says when it comes.
-- A day the operator watched is never replaced, even if hours of it are missing: your store does not know that the
-  Deployment was paused or its pods were out. `outageSeconds` is how long a quarter of the pods or more were out. If you
-  change the settings after more than 864 seconds of that, the day is not replayed either, and does not count.
+- As long as the settings stay the same, a day the operator watched is not replaced, even if hours of it are missing: your
+  store does not know that the Deployment was paused or its pods were out. `outageSeconds` is how long a quarter of the
+  pods or more were out. A day with more than 864 seconds of that is not replayed either when you change the settings
+  after it, or when the first forecast comes only after it, and it does not count.
 
 Divide the sum of `extra` over the complete days that count by that of `saved`. The forecast pays when `shortageCost`
 is above the result, unless yesterday alone lost more than 1 % of the pod time: then it stays out for a day. If

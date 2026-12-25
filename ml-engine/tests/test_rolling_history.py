@@ -637,9 +637,45 @@ def test_a_pause_of_more_than_a_day_starts_again():
     store = Store()
     history = rolling(store)
     read(history, store, T0)
-    for pause, queries in ((DAY, 1), (DAY + DT, 4)):                     # one tail over a day; then every day again
+    for pause, queries in ((DAY, 2), (DAY + DT, 4)):                     # a tail of a day and the overlap; then every day again
         asked, now = len(store.queries), history._newest + SETTLE + pause + 1
         assert same(read(history, store, now), full(store, now)) and len(store.queries) - asked == queries
+
+
+@pytest.mark.parametrize("gap,queries", [(23 * 3600 + 40 * 60, 1), (23 * 3600 + 41 * 60, 2), (23 * 3600 + 59 * 60, 2), (DAY, 2)])
+def test_no_query_asks_for_more_than_a_day_of_points(gap, queries):
+    """Codex's probe, a minute grid and an overlap of twenty minutes: after a pause of almost a day the new points and the
+    overlap are more than a day together, up to 1,460 points."""
+    store, size = Store(), dict(interval_s=60, history_seconds=DAYS * DAY)
+    history = rolling(store, **size)
+
+    def ask(now):
+        store.now = now
+        return history.read(now=now, overlap_s=1200, receipt_ms=lambda: now * 1000)
+
+    first = ask(T0)
+    asked, now = len(store.queries), T0 + gap
+    g = ask(now)
+    assert g.end - first.end == gap and same(g, full(store, now, **size)) and g.chunks == queries
+    tail = store.queries[asked:]
+    assert len(tail) == queries and (tail[0][0], tail[-1][1]) == (first.end + 60 - 1200, g.end)
+    assert sum((hi - lo) // 60 + 1 for lo, hi in tail) == (gap + 1200) // 60          # each point once
+    assert max((hi - lo) // 60 + 1 for lo, hi in store.queries) == DAY // 60
+
+
+def test_a_long_tail_that_stops_half_way_goes_on_there():
+    store = Store()
+    history = rolling(store)
+    newest = read(history, store, T0).end
+    now, asked = T0 + DAY, len(store.queries)
+    store.fail = lambda lo, hi: throw(TransportFailure("connection refused")) if hi == newest + DAY else None
+    with pytest.raises(HistoryUnavailable):
+        read(history, store, now)
+    store.fail = None
+    g = read(history, store, now)
+    assert same(g, full(store, now)) and g.chunks == 1
+    half = newest + DT - OVERLAP + DAY - DT                               # the last time of a whole day of points
+    assert store.queries[asked:] == [(newest + DT - OVERLAP, half), (half + DT, g.end), (half + DT - OVERLAP, g.end)]
 
 
 def test_a_clock_that_steps_back_starts_again():

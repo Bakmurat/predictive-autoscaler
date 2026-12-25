@@ -42,7 +42,8 @@ import (
 // The figures are sized, not guaranteed, for about 20 autoscalers on one operator: 20 answers of 250 ms each are one
 // round's refill. With more autoscalers, or slower answers, some requests of a round are not sent; that is the price
 // of the bound. Nothing here limits the other waits of a reconcile (the Kubernetes API: the startup lists, 3 s each;
-// the coexistence check, 10 s; the identity guard, 5 s; the scale write, 10 s), which are bounded per reconcile only.
+// the coexistence check, 10 s; the identity guard, 5 s; the scale write, 10 s; the status after a failed one, 10 s), which
+// are bounded per reconcile only.
 //
 // When a request is not sent, or runs out of its deadline (it is then cancelled), the reconcile continues as after any
 // failed request. Forecast: a v1 cached forecast under predictionStaleMax may stand in, otherwise the decision is

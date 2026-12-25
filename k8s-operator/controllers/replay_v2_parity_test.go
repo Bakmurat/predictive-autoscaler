@@ -128,27 +128,35 @@ func firstDownAfterGap(t *testing.T, c v2ParityCase) int {
 func TestV2PolicyParityFixtures(t *testing.T) {
 	got := v2ParityCases()
 	blob, err := json.Marshal(map[string]interface{}{ // compact: generated data, about half the indented size
-		"generated_by": "k8s-operator/controllers/replay_v2_parity_test.go (replayV2, seed 2808)", "cases": got})
+		"generated_by":  "k8s-operator/controllers/replay_v2_parity_test.go (replayV2, seed 2808)",
+		"policy_schema": v2PolicySchema, "cases": got})
 	if err != nil {
 		t.Fatal(err)
 	}
+	raw, err := os.ReadFile(v2PolicyParityFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var file struct {
+		PolicySchema string         `json:"policy_schema"`
+		Cases        []v2ParityCase `json:"cases"`
+	}
+	if err := json.Unmarshal(raw, &file); err != nil {
+		t.Fatal(err)
+	}
 	if os.Getenv("UPDATE_V2_POLICY_FIXTURES") == "1" {
+		for i, c := range file.Cases[:min(len(file.Cases), len(got))] {
+			if file.PolicySchema == v2PolicySchema && reflect.DeepEqual(c.Input, got[i].Input) && !reflect.DeepEqual(c.Decisions, got[i].Decisions) {
+				t.Fatalf("case %d is decided otherwise than before: another rule needs another name first (v2PolicySchema, and POLICY_SCHEMA in "+
+					"policy_sim.py), or evidence of the old rule goes on under the new one", i)
+			}
+		}
 		if err := os.WriteFile(v2PolicyParityFile, append(blob, '\n'), 0o644); err != nil {
 			t.Fatal(err)
 		}
 		return
 	}
-	raw, err := os.ReadFile(v2PolicyParityFile)
-	if err != nil {
-		t.Fatalf("%v (generate it with UPDATE_V2_POLICY_FIXTURES=1)", err)
-	}
-	var file struct {
-		Cases []v2ParityCase `json:"cases"`
-	}
-	if err := json.Unmarshal(raw, &file); err != nil {
-		t.Fatal(err)
-	}
-	if !reflect.DeepEqual(file.Cases, got) {
+	if file.PolicySchema != v2PolicySchema || !reflect.DeepEqual(file.Cases, got) {
 		t.Fatalf("%s is stale: the v2 policy changed; review the change, then regenerate with "+
 			"UPDATE_V2_POLICY_FIXTURES=1 so the Python replay is held to it", v2PolicyParityFile)
 	}

@@ -3,9 +3,14 @@ package controllers
 import (
 	"encoding/json"
 	"fmt"
+	"math/rand"
 	"os"
+	"reflect"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -180,6 +185,194 @@ func timedReplayMatchesReconcile(t *testing.T, memory int32) {
 	}
 	if downs < 2 {
 		t.Fatalf("the sequence must exercise gradual scale-down after the holds: %+v", want)
+	}
+}
+
+// Eight pods from a peak, and for minutes a forecast has asked for seven. On the very decision that may remove a pod the forecast
+// is gone: seven stay until five minutes after its last use, in the replay and in Reconcile. Then the headroom keeps six. The
+// ledger names the check that held each time: in minutes 13 and 14 the cooldown is over, and only what was asked for holds.
+func TestPodsThatOnlyAForecastAskedForStayFiveMinutes(t *testing.T) {
+	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+	withEvidence(t, f)
+	scaleTo(t, f, 8)
+	actions := []string{}
+	in := replayV2Input{Min: 1, Max: 12, CapacityRPM: 600, HeadroomPercent: 10, MaxExtraReplicas: 2, MaxExtraPercent: 50, DecisionInterval: 60}
+	applied := []int32{}
+	for m := 2; m <= 17; m++ {
+		s := replayV2Step{T: v2Origin.Add(time.Duration(10+60*m) * time.Second).Format(time.RFC3339), RPM: f64(3000), UpperRPS: f64(80)}
+		if m >= 11 {
+			f.stub.set("status:503", 0)
+			s.UpperRPS = nil
+		}
+		in.Steps = append(in.Steps, s)
+		_, d := f.decide(t, m)
+		if want := map[bool]int32{true: 5, false: 7}[m >= 11]; d.DesiredReplicas != want {
+			t.Fatalf("setup: minute %d: %d are asked for, want %d", m, d.DesiredReplicas, want)
+		}
+		applied, actions = append(applied, d.AppliedReplicas), append(actions, d.Action)
+		wantOnly(t, fmt.Sprintf("minute %d", m), seriesOf(t, decisionActionGauge, f.req.Namespace, f.req.Name), "action="+d.Action, 1)
+	}
+	if want := []int32{8, 8, 8, 8, 8, 8, 8, 8, 8, 7, 7, 7, 7, 6, 6, 6}; !reflect.DeepEqual(applied, want) {
+		t.Fatalf("minutes 2 to 17: %v, want %v", applied, want)
+	}
+	want := append(slices.Repeat([]string{"hold_stabilizing"}, 9), "scale_down", "hold_cooldown", "hold_recent_decision", "hold_recent_decision",
+		"scale_down", "hold_headroom", "hold_headroom")
+	if !reflect.DeepEqual(actions, want) {
+		t.Fatalf("minutes 2 to 17: %v, want %v", actions, want)
+	}
+	setReadyPods(t, f.r, f.req, 4)
+	if _, d := f.decide(t, 18); d.Action != "hold_not_ready" {
+		t.Fatalf("with two pods out: %+v", d)
+	}
+	for i, d := range replayV2(in, 8) { // a fresh state waits as after the scale-up of minute 1, one minute later
+		if m := i + 2; (m >= 12 && m < 15 && d.Applied != 7) || (m >= 15 && d.Applied != 6) || (m < 12 && d.Applied != 8) {
+			t.Fatalf("the replay at minute %d: %+v", m, d)
+		}
+	}
+}
+
+// Codex's probe: in the same example maxReplicas is lowered to six a minute after the step to seven. The seven that the forecast
+// asked for are no longer allowed, so they are not kept either: six run after the cooldown, not after minute 14. The maximum may be
+// raised again: what was asked for within it counts then.
+func TestALoweredMaximumLimitsWhatWasAskedFor(t *testing.T) {
+	for raised, want := range map[int][]int32{
+		0:  {7, 6, 6, 6}, // minutes 12 to 15
+		13: {7, 7, 7, 6},
+	} {
+		f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+		withEvidence(t, f)
+		scaleTo(t, f, 8)
+		applied := []int32{}
+		for m := 2; m <= 15; m++ {
+			switch m {
+			case 11:
+				f.stub.set("status:503", 0)
+			case 12:
+				setBounds(t, f.r, f.req, 1, 6)
+			case raised:
+				setBounds(t, f.r, f.req, 1, 12)
+			}
+			_, d := f.decide(t, m)
+			applied = append(applied, d.AppliedReplicas)
+		}
+		if got := applied[10:]; applied[9] != 7 || !reflect.DeepEqual(got, want) {
+			t.Errorf("lowered in minute 12, raised in minute %d: %v from minute 12 on, want %v", raised, got, want)
+		}
+	}
+}
+
+// What was asked for holds pods, it adds none; it ends with the window, when the clock was set back, and with the override, and
+// it is limited by the present maximum.
+func TestWhatWasAskedForAddsNoPodsAndEnds(t *testing.T) {
+	for _, c := range []struct {
+		after              time.Duration
+		current, max, want int32
+		override           bool
+	}{
+		{0, 12, 12, 10, false}, {0, 10, 12, 9, false}, {0, 9, 12, 7, true},
+		{0, 6, 12, 6, false}, // somebody else took pods away: six stay six
+		{0, 10, 9, 9, false}, {0, 10, 7, 8, false}, {0, 8, 7, 7, false}, {0, 7, 7, 7, false}, {0, 7, 6, 6, false},
+		{scaleDownStabilization - time.Second, 10, 12, 9, false}, {scaleDownStabilization, 10, 12, 8, false}, {-time.Minute, 10, 12, 8, false},
+	} {
+		now := v2Origin.Add(c.after)
+		st := &scaleState{belowCurrentSince: v2Origin.Add(-time.Hour), overrideActive: c.override}
+		st.ask(v2Origin, 9)
+		st.ask(now, 5)
+		r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
+		got, held := r.calculateScaleDownTarget(logr.Discard(), st, c.current, 5, c.max)
+		if want := map[bool]string{true: "recent_decision"}[c.want == c.current]; got != c.want || held != want {
+			t.Errorf("%s later, at most %d, override %v: %d pods become %d (%q), want %d (%q)", c.after, c.max, c.override, c.current, got, held, c.want, want)
+		}
+	}
+}
+
+// The reason of a hold is the check that held, whatever else is true at that moment: every one of them once, and the ones that
+// elapsed times alone do not tell apart. To ask changes nothing: the same question gets the same answer until a write.
+func TestTheReasonOfAHoldIsTheCheckThatHeld(t *testing.T) {
+	const minute, long = time.Minute, time.Hour
+	for name, c := range map[string]struct {
+		up, below, down, asked time.Duration // how long ago (0: never)
+		override, windowDue    bool
+		held                   string
+	}{
+		"after a scale-up":                                 {4 * minute, 0, long, 0, false, false, "stabilizing"},
+		"the first decision below the count":               {long, 0, long, 0, false, false, "stabilizing"},
+		"below it for four minutes":                        {long, 4 * minute, long, 0, false, false, "stabilizing"},
+		"after a scale-down":                               {long, 5 * minute, minute, 0, false, false, "cooldown"},
+		"after a scale-down, and asked for":                {long, 5 * minute, minute, 3 * minute, false, false, "cooldown"},
+		"asked for":                                        {long, 5 * minute, 2 * minute, 3 * minute, false, false, "recent_decision"},
+		"after a scale-down under the override":            {long, 0, minute, 3 * minute, true, false, "cooldown"},
+		"under the override, the first after an outage":    {long, 0, minute, 3 * minute, true, true, "stabilizing"},
+		"and once its window is over":                      {long, 5 * minute, long, 3 * minute, true, true, "recent_decision"},
+		"nothing holds":                                    {long, 5 * minute, 2 * minute, 5 * minute, false, false, ""},
+		"nothing holds under the override, though it asks": {minute, 0, 2 * minute, 3 * minute, true, false, ""},
+	} {
+		ago := func(d time.Duration) time.Time {
+			if d == 0 {
+				return time.Time{}
+			}
+			return v2Origin.Add(-d)
+		}
+		st := &scaleState{lastScaleUp: ago(c.up), belowCurrentSince: ago(c.below), lastScaleDown: ago(c.down), overrideActive: c.override, windowDue: c.windowDue}
+		if c.asked > 0 {
+			st.ask(ago(c.asked), 10)
+		}
+		st.ask(v2Origin, 5)
+		r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return v2Origin }}
+		for i := range 2 {
+			if got, held := r.calculateScaleDownTarget(logr.Discard(), st, 10, 5, 12); held != c.held || got != map[bool]int32{true: 8, false: 10}[c.held == ""] {
+				t.Errorf("%s, asked %d times: %d pods, held by %q, want %q", name, i+1, got, held, c.held)
+			}
+		}
+		if st.wrote(10, 12, v2Origin); st.windowDue != c.windowDue || st.overrideActive != c.override {
+			t.Errorf("%s: a scale-up ends neither the override nor the wait after an outage: %+v", name, st)
+		}
+		if st.wrote(12, 10, v2Origin); st.windowDue || st.overrideActive {
+			t.Errorf("%s: a scale-down ends both: %+v", name, st)
+		}
+	}
+}
+
+// Whatever comes, a removal goes no lower than the highest count that a decision of the last five minutes asked for.
+func TestNoRemovalBelowWhatWasAskedForInFiveMinutes(t *testing.T) {
+	rng := rand.New(rand.NewSource(1))
+	removals, kept := 0, 0
+	for run := 0; run < 200; run++ {
+		in := replayV2Input{Min: 1, Max: 20, CapacityRPM: 600, HeadroomPercent: 10, MaxExtraReplicas: 10, MaxExtraPercent: 300, DecisionInterval: 60}
+		rate, upper, now := 3000.0, 0.0, v2Origin
+		for range 120 {
+			if rng.Intn(12) == 0 {
+				rate = float64(600 * (1 + rng.Intn(12)))
+			}
+			if rng.Intn(6) == 0 {
+				upper = float64(10 * rng.Intn(16))
+			}
+			s := replayV2Step{T: now.Format(time.RFC3339), RPM: f64(rate)}
+			if upper > 0 && rng.Intn(5) > 0 {
+				s.UpperRPS = f64(upper)
+			}
+			in.Steps, now = append(in.Steps, s), now.Add(time.Duration(30+rng.Intn(60))*time.Second)
+		}
+		var past []askedCount
+		for _, d := range replayV2(in, 5) {
+			at, _ := time.Parse(time.RFC3339, d.T)
+			past = append(past, askedCount{at, d.Desired})
+			if d.Applied >= d.Current {
+				continue
+			}
+			removals++
+			for _, a := range past {
+				if at.Sub(a.at) < scaleDownStabilization && a.n > d.Applied {
+					t.Fatalf("run %d: %d to %d at %s, %d were asked for at %s", run, d.Current, d.Applied, d.T, a.n, a.at)
+				}
+				if at.Sub(a.at) < scaleDownStabilization && a.n == d.Applied && a.n > d.Desired {
+					kept++
+				}
+			}
+		}
+	}
+	if removals < 1000 || kept < 100 {
+		t.Fatalf("setup: %d removals, %d of them held by an earlier wish", removals, kept)
 	}
 }
 

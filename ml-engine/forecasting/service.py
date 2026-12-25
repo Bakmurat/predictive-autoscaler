@@ -145,10 +145,12 @@ class ServiceError(Exception):
         self.status, self.reason, self.message = status, reason, message
 
 
-def observed_series(sig, dt: int) -> str:
-    """The journal's name of the observations: one query on one grid. Not the evidence key: every other lead or setting
-    has a new one, and each would keep a copy of the whole history (a pod that stays pending raises the lead for hours)."""
-    return f"signal:{sig.sha256}:{dt}"
+def observed_series(sig, s) -> str:
+    """The journal's name of the observations: one query on one grid, each sample taken as final after one settlement time.
+    The first receipt stays, so without the settlement in the name an autoscaler that takes samples early would decide what
+    the others are scored with. Not the evidence key: every other lead or setting has a new one, and each would keep a copy
+    of the whole history (a pod that stays pending raises the lead for hours)."""
+    return f"signal:{sig.sha256}:{s.sample_interval_seconds}:{s.settlement_seconds}"
 
 
 def _no_history(e: Exception) -> ServiceError:
@@ -517,10 +519,10 @@ class ForecastService:
     def _issue(self, bound: BoundRequest, grid, now_ms: int, token: Optional[int] = None,
                current: Optional[Callable[[], bool]] = None) -> Dict:
         store, s, sig, lead = self.store, bound.settings, bound.signal, bound.lead
-        ek, t, dt = bound.evidence_key, bound.decision_origin, s.sample_interval_seconds
+        ek, t = bound.evidence_key, bound.decision_origin
         window = bound.window
         policy = cal.CalibrationPolicy.from_settings(s, lead.lead_seconds)
-        series_key = observed_series(sig, dt)
+        series_key = observed_series(sig, s)
         received = {ts: (v, at) for ts, v, at in store.observations(series_key, grid.start, grid.end)}
         # Only what the journal does not have goes to it: new points, and values that changed after its newest point was
         # received.
@@ -1074,7 +1076,7 @@ class ForecastService:
         retained = self.store.issuance_seqs(ek, start, end)
         uppers = {o: u for o, u in cached_uppers.items() if retained.get(o) == u[3]}   # what the journal holds now
         lo = min([start] + [u[2] for u in uppers.values() if u[2] is not None])
-        series = observed_series(bound.signal, dt)
+        series = observed_series(bound.signal, bound.settings)
         obs = {ts: v for ts, v, _at in self.store.observations(series, lo, end + c)}                   # first receipts
         # The controller's input at decision o: the newest observation the issuance at o was computed from (it had
         # been received by then); no issuance, no measurement (the operator holds). The truth only scores.

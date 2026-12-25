@@ -300,6 +300,21 @@ func TestTheOverestimateOverrideWaitsTheWindowAfterAnOutage(t *testing.T) {
 	}
 }
 
+// The override skips the stabilization, so after a step only the cooldown holds, and the ledger says that. No time below the
+// count is taken then, from which the reason used to be guessed.
+func TestTheCooldownUnderTheOverrideIsNamed(t *testing.T) {
+	f := readinessHarness(t)
+	forecastServer(t).Store(6000.0)
+	vmServer(t, rateBody(t, "600"), 200)
+	var actions []string
+	for i := 0; i < 6; i++ {
+		actions = append(actions, f.after(t, time.Minute).Action)
+	}
+	if want := "at_target at_target scale_down hold_cooldown scale_down hold_cooldown"; strings.Join(actions, " ") != want {
+		t.Fatalf("%v, want %s", actions, want)
+	}
+}
+
 // With every pod gone the series can disappear as well: the count is held for the missing measurement then, and the
 // window after the outage is the same.
 func TestTheWindowIsDueAlsoAfterAnOutageWithoutAMeasurement(t *testing.T) {

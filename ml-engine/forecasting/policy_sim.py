@@ -36,7 +36,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from forecasting.contracts import canonical_json, sha256_hex
 
-POLICY_SCHEMA = "v2-policy/1"
+POLICY_SCHEMA = "v2-policy/2"           # Go v2PolicySchema: the name of the rule itself, new with every change of it
 COSTS_SCHEMA = "policy-costs/v1"
 SCALE_DOWN_STABILIZATION_S = 300        # Go scaleDownStabilization
 SCALE_DOWN_COOLDOWN_S = 120             # Go scaleDownCooldown
@@ -58,7 +58,7 @@ class PolicyParams:
     demand_memory_seconds: int = 0
 
     def fingerprint(self) -> str:
-        """Without a demand memory the fingerprint is the one from before the field existed: same policy, same hash."""
+        """The rule and every input of it. A demand memory is named only when there is one."""
         d = asdict(self)
         if not d["demand_memory_seconds"]:
             del d["demand_memory_seconds"]
@@ -133,6 +133,11 @@ class _State:
     def __init__(self, now: int):
         self.last_up, self.last_down, self.below_since = now, now, None    # a fresh Active state
         self.demand, self.demand_since = [], None
+        self.asked = []                                        # (time, count) of the last SCALE_DOWN_STABILIZATION_S
+
+    def ask(self, now: int, count: int) -> None:
+        """Go scaleState.ask. A time after now is from before the clock was set back."""
+        self.asked = [a for a in self.asked if 0 <= now - a[0] < SCALE_DOWN_STABILIZATION_S] + [(now, count)]
 
     def remember(self, now: int, rpm: float, memory: int, interval: int) -> Tuple[float, bool]:
         """Go demandMemory.remember: (the highest measured rate of the last `memory` seconds, the memory spans all of
@@ -149,7 +154,8 @@ class _State:
 
 
 def _scale_down_target(state: _State, now: int, current: int, desired: int) -> int:
-    """Go calculateScaleDownTarget (the overestimate override is never active on the v2 path)."""
+    """Go calculateScaleDownTarget. The overestimate override is never active on the v2 path, and maxReplicas does not change
+    within a replay, so what was asked for is within it."""
     if state.last_up is not None and now - state.last_up < SCALE_DOWN_STABILIZATION_S:
         return current
     if state.below_since is None:
@@ -160,7 +166,8 @@ def _scale_down_target(state: _State, now: int, current: int, desired: int) -> i
     if state.last_down is not None and now - state.last_down < SCALE_DOWN_COOLDOWN_S:
         return current
     max_remove = max(int(math.ceil(current * SCALE_DOWN_MAX_PERCENT / 100.0)), SCALE_DOWN_MIN_PODS)
-    return max(current - max_remove, desired, 1)
+    wanted = max([desired] + [n for _, n in state.asked])
+    return max(current - max_remove, min(current, wanted), 1)
 
 
 def replay(params: PolicyParams, steps: Sequence[Step], current: int) -> List[Decision]:
@@ -182,6 +189,7 @@ def replay(params: PolicyParams, steps: Sequence[Step], current: int) -> List[De
                                                      p.max_extra_replicas, p.max_extra_percent)
             used, predictive = True, predicted
         desired = unified_desired(predicted, reactive, p.min_replicas, p.max_replicas, current, used, measured)
+        state.ask(now, desired)
         applied = current
         if desired > current:
             applied = desired

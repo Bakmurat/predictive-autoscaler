@@ -209,9 +209,9 @@ func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 	}
 }
 
-// What the operator publishes about the central forecast is accepted by the API server and stored whole: a reason without any
-// evidence yet, and the days after the clock stepped back over midnight. It keys the days by date, so a date in the list
-// twice would cost the autoscaler its whole status.
+// What the operator publishes about the central forecast is accepted by the API server and stored whole: what it saw while there
+// is no lead, and so no basis, and the days after the clock stepped back over midnight. It keys the days by date, so a date in the
+// list twice would cost the autoscaler its whole status.
 func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	f, _, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -228,12 +228,18 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	if err := f.c.Update(ctx, pa); err != nil {
 		t.Fatal(err)
 	}
-	reconcileOnce(t, f.r, f.req)
-	if st := read().Status.CentralForecast; st == nil || st.Reason != "NotEvaluated" || len(st.Days) != 0 {
+	now := v2Origin.Add(10 * time.Second)
+	f.r.Clock = func() time.Time { return now }
+	for range 2 {
+		now = now.Add(time.Minute)
+		reconcileOnce(t, f.r, f.req)
+	}
+	if st := read().Status.CentralForecast; st == nil || st.Reason != "NotEvaluated" || st.Basis != "" || len(st.Days) != 1 ||
+		st.Days[0].ObservedSeconds != 60 || !equality.Semantic.DeepEqual(publishedEvidence(st, now).status(false, st.Reason, st.Message), st) {
 		t.Fatalf("status.centralForecast without a lead: %+v", st)
 	}
 
-	now := time.Date(2026, 12, 25, 0, 1, 0, 0, time.UTC)
+	now = time.Date(2026, 12, 25, 0, 1, 0, 0, time.UTC)
 	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
 	e := &centralEvidence{basis: "b", begin: now, without: newShadowFleet(now, 1), with: newShadowFleet(now, 2), days: goodDays(now, 1, 1)}
 	for _, minutes := range []int{0, 1, -5, 1, 1, 1, 1, 1, 1} {

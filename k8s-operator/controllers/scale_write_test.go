@@ -255,6 +255,36 @@ func TestAStalledScaleRequestEndsAtTheDeadline(t *testing.T) {
 	}
 }
 
+// So does the status write that follows a failed one: there is one for every retry, and one worker for all autoscalers.
+func TestAStalledStatusWriteAfterAFailedOneEndsAtTheDeadline(t *testing.T) {
+	old := scaleWriteTimeout
+	scaleWriteTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { scaleWriteTimeout = old })
+	r, req, _, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	failed, stalled := false, 0
+	wrapClient(r, interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			switch {
+			case sub == "scale":
+				failed = true
+				return apierrors.NewInternalError(stderrors.New("etcd: request timed out"))
+			case failed:
+				stalled++
+				<-ctx.Done()
+				return ctx.Err()
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second) // the end of the test when there is no other
+	defer cancel()
+	start := time.Now()
+	_, err := r.Reconcile(ctx, req)
+	if el := time.Since(start); !stderrors.Is(err, context.DeadlineExceeded) || stalled != 1 || el > 3*time.Second {
+		t.Fatalf("%d status writes, the reconcile took %v: %v", stalled, el, err)
+	}
+}
+
 // failingScaleWrites makes the next n /scale updates fail with a server error (n < 0: every one) and counts the attempts.
 func failingScaleWrites(r *PredictiveAutoscalerReconciler, n int) *int {
 	attempts := 0
@@ -370,7 +400,7 @@ func TestAFailedWriteWithAFailedStatusUpdateIsNotRepeatedAtOnce(t *testing.T) {
 func TestAFailedScaleDownIsDecidedAgainWithinSeconds(t *testing.T) {
 	f := readinessHarness(t)
 	vmServer(t, rateBody(t, "600"), 200)
-	f.state().belowCurrentSince = f.now.Add(-time.Hour)
+	f.state().belowCurrentSince, f.state().asked = f.now.Add(-time.Hour), nil
 	attempts := failingScaleWrites(f.r, 1) // the API server is unavailable
 	f.now = f.now.Add(time.Minute)
 	if res := reconcileOnce(t, f.r, f.req); res.RequeueAfter != failedWriteRetry || lastDecision(t, f.path).Action != "scale_error" {

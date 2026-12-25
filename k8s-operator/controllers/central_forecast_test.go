@@ -334,15 +334,15 @@ func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 		"nothing yet": {func([]centralDay) []centralDay { return nil }, "EvidenceCollecting",
 			[]string{"0 of the last 7", "2026-12-21 0 %", "2026-12-22 0 %", "2026-12-23 0 %", "without a measured request rate", "a quarter of its pods out of service", "before the autoscaler ran",
 				"while the operator was away"}, nil},
-		"outages before the settings changed": {func(d []centralDay) []centralDay {
+		"outages before the evidence began": {func(d []centralDay) []centralDay {
 			d[0], d[1].observed, d[1].outage = centralDay{date: d[0].date, outage: 7200}, 0, 865
 			// Under the present settings: that time was not compared, and the rest of the day counts.
 			d[2].outage = 7200
 			// Not more than 1 %: this day was replayed, and it counts too.
 			return append([]centralDay{{date: "2026-12-20", measured: 86340, forecastPresent: 86340, history: 86340, outage: 864}}, d...)
 		}, "EvidenceCollecting",
-			[]string{"2 of the last 7", "2026-12-21 0 % (2.0 h of outage before the settings changed)",
-				"2026-12-22 100 % (0.2 h of outage before the settings changed)", "2026-12-23 100 %"},
+			[]string{"2 of the last 7", "2026-12-21 0 % (2.0 h of outage before this evidence began)",
+				"2026-12-22 100 % (0.2 h of outage before this evidence began)", "2026-12-23 100 %"},
 			[]string{"h missing", "2026-12-23 100 % ("}},
 		"days without forecasts": {func(d []centralDay) []centralDay {
 			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 0, 43200, 21600
@@ -658,7 +658,7 @@ func TestAnOutageIsNoEvidence(t *testing.T) {
 }
 
 // The outage is known also from a decision that is not compared (here without a capacity), and it is published then: another
-// process, with other settings, knows of it too.
+// process, with other settings, knows of it too, and that it lasted from the last decision before the restart to the first after it.
 func TestAnOutageIsKnownWithoutAComparison(t *testing.T) {
 	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
 	serve := serveReplicaSetPods(t, f)
@@ -681,7 +681,7 @@ func TestAnOutageIsKnownWithoutAComparison(t *testing.T) {
 		t.Fatalf("without a capacity: %+v", d)
 	}
 	f.r.central, f.r.scaleStates = nil, map[string]*scaleState{}
-	if d := set(capacity, 13, 190); d.OutageSeconds != 60 || d.ObservedSeconds != 0 || d.MeasuredSeconds != 0 {
+	if d := set(capacity, 13, 190); d.OutageSeconds != 120 || d.ObservedSeconds != 0 || d.MeasuredSeconds != 0 {
 		t.Fatalf("after a restart with other settings: %+v", d)
 	}
 }

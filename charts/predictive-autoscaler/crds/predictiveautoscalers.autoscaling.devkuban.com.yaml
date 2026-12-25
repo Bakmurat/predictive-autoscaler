@@ -617,8 +617,10 @@ spec:
                 properties:
                   basis:
                     description: |-
-                      Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy). A
-                      change starts the evidence again, and the recorded demand is replayed for it; a longer lead does not.
+                      Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy, and the
+                      operator's own scale-down rule). A change starts the evidence again, and the recorded demand is replayed for it; a longer
+                      lead does not. Empty before the first usable lead: nothing is compared yet, and the days hold only what the operator saw
+                      (observedSeconds and outageSeconds).
                     type: string
                   days:
                     description: Days holds the current UTC day and the seven before
@@ -654,15 +656,16 @@ spec:
                           type: integer
                         observedSeconds:
                           description: |-
-                            ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this evidence,
-                            whether it could be compared or not. A replay never replaces such a day. Absent: the day was replayed, or the
-                            settings changed after an outage of more than 864 seconds, and then the day is no evidence.
+                            ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this basis,
+                            whether it could be compared or not. A replay never replaces such a day. Absent: the day is left to the replay, or there
+                            was an outage of more than 864 seconds on it before observedFrom, and then the day is no evidence.
                           format: int64
                           type: integer
                         outageSeconds:
                           description: |-
-                            OutageSeconds is the time in which the operator saw a quarter of the target's pods or more out of service. It is
-                            kept when the settings change.
+                            OutageSeconds is the time in which the operator saw a quarter of the target's pods or more out of service, also
+                            while there is no forecast or no lead yet. It is kept when the basis changes, unless both the target and the query
+                            do, and when the day starts again because a clock had been ahead. What was seen on later dates is then added to it.
                           format: int64
                           type: integer
                         replicaSeconds:
@@ -792,14 +795,16 @@ spec:
                   message:
                     type: string
                   observedFrom:
-                    description: ObservedFrom is the first decision for this basis.
-                      The part of its day before it comes from the recorded demand.
+                    description: |-
+                      ObservedFrom is the first decision for this basis, also for the empty one, or the one with which the day started again
+                      because a clock had been ahead. The part of its day before it comes from the recorded demand.
                     format: date-time
                     type: string
                   observedUntil:
                     description: |-
-                      ObservedUntil is the time up to which the days hold what the operator observed. No earlier time is added to them
-                      again, also not after a restart on a node whose clock is behind.
+                      ObservedUntil is the time up to which the days are accounted for, observed or replayed. No earlier time is added to
+                      them again, also not after a restart on a node whose clock is behind. After a restart the time since then is observed
+                      as well when it is at most 150 seconds, but not compared.
                     format: date-time
                     type: string
                   reason:

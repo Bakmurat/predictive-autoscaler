@@ -38,22 +38,28 @@ The sections below say what changed. The steps are always the same:
 
 ## What counts as evidence for the central forecast (CRD revision 9)
 
-This concerns autoscalers with `behavior.centralForecast`, and the last point every one with engine `statistical`. There
-is no new spec field. Revision 9 adds `observedFrom`, `observedUntil`, `virtualReplicas` and
-`virtualReplicasWithForecast` to `status.centralForecast`, and `observedSeconds` and `outageSeconds` to its `days[]`.
-Apply the CRD before the operator, as for every revision: an older one would drop these fields, so the operator waits,
-unready, until revision 9 is installed.
+This concerns autoscalers with `behavior.centralForecast`. The last two points concern others, too: the one about removing
+pods every autoscaler, and the one about the start of decisions every one with engine `statistical`. There is no new spec
+field. Revision 9 adds `observedFrom`, `observedUntil`, `virtualReplicas` and `virtualReplicasWithForecast` to
+`status.centralForecast`, and `observedSeconds` and `outageSeconds` to its `days[]`. Apply the CRD before the operator, as
+for every revision: an older one would drop these fields, so the operator waits, unready, until revision 9 is installed.
 
 - **The evidence starts again once**, because its days are counted in another way: each second once, on its own day, and
-  the last minute of a day not at all ([configuration.md](configuration.md#central-forecast-preview)). Where the recorded
-  demand can be replayed, it is there again within two decisions. Otherwise the forecast is out until enough days are
-  collected.
+  the last minute of a day not at all ([configuration.md](configuration.md#central-forecast-preview)). The rule for scaling
+  down has changed too (below), and the evidence of one rule says nothing about another. Where the recorded demand can be
+  replayed, it is there again within two decisions. Otherwise the forecast is out until enough days are collected.
 - **What the operator saw itself is no longer replaced by a replay.** A day that it missed for some hours used to be filled
   from the metrics store. It now keeps what was seen, and does not count when more than a tenth is missing. A day that the
   operator missed whole is replayed as before.
 - **Queries with `delta` or `idelta` are no longer replayed**: next to a gap in the samples VictoriaMetrics answers them
   differently for a past time. Write the rate with `rate`, in [your store's form](configuration.md#the-request-rate-query).
   Another query starts the evidence again, too.
+- **Pods that a forecast asked for no longer go with the first decision without one.** After a peak, when the count was
+  already above what the forecast asked for, a missing forecast could remove pods that it had wanted a minute before. No
+  step now goes below the highest count that a decision of the last five minutes asked for within the present
+  `maxReplicas`. After that the pods go step by step, so a wrong forecast can cost more than five minutes. This holds for
+  every autoscaler, whatever its engine. The ledger and `predictive_autoscaler_decision_action` have a new action for it,
+  `hold_recent_decision`.
 - **Decisions now start at the multiples of the decision interval**, so that a live day and a replayed one see the same
   rates. With `prediction.updateIntervalSeconds: 120` on a grid of 60 seconds these are the even minutes.
 

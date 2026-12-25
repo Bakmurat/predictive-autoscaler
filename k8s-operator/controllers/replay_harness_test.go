@@ -127,7 +127,7 @@ func TestReplayHarness(t *testing.T) {
 			}
 			eventual, hold := headroomEventual(state, current, desired, floor)
 			if !hold {
-				applied = r.calculateScaleDownTarget(log, state, current, eventual)
+				applied, _ = r.calculateScaleDownTarget(log, state, current, eventual, in.Max)
 			}
 			if applied < current {
 				state.lastScaleDown = time.Now()

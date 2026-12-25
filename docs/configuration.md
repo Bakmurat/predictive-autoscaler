@@ -98,16 +98,20 @@ seconds when decisions are one minute apart, 750 when they are five), because th
 inside a shorter gap is not remembered.
 The floor uses the measured rate only, never the forecast. It is applied after the forecast adjustments (the
 sanity check and the overestimate cap) and before the scale-down holds, so neither the overestimate override nor the
-restart floor bypasses it; a forecast-derived count above the floor still bounds the scale-down. Scale-down then needs desired below current **continuously for 5 minutes** and no scale-up in the
-last 5 minutes (stabilization), at least 2 minutes since the previous scale-down (cooldown), and then removes at most
-`max(ceil(10 % × current), 2)` pods per step. When the overestimate cap is active, the stabilization checks are skipped but
-the cooldown still applies; the first scale-down after the target could not serve (below) waits for both. This state is
-kept in memory. A fresh Active state (an operator restart, a leadership change, a switch to Active, a re-created target
-or autoscaler) is treated as if a scale write had just happened. This is internal hold
-bookkeeping only: nothing is written and `status.lastScaleTime` does not change. Scale-down then waits **at least 10
-minutes** (5 minutes after the assumed write, then the 5-minute continuously-lower window; longer with a slow reconcile
-period), and under the overestimate cap at least the 2-minute cooldown. This does not depend on the persisted status.
-Scale-up is not delayed. A restart also clears the forecast cache and the overestimate and ramp tracking; a switch to
+restart floor bypasses it; a forecast-derived count above the floor still bounds the scale-down. Scale-down then needs
+desired below current **continuously for 5 minutes** and no scale-up in the last 5 minutes (stabilization), at least 2
+minutes since the previous scale-down (cooldown), and then removes at most `max(ceil(10 % × current), 2)` pods per step,
+never below the highest count that a decision of the last 5 minutes asked for within the present `maxReplicas`. So when a
+forecast ends or is missing, the pods it wanted stay for another 5 minutes. After that they go step by step, like all
+others, so a wrong forecast can cost more than these 5 minutes. The ledger's action names the check that held:
+`hold_stabilizing`, `hold_cooldown`, or `hold_recent_decision` for what was asked for. When the overestimate cap is active,
+the first and the last of them are skipped but the cooldown still applies; the first scale-down after the target could not
+serve (below) waits for all three. This state is kept in memory. A fresh Active state (an operator restart, a leadership
+change, a switch to Active, a re-created target or autoscaler) is treated as if a scale write had just happened. This is
+internal hold bookkeeping only: nothing is written and `status.lastScaleTime` does not change. Scale-down then waits **at
+least 10 minutes** (5 minutes after the assumed write, then the 5-minute continuously-lower window; longer with a slow
+reconcile period), and under the overestimate cap at least the 2-minute cooldown. This does not depend on the persisted
+status. Scale-up is not delayed. A restart also clears the forecast cache and the overestimate and ramp tracking; a switch to
 Active resets the tracking but keeps the cache, and a re-created target invalidates both. Forecast decisions may
 therefore differ after a restart.
 
@@ -239,8 +243,9 @@ supported limit and not a cadence guarantee. With more autoscalers, or with answ
 a round are not sent: the bound is kept at the price of forecasts (reactive decisions) or measurements (holds) for
 those autoscalers in that round. The bound covers these two services only. A reconcile also waits for the Kubernetes
 API, bounded per reconcile and not across the fleet: reading the target's ReplicaSets and pods (3 s each), the
-coexistence check (10 s), the identity guard before a write (5 s) and the scale write (10 s), besides the status
-updates. A slow API server therefore still delays a round by up to those figures per autoscaler.
+coexistence check (10 s), the identity guard before a write (5 s), the scale write (10 s) and the status update after a
+failed one (10 s), besides the other status updates. A slow API server therefore still delays a round by up to those
+figures per autoscaler.
 
 **Compatibility.** The 5-second request deadline replaces a 120-second client timeout for the forecasting service
 (both engines) and a 10-second one for the metrics query. A forecast, also a valid one, that takes longer than its
@@ -498,9 +503,9 @@ has evidence of its own:
   virtual fleets write nothing.
 - Per UTC day it adds up the **shortage saved** (demand above ready capacity, in replica-seconds) and the **extra
   replica-time**. Time without a measured rate, without a lead, with the target paused or in an outage (a quarter of its
-  pods or more lost readiness), or more than 150 seconds between two decisions is not compared. Neither is the time from
-  the last decision of a day to midnight, because its rate is measured on the next day. So a day is final with its last
-  decision.
+  pods or more lost readiness), over a restart of the operator, or more than 150 seconds between two decisions is not
+  compared. Neither is the time from the last decision of a day to midnight, because its rate is measured on the next day.
+  So a day is final with its last decision.
 - A complete day is **evidence** when it was measured for at least 90 % and had a forecast for at least half of that time.
   The first day of a new workload is none: there is no day before it to forecast from.
 - On a day the central forecast may be used only if at least three of the seven days before it are evidence, these days
@@ -516,11 +521,12 @@ has evidence of its own:
 - The days survive an operator restart, a pause of the target and a time without a lead. A restart changes no verdict: the
   days are judged by the whole numbers in the status, which are rounded against the forecast, and the virtual pod counts
   go on from the status too. A change of the target, the query, the forecast settings, `behavior.startup`, the decision
-  interval or any policy field starts the days again. A lead that grows with a slow start and comes back does not, and
-  neither does a change of `shortageCost`.
+  interval or any policy field starts the days again, and so does an operator version that scales down by another rule. A
+  lead that grows with a slow start and comes back does not, and neither does a change of `shortageCost`.
 - No time is counted twice when the operator's clock is set back: the evidence waits until the clock is where it was. When
   that is more than an hour away, one of the two clocks is wrong, and the operator waits an hour to see which. A clock that
-  still says the same then is right: the later days go, and the present one starts again.
+  still says the same then is right: the later days go, and the present one starts again. The outages that were seen on
+  them stay, as outages of the present day.
 - **No decision uses it by default**: the operator needs `CENTRAL_FORECAST_USE=enabled` (chart:
   `operator.useCentralForecast: true`). Without it the evidence is only collected, every message says so, and the reason is
   `NotReleased` once the evidence is positive.
@@ -544,18 +550,20 @@ evidence is there one decision after the first forecast arrived.
 **What the operator saw itself comes first.** The recording does not know that the target was paused, that its pods were
 out, or that the forecast lost. So a replay never replaces a day on which the operator was deciding, not even when most of
 the day is missing. It fills the days on which the operator was away all day, and the day on which the evidence began: up
-to its first decision, and from there on it is live. When the settings change, the evidence starts again, and the replay
-fills all its days but one kind: a day on which the operator saw an outage of more than 864 seconds (1 %). Its recorded
-rate is what the pods that were left could serve. Such a day keeps its `outageSeconds` and is no evidence.
+to its first decision, and from there on it is live. With the first lead, and when the settings change, the evidence starts
+again, and the replay fills all its days but one kind: a day on which the operator saw an outage of more than 864 seconds
+(1 %). Its recorded rate is what the pods that were left could serve. Such a day keeps its `outageSeconds` and is no
+evidence. Outages are written down from the first decision with `behavior.centralForecast` on, also while there is no lead.
+When the autoscaler gets another target and another query they are forgotten: they were another workload's.
 
-**When it asks.** After a decision was applied and published, so that decision never waits for it, and within a
-[wait allowance](#waiting-for-the-forecasting-service-and-the-metrics-backend) of its own, so it uses up no time that
-forecasts need. It asks at first, when a change has started the evidence again, once every UTC day (from 00:05 on, later
-with a longer `prediction.settlementSeconds`) and for a new `shortageCost`. After a failure it asks again ten minutes later,
-after further failures 20, 40 and 80 minutes later, and then every two hours. It waits while a pod has been starting for
-longer than the startup budget: the lead then plans with the age of that pod, which says nothing about the past days. While
-a replay is due, the message of `EvidenceCollecting` says when it comes. The metrics store does not notice a replay: the
-service has these days [in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
+**When it asks.** After a decision was applied and published, or its write has failed, so that decision never waits for it,
+and within a [wait allowance](#waiting-for-the-forecasting-service-and-the-metrics-backend) of its own, so it uses up no
+time that forecasts need. It asks at first, when a change has started the evidence again, once every UTC day (from 00:05 on,
+later with a longer `prediction.settlementSeconds`) and for a new `shortageCost`. After a failure it asks again ten minutes
+later, after further failures 20, 40 and 80 minutes later, and then every two hours. It waits while a pod has been starting
+for longer than the startup budget: the lead then plans with the age of that pod, which says nothing about the past days.
+While a replay is due, the message of `EvidenceCollecting` says when it comes. The metrics store does not notice a replay:
+the service has these days [in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
 
 **What it needs.**
 
@@ -603,8 +611,10 @@ example (invented numbers):
 
 In `status.centralForecast.days`, `replicaSeconds` is the replica-time without the forecast, and `historySeconds` the
 replayed part of `measuredSeconds`; a day the operator measured itself has none. `observedSeconds` is the time in which the
-operator was deciding for the autoscaler, compared or not: a day that has it is never replaced. `outageSeconds` is the time
-in which the operator saw an outage. Beside the days, `observedFrom` is the first decision for this configuration and
+operator was deciding for the autoscaler, compared or not. A replay does not replace a day that has it. With the first lead
+and with changed settings the days start again without it, and the replay fills them, but for those with more than 864
+seconds of outage. `outageSeconds` is the time in which the operator saw an outage. Before the first usable lead the days
+have only these two, and `basis` is empty. Beside the days, `observedFrom` is the first decision for this configuration and
 `observedUntil` how far the days reach. `virtualReplicas` and `virtualReplicasWithForecast` are the two pod counts that are
 compared, as they are now: after a restart both go on from there.
 
@@ -671,7 +681,7 @@ asks only for what is new, always in range queries at that step:
 | When | What it asks for | With 14 days and a 60-second step |
 |---|---|---|
 | The first request of an autoscaler. Again after a restart of the service, after a day without a request, and after a change of the query, the step, `historyDays` or `settlementSeconds` | Every UTC day, each in one query, the newest day first | 15 queries, 20,160 points together |
-| Every later request | The new points, in one query. It begins the lead plus `outcomeGraceSeconds` earlier, for samples that came late | 1 query of 21 points (600-second lead) |
+| Every later request | The new points, in one query. It begins the lead plus `outcomeGraceSeconds` earlier, for samples that came late. After a pause of almost a day that is more than a day of points, and they come in two queries | 1 query of 21 points (600-second lead) |
 | A day that was read in full 24 hours ago, or one hour ago while points are missing in it | That day again, in one query. One day after the other, and at most one for each request | About 15 queries in 24 hours, up to 1,440 points each. 24 for each day with a gap or without any data |
 
 With one decision a minute that is about 51,000 points a day for one autoscaler without gaps. A later correction or

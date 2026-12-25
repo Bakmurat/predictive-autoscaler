@@ -137,8 +137,8 @@ var (
 	writeResults = []string{writeApplied, writeStale, writeGuardAbort, writeNotAllowed, writeReadFailed, writeRejected, writeUnknown}
 	modes        = []string{autoscalerv1alpha1.ModeRecommend, autoscalerv1alpha1.ModeActive}
 	// decisionActions are the actions recordDecision is called with (decision_record.go).
-	decisionActions = []string{"scale_up", "scale_down", "hold_stabilizing", "hold_cooldown", "hold_headroom", "hold_not_ready",
-		"at_target", "keep_current", "scale_error", "recommend", "conflict_hold", "target_not_allowed", "guard_abort", "paused"}
+	decisionActions = []string{"scale_up", "scale_down", "hold_stabilizing", "hold_cooldown", "hold_recent_decision", "hold_headroom",
+		"hold_not_ready", "at_target", "keep_current", "scale_error", "recommend", "conflict_hold", "target_not_allowed", "guard_abort", "paused"}
 	// conditionReasons is every reason the operator sets on an exported condition; any other value is exported as
 	// Other. TestEveryReasonTheOperatorSetsIsExportedByName scans the sources for reasons missing here.
 	conditionReasons = []string{
@@ -340,14 +340,10 @@ func forgetPredictionWindow(ns, name string) {
 	}
 }
 
-// recordCentral publishes whether the central forecast may be used now and what the verdict is formed from. e is nil until
-// a decision took part in the comparison: then there is no evidence to publish.
+// recordCentral publishes whether the central forecast may be used now and what the verdict is formed from.
 func recordCentral(ns, name string, inUse bool, e *centralEvidence, now time.Time) {
 	forgetCentral(ns, name)
 	centralInUseGauge.WithLabelValues(ns, name).Set(map[bool]float64{true: 1}[inUse])
-	if e == nil {
-		return
-	}
 	w := e.window(now)
 	centralDaysGauge.WithLabelValues(ns, name).Set(float64(w.measuredDays))
 	if w.measuredDays > 0 {

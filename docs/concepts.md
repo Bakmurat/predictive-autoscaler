@@ -19,10 +19,11 @@ forecasts from the request history itself, and there is no trainer: [predictive-
    when the forecast's confidence is below 0.7; discarded when its first step exceeds 10× the current rate; limited by an
    overestimate cap after consecutive forecasts well above the reactive need.
 3. **Combine:** `max(forecast, reactive)`, clamped to `[minReplicas, maxReplicas]`.
-4. **Apply:** scale up at once; scale down gradually (5 minutes continuously lower, 2-minute cooldown, at most
-   `max(ceil(10 %), 2)` pods per step), and not while the target cannot serve: when a quarter of the pods or more have lost
-   readiness, or some are not Ready and the Ready ones are no more than the measured rate needs, a falling rate does not
-   show that demand fell.
+4. **Apply:** scale up at once; scale down gradually (5 minutes continuously lower, 2-minute cooldown, then at most
+   `max(ceil(10 %), 2)` pods per step, and no step below what a decision of the last 5 minutes asked for within the
+   present `maxReplicas`), and not while the target cannot serve: when a quarter of the pods or more have lost readiness,
+   or some are not Ready and the Ready ones are no more than the measured rate needs, a falling rate does not show that
+   demand fell.
 5. **Fallbacks:** no usable forecast → reactive only; no measured request rate (failed, partial or empty metrics answer)
    → hold the current replica count, forecast or not; no configured capacity → hold as well, with no forecast requested
    and no calculated count (`configuration.md`, Decision rule). A held count outside `[minReplicas, maxReplicas]` is

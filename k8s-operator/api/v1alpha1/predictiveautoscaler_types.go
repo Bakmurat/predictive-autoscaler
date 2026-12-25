@@ -85,8 +85,10 @@ type CentralForecastStatus struct {
 	Reason string `json:"reason"`
 	// +optional
 	Message string `json:"message,omitempty"`
-	// Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy). A
-	// change starts the evidence again, and the recorded demand is replayed for it; a longer lead does not.
+	// Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy, and the
+	// operator's own scale-down rule). A change starts the evidence again, and the recorded demand is replayed for it; a longer
+	// lead does not. Empty before the first usable lead: nothing is compared yet, and the days hold only what the operator saw
+	// (observedSeconds and outageSeconds).
 	Basis string `json:"basis"`
 	// Days holds the current UTC day and the seven before it, oldest first.
 	// +optional
@@ -94,11 +96,13 @@ type CentralForecastStatus struct {
 	// +listMapKey=date
 	// +kubebuilder:validation:MaxItems=8
 	Days []CentralForecastDay `json:"days,omitempty"`
-	// ObservedFrom is the first decision for this basis. The part of its day before it comes from the recorded demand.
+	// ObservedFrom is the first decision for this basis, also for the empty one, or the one with which the day started again
+	// because a clock had been ahead. The part of its day before it comes from the recorded demand.
 	// +optional
 	ObservedFrom *metav1.Time `json:"observedFrom,omitempty"`
-	// ObservedUntil is the time up to which the days hold what the operator observed. No earlier time is added to them
-	// again, also not after a restart on a node whose clock is behind.
+	// ObservedUntil is the time up to which the days are accounted for, observed or replayed. No earlier time is added to
+	// them again, also not after a restart on a node whose clock is behind. After a restart the time since then is observed
+	// as well when it is at most 150 seconds, but not compared.
 	// +optional
 	ObservedUntil *metav1.Time `json:"observedUntil,omitempty"`
 	// VirtualReplicas is the pod count that the compared policy without a forecast has reached. After a restart it goes on
@@ -179,13 +183,14 @@ type CentralForecastDay struct {
 	// operator measured the whole day itself.
 	// +optional
 	HistorySeconds int64 `json:"historySeconds,omitempty"`
-	// ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this evidence,
-	// whether it could be compared or not. A replay never replaces such a day. Absent: the day was replayed, or the
-	// settings changed after an outage of more than 864 seconds, and then the day is no evidence.
+	// ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this basis,
+	// whether it could be compared or not. A replay never replaces such a day. Absent: the day is left to the replay, or there
+	// was an outage of more than 864 seconds on it before observedFrom, and then the day is no evidence.
 	// +optional
 	ObservedSeconds int64 `json:"observedSeconds,omitempty"`
-	// OutageSeconds is the time in which the operator saw a quarter of the target's pods or more out of service. It is
-	// kept when the settings change.
+	// OutageSeconds is the time in which the operator saw a quarter of the target's pods or more out of service, also
+	// while there is no forecast or no lead yet. It is kept when the basis changes, unless both the target and the query
+	// do, and when the day starts again because a clock had been ahead. What was seen on later dates is then added to it.
 	// +optional
 	OutageSeconds int64 `json:"outageSeconds,omitempty"`
 }

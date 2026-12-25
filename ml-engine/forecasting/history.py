@@ -19,15 +19,16 @@ the chunk, negative or non-finite values) refuses the whole read. The transport 
 no error quotes the answer (data.metrics_store says why): a sample is named by its number in the answer.
 
 RollingHistory gives the same grid without reading it again for every request: two requests one grid step apart differ
-by one point. It keeps what it read, per UTC day, and asks for:
+by one point. It keeps what it read, per UTC day, and no query of it asks for more than a day of points. It asks for:
   - each day it does not have, in one query, the newest first. A first read that runs into its deadline keeps the days
     it got and the next request goes on with the rest. Until all are there the history is unavailable, and the error
     says how many are. A day without a series is an answer: that day is there, and empty. A request that got not one
     day is not repeated for REST_FACTOR times as long as it took, or as the deadline when the store refused it: a query
     that never works must not keep the store busy;
-  - the tail, in one query per new watermark. It begins a little before the newest point asked for so far, because a
-    sample can come later than the settlement time. The caller says for how long that still matters to it (overlap_s):
-    for the service, as long as the sample counts as the truth of an issued window (forecasting.maturation);
+  - the tail, in one query per new watermark (two after a pause of almost a day). It begins a little before the newest
+    point asked for so far, because a sample can come later than the settlement time. The caller says for how long that
+    still matters to it (overlap_s): for the service, as long as the sample counts as the truth of an issued window
+    (forecasting.maturation);
   - a kept day once more, because of still later samples, corrections and backfills: REPEAT_S after it was last asked
     for whole, or GAP_REPEAT_S after that while a point is missing in it or all of them (a store that has lost sight of
     its old data for a minute answers without a series, too). What is missing before the first observation, on the day
@@ -396,9 +397,11 @@ class RollingHistory:
         queries = self._load(ask, start, newest, now_s, monotonic)
         if end > newest:
             tail = max(start, newest + self.interval_s - overlap)
-            self._take(tail, end, *ask(tail, end), now_s)
+            parts = plan_chunks(tail, end, self.interval_s, DAY // self.interval_s)
+            for lo, hi in parts:
+                self._take(lo, hi, *ask(lo, hi), now_s)
             self._again = self._due(start, tail, now_s)
-            queries += 1
+            queries += len(parts)
         return queries
 
     def _load(self, ask, start: int, newest: int, now_s: float, monotonic: Callable[[], float]) -> int:

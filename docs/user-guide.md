@@ -439,12 +439,14 @@ Scaling down is deliberately slow and bounded; scaling up is immediate.
   more pods are Ready than the rate needs.
 - **Stabilization, two windows one after the other:** first, no scale-down within 5 minutes of the last scale-up (or
   of the assumed write after a fresh start); only then does the second window start: the decision must stay below the
-  current count **continuously for 5 minutes**. So a fresh state waits at least 10 minutes.
+  current count **continuously for 5 minutes**. So a fresh state waits at least 10 minutes. And no step goes below the
+  highest count that a decision of the last 5 minutes asked for within the present `maxReplicas`: when a forecast ends or
+  is missing, the pods it wanted stay for another 5 minutes. After that they go step by step, like all others.
 - **Cooldown:** at least 2 minutes between two scale-downs.
 - **Step size:** each step removes at most `max(ceil(10 % of current), 2)` pods.
-- **Overestimate override:** when the overestimate cap is active, both stabilization windows are skipped, but the
-  2-minute cooldown and the headroom floor still apply. The first scale-down after the target was not ready waits for the
-  windows all the same.
+- **Overestimate override:** when the overestimate cap is active, both stabilization windows are skipped, and what the
+  last decisions asked for no longer counts, but the 2-minute cooldown and the headroom floor still apply. The first
+  scale-down after the target was not ready waits for all of them.
 - **After a restart, a leadership change, a switch to Active or a re-created Deployment or autoscaler**, the operator
   behaves as if it had just scaled: scale-down normally waits at least 10 minutes (the two windows above), or the
   2-minute cooldown under an overestimate override. This state lives in memory.

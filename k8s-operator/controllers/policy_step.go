@@ -7,6 +7,11 @@ import (
 	"github.com/go-logr/logr"
 )
 
+// v2PolicySchema names the decision rule of policyStep. What a forecast cost under one rule says nothing about another, so a
+// change of the rule needs a new name: the central forecast's evidence then starts again (centralBasis). POLICY_SCHEMA in
+// ml-engine/forecasting/policy_sim.py is the same name for the same rule; the parity fixture holds the two together.
+const v2PolicySchema = "v2-policy/2" // 2: no removal below what a decision of the last five minutes asked for
+
 // policyParams is the operator's v2 decision policy for one autoscaler, as a pure step needs it.
 type policyParams struct {
 	Min, Max            int32
@@ -54,6 +59,7 @@ func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyP
 		d.Predictive = &v.Capped
 	}
 	d.Desired, _ = unifiedDesired(predicted, d.Reactive, p.Min, p.Max, current, used, measured)
+	state.ask(r.now(), d.Desired)
 	d.Applied = current
 	switch {
 	case d.Desired > current:
@@ -65,7 +71,7 @@ func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyP
 			floor = scaleDownFloor(&state.demand, r.now(), *rpm, p.CapacityRPM, p.HeadroomPercent, current, p.Max)
 		}
 		if eventual, hold := headroomEventual(state, current, d.Desired, floor); !hold {
-			d.Applied = r.calculateScaleDownTarget(logr.Discard(), state, current, eventual)
+			d.Applied, _ = r.calculateScaleDownTarget(logr.Discard(), state, current, eventual, p.Max)
 		}
 		if d.Applied < current {
 			state.lastScaleDown = r.now()

@@ -218,10 +218,13 @@ func historySummary(days []replayedDay, complete int, window int64) string {
 // takeHistory puts the replayed days of s where the operator has no record of its own. What it observed stays, whether the day
 // counts or not: the recording does not know that the forecast lost, that the pods were out or that nobody decided. So a day
 // comes from the replay when nothing of it was observed, and the day the evidence began on gets the part before that.
+// Replayed time is accounted for like observed time: until moves over it, and never back. Otherwise a clock that goes back into
+// a replayed day would add to it.
 func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
 	var days []centralDay
 	for i := centralWindowDays; i >= 0; i-- {
-		day := centralDay{date: utcDate(now.UTC().AddDate(0, 0, -i))}
+		midnight := now.UTC().Truncate(24*time.Hour).AddDate(0, 0, -i)
+		day := centralDay{date: utcDate(midnight)}
 		if listed := e.entry(day.date); listed != nil {
 			day = *listed
 		}
@@ -230,8 +233,13 @@ func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
 			case day.observed == 0 && replayed.measured > day.measured: // not listed, or a shorter replay
 				day = centralDay{date: day.date, outage: day.outage}
 				day.add(*replayed)
+				// A day that is over is final, also when the replay ends within it.
+				until := midnight.AddDate(0, 0, 1)
 				if i == 0 { // the operator has just begun: its virtual fleets go on from the replayed ones
-					e.without, e.with, e.until = s.without, s.with, s.until
+					e.without, e.with, until = s.without, s.with, s.until
+				}
+				if until.After(e.until) {
+					e.until = until
 				}
 			case day.observed > 0 && day.history == 0 && day.date == utcDate(e.begin):
 				day.add(*replayed)
@@ -363,10 +371,11 @@ func nextHistoryTry(asked time.Time, retry time.Duration) string {
 
 // seedCentral asks for the history and replays it: for new evidence, once every UTC day (from 00:05 on with the default
 // settlement: a recorded day is complete then, also one the operator missed) and for a new shortageCost. It runs after the
-// decision was applied and published, so that decision does not wait for it, and it draws on a wait allowance of its own, so
-// no other autoscaler's forecast does either. Whatever fails changes only the message; the live evidence goes on as before.
+// decision was applied, or its write has failed, and published, so that decision does not wait for it, and it draws on a wait
+// allowance of its own, so no other autoscaler's forecast does either. Whatever fails changes only the message; the live
+// evidence goes on as before.
 func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome) {
-	if out == nil || out.central == nil || out.central.evidence == nil || out.Response == nil {
+	if out == nil || out.central == nil || out.Response == nil {
 		return
 	}
 	s, e := out.Settings, out.central.evidence

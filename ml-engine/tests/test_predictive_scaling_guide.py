@@ -449,6 +449,30 @@ def test_the_upgrade_notes_say_what_revision_8_newly_refuses():
     assert "refuses" not in section(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 7)").split("revision 8")[0]
 
 
+def test_the_upgrade_note_of_revision_9_names_the_points_that_concern_others():
+    """Whoever does not use the central forecast reads the first sentence and skips the rest."""
+    note = section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)")
+    first, *points = (" ".join(p.split()) for p in re.split(r"^- |\n\n", note, flags=re.M) if p.strip())
+    others = [i for i, p in enumerate(points) if "every autoscaler" in p]
+    assert others == [len(points) - 2] and points[-1].startswith("**Decisions now start")
+    assert "The last two points concern others" in first and "every autoscaler" in first and "engine `statistical`" in first
+
+
+def test_a_watched_day_is_left_to_the_replay_by_the_first_lead_and_by_other_settings():
+    text = " ".join(section(DOCS / "configuration.md", "#### Evidence from the recorded demand").split())
+    (after,) = re.findall(r"`observedSeconds` is the time in which the operator was deciding (.{330})", text)
+    assert "first lead" in after and "settings" in after and "864 seconds of outage" in after, after
+
+
+def test_the_pages_say_what_becomes_of_an_outage():
+    """It outlives a wrong clock, other settings and a wait for the first lead, but not a change to another workload."""
+    text = " ".join(section(DOCS / "configuration.md", "### Central forecast (preview)").split())
+    (clock,) = re.findall(r"No time is counted twice when the operator's clock is set back(.*?) - \*\*", text)
+    assert "outages" in clock
+    (kept,) = re.findall(r"Outages are written down from the first decision(.{250})", text)
+    assert "no lead" in kept and "another target and another query" in kept
+
+
 def test_going_back_to_the_other_engine_does_not_rely_on_a_helm_rollback():
     # Helm before 3.22 stops there: the claim that the chart keeps is not part of the release it leaves.
     switching = re.search(r"^- \*\*Switching:\*\* (.*?)(?=^- )", (DOCS / "helm.md").read_text(), re.M | re.S)[1]

@@ -476,7 +476,7 @@ func TestObservedDaysAreKept(t *testing.T) {
 			day("2026-11-29", -5, 0, 0, 86340),    // paused, or without a rate, all day
 			day("2026-11-30", 2, 86340, 86340, 0), // a longer replay than this one
 			day("2026-12-01", 2, 40000, 40000, 0), // a shorter one
-			{date: "2026-12-03", outage: 865},     // out of service before the settings changed; 12-02 is not listed
+			{date: "2026-12-03", outage: 865},     // out of service before this evidence began; 12-02 is not listed
 		}}
 		if tc.today.date != "" {
 			e.days = append(e.days, tc.today)
@@ -484,13 +484,43 @@ func TestObservedDaysAreKept(t *testing.T) {
 		e.takeHistory(replayed(), now)
 		want := []centralDay{day("2026-11-28", -5, 1, 0, 1), day("2026-11-29", -5, 0, 0, 86340), day("2026-11-30", 2, 86340, 86340, 0),
 			day("2026-12-01", 9, 80000, 80000, 0), day("2026-12-02", 9, 80000, 80000, 0), {date: "2026-12-03", outage: 865}, tc.want}
-		if !reflect.DeepEqual(e.days, want) || e.with.count != tc.count || !e.last.Equal(now) || e.until.Equal(now) != (tc.count == 7) {
+		if !reflect.DeepEqual(e.days, want) || e.with.count != tc.count || !e.last.Equal(now) || !e.until.Equal(now) {
 			t.Errorf("%s:\n%+v\nwant\n%+v\nfleet %d, until %s", name, e.days, want, e.with.count, e.until)
 		}
 	}
 	empty := &centralEvidence{last: now}
 	if empty.takeHistory(&centralEvidence{}, now); len(empty.days) != 0 || !empty.last.Equal(now) {
 		t.Errorf("nothing recorded, nothing taken: %+v", empty)
+	}
+}
+
+// The days reach as far as what is in them: a replayed day that is over to its end, the present one to the end of the replay. What is
+// not taken moves nothing, and nothing moves back. now is a minute after midnight, and yesterday is 12-03.
+func TestTheDaysReachAsFarAsWhatIsReplayed(t *testing.T) {
+	now := time.Date(2026, 12, 4, 0, 1, 0, 0, time.UTC)
+	at := func(day, hour, minute int) time.Time { return time.Date(2026, 12, day, hour, minute, 0, 0, time.UTC) }
+	full := func(day int) centralDay {
+		return centralDay{date: utcDate(at(day, 0, 0)), measured: 86000, forecastPresent: 86000, history: 86000}
+	}
+	for name, tc := range map[string]struct {
+		until, end time.Time // how far the days reached before, and the replay
+		own        []centralDay
+		replayed   []centralDay
+		want       time.Time
+	}{
+		"yesterday, from a replay that ends in it":   {at(1, 12, 0), at(3, 23, 46), nil, []centralDay{full(2), full(3)}, at(4, 0, 0)},
+		"yesterday, longer than the last replay":     {at(1, 12, 0), at(3, 23, 59), []centralDay{{date: "2026-12-03", measured: 85000, history: 85000}}, []centralDay{full(3)}, at(4, 0, 0)},
+		"an outage of yesterday, and the day before": {at(1, 12, 0), at(3, 23, 59), []centralDay{{date: "2026-12-03", outage: 900}}, []centralDay{full(2), full(3)}, at(3, 0, 0)},
+		"the day before an observed one":             {at(3, 12, 0), at(3, 23, 59), []centralDay{{date: "2026-12-03", observed: 60}}, []centralDay{full(2), full(3)}, at(3, 12, 0)},
+		"no longer than the last replay":             {at(3, 12, 0), at(3, 23, 59), []centralDay{full(2), full(3)}, []centralDay{full(2), full(3)}, at(3, 12, 0)},
+		"today too":                                  {at(1, 12, 0), at(4, 0, 0).Add(30 * time.Second), nil, []centralDay{full(3), {date: "2026-12-04", measured: 30, history: 30}}, at(4, 0, 0).Add(30 * time.Second)},
+		"with the first decision":                    {now, at(4, 0, 0).Add(30 * time.Second), nil, []centralDay{full(3), {date: "2026-12-04", measured: 30, history: 30}}, now},
+	} {
+		e := &centralEvidence{begin: at(1, 11, 0), until: tc.until, days: tc.own}
+		e.takeHistory(&centralEvidence{days: tc.replayed, until: tc.end}, now)
+		if again := publishedEvidence(e.status(false, "", ""), now); !e.until.Equal(tc.want) || !again.until.Equal(tc.want) {
+			t.Errorf("%s: until %s, read back %s, want %s: %+v", name, e.until, again.until, tc.want, e.days)
+		}
 	}
 }
 
