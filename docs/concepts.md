@@ -8,6 +8,9 @@
 | **Trainer** (CronJob) | Every six hours trains a model for one workload from the last seven days of request rate and writes it, with a provenance sidecar, to the model volume; the service reloads it. | `ml-engine/training/`, `k8s-manifests/base/10-training-cronjob.yaml` |
 | **Metrics store** (yours) | Prometheus-compatible endpoint holding the workload request counter; read by all three. | — |
 
+This is the default engine, `legacyLstm`. With `forecaster.engine: statistical` a small service without TensorFlow
+forecasts from the request history itself, and there is no trainer: [predictive-scaling.md](predictive-scaling.md).
+
 ## One decision
 1. **Reactive:** current request rate (req/min) → `ceil(rate / capacity per replica)`. The capacity is
    `metrics.requests.capacityPerReplica` (or the deprecated `targetRPS`); the forecast and the headroom floor use the same

@@ -31,6 +31,9 @@ training:
     - {namespace: shop, name: web-pa, schedule: "0 */6 * * *"}   # the PredictiveAutoscaler's name (TRAINING_TARGET=shop/web-pa)
 ```
 
+These are the values of the default engine. With `forecaster.engine: statistical` there is no training, and
+`training.targets` is refused: [predictive-scaling.md](predictive-scaling.md) has the complete values file and autoscaler.
+
 `values.yaml` documents every option, and `values.schema.json` rejects unknown keys and malformed values. A forecast
 needs enough request history (seven-day default lookback; at least 235 usable 10-minute points with the default model,
 subject to the trainer's sequence and gap checks and a complete recent inference window) and a training run per autoscaler. Until then each autoscaler runs on the reactive rule,
@@ -295,9 +298,14 @@ The forecasting service and the trainer share the model volume.
 - **What it serves:** `POST /v2/predict`, `POST /v2/history`, `/health`, `/ready` and `/metrics` only, behind the same
   TokenReview authentication and TLS as the legacy service. Benchmark and legacy experiment switches (`ALLOW_BENCHMARK_EXPERIMENTS`,
   `SEASONAL_EXPERIMENT`, ...) stop it from starting.
-- **A Recommend-only preview:** it issues shadow forecasts, calibrates them on matured windows and reports their quality
-  (the `predictive_autoscaler_forecast_*` metrics), but every answer has `predictive_eligible: false` until its release
-  gates pass. The current operator does not call `/v2/predict` yet.
+- **How decisions use it (a preview):** the operator asks it for a forecast for every autoscaler with
+  `spec.prediction.engine: statistical`.
+  - The forecast's **central value** may raise a decision when the autoscaler sets `spec.behavior.centralForecast` and the
+    release `operator.useCentralForecast: true`, on days when it recently paid for itself. The walkthrough:
+    [predictive-scaling.md](predictive-scaling.md).
+  - Its calibrated **upper bound** may not: the service issues it, calibrates it on matured windows and reports its quality
+    (the `predictive_autoscaler_forecast_*` metrics), but every answer has `predictive_eligible: false` until the release
+    gates pass.
 - **Resources:** `forecaster.statistical.resources` (requests 256Mi and 250m CPU, limits 512Mi and 1 CPU) instead of
   `forecaster.resources`; one replica, `Recreate`.
 - **State:** a retained 2Gi claim (`<release>-forecast-state`, `forecaster.statistical.persistence`) mounted at
@@ -528,8 +536,11 @@ installation's metrics (its `job` and `pa_install_namespace`), and every alert c
 |---|---|---|---|
 | `PredictiveAutoscalerNotReady` | `Ready` is not True (reconciles fail) | `notReadyFor` 15m | warning |
 | `PredictiveAutoscalerTelemetryUnavailable` | the request rate cannot be measured, so the replica count is held | `telemetryFor` 10m | warning |
-| `PredictiveAutoscalerForecastUnavailable` | no forecast is used; expected until the first training has enough history; never for `spec.prediction.enabled: false`. Label `fallback`: `reactive` (decisions use the measured rate) or `capacity_hold` (no per-replica capacity: nothing is forecast or calculated and the count is held; set `capacityPerReplica`) | `forecastFor` 2h | info |
-| `PredictiveAutoscalerConflict` | another replica writer targets the Deployment, so the operator writes nothing | `conflictFor` 5m | warning |
+| `PredictiveAutoscalerForecastUnavailable` | no forecast is used. Legacy engine: expected until the first training has enough history. Statistical engine: the forecasting service or its data is missing, or the forecast is not trusted. Never for `spec.prediction.enabled: false`, nor while a central forecast is not used for a normal reason (`EvidenceCollecting`, `NoNetBenefit`, `NotReleased`, `NotEvaluated`). Label `fallback`: `reactive` (decisions use the measured rate) or `capacity_hold` (no per-replica capacity: nothing is forecast or calculated and the count is held; set `capacityPerReplica`) | `forecastFor` 2h | info |
+| `PredictiveAutoscalerConflict` | another replica writer targets the Deployment of an autoscaler in mode `Active`, so the operator writes nothing. Never in Recommend mode: running beside an HPA to compare the two is a normal use | `conflictFor` 5m | warning |
+| `PredictiveAutoscalerNotScaling` | mode `Active`, but `ScalingActive` is False: the replica count does not follow the demand (`CheckFailed`, `TargetNotAllowed`, `CapacityMissing`, a failing reconcile). Never for a paused target, a conflict or a missing request rate, which the alerts above cover | `notScalingFor` 10m | warning |
+| `PredictiveAutoscalerScaleOutBlocked` | pods of the target cannot be scheduled or created (`ScaleOutBlocked`) | `scaleOutBlockedFor` 10m | warning |
+| `PredictiveAutoscalerAtMaximum` | the demand needs more than `maxReplicas` (`ScalingLimited`) | `atMaximumFor` 10m | warning |
 | `PredictiveAutoscalerModelStale` | forecasts in the last hour came from a model whose training cutoff is older than `modelStaleHours` (26) | 15m | warning |
 | `PredictiveAutoscalerOperatorDown` | no operator scrape target is up (down or missing); a healthy scrape does not prove reconciles succeed, which `NotReady` covers | `absentFor` 10m | critical |
 | `PredictiveAutoscalerForecasterDown` | no forecaster scrape target is up | `absentFor` 10m | warning |

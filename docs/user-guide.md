@@ -41,9 +41,15 @@ Both answers divide by one number you configure: the request rate one replica se
 (`capacityPerReplica`). Without it the operator calculates nothing and holds the current count; it never assumes one.
 
 Use it for a stateless Deployment whose traffic follows a daily pattern and whose pods take long enough to start that
-scaling after the rise is too late. It is less useful for traffic without a repeating pattern, and forecasts start only
-after a successful training on enough request history (by default at least 235 usable 10-minute points, about 39 hours,
-out of a 7-day lookback; [section 7](#7-get-forecasts)). Only the request rate is used; CPU and memory are not.
+scaling after the rise is too late. It is less useful for traffic without a repeating pattern. Only the request rate is
+used; CPU and memory are not.
+
+There are two forecasting engines, and the chart installs one of them (`forecaster.engine`):
+
+- **`legacyLstm`** (the default) forecasts only after a successful training on enough request history (by default at least
+  235 usable 10-minute points, about 39 hours, out of a 7-day lookback; [section 7](#7-get-forecasts)).
+- **`statistical`** (a preview) needs no training: it looks at the same time one day earlier.
+  **[Predictive scaling, step by step](predictive-scaling.md)** takes you from nothing to an autoscaler with this engine.
 
 Every autoscaler starts in **Recommend** mode: it computes and publishes what it would do and changes nothing. You
 switch it to **Active** when you trust its recommendations.
@@ -56,6 +62,9 @@ switch it to **Active** when you trust its recommendations.
 | **Forecasting service** (`ml-api`, Python) | Serves a forecast for the next hour in six 10-minute steps for one autoscaler. It reads the autoscaler and its Deployment from the Kubernetes API, reads the history itself with the autoscaler's compiled query, and refuses when its input or model does not fit. |
 | **Trainer** (one CronJob per autoscaler) | Every six hours (your schedule) trains a model for one autoscaler from its recent request rate (up to seven days by default) and publishes it to the model volume; the service picks it up. |
 | **Your metrics store** | Any Prometheus-compatible query API (Prometheus, VictoriaMetrics, Thanos Query, ...) that holds your workload's request counter. All three parts read it. |
+
+The table describes the default engine. With `forecaster.engine: statistical` a small service without TensorFlow takes the
+place of `ml-api`, and there is no trainer.
 
 The Helm chart installs the first three; it does not install any `PredictiveAutoscaler`. Those live with the workloads
 they scale. Details: [concepts.md](concepts.md).
@@ -76,6 +85,10 @@ quickstart/kind.sh active   # let this demo's operator scale
 quickstart/kind.sh stop     # back to Recommend; the replica count stays
 quickstart/kind.sh down     # delete only this quickstart's cluster
 ```
+
+To see pods that are ready **before** the demand arrives, use `quickstart/kind.sh up --predictive` instead (its own
+`PA_QUICKSTART_STATE` directory, about 30 minutes): two copies of one application get the same traffic, one of them may
+act on the forecast, and `quickstart/kind.sh compare` shows what each did in every traffic wave.
 
 On a fresh run the demo stays at one replica while the operator *recommends* at least two, and
 `ForecastAvailable=False` is expected: there is no history and no model yet. To see a forecast at once, use a separate
@@ -111,6 +124,9 @@ training:
 helm --kubeconfig <file> --kube-context <context> install pa charts/predictive-autoscaler \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
+
+These are the values of the default engine. The `statistical` engine has another image and no `training.targets`:
+[its values file](predictive-scaling.md#4-install-and-create-the-autoscaler).
 
 `training.targets[].name` is the **name of the PredictiveAutoscaler** (not of the Deployment). Install one release per
 cluster, or give several releases disjoint `operator.watchNamespaces`. Other options you may want:
@@ -148,7 +164,7 @@ spec:
   maxReplicas: 10
   metrics:
     requests:
-      enabled: true                                   # required for forecasting
+      enabled: true                                   # the default engine forecasts only with this
       capacityPerReplica: "40"                        # requests per second ONE ready replica serves within its SLO
       source:
         preset: prometheus
@@ -156,13 +172,16 @@ spec:
   prediction: {enabled: true, leadTimeMinutes: 15, horizonMinutes: 60, updateIntervalSeconds: 60}
 ```
 
+This example is for the default engine. The `statistical` engine needs other fields and ignores `leadTimeMinutes`:
+[its autoscaler, field by field](predictive-scaling.md#4-install-and-create-the-autoscaler).
+
 The fields that matter:
 
 - **`mode`**: `Recommend` (the default, also when absent) or `Active`.
 - **`minReplicas` / `maxReplicas`**: the bounds of every decision.
 - **`metrics.requests.capacityPerReplica`**: the requests per second one ready replica serves while meeting its SLO
   (for example its p99 latency target). Decimals are allowed (`"12.5"`). The number above is only an example: measure
-  yours with a load test ([how](configuration.md#measuring-capacitypereplica)). There is **no default**: without it the
+  yours with a load test ([how](configuration.md#measuring-capacityperreplica)). There is **no default**: without it the
   autoscaler reports `CapacityConfigured=False` (reason `CapacityMissing`), shows no calculated count and holds the
   current one. The older integer field `targetRPS` means the same and still works, but is deprecated; set one of the
   two, never both.
@@ -268,6 +287,10 @@ ready) / `ScaleDownHoldEnded`; `ScalingLimited` (Warning); `PredictionReady` / `
 `ConflictDetected`, `ConflictResolved`, `ConflictCheckFailed`, `VPAInterference` and `VPAInterferenceCleared`.
 
 ## 7. Get forecasts
+
+This section describes the default engine, `legacyLstm`. The `statistical` engine has no training and no model:
+[predictive-scaling.md](predictive-scaling.md) explains when it forecasts and what its status says. The last two paragraphs
+below, about a slow service and a lost request rate, hold for both.
 
 **What a forecast needs.**
 1. A **training target**: the autoscaler must be listed in the chart's `training.targets`. The chart creates one
@@ -493,8 +516,8 @@ removes them, so an old value is never shown as current.
 
 ### Forecast quality (forecast contract v2, preview)
 
-The statistical forecasting service (forecast contract v2, `window-max-rps/v1`; in development, not in the current
-forecaster image) measures its forecasts against what actually happened. Each forecast covers a fixed future window and
+The statistical forecasting service (`forecaster.engine: statistical`; forecast contract v2, `window-max-rps/v1`)
+measures its forecasts against what actually happened. Each forecast covers a fixed future window and
 issues a point peak and, once calibrated, an upper bound for the window's peak request rate. When the window has passed
 and every sample in it has arrived, the window **matures**: its realised peak is compared with what was issued. Windows
 whose data never arrives are **unscorable** and stay in the availability count; nothing is filled in.
@@ -638,14 +661,17 @@ repository's `grafana/dashboards/` holds further, more detailed research dashboa
 Enable `metrics.alerts.prometheusRule.enabled` or `metrics.alerts.vmRule.enabled` (they need the matching scrape object).
 Each rule watches only its own installation, and every alert carries `pa_release` and `pa_release_namespace`;
 `metrics.alerts.labels` adds your routing labels. Thresholds are values (`notReadyFor`, `telemetryFor`, `forecastFor`,
-`conflictFor`, `modelStaleHours`, `absentFor`).
+`conflictFor`, `notScalingFor`, `scaleOutBlockedFor`, `atMaximumFor`, `modelStaleHours`, `absentFor`, `journalFor`).
 
 | Alert | Severity | Means | What to do |
 |---|---|---|---|
 | `PredictiveAutoscalerNotReady` | warning | `Ready` has not been True for 15 minutes: reconciles fail. | `kubectl describe pa`: fix the reason (`DeploymentNotFound`, `InvalidMetricQuery`, `CrossNamespaceTarget`, `ScalingError`) and read the operator log. |
 | `PredictiveAutoscalerTelemetryUnavailable` | warning | The request rate has been unmeasurable for 10 minutes; the replica count is held. | Check the metrics store and run `status.metricSource.query` yourself: it must return exactly one finite series. Fix the scrape or the query. |
-| `PredictiveAutoscalerForecastUnavailable` | info | No forecast used for 2 hours. Never fires when forecasting is switched off. Label `fallback=reactive`: decisions use the measured rate. `fallback=capacity_hold`: no per-replica capacity is configured, so no forecast is requested and the replica count is held. | `reactive`: expected until the first successful training; otherwise read the `ForecastAvailable` reason, the training CronJob's last job and log, and the forecasting service log. `capacity_hold`: set `capacityPerReplica` ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
-| `PredictiveAutoscalerConflict` | warning | Another replica writer has targeted the Deployment for 5 minutes; nothing is written. | Remove or pause the writer in `status.conflicts`, or switch this autoscaler to Recommend. |
+| `PredictiveAutoscalerForecastUnavailable` | info | No forecast used for 2 hours. Never fires when forecasting is switched off, or while a central forecast collects evidence, does not pay or is not released. Label `fallback=reactive`: decisions use the measured rate. `fallback=capacity_hold`: no per-replica capacity is configured, so no forecast is requested and the replica count is held. | `reactive`: read the `ForecastAvailable` reason and the forecasting service log. Legacy engine: expected until the first successful training; otherwise the training CronJob's last job and log. Statistical engine: the `PredictionReady` reason ([predictive-scaling.md](predictive-scaling.md#5-read-the-status)). `capacity_hold`: set `capacityPerReplica` ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
+| `PredictiveAutoscalerConflict` | warning | Another replica writer has targeted the Deployment of an Active autoscaler for 5 minutes; nothing is written. An autoscaler in Recommend mode beside an HPA never fires it. | Remove or pause the writer in `status.conflicts`, or switch this autoscaler to Recommend. |
+| `PredictiveAutoscalerNotScaling` | warning | An Active autoscaler has had `ScalingActive=False` for 10 minutes, so its replica count does not follow the demand. A paused target never fires it; a conflict and a missing request rate have their own alerts. | Read the `ScalingActive` reason ([section 6](#6-read-its-status)): `CheckFailed` (the operator's permissions or API discovery), `TargetNotAllowed` (`operator.writeAllowlist`), `CapacityMissing`, or the reason of a failing reconcile. |
+| `PredictiveAutoscalerScaleOutBlocked` | warning | Pods of the target have been unschedulable, or could not be created, for 10 minutes (`ScaleOutBlocked`). | Read the condition's message. Add or free node capacity, or raise the quota. |
+| `PredictiveAutoscalerAtMaximum` | warning | The demand has needed more than `maxReplicas` for 10 minutes (`ScalingLimited`). | Raise `maxReplicas` if the cluster and what the workload depends on can take it, or measure `capacityPerReplica` again. |
 | `PredictiveAutoscalerModelStale` | warning | Forecasts in the last hour came from a model whose training data ends more than 26 hours ago. | Check the training CronJob (schedule, failed jobs, logs, `activeDeadlineSeconds`); train by hand ([section 7](#7-get-forecasts)). |
 | `PredictiveAutoscalerOperatorDown` | critical | No operator scrape target has been up for 10 minutes. | Check the operator pod, its events and log. An unready operator after an upgrade usually means an old CRD ([section 13](#13-upgrading-and-the-api-group-migration)). Also check the scrape object and NetworkPolicy `metricsFrom`. |
 | `PredictiveAutoscalerForecasterDown` | warning | No forecasting-service scrape target has been up for 10 minutes. | Check the forecasting service pod, its log and the model volume. Decisions are reactive meanwhile. |
@@ -732,6 +758,10 @@ With Argo CD the CRD (and, with `retain: true`, the model claim) are also protec
 
 ## 15. Troubleshooting
 
+The rows about models and trainings are for the default engine. For the `statistical` engine start with
+[its status](predictive-scaling.md#5-read-the-status) and
+[what it does when something fails](predictive-scaling.md#7-when-something-fails).
+
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | The operator pod stays unready; its log says `Waiting for the Kubernetes API before starting` (or the trainer and the forecasting service cannot connect to it) | The API server's address changed (a rebuilt or readdressed control plane) and `networkPolicy.kubeAPI.cidrs` still allows only the old one. Nothing is scaled meanwhile. | Compare the list with `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes` and upgrade the release with the current addresses. On Cilium use `networkPolicy.kubeAPI.cilium: true`, which follows the API server ([helm.md](helm.md)). |
@@ -742,7 +772,7 @@ With Argo CD the CRD (and, with `retain: true`, the model claim) are also protec
 | `TelemetryAvailable=False`, "certificate signed by unknown authority" | The store's certificate comes from a private CA. | Set `prometheus.caSecret`. |
 | `Ready=False`, `InvalidMetricQuery` | The query uses template features other than `{{ .Namespace }}` / `{{ .Name }}`, or is too long. | Rewrite the query ([configuration.md](configuration.md)). |
 | `TelemetryAvailable=False`, `MetricsUnavailable`; replicas do not change | The query returns no series, several series or an error; or the metrics store is down. | Run `status.metricSource.query` against your metrics store; aggregate to one series; check label names (`namespace` vs `exported_namespace`) and that a Service name differs from the Deployment name. No series at all can also mean that the query's range is too short for your scrape interval: make it at least four times as long ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
-| Calculated is empty, `CapacityConfigured=False` (`CapacityMissing`) | Neither `capacityPerReplica` nor `targetRPS` is set. The operator calculates nothing and holds the current count; it no longer assumes a capacity. | Measure the capacity ([how](configuration.md#measuring-capacitypereplica)) and set `metrics.requests.capacityPerReplica`. |
+| Calculated is empty, `CapacityConfigured=False` (`CapacityMissing`) | Neither `capacityPerReplica` nor `targetRPS` is set. The operator calculates nothing and holds the current count; it no longer assumes a capacity. | Measure the capacity ([how](configuration.md#measuring-capacityperreplica)) and set `metrics.requests.capacityPerReplica`. |
 | `CapacityConfigured=True`, `DeprecatedTargetRPS` | The capacity comes from the deprecated `targetRPS`. | Replace `targetRPS: N` with `capacityPerReplica: "N"` in one change (setting both is rejected). |
 | Calculated is always `minReplicas` | `capacityPerReplica` far too high, or the query counts another workload's traffic or is in the wrong unit (it must be per second). | Check `predictive_autoscaler_current_rpm` against what you expect (requests per minute = 60 × per second). |
 | `ForecastAvailable=False`, `Unavailable` on a new autoscaler | No model yet: not enough history or no training. | Expected. List it in `training.targets`; wait until the history passes the trainer's preflight (by default at least 235 usable 10-minute points); train ([section 7](#7-get-forecasts)). |
@@ -774,10 +804,11 @@ With Argo CD the CRD (and, with `retain: true`, the model claim) are also protec
 ## 16. Limitations
 
 The most important ones: during a metrics outage the replica count is held, so load changes are not followed; only
-known scalers are detected; only one request-rate series per workload is used (no CPU or memory); one model per
-autoscaler, a single forecasting replica on a ReadWriteOnce volume; the operator's scale-down timers and forecast cache
-live in memory; some CRD fields are accepted but ignored; the forecasting image is heavy; and there are no published
-releases yet. The full, ordered list: [limitations.md](limitations.md).
+known scalers are detected; only one request-rate series per workload is used (no CPU or memory); cloud request signing
+for the metrics store is not supported; the statistical engine knows a daily pattern only; the default engine needs one model per
+autoscaler and a heavy image; there is a single forecasting replica on a ReadWriteOnce volume; the operator's scale-down
+timers and forecast cache live in memory; some CRD fields are accepted but ignored; and there are no published releases
+yet. The full, ordered list: [limitations.md](limitations.md).
 
 ## 17. Glossary
 
@@ -789,7 +820,7 @@ releases yet. The full, ordered list: [limitations.md](limitations.md).
 | **Reconcile** | One evaluation of an autoscaler, every `updateIntervalSeconds`. |
 | **Reactive rule** | `ceil(measured rate / capacity per replica)`: the decision without a forecast. |
 | **Calculated replicas** | The decision: the higher of reactive and forecast, within `[minReplicas, maxReplicas]`. |
-| **Lead window** | The next `leadTimeMinutes`; the operator sizes for the highest forecast inside it. |
+| **Lead window** | The time a decision looks ahead; the operator sizes for the highest forecast inside it. With the default engine it is `leadTimeMinutes`. With the `statistical` engine the operator chooses it from the time a pod takes to start, and it is at least `minLeadSeconds`. |
 | **Horizon** | How far ahead the forecast reaches (`horizonMinutes`, six 10-minute steps for one hour). |
 | **capacityPerReplica** | Requests per second one ready replica serves within its SLO, measured with a load test. The reactive rule, the forecast rule and the headroom floor all use it; there is no default. Internally the operator works in requests per minute (RPM). |
 | **targetRPS** | The deprecated integer form of `capacityPerReplica`. |

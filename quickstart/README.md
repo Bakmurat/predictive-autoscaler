@@ -5,9 +5,48 @@ a single-node VictoriaMetrics store implementing the Prometheus query API. No Is
 required. API authentication, TLS and the chart's NetworkPolicies stay enabled. kind v0.33+ provides policy enforcement.
 
 Install Docker, kind v0.33+, kubectl, Helm and Python 3. Allocate at least 6 GiB memory and 15 GiB free Docker disk.
-The TensorFlow image is large: the first source build/download may take several minutes; there is no ten-minute
-guarantee. The script builds local images from this checkout. To reuse known local images, explicitly set both
+The TensorFlow image (not used with `--predictive`) is large: the first source build/download may take several minutes;
+there is no ten-minute guarantee. The script builds local images from this checkout. To reuse known local images, explicitly set both
 `OPERATOR_IMAGE` and `FORECASTER_IMAGE` to `repository:tag` references.
+
+There are three ways to run it, each on its own cluster:
+
+| Command | What it shows | Time |
+|---|---|---|
+| `quickstart/kind.sh up --predictive` | **pods that are ready before the demand**, beside the same application without a forecast | about 30 minutes |
+| `quickstart/kind.sh up` | a plain install, recommendations, then reactive scaling | about 5 minutes |
+| `quickstart/kind.sh up --synthetic-history` | the older engine that trains a model | up to 35 minutes |
+
+## Pods before the demand
+
+```sh
+export PA_QUICKSTART_STATE="$HOME/.local/state/pa-predictive"
+quickstart/kind.sh up --predictive   # about five minutes; both autoscalers start in Recommend mode
+quickstart/kind.sh active            # let both scale their application
+quickstart/kind.sh compare           # what each of them did in every traffic wave so far; repeat it later
+quickstart/kind.sh stop
+quickstart/kind.sh down
+```
+
+It runs the light statistical engine: no TensorFlow, no training. Two copies of one small web application get the same
+requests at the same moments. One pod serves about 40 requests a second and no more, a new pod needs 45 seconds before
+it is ready, and twice an hour the demand jumps from 15 to 130 requests a second for eight minutes. The two autoscalers
+are the same except for one block, `behavior.centralForecast`:
+
+- `web-reactive` scales on the measured request rate. It notices the jump when it has happened, and until the new pods
+  are ready requests wait or fail.
+- `web-forecast` may also act on yesterday's demand at the same time, so its pods start about four minutes earlier.
+
+A new cluster has no past, so the script first writes five days of **generated** history with the same demand. The
+operator then replays those days with and without the forecast and uses the forecast only because it paid; `up` waits
+until that is decided and prints the result. The first wave comes about 14 minutes after the installation. `compare`
+counts failed and slow requests as the client saw them, the pods that were ready when the wave began, and the pod time
+each copy used. `compare --check` waits for the next complete wave and fails unless the forecast's pods were there
+first.
+
+The demand is made to repeat every day, which is what a daily forecast needs. This proves that the parts work together
+on such a demand. It does not say how much a forecast would help your service; for that, let the operator replay your
+own history in Recommend mode ([predictive scaling, step by step](../docs/predictive-scaling.md)).
 
 ## Fresh install
 

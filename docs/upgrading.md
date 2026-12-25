@@ -121,7 +121,7 @@ is verified, and never hand a capacity-only object back to an old Active operato
    ```
 
    For each one, measure the capacity of one replica with a load test
-   ([configuration.md](configuration.md#measuring-capacitypereplica)) and set `capacityPerReplica`. The old operator
+   ([configuration.md](configuration.md#measuring-capacityperreplica)) and set `capacityPerReplica`. The old operator
    ignores the field and keeps its defaults, which it applied to these objects anyway; the new operator uses it from
    its first reconcile, so they do not start holding. Do not copy the old defaults: 20,000 requests per minute is 333
    requests per second per pod, which is rarely what a pod serves within its SLO, so an Active autoscaler relying on it
@@ -215,7 +215,7 @@ What each step checks:
 - **A capacity is needed on each replacement.** A legacy autoscaler without `targetRPS` ran on the legacy operator's
   hidden defaults; its replacement has no capacity, so the new operator holds and recommends nothing
   (`CapacityConfigured=False`, reason `CapacityMissing`). `prepare` names each such replacement. Measure the capacity
-  ([configuration.md](configuration.md#measuring-capacitypereplica)) and set `capacityPerReplica` on the **new
+  ([configuration.md](configuration.md#measuring-capacityperreplica)) and set `capacityPerReplica` on the **new
   Recommend replacement only** (step 3a). Leave the inventoried legacy object unchanged: an edit gives it a new
   generation, and every later step then stops until `plan` is run again. A replacement may also carry a legacy
   `targetRPS` as the same value in `capacityPerReplica`; verify accepts that as unchanged.

@@ -74,9 +74,10 @@ operator:
 
 forecaster:
   # legacyLstm: the TensorFlow forecasting service, its model volume and the training CronJobs (the default).
-  # statistical: the light, TensorFlow-free forecaster (forecast contract v2) with its own state volume and no trainers.
-  # A Recommend-only preview: it issues shadow forecasts and evidence, and is never eligible for predictive writes
-  # before its release gates pass. The default changes only after that evaluation.
+  # statistical: the light, TensorFlow-free forecaster (forecast contract v2) with its own state volume and no trainers
+  # (a preview). Its central forecast may raise a decision where operator.useCentralForecast and the autoscaler's
+  # behavior.centralForecast allow it (docs/predictive-scaling.md); its upper bound may not before its release gates
+  # pass. The default changes only after that evaluation.
   engine: legacyLstm
   statistical:
     resources:
@@ -192,8 +193,11 @@ metrics:
     labels: {}                         # added to every alert, e.g. {team: platform}
     notReadyFor: 15m                   # Ready=False (reconcile failing)
     telemetryFor: 10m                  # TelemetryAvailable=False (the operator holds the replica count)
-    forecastFor: 2h                    # ForecastAvailable=False; expected during the training warm-up
-    conflictFor: 5m                    # ConflictDetected=True (another replica writer; the operator writes nothing)
+    forecastFor: 2h                    # ForecastAvailable=False; expected during the legacy engine's training warm-up
+    conflictFor: 5m                    # Active and ConflictDetected=True (another replica writer; nothing is written)
+    notScalingFor: 10m                 # Active and ScalingActive=False (a failed check, a target that is not allowed, ...)
+    scaleOutBlockedFor: 10m            # ScaleOutBlocked=True (unschedulable pods, a quota); longer than a node takes to join
+    atMaximumFor: 10m                  # ScalingLimited=True (the demand needs more than maxReplicas)
     modelStaleHours: 26                # served model's training cutoff older than this
     absentFor: 10m                     # a scrape target down or missing
     journalFor: 15m                    # the statistical forecaster's journal unhealthy (it retries by itself first)

@@ -27,6 +27,19 @@ tests:
         values: '0x40'
       - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="web", type="ConflictDetected", status="True"}'
         values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="api", mode="Active"}'
+        values: '1x40'
+      # beside: in Recommend mode next to an HPA, the documented way to compare the two
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="beside", type="ConflictDetected", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="beside", mode="Active"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="beside", mode="Recommend"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="web", mode="Active"}'
+        values: '1x40'
     alert_rule_test:
       - {eval_time: 14m, alertname: PredictiveAutoscalerNotReady, exp_alerts: []}
       - eval_time: 16m
@@ -68,11 +81,15 @@ tests:
       - {eval_time: 25m, alertname: PredictiveAutoscalerTelemetryUnavailable, exp_alerts: []}
       - {eval_time: 25m, alertname: PredictiveAutoscalerConflict, exp_alerts: []}
       - {eval_time: 25m, alertname: PredictiveAutoscalerForecastUnavailable, exp_alerts: []}
+      - {eval_time: 25m, alertname: PredictiveAutoscalerNotScaling, exp_alerts: []}
+      - {eval_time: 25m, alertname: PredictiveAutoscalerScaleOutBlocked, exp_alerts: []}
+      - {eval_time: 25m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}
       - {eval_time: 25m, alertname: PredictiveAutoscalerOperatorDown, exp_alerts: []}
 
   - name: forecast unavailable after two hours, never for disabled forecasting or another installation
     # web falls back to the measured rate (fallback=reactive); cart has no per-replica capacity, so the operator holds
-    # instead and requests no forecast (fallback=capacity_hold). The two get different descriptions.
+    # instead and requests no forecast (fallback=capacity_hold), whatever reason stands beside it. The two get different
+    # descriptions.
     interval: 1m
     input_series:
       - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", type="CapacityConfigured", status="False"}'
@@ -97,6 +114,10 @@ tests:
         values: '0x135'
       - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="web"}'
         values: '1x135'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", type="ForecastAvailable", reason="Unavailable"}'
+        values: '1x125 stale'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="cart", type="ForecastAvailable", reason="NotEvaluated"}'
+        values: '1x135'
     alert_rule_test:
       - {eval_time: 119m, alertname: PredictiveAutoscalerForecastUnavailable, exp_alerts: []}
       - eval_time: 121m
@@ -105,13 +126,216 @@ tests:
           - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web, fallback: reactive}
             exp_annotations:
               summary: "shop/web: no forecast used"
-              description: "Decisions use the measured rate only. Expected until the first training has enough history. Autoscalers with spec.prediction.enabled=false never alert."
+              description: "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
           - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: cart, fallback: capacity_hold}
             exp_annotations:
               summary: "shop/cart: no forecast used"
-              description: "No per-replica capacity is configured (CapacityConfigured=False, reason CapacityMissing): no forecast is requested and the replica count is held, not scaled on the measured rate. Set spec.metrics.requests.capacityPerReplica. Autoscalers with spec.prediction.enabled=false never alert."
+              description: "No per-replica capacity is configured (CapacityConfigured=False, reason CapacityMissing): no forecast is requested and the replica count is held, not scaled on the measured rate. Set spec.metrics.requests.capacityPerReplica."
       # cart gets a capacity at 126m: its capacity_hold alert resolves; a reactive one starts its own two hours.
       - {eval_time: 128m, alertname: PredictiveAutoscalerForecastUnavailable, exp_alerts: []}
+
+  - name: a central forecast that is not used for a normal reason never alerts; a missing one does
+    # Every silent autoscaler has ForecastAvailable=False all the time; off has no forecasting_enabled series, so its
+    # reason alone keeps it silent. late: its evidence was being collected until minute 30, then the forecasts stopped;
+    # the two hours start there.
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="collecting", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="collecting", type="ForecastAvailable", reason="EvidenceCollecting"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="collecting"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="unprofitable", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="unprofitable", type="ForecastAvailable", reason="NoNetBenefit"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="unprofitable"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="unreleased", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="unreleased", type="ForecastAvailable", reason="NotReleased"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="unreleased"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="paused", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="paused", type="ForecastAvailable", reason="NotEvaluated"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="paused"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="off", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="off", type="ForecastAvailable", reason="Disabled"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="late", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="late", type="ForecastAvailable", reason="EvidenceCollecting"}'
+        values: '1x30 stale'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="late", type="ForecastAvailable", reason="ForecastMissing"}'
+        values: '_x31 1x170'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="late"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="slow", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="slow", type="ForecastAvailable", reason="CadenceTooSlow"}'
+        values: '1x125 stale'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="slow", type="ForecastAvailable", reason="EvidenceCollecting"}'
+        values: '_x126 1x74'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="slow"}'
+        values: '1x200'
+    alert_rule_test:
+      - eval_time: 121m           # a cadence the evidence can never use is a setting to correct, not a wait
+        alertname: PredictiveAutoscalerForecastUnavailable
+        exp_alerts:
+          - exp_labels: &slow {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: slow, fallback: reactive}
+            exp_annotations: &slow_text
+              summary: "shop/slow: no forecast used"
+              description: &why "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
+      - {eval_time: 149m, alertname: PredictiveAutoscalerForecastUnavailable, exp_alerts: []}
+      - eval_time: 153m
+        alertname: PredictiveAutoscalerForecastUnavailable
+        exp_alerts:
+          - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: late, fallback: reactive}
+            exp_annotations: {summary: "shop/late: no forecast used", description: *why}
+
+  - name: an Active autoscaler that stopped scaling fires, except where another alert or a pause already explains it
+    # check and foreign never write; pay has no capacity, so only its bounds are enforced. Silent: idle (paused at 0),
+    # rival (its conflict has an alert), blind and edge (no request rate, which has an alert), rec (Recommend mode).
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="check", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="check", type="ScalingActive", status="False"}'
+        values: '1x15 0x25'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="check", type="ScalingActive", reason="CheckFailed"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="check", type="TelemetryAvailable", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="foreign", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="foreign", type="ScalingActive", status="False"}'
+        values: '1x15 0x25'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="foreign", type="ScalingActive", reason="TargetNotAllowed"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="foreign", type="TelemetryAvailable", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="pay", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="pay", type="ScalingActive", status="False"}'
+        values: '1x15 0x25'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="pay", type="ScalingActive", reason="BoundsEnforced"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="pay", type="TelemetryAvailable", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="idle", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="idle", type="ScalingActive", status="False"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="idle", type="ScalingActive", reason="TargetPaused"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="idle", type="TelemetryAvailable", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rival", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rival", type="ScalingActive", status="False"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rival", type="ScalingActive", reason="Conflict"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rival", type="TelemetryAvailable", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="blind", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="blind", type="ScalingActive", status="False"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="blind", type="ScalingActive", reason="TelemetryHold"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="blind", type="TelemetryAvailable", status="True"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="edge", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="edge", type="ScalingActive", status="False"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="edge", type="ScalingActive", reason="BoundsEnforced"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="edge", type="TelemetryAvailable", status="True"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rec", mode="Active"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rec", mode="Recommend"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rec", type="ScalingActive", status="False"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rec", type="ScalingActive", reason="RecommendMode"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="rec", type="TelemetryAvailable", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="fine", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="fine", type="ScalingActive", status="False"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="fine", type="ScalingActive", reason="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="fine", type="TelemetryAvailable", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="check", mode="Active"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="check", type="ScalingActive", status="False"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="check", type="ScalingActive", reason="CheckFailed"}'
+        values: '1x40'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: PredictiveAutoscalerNotScaling, exp_alerts: []}
+      - eval_time: 11m
+        alertname: PredictiveAutoscalerNotScaling
+        exp_alerts:
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: check}
+            exp_annotations:
+              summary: "shop/check: Active, but the target is not scaled"
+              description: &notscaling "The autoscaler is in mode Active and ScalingActive is False, so the replica count does not follow the demand. The condition's reason says why (kubectl describe pa): CheckFailed (the operator cannot tell whether another autoscaler owns the target: permissions, API discovery), TargetNotAllowed (operator.writeAllowlist does not name the Deployment at its current UID), CapacityMissing, or a failing reconcile. A target paused at 0 replicas never alerts; a conflict and a missing request rate have their own alerts."
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: foreign}
+            exp_annotations: {summary: "shop/foreign: Active, but the target is not scaled", description: *notscaling}
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: pay}
+            exp_annotations: {summary: "shop/pay: Active, but the target is not scaled", description: *notscaling}
+      - {eval_time: 17m, alertname: PredictiveAutoscalerNotScaling, exp_alerts: []}
+      - {eval_time: 39m, alertname: PredictiveAutoscalerNotScaling, exp_alerts: []}
+
+  - name: a blocked scale-out and a need above maxReplicas fire and recover, per autoscaler and installation
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", type="ScaleOutBlocked", status="True"}'
+        values: '1x15 0x25'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="api", type="ScaleOutBlocked", status="True"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="api", type="ScaleOutBlocked", status="Unknown"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="web", type="ScaleOutBlocked", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", type="ScalingLimited", status="True"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="api", type="ScalingLimited", status="True"}'
+        values: '1x15 0x25'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", instance="10.0.1.11:8080", pod="pa-op-9", namespace="shop", autoscaler="api", type="ScalingLimited", status="True"}'
+        values: '1x40'
+    alert_rule_test:
+      - {eval_time: 9m, alertname: PredictiveAutoscalerScaleOutBlocked, exp_alerts: []}
+      - eval_time: 11m
+        alertname: PredictiveAutoscalerScaleOutBlocked
+        exp_alerts:
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web}
+            exp_annotations:
+              summary: "shop/web: a scale-out cannot complete"
+              description: "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), so the replica count was raised and the capacity did not follow. The condition's message names the pod or the error: free or add node capacity, or raise the quota."
+      - {eval_time: 17m, alertname: PredictiveAutoscalerScaleOutBlocked, exp_alerts: []}
+      - {eval_time: 9m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}
+      - eval_time: 11m
+        alertname: PredictiveAutoscalerAtMaximum
+        exp_alerts:
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: api}
+            exp_annotations:
+              summary: "shop/api: needs more than maxReplicas"
+              description: "The demand needs more replicas than spec.maxReplicas allows (ScalingLimited=True), so this autoscaler stays short of it. Raise maxReplicas if the cluster and what the workload depends on can take it, or check capacityPerReplica."
+      - {eval_time: 17m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}
 
   - name: model staleness fires while a stale model serves and recovers after retraining or when forecasts stop
     interval: 1m

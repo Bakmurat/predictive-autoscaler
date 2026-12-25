@@ -3,6 +3,7 @@
 | Page | For |
 |---|---|
 | [user-guide.md](user-guide.md) | **Start here.** The end-to-end User Guide: every feature, from a local try to Active scaling, monitoring, alerts, troubleshooting and uninstalling. |
+| [predictive-scaling.md](predictive-scaling.md) | **Predictive scaling, step by step:** from nothing to pods that are there before the daily rise, with the statistical engine (no training): choosing the numbers, a complete values file and autoscaler, reading the status, going back. |
 | [getting-started.md](getting-started.md) | Build, install and uninstall the current version from source. |
 | [concepts.md](concepts.md) | Components, how one scaling decision is made, units, the evidence ledger. |
 | [configuration.md](configuration.md) | Every `PredictiveAutoscaler` field (and which ones are ignored), effective defaults, operator settings. |

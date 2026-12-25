@@ -805,7 +805,8 @@ def test_alert_rules_are_opt_in_and_identical_for_both_rule_engines(render):
     rules = pr["spec"]["groups"][0]["rules"]
     assert {r["alert"] for r in rules} == {
         "PredictiveAutoscalerNotReady", "PredictiveAutoscalerTelemetryUnavailable",
-        "PredictiveAutoscalerForecastUnavailable", "PredictiveAutoscalerConflict", "PredictiveAutoscalerModelStale",
+        "PredictiveAutoscalerForecastUnavailable", "PredictiveAutoscalerConflict", "PredictiveAutoscalerNotScaling",
+        "PredictiveAutoscalerScaleOutBlocked", "PredictiveAutoscalerAtMaximum", "PredictiveAutoscalerModelStale",
         "PredictiveAutoscalerOperatorDown", "PredictiveAutoscalerForecasterDown",
         "PredictiveAutoscalerForecastJournalUnhealthy"}
     journal = next(r for r in rules if r["alert"] == "PredictiveAutoscalerForecastJournalUnhealthy")
@@ -820,6 +821,29 @@ def test_alert_rules_are_opt_in_and_identical_for_both_rule_engines(render):
     services = {d["metadata"]["name"] for d in by_kind(docs, "Service")}
     jobs = {re.search(r'job="([^"]+)"', r["expr"]).group(1) for r in rules if "absent(" in r["expr"]}
     assert jobs and jobs <= services
+
+
+ALERT_DURATIONS = {"PredictiveAutoscalerNotReady": "notReadyFor", "PredictiveAutoscalerTelemetryUnavailable": "telemetryFor",
+                   "PredictiveAutoscalerForecastUnavailable": "forecastFor", "PredictiveAutoscalerConflict": "conflictFor",
+                   "PredictiveAutoscalerNotScaling": "notScalingFor",
+                   "PredictiveAutoscalerScaleOutBlocked": "scaleOutBlockedFor",
+                   "PredictiveAutoscalerAtMaximum": "atMaximumFor", "PredictiveAutoscalerOperatorDown": "absentFor",
+                   "PredictiveAutoscalerForecasterDown": "absentFor",
+                   "PredictiveAutoscalerForecastJournalUnhealthy": "journalFor"}
+
+
+def test_every_alert_duration_is_a_documented_value(render):
+    keys = sorted(set(ALERT_DURATIONS.values()))
+    defaults = yaml.safe_load((CHART / "values.yaml").read_text())["metrics"]["alerts"]
+    assert sorted(k for k in defaults if k.endswith("For")) == keys
+    own = {k: f"{41 + i}m" for i, k in enumerate(keys)}
+    (rule,) = by_kind(render({"metrics": {"alerts": {"prometheusRule": {"enabled": True}, **own}}}), "PrometheusRule")
+    got = {r["alert"]: r["for"] for r in rule["spec"]["groups"][0]["rules"]}
+    assert {a: got[a] for a in ALERT_DURATIONS} == {a: own[k] for a, k in ALERT_DURATIONS.items()}
+    helm_doc = (ROOT / "docs" / "helm.md").read_text()
+    for alert, key in ALERT_DURATIONS.items():
+        row = next(line for line in helm_doc.splitlines() if line.startswith(f"| `{alert}` |"))
+        assert f"`{key}` {defaults[key]}" in row, row
 
 
 def test_both_scrapes_keep_the_workload_namespace_label(render):
@@ -839,7 +863,8 @@ def test_both_scrapes_keep_the_workload_namespace_label(render):
 
 
 @pytest.mark.parametrize("bad", [{"notReadyFor": "15 minutes"}, {"modelStaleHours": 0}, {"modelStaleHours": 1.5},
-                                 {"journalFor": "soon"}, {"unknown": 1}])
+                                 {"journalFor": "soon"}, {"notScalingFor": "10 min"}, {"scaleOutBlockedFor": 10},
+                                 {"atMaximumFor": ""}, {"unknown": 1}])
 def test_alert_values_are_validated(render, bad):
     p = render({"metrics": {"alerts": bad}}, check=False)
     assert p.returncode != 0
@@ -893,6 +918,44 @@ def test_notes_on_upgrade_explain_the_crd_and_install_notes_do_not(tmp_path):
 # --- the statistical forecaster profile (C2.6) ---------------------------------------------------------------------
 
 STAT = {"forecaster": {"engine": "statistical"}, "training": {"targets": []}}
+
+
+def test_the_notes_of_the_statistical_engine_say_what_a_forecast_needs_and_never_ask_for_a_training(tmp_path):
+    notes = _render_notes(tmp_path, _merge(BASE, STAT))
+    for wrong in ("training.targets", "successful training", "no model will be trained", "235"):
+        assert wrong not in notes, wrong
+    assert "no training" in notes and "Recommend mode" in notes and "docs/predictive-scaling.md" in notes
+    for field in ("spec.prediction.engine: statistical", "spec.prediction.sampleIntervalSeconds: 60",
+                  "spec.prediction.updateIntervalSeconds: 60", "spec.behavior.startup.fallbackDelaySeconds",
+                  "spec.behavior.centralForecast.shortageCost", "spec.metrics.requests.capacityPerReplica"):
+        assert field in notes, field
+    # Whether the operator may use what the autoscalers collect: the one setting that is not on the autoscaler.
+    assert "operator.useCentralForecast is false" in notes and "NotReleased" in notes
+    released = _render_notes(tmp_path, _merge(BASE, _merge(STAT, {"operator": {"useCentralForecast": True}})))
+    assert "operator.useCentralForecast is true" in released and "NotReleased" not in released
+
+
+def test_the_notes_of_the_legacy_engine_keep_the_training(tmp_path):
+    notes = _render_notes(tmp_path, BASE)
+    assert "Forecasts need a successful training per autoscaler (training.targets)" in notes
+    assert "statistical" not in notes and "useCentralForecast" not in notes and "No training targets" not in notes
+    assert "no model will be trained" in _render_notes(tmp_path, _merge(BASE, {"training": {"targets": []}}))
+
+
+@pytest.mark.parametrize("extra,want,unwanted", [
+    ({"forecaster": {"statistical": {"persistence": {"retain": False}}}}, "DELETES the forecast journal", "DELETES the model"),
+    ({"forecaster": {"statistical": {"persistence": {"retain": False, "existingClaim": "state"}}}}, "", "DELETES"),
+    ({"forecaster": {"persistence": {"retain": False}}}, "", "DELETES"),              # the other engine's volume
+])
+def test_the_notes_warn_about_the_volume_the_engine_uses(tmp_path, extra, want, unwanted):
+    notes = _render_notes(tmp_path, _merge(BASE, _merge(STAT, extra)))
+    assert want in notes and unwanted not in notes
+
+
+def test_the_notes_never_show_the_metrics_url(tmp_path):
+    for engine in ({}, STAT):                              # it may carry a token in its path; helm status prints the notes
+        notes = _render_notes(tmp_path, _merge(BASE, _merge(engine, {"prometheus": {"url": "http://prom:9090/marker"}})))
+        assert "marker" not in notes
 
 
 def forecaster_of(docs):

@@ -1,0 +1,69 @@
+# Two copies of one application. They differ in their names and in how they are scaled, in nothing else.
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-forecast, namespace: demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web-forecast}}
+  template:
+    metadata: {labels: {app: web-forecast}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: web
+          image: pa-quickstart/forecaster:dev
+          imagePullPolicy: Never
+          command: [python3, /demo/app.py]
+          env: [{name: SERVICE, value: web-forecast}]
+          ports: [{containerPort: 8000}]
+          readinessProbe: {httpGet: {path: /ready, port: 8000}, periodSeconds: 5}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: scripts, mountPath: /demo, readOnly: true}]
+      volumes: [{name: scripts, configMap: {name: demo-scripts}}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-reactive, namespace: demo}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web-reactive}}
+  template:
+    metadata: {labels: {app: web-reactive}}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
+      terminationGracePeriodSeconds: 5
+      containers:
+        - name: web
+          image: pa-quickstart/forecaster:dev
+          imagePullPolicy: Never
+          command: [python3, /demo/app.py]
+          env: [{name: SERVICE, value: web-reactive}]
+          ports: [{containerPort: 8000}]
+          readinessProbe: {httpGet: {path: /ready, port: 8000}, periodSeconds: 5}
+          resources: {requests: {cpu: 20m, memory: 32Mi}, limits: {memory: 128Mi}}
+          securityContext: {readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+          volumeMounts: [{name: scripts, mountPath: /demo, readOnly: true}]
+      volumes: [{name: scripts, configMap: {name: demo-scripts}}]
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web-forecast, namespace: demo}
+spec: {selector: {app: web-forecast}, ports: [{port: 8000}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web-reactive, namespace: demo}
+spec: {selector: {app: web-reactive}, ports: [{port: 8000}]}
+---
+# Headless: one address for every READY pod, for the demo's scraper.
+apiVersion: v1
+kind: Service
+metadata: {name: web-forecast-pods, namespace: demo}
+spec: {clusterIP: None, selector: {app: web-forecast}, ports: [{port: 8000}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: web-reactive-pods, namespace: demo}
+spec: {clusterIP: None, selector: {app: web-reactive}, ports: [{port: 8000}]}

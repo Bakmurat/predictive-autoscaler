@@ -43,7 +43,8 @@ sync and the workload flaps between their answers.
   rather than `False`.
 - **Recommend mode** (the default) reports conflicts in the same conditions and writes nothing anyway. A
   PredictiveAutoscaler in Recommend mode can therefore run next to an existing HPA or KEDA object, so you can compare the
-  two before a hand-over.
+  two before a hand-over. The alert `PredictiveAutoscalerConflict` fires only for an autoscaler in `Active` mode. The
+  hand-over, step by step: [Coming from an HPA or KEDA](predictive-scaling.md#8-coming-from-an-hpa-or-keda).
 - **Last-moment guard:** immediately before a write, the operator re-reads the PredictiveAutoscaler and the Deployment
   (uncached). It aborts the write if the PredictiveAutoscaler was deleted, re-created, edited (a new generation) or
   switched out of `Active`, or if the Deployment was replaced. The abort is recorded as `action: guard_abort` and shown as
