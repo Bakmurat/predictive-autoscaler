@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -137,5 +139,37 @@ func TestWaitForCRDRevisionStopsWithItsContext(t *testing.T) {
 	defer cancel()
 	if err := WaitForCRDRevision(ctx, c, 1, "", logr.Discard()); err == nil {
 		t.Fatal("a cancelled gate must return an error, not start the manager")
+	}
+}
+
+// An API server that cannot be reached is not a CRD problem: an operator behind a NetworkPolicy with the API server's old
+// address once waited ten days "for a compatible CRD" (the soak cluster, 2026-12-14 to 12-24).
+func TestAnUnreachableAPIIsNamedAsSuch(t *testing.T) {
+	gone := httptest.NewServer(http.NotFoundHandler())
+	refused := gone.URL
+	gone.Close()
+	block := make(chan struct{})
+	slow := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { <-block }))
+	t.Cleanup(func() { close(block); slow.Close() })
+	answers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`))
+	}))
+	t.Cleanup(answers.Close)
+	for name, tc := range map[string]struct {
+		url  string
+		want bool
+	}{"refused": {refused, true}, "no answer in time": {slow.URL, true}, "an answer that refuses": {answers.URL, false}} {
+		c, err := client.New(&rest.Config{Host: tc.url, Timeout: 300 * time.Millisecond}, client.Options{Scheme: runtime.NewScheme()})
+		if err != nil {
+			t.Fatal(name, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		err = CheckCRDRevision(ctx, c, 1)
+		cancel()
+		if err == nil || strings.Contains(err.Error(), "cannot be reached") != tc.want || strings.Contains(err.Error(), "kubeAPI.cidrs") != tc.want {
+			t.Errorf("%s: %v", name, err)
+		}
 	}
 }

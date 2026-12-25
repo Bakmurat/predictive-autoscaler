@@ -203,7 +203,9 @@ Tighten `networkPolicy.kubeAPI.cidrs` to your API server's addresses: the defaul
 CNI (Kubernetes leaves the order of Service translation and policy evaluation to the implementation), so an allow for
 the ClusterIP alone is not portable. Configure the addresses and ports your CNI evaluates; the endpoints are listed by
 `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes` (often the control-plane node IPs on
-6443, but check). **Cilium** normally excludes node addresses from CIDR matching (unless `policyCIDRMatchMode: nodes`),
+6443, but check). **Keep the list current:** when a control-plane node gets a new address (a rebuild, a new DHCP lease, a
+restarted kind cluster), a list with only the old one cuts the operator, the forecasting service and the trainer off from
+the API, and scaling stops until you update it. The operator then stays unready and its log says so. **Cilium** normally excludes node addresses from CIDR matching (unless `policyCIDRMatchMode: nodes`),
 so an ipBlock for the API server may never match; Cilium's documented way is a CiliumNetworkPolicy with
 `toEntities: [kube-apiserver]`. Note that `cidrs: []` renders a ports-only rule that allows **every** destination on
 those ports, and allow rules add up, so adding a Cilium policy next to it does not narrow anything: the default is a
