@@ -791,6 +791,11 @@ spec:
                     type: boolean
                   message:
                     type: string
+                  observedFrom:
+                    description: ObservedFrom is the first decision for this basis.
+                      The part of its day before it comes from the recorded demand.
+                    format: date-time
+                    type: string
                   observedUntil:
                     description: |-
                       ObservedUntil is the time up to which the days hold what the operator observed. No earlier time is added to them
@@ -804,6 +809,17 @@ spec:
                       are too far apart to be compared) or NotEvaluated (the target is paused, or there is no lead). The last two compare
                       nothing and keep the evidence.
                     type: string
+                  virtualReplicas:
+                    description: |-
+                      VirtualReplicas is the pod count that the compared policy without a forecast has reached. After a restart it goes on
+                      from there.
+                    format: int32
+                    type: integer
+                  virtualReplicasWithForecast:
+                    description: VirtualReplicasWithForecast is the same for the policy
+                      that always uses the forecast.
+                    format: int32
+                    type: integer
                 required:
                 - basis
                 - inUse

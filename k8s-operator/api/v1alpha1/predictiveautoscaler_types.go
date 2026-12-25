@@ -94,10 +94,20 @@ type CentralForecastStatus struct {
 	// +listMapKey=date
 	// +kubebuilder:validation:MaxItems=8
 	Days []CentralForecastDay `json:"days,omitempty"`
+	// ObservedFrom is the first decision for this basis. The part of its day before it comes from the recorded demand.
+	// +optional
+	ObservedFrom *metav1.Time `json:"observedFrom,omitempty"`
 	// ObservedUntil is the time up to which the days hold what the operator observed. No earlier time is added to them
 	// again, also not after a restart on a node whose clock is behind.
 	// +optional
 	ObservedUntil *metav1.Time `json:"observedUntil,omitempty"`
+	// VirtualReplicas is the pod count that the compared policy without a forecast has reached. After a restart it goes on
+	// from there.
+	// +optional
+	VirtualReplicas int32 `json:"virtualReplicas,omitempty"`
+	// VirtualReplicasWithForecast is the same for the policy that always uses the forecast.
+	// +optional
+	VirtualReplicasWithForecast int32 `json:"virtualReplicasWithForecast,omitempty"`
 	// History is the same comparison replayed on the demand the metrics store has recorded: what the forecast would have
 	// done on the days before now. Absent until the forecasting service has answered with it.
 	// +optional

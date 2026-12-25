@@ -63,8 +63,8 @@ type metricsStoreClient struct {
 	timeout                  time.Duration
 
 	mu        sync.Mutex
-	ca        []byte // what transport trusts
 	transport *http.Transport
+	ca        []byte // what transport trusts; empty: the system's CAs
 }
 
 func newMetricsStoreClientFromEnv(timeout time.Duration) *metricsStoreClient {
@@ -102,7 +102,7 @@ func (c *metricsStoreClient) get(ctx context.Context, url string) (*http.Respons
 	if err := c.setHeaders(req.Header); err != nil {
 		return nil, err
 	}
-	transport, err := c.caTransport(req.URL.Scheme)
+	transport, err := c.storeTransport(req.URL.Scheme)
 	if err != nil {
 		return nil, err
 	}
@@ -123,11 +123,7 @@ func (c *metricsStoreClient) get(ctx context.Context, url string) (*http.Respons
 type noLocation struct{ base http.RoundTripper }
 
 func (t noLocation) RoundTrip(req *http.Request) (*http.Response, error) {
-	base := t.base
-	if base == nil {
-		base = http.DefaultTransport
-	}
-	resp, err := base.RoundTrip(req)
+	resp, err := t.base.RoundTrip(req)
 	if resp != nil {
 		resp.Header.Del("Location")
 	}
@@ -270,33 +266,44 @@ func (c *metricsStoreClient) credential(key string, allowed *regexp.Regexp, othe
 	return value, nil
 }
 
-// caTransport trusts the configured CA only; it is rebuilt when the file's content changes. Without a CA it is nil:
-// http.DefaultTransport at call time.
-func (c *metricsStoreClient) caTransport(scheme string) (http.RoundTripper, error) {
-	if c.caFile == "" {
-		return nil, nil
+// storeTransport trusts the configured CA only, or the system's without one; it is rebuilt when the CA's content changes. It
+// speaks HTTP/1.1 only, as the forecasting service does to the same store: in Go's HTTP/2 client (1.25.3) a server that breaks
+// the protocol can hold a query past its deadline for ever, and with it the one worker of all autoscalers.
+func (c *metricsStoreClient) storeTransport(scheme string) (http.RoundTripper, error) {
+	var ca []byte
+	if c.caFile != "" {
+		if scheme != "https" {
+			return nil, storeNotUsable("prometheus.caSecret is set, but prometheus.url is not https")
+		}
+		var err error
+		if ca, err = os.ReadFile(c.caFile); err != nil {
+			return nil, storeNotUsable("the CA (key ca.crt in the Secret of prometheus.caSecret) is missing or cannot be read")
+		}
 	}
-	if scheme != "https" {
-		return nil, storeNotUsable("prometheus.caSecret is set, but prometheus.url is not https")
-	}
-	ca, err := os.ReadFile(c.caFile)
-	if err != nil {
-		return nil, storeNotUsable("the CA (key ca.crt in the Secret of prometheus.caSecret) is missing or cannot be read")
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok && c.caFile == "" {
+		return http.DefaultTransport, nil // a test's
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.transport != nil && bytes.Equal(ca, c.ca) {
 		return c.transport, nil
 	}
-	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(ca) {
-		return nil, storeNotUsable("the CA (key ca.crt in the Secret of prometheus.caSecret) holds no valid certificate")
-	}
 	t := &http.Transport{}
-	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+	if ok {
 		t = base.Clone()
 	}
-	t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	t.Protocols = new(http.Protocols)
+	t.Protocols.SetHTTP1(true)
+	if c.caFile != "" {
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(ca) {
+			return nil, storeNotUsable("the CA (key ca.crt in the Secret of prometheus.caSecret) holds no valid certificate")
+		}
+		t.TLSClientConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
+	} else if t.TLSClientConfig != nil {
+		t.TLSClientConfig.NextProtos = nil // the copy of a transport that was in use offers HTTP/2 here
+	}
 	if c.transport != nil {
 		c.transport.CloseIdleConnections() // verified against the previous CA
 	}

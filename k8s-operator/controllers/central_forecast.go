@@ -182,13 +182,14 @@ type centralEvidence struct {
 	retry          time.Duration // how long to wait after it when it was a failure (centralHistoryRetry)
 	note           string        // why there is no replay yet, or when it comes ("" when none is due)
 	without, with  shadowFleet
-	begin          time.Time // the first decision (zero after a restart)
-	last           time.Time // the previous decision (zero: none yet)
+	begin          time.Time // the first decision
+	last           time.Time // the previous decision of this process (zero: none yet)
 	lastHadCentral bool
-	interrupted    bool         // the previous decision took no part in the comparison
-	outage         bool         // the target is in an outage at this decision
-	until          time.Time    // the time up to which the days hold everything: it is not accounted for again
-	days           []centralDay // ascending dates; at most the week and the current day
+	interrupted    bool          // the previous decision took no part in the comparison
+	outage         bool          // the target is in an outage at this decision
+	until          time.Time     // the time up to which the days hold everything: it is not accounted for again
+	behind         time.Duration // for how long the clock has been more than centralMaxBack behind until
+	days           []centralDay  // ascending dates; at most the week and the current day
 }
 
 func utcDate(t time.Time) string { return t.UTC().Format("2006-01-02") }
@@ -214,7 +215,8 @@ func (e *centralEvidence) entry(date string) *centralDay {
 //   - A rate says nothing about the day before the one it was measured on. The part of the time before midnight is left out,
 //     so a day is final with its last decision.
 //   - No time is accounted for twice. After a clock that went back it goes on where the days end. When that is too far
-//     ahead, the clock had been wrong, nobody knows since when: the present day and later ones go.
+//     ahead, one of the two clocks is wrong. A clock that says so for as long is taken for the right one: the present day
+//     and later ones go, for nobody knows since when the other one was wrong. Until then nothing is compared or lost.
 //
 // Time comes in order, so no date is listed twice: the API server would refuse the whole status.
 func (e *centralEvidence) observe(now time.Time) (day *centralDay, from time.Time) {
@@ -223,9 +225,14 @@ func (e *centralEvidence) observe(now time.Time) (day *centralDay, from time.Tim
 		e.without, e.with = newShadowFleet(now, e.without.count), newShadowFleet(now, e.with.count)
 	}
 	today, away := utcDate(now), now.Sub(from) > centralMaxStep // away also before the first decision
-	if e.until.Sub(now) > centralMaxBack {
-		e.days = slices.DeleteFunc(e.days, func(d centralDay) bool { return d.date >= today })
-		e.begin, e.until = now, now
+	switch since := now.Sub(from); {
+	case e.until.Sub(now) <= centralMaxBack || since < 0 || since > centralMaxBack: // also when the clock has just been set
+		e.behind = 0
+	default:
+		if e.behind += since; e.behind >= centralMaxBack {
+			e.days = slices.DeleteFunc(e.days, func(d centralDay) bool { return d.date >= today })
+			e.begin, e.until = now, now
+		}
 	}
 	for _, t := range []time.Time{now.Truncate(24 * time.Hour), e.until} {
 		if from.Before(t) {
@@ -293,7 +300,11 @@ func (e *centralEvidence) window(now time.Time) (w centralWindow) {
 			day = listed.whole()
 		}
 		if i <= centralEvidenceDays {
-			share := fmt.Sprintf("%s %d %%", day.date, int(day.measured/864)) // rounded down: 90 % is the bar
+			percent := int(day.measured / 864) // rounded down: 90 % is the bar
+			if day.measured >= 86400-centralMaxStep.Seconds() {
+				percent = 100 // the last decision before midnight is the last one that is compared
+			}
+			share := fmt.Sprintf("%s %d %%", day.date, percent)
 			switch {
 			case day.spoiled():
 				share += fmt.Sprintf(" (%.1f h of outage before the settings changed)", day.outage/3600)
@@ -342,7 +353,11 @@ func (e *centralEvidence) verdict(now time.Time, shortageCost int32) (use bool, 
 
 func (e *centralEvidence) status(use bool, reason, detail string) *autoscalerv1alpha1.CentralForecastStatus {
 	st := &autoscalerv1alpha1.CentralForecastStatus{Basis: e.basis, InUse: use, Reason: reason, Message: detail,
+		VirtualReplicas: e.without.count, VirtualReplicasWithForecast: e.with.count,
 		History: e.report.DeepCopy()} // a copy: a status update decodes the server's answer into the object
+	if !e.begin.IsZero() {
+		st.ObservedFrom = &metav1.Time{Time: e.begin}
+	}
 	if !e.until.IsZero() {
 		st.ObservedUntil = &metav1.Time{Time: e.until}
 	}
@@ -357,9 +372,13 @@ func (e *centralEvidence) status(use bool, reason, detail string) *autoscalerv1a
 	return st
 }
 
-// publishedEvidence continues from what status published.
-func publishedEvidence(st *autoscalerv1alpha1.CentralForecastStatus) *centralEvidence {
-	e := &centralEvidence{basis: st.Basis, report: st.History}
+// publishedEvidence continues at now from what status published.
+func publishedEvidence(st *autoscalerv1alpha1.CentralForecastStatus, now time.Time) *centralEvidence {
+	e := &centralEvidence{basis: st.Basis, report: st.History,
+		without: newShadowFleet(now, st.VirtualReplicas), with: newShadowFleet(now, st.VirtualReplicasWithForecast)}
+	if st.ObservedFrom != nil {
+		e.begin = st.ObservedFrom.Time
+	}
 	if st.ObservedUntil != nil {
 		e.until = st.ObservedUntil.Time
 	}
@@ -434,7 +453,7 @@ func (r *PredictiveAutoscalerReconciler) evidenceOf(key string, a *autoscalerv1a
 		r.central = map[string]*centralEvidence{}
 	}
 	if st := a.Status.CentralForecast; r.central[key] == nil && st != nil && st.Basis != "" {
-		r.central[key] = publishedEvidence(st)
+		r.central[key] = publishedEvidence(st, r.wallClock())
 	}
 	return r.central[key]
 }
@@ -485,13 +504,13 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 		e = e.startAgain(basis, r.wallClock(), outage)
 		r.central[key] = e
 	}
-	if e.without.count == 0 { // new or continued after a restart: the virtual fleets start at the target's count
+	if e.without.count == 0 { // new: the virtual fleets start at the target's count
 		e.without, e.with = newShadowFleet(now, current), newShadowFleet(now, current)
-		if e.report == nil && replayRefusal(out.Settings, a.Status.MetricSource.Query) == "" {
-			e.note = "the recorded demand is replayed with the next forecast"
-			if e.retry > 0 {
-				e.note = "the recorded demand is replayed after " + nextHistoryTry(e.asked, e.retry)
-			}
+	}
+	if e.report == nil && e.note == "" && replayRefusal(out.Settings, a.Status.MetricSource.Query) == "" {
+		e.note = "the recorded demand is replayed with the next forecast"
+		if e.retry > 0 {
+			e.note = "the recorded demand is replayed after " + nextHistoryTry(e.asked, e.retry)
 		}
 	}
 	c := &centralOutcome{evidence: e, policy: p}

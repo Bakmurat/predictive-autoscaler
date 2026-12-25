@@ -38,10 +38,11 @@ The sections below say what changed. The steps are always the same:
 
 ## What counts as evidence for the central forecast (CRD revision 9)
 
-This concerns autoscalers with `behavior.centralForecast`, and the last point every one with engine `statistical`. There is
-no new spec field. Revision 9 adds `status.centralForecast.observedUntil` and, in `status.centralForecast.days[]`,
-`observedSeconds` and `outageSeconds`. Apply the CRD before the operator, as for every revision: an older one would drop
-these fields, so the operator waits, unready, until revision 9 is installed.
+This concerns autoscalers with `behavior.centralForecast`, and the last point every one with engine `statistical`. There
+is no new spec field. Revision 9 adds `observedFrom`, `observedUntil`, `virtualReplicas` and
+`virtualReplicasWithForecast` to `status.centralForecast`, and `observedSeconds` and `outageSeconds` to its `days[]`.
+Apply the CRD before the operator, as for every revision: an older one would drop these fields, so the operator waits,
+unready, until revision 9 is installed.
 
 - **The evidence starts again once**, because its days are counted in another way: each second once, on its own day, and
   the last minute of a day not at all ([configuration.md](configuration.md#central-forecast-preview)). Where the recorded

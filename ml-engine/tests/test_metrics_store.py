@@ -292,9 +292,9 @@ def test_every_reader_reads_the_mounted_secret_for_each_request(store, access, c
 @pytest.fixture(scope="module")
 def pki(tmp_path_factory):
     """store, other: self-signed certificates for 127.0.0.1 (their own CAs). issued: signed by `middle`, an
-    intermediate CA whose certificate is not self-signed (what a private PKI often gives out as its ca.crt). named,
-    namesake, elsewhere (for another host) and expired have the token as their name, as a store can make them after the
-    first query."""
+    intermediate CA whose certificate is not self-signed (what a private PKI often gives out as its ca.crt). renewed:
+    a CA with the name and the key identifier of `middle`, but another key. named, namesake, elsewhere (for another
+    host) and expired have the token as their name, as a store can make them after the first query."""
     if shutil.which("openssl") is None:
         pytest.skip("openssl not available to make throwaway certificates")
     d = tmp_path_factory.mktemp("pki")
@@ -305,10 +305,11 @@ def pki(tmp_path_factory):
     for name in ("store", "other", "root"):
         openssl("req", "-x509", *key, "-days", "1", "-subj", f"/CN={name}", "-addext", "subjectAltName=IP:127.0.0.1",
                 "-keyout", f"{name}.key", "-out", f"{name}.crt")
-    for name, by, ext in (("middle", "root", "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n"),
-                          ("issued", "middle", "subjectAltName=IP:127.0.0.1\n")):
+    authority = "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nsubjectKeyIdentifier=01020304\n"
+    for name, called, by, ext in (("middle", "middle", "root", authority), ("renewed", "middle", "root", authority),
+                                  ("issued", "issued", "middle", "subjectAltName=IP:127.0.0.1\n")):
         (d / f"{name}.ext").write_text(ext)
-        openssl("req", "-new", *key, "-subj", f"/CN={name}", "-keyout", f"{name}.key", "-out", f"{name}.csr")
+        openssl("req", "-new", *key, "-subj", f"/CN={called}", "-keyout", f"{name}.key", "-out", f"{name}.csr")
         openssl("x509", "-req", "-in", f"{name}.csr", "-CA", f"{by}.crt", "-CAkey", f"{by}.key", "-set_serial", "7",
                 "-days", "1", "-extfile", f"{name}.ext", "-out", f"{name}.crt")
     for name, also, days in (("named", ",DNS:localhost", 1), ("namesake", "", 1), ("elsewhere", "", 1),
@@ -390,7 +391,7 @@ def test_nothing_of_the_credentials_leaks(hostile, access, said, caplog, echo):
         access(**kind)
         for name, reader in readers.items():
             result, text = said(lambda: reader(s.url))
-            assert quotes(text) == [], (name, text[:2000])
+            assert quotes(text) == [] and "DecodeError" not in text, (name, text[:2000])   # the parser's error names bytes
             if name in ("query_history", "read_rps_history") and words(echo):
                 assert result is None and words(echo) in text, (name, text[:2000])
             assert result is not None or not echo.get("accepted"), text[:2000]
@@ -398,6 +399,19 @@ def test_nothing_of_the_credentials_leaks(hostile, access, said, caplog, echo):
     n = len(readers)
     assert messages[:n] == messages[n:2 * n] == messages[2 * n:] and any(messages[:n])
     assert [a and a.partition(" ")[0] for a in s.sent("Authorization")] == [None] * n + ["Bearer"] * n + ["Basic"] * n
+
+
+def test_the_collector_leaves_out_a_time_that_was_not_asked_for(store, access):
+    # Its callers show the times: a tenant's number that comes back as one would be a date in the year 2009.
+    access(headers={"X-Scope-OrgID": "1234567890"})
+
+    def answer(h):
+        start, end = (int(dict(urllib.parse.parse_qsl(h.path.partition("?")[2]))[k]) for k in ("start", "end"))
+        values = [[t, "2"] for t in (start - 600, start, end, end + 600)] + [
+            [t, "9"] for t in (int(h.headers["X-Scope-OrgID"]), start - 660, end + 660, None, "x", float("nan"))]
+        reply(h, 200, json.dumps({"status": "success", "data": {"resultType": "matrix", "result": [{"values": values}]}}))
+    rates = VictoriaMetricsCollector(store(answer=answer).url).get_istio_request_rate("web", "shop", hours=1)
+    assert list(rates["value"]) == [2.0] * 4 and rates["timestamp"].min().year > 2025
 
 
 @every_reader
@@ -428,12 +442,13 @@ def test_a_failed_exchange_names_its_class_and_quotes_nothing(store, access, sai
 
     def lookup(*a, **kw):
         raise socket.gaierror(socket.EAI_NONAME, f"the name server says {echo}")
-    certificate, ca = {"another CA": ("named", "namesake"), "a certificate for another host": ("elsewhere", "elsewhere"),
+    certificate, ca = {"another CA": ("named", "namesake"), "a new CA of the same name": ("issued", "renewed"),
+                       "a certificate for another host": ("elsewhere", "elsewhere"),
                        "an expired certificate": ("expired", "expired")}.get(name, (None, None))
     url, close = "http://127.0.0.1:1", lambda: None                     # a closed port
     if certificate:
         s = store(certificate=(pki / f"{certificate}.crt", pki / f"{certificate}.key"))
-        url = s.url.replace("127.0.0.1", "localhost")
+        url = s.url if certificate == "issued" else s.url.replace("127.0.0.1", "localhost")
     elif name == "an unknown name":
         url = "http://store.example"
         monkeypatch.setattr(bounded_http, "_getaddrinfo", lookup)

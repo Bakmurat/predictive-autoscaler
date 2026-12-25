@@ -31,7 +31,8 @@ import time
 import urllib.parse
 from typing import Dict, Optional, Tuple
 
-_NO_TRUSTED_ISSUER = (2, 18, 19, 20, 21)    # OpenSSL's verify codes: self-signed, or its issuer is not known here
+_NO_TRUSTED_ISSUER = (2, 7, 18, 19, 20, 21)  # OpenSSL's verify codes: self-signed, or its issuer is not known here (7: the
+#                                              name is, with another key)
 RESOLVER_SLOTS = 4
 _resolver = concurrent.futures.ThreadPoolExecutor(max_workers=RESOLVER_SLOTS, thread_name_prefix="bounded-http-dns")
 _resolver_slots = threading.BoundedSemaphore(RESOLVER_SLOTS)   # held from submission until the lookup has finished

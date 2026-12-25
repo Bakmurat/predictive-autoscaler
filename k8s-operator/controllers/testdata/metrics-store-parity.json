@@ -124,6 +124,7 @@
     {"name": "the error of a failed query", "body": "{\"status\":\"error\",\"errorType\":\"{credential}\",\"error\":\"{authorization} {tenant}\"}", "says": "the status is not success"},
     {"name": "an answer that is a list", "body": "[\"{credential}\"]", "says": {"operator": "cut off or is not the JSON", "service": "the status is not success"}},
     {"name": "the result type", "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"{credential}\",\"result\":[]}}", "says": "the answer is not a {type}"},
+    {"name": "one number", "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"scalar\",\"result\":[{time},\"{credential}\"]}}", "says": "the answer is not a {type}"},
     {"name": "data that is a text", "body": "{\"status\":\"success\",\"data\":\"{credential}\"}", "says": {"operator": "cut off or is not the JSON", "service": "the answer is not a {type}"}},
     {"name": "a result that is a text", "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"{type}\",\"result\":\"{credential}\"}}", "says": {"operator": "cut off or is not the JSON", "service": "no series"}},
     {"name": "a series that is a text", "body": "{\"status\":\"success\",\"data\":{\"resultType\":\"{type}\",\"result\":[\"{credential}\"]}}", "says": {"operator": "cut off or is not the JSON", "service": "series"}},
@@ -153,9 +154,9 @@
     {"name": "no answer in time", "timeout": true, "operator": "VM query failed: context deadline exceeded", "service": "exchange exceeded its 0.5 s deadline"},
     {"name": "half an answer in time", "timeout": true, "operator": "the VM response did not end in time: context deadline exceeded", "service": "exchange exceeded its 0.5 s deadline"},
     {"name": "plain HTTP behind https", "operator": "VM query failed: the connection was cut or refused by a proxy, or the answer is not valid HTTP (check http or https, and the port, in prometheus.url)", "service": "the connection was cut or the answer is not valid HTTP (check http or https, and the port)"},
-    {"name": "the last words of an HTTP/2 connection", "operator": "VM query failed: the connection was cut or refused by a proxy, or the answer is not valid HTTP (check http or https, and the port, in prometheus.url)"},
     {"name": "a proxy's refusal", "operator": "VM query failed: the connection was cut or refused by a proxy, or the answer is not valid HTTP (check http or https, and the port, in prometheus.url)"},
     {"name": "another CA", "operator": "VM query failed: certificate signed by unknown authority (check prometheus.caSecret)", "service": "certificate signed by unknown authority (check prometheus.caSecret)"},
+    {"name": "a new CA of the same name", "operator": "VM query failed: certificate signed by unknown authority (check prometheus.caSecret)", "service": "certificate signed by unknown authority (check prometheus.caSecret)"},
     {"name": "a certificate for another host", "operator": "VM query failed: the certificate is not valid for the host in prometheus.url", "service": "the certificate cannot be verified: Hostname mismatch, certificate is not valid for 'localhost'."},
     {"name": "an expired certificate", "operator": "VM query failed: the certificate has expired or is not valid yet", "service": "the certificate cannot be verified: certificate has expired"},
     {"name": "a certificate for clients", "operator": "VM query failed: the certificate cannot be verified"}

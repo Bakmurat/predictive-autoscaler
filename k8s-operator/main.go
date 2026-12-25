@@ -150,7 +150,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err = (&controllers.PredictiveAutoscalerReconciler{
+	reconciler := &controllers.PredictiveAutoscalerReconciler{
 		Client:    mgr.GetClient(),
 		Scheme:    mgr.GetScheme(),
 		Log:       ctrl.Log.WithName("controllers").WithName("PredictiveAutoscaler"),
@@ -160,12 +160,13 @@ func main() {
 
 		CentralForecastUse: centralUse,
 		WriteAllowlist:     writeAllowlist,
-	}).SetupWithManager(mgr); err != nil {
+	}
+	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PredictiveAutoscaler")
 		os.Exit(1)
 	}
 
-	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+	if err := mgr.AddHealthzCheck("healthz", reconciler.Alive); err != nil {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}

@@ -142,6 +142,40 @@ func TestAFreshInstallUsesTheForecastFromTheRecordedDemand(t *testing.T) {
 	}
 }
 
+// The recording comes after the first decision. It fills that day up to there, also when the operator was restarted in between, and
+// the whole day when nothing else of it was observed.
+func TestTheDayOfTheFirstDecisionIsFilledFromTheRecording(t *testing.T) {
+	for name, tc := range map[string]struct {
+		restart                     bool
+		before, again               int // the minutes with a decision before and after the service can answer
+		day                         int // in the list, counted from the end
+		history, observed, measured int64
+	}{
+		"a restart before it came":           {true, 1, 12, 1, 43200, 120, 43320},
+		"one decision, and then a night":     {false, 0, 1440, 2, 86340, 0, 86340},
+		"and a restart before the next one":  {true, 0, 1440, 2, 86340, 0, 86340},
+		"no restart, and a quarter of a day": {false, 1, 360, 1, 43200, 120, 43320},
+	} {
+		f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, nil) // noon
+		rec.fail = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(503) }
+		for m := 0; m <= tc.before; m++ {
+			f.decide(t, m)
+		}
+		rec.fail = nil
+		if tc.restart {
+			f.r.central, f.r.scaleStates = nil, map[string]*scaleState{}
+		}
+		if st, _ := f.decide(t, tc.again); tc.restart && !strings.HasSuffix(st.Message, "; the recorded demand is replayed with the next forecast") {
+			t.Errorf("%s: %q", name, st.Message)
+		}
+		st, _ := f.decide(t, tc.again+1)
+		d := st.Days[len(st.Days)-tc.day]
+		if d.Date != "2026-11-06" || d.HistorySeconds != tc.history || d.ObservedSeconds != tc.observed || d.MeasuredSeconds != tc.measured {
+			t.Errorf("%s: %+v", name, d)
+		}
+	}
+}
+
 // Whatever goes wrong with the request, the live evidence goes on as if nobody had asked, the message says why in the
 // operator's own words and when the next try is, and the service is asked again after ten minutes and not before.
 func TestAFailedHistoryRequestChangesOnlyTheMessage(t *testing.T) {

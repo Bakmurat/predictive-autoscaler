@@ -473,11 +473,12 @@ lead and the startup budget. The capped value is a budget, not the quantile: bot
 minute) when a v2 forecast was used.
 
 **Scheduling.** v2 decisions are anchored to the grid origins that are multiples of the decision interval `C`: one per
-interval, starting one second after its origin, however long the one before took. Only the first decision of an operator
-process can start in the middle of an interval. With `C` = 120 on the 60-second grid that may be an odd minute; all later
-decisions are in even ones. A reconcile triggered in between (a status update, a watch event) decides nothing and keeps
-that start. Only a write that failed, or that a last check stopped, is decided again sooner. When the operator's clock is
-set back, the next reconcile decides at once: it does not wait until the old time is reached again.
+interval, starting one second after its origin, however long the one before took. Only an operator process's first
+decision for an autoscaler can start in the middle of an interval. With `C` = 120 on the 60-second grid that may be an
+odd minute; all later decisions are in even ones. A reconcile triggered in between (a status update, a watch event)
+decides nothing and keeps that start. Only a write that failed, or that a last check stopped, is decided again sooner.
+When the operator's clock is set back, the next reconcile decides at once: it does not wait until the old time is
+reached again.
 
 Reading the target's ReplicaSets and pods needs `get`/`list` on `replicasets` and `pods` where the operator scales (the
 chart grants them with the write bindings). Where it may not read them, `ScaleOutBlocked` is `Unknown`
@@ -513,11 +514,13 @@ has evidence of its own:
   collected, the message lists how much of each of the last three days was measured and which of them lacked forecasts;
   with `NoNetBenefit` it says when it was yesterday alone that lost.
 - The days survive an operator restart, a pause of the target and a time without a lead. A restart changes no verdict: the
-  days are judged by the whole numbers in the status, which are rounded against the forecast. A change of the target, the
-  query, the forecast settings, `behavior.startup`, the decision interval or any policy field starts them again. A lead
-  that grows with a slow start and comes back does not, and neither does a change of `shortageCost`.
-- No time is counted twice when the operator's clock is set back. Up to an hour, the evidence waits until the clock is
-  where it was. With more, the clock had been ahead: the days after the present one go, and the present one starts again.
+  days are judged by the whole numbers in the status, which are rounded against the forecast, and the virtual pod counts
+  go on from the status too. A change of the target, the query, the forecast settings, `behavior.startup`, the decision
+  interval or any policy field starts the days again. A lead that grows with a slow start and comes back does not, and
+  neither does a change of `shortageCost`.
+- No time is counted twice when the operator's clock is set back: the evidence waits until the clock is where it was. When
+  that is more than an hour away, one of the two clocks is wrong, and the operator waits an hour to see which. A clock that
+  still says the same then is right: the later days go, and the present one starts again.
 - **No decision uses it by default**: the operator needs `CENTRAL_FORECAST_USE=enabled` (chart:
   `operator.useCentralForecast: true`). Without it the evidence is only collected, every message says so, and the reason is
   `NotReleased` once the evidence is positive.
@@ -601,7 +604,9 @@ example (invented numbers):
 In `status.centralForecast.days`, `replicaSeconds` is the replica-time without the forecast, and `historySeconds` the
 replayed part of `measuredSeconds`; a day the operator measured itself has none. `observedSeconds` is the time in which the
 operator was deciding for the autoscaler, compared or not: a day that has it is never replaced. `outageSeconds` is the time
-in which the operator saw an outage. `observedUntil`, beside the days, is how far they reach.
+in which the operator saw an outage. Beside the days, `observedFrom` is the first decision for this configuration and
+`observedUntil` how far the days reach. `virtualReplicas` and `virtualReplicasWithForecast` are the two pod counts that are
+compared, as they are now: after a restart both go on from there.
 
 **What a replay assumes.** It applies today's capacity, bounds, caps and startup delay to every past day. It reads
 settled samples, also those that were stored late, while a live decision reads the rate seconds after it was scraped, and
@@ -628,7 +633,8 @@ The chart sets the `PROMETHEUS_*` variables alike for the operator, the forecast
 (`prometheus.*`, see [helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca)).
 With `PROMETHEUS_AUTH_DIR` or `PROMETHEUS_HEADERS` set, the operator follows no redirect from the metrics store, and none of
 its errors quotes anything that came back, because that may repeat the request. The forecasting service and the trainer
-never do either. User information in `PROMETHEUS_URL` (`user:password@`) is refused by all three.
+never do either. All three refuse user information in `PROMETHEUS_URL` (`user:password@`), and all three speak HTTP/1.1
+to the store.
 
 ## Forecasting service
 | Variable | Default | Purpose |
@@ -715,4 +721,4 @@ its restart. A changed query also starts the evidence for forecasts again.
 | `--leader-elect` | `true` | Only the instance holding the Lease `predictive-autoscaler.autoscaling.devkuban.com` reconciles (the legacy operator's Lease was `predictive-autoscaler-leader`, so the two do not block each other during a migration). Installations whose watched namespaces overlap must share the Lease namespace. Set `false` only for a single local run. |
 | `--leader-election-namespace` | the pod's namespace | Namespace of the Lease; required when running outside a cluster with leader election on. |
 | `--metrics-bind-address` | `:8080` | Prometheus metrics (plain HTTP). |
-| `--health-probe-bind-address` | `:8081` | `/healthz` and `/readyz`. |
+| `--health-probe-bind-address` | `:8081` | `/healthz` and `/readyz`. `/healthz` fails when one decision has not ended for five minutes, and the kubelet restarts the container; every request in a decision has a deadline of seconds, so that is a fault. |

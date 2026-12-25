@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -153,6 +154,21 @@ type PredictiveAutoscalerReconciler struct {
 	// their evidence only.
 	CentralForecastUse bool
 	central            map[string]*centralEvidence
+
+	busy atomic.Pointer[time.Time] // since when the running reconcile has been running (nil: none is)
+}
+
+// stuckAfter is far more than the deadlines of all requests of one reconcile together.
+var stuckAfter = 5 * time.Minute
+
+// Alive is the check behind /healthz. It fails when a reconcile does not end: each request in one has a deadline, so some
+// library hangs, and the one worker decides for no autoscaler any more. The Lease is still renewed then, so no other pod takes
+// over either. The kubelet restarts the container.
+func (r *PredictiveAutoscalerReconciler) Alive(*http.Request) error {
+	if since := r.busy.Load(); since != nil && time.Since(*since) > stuckAfter {
+		return fmt.Errorf("a reconcile has not ended for more than %s", stuckAfter)
+	}
+	return nil
 }
 
 func (r *PredictiveAutoscalerReconciler) mlAPI() *mlAPIClient {
@@ -293,6 +309,9 @@ type VMInstantQueryResponse struct {
 // 4. Scale up immediately, scale down with stabilization
 func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.Log.WithValues("predictiveautoscaler", req.NamespacedName)
+	begin := time.Now()
+	r.busy.Store(&begin)
+	defer r.busy.Store(nil)
 
 	// Initialize maps if nil
 	if r.lastReconcileMap == nil {
@@ -1149,9 +1168,15 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 	// No error from here on quotes the answer, nor what the JSON parser or the transport says of it: it may give back the
 	// request's credentials (metrics_store.go).
 	var vmResp VMInstantQueryResponse
-	if err := json.NewDecoder(resp.Body).Decode(&vmResp); timeoutError(err) {
+	var otherShape *json.UnmarshalTypeError
+	err = json.NewDecoder(resp.Body).Decode(&vmResp)
+	switch data := vmResp.Data; {
+	case err == nil:
+	case timeoutError(err):
 		return 0, fmt.Errorf("the VM response did not end in time: %w", context.DeadlineExceeded)
-	} else if err != nil {
+	case stderrors.As(err, &otherShape) && vmResp.Status == "success" && data.ResultType != "" && data.ResultType != "vector":
+		// a whole answer: the one number of a query with scalar(), or a text. It is refused below for its result type
+	default:
 		return 0, stderrors.New("failed to decode VM response: it was cut off or is not the JSON of a query answer (check prometheus.url)")
 	}
 
@@ -1166,7 +1191,7 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 		return 0, fmt.Errorf("%w: partial response", errMetricsUnavailable)
 	}
 	if vmResp.Data.ResultType != "vector" {
-		return 0, fmt.Errorf("%w: the answer is not a vector", errMetricsUnavailable)
+		return 0, fmt.Errorf("%w: the answer is not a vector (a query with scalar() gives none)", errMetricsUnavailable)
 	}
 	if n := len(vmResp.Data.Result); n == 0 {
 		return 0, errNoSeries

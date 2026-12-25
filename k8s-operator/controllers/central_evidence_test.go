@@ -107,9 +107,10 @@ func withMonotonic(wall time.Time, up time.Duration) time.Time {
 
 var processStart = time.Now()
 
-// No minute is counted twice when the clock goes back. Up to an hour the evidence waits until it is where it was; with more the
-// clock had been ahead, and the day begins again. A real clock hides the correction in differences (its monotonic reading goes
-// on), and a new process learns from the status how far the days reach, also when the first hours of the day are missing in them.
+// No minute is counted twice when the clock goes back. The evidence waits until it is where it was. When that is more than an hour
+// ahead and an hour later still is, the clock had been ahead before, and the day begins again. A real clock hides the correction
+// in differences (its monotonic reading goes on), and a new process learns from the status how far the days reach, also when the
+// first hours of the day are missing in them.
 func TestNoTimeIsCountedTwiceWhenTheClockGoesBack(t *testing.T) {
 	start := time.Date(2026, 12, 25, 8, 0, 0, 0, time.UTC)
 	if a, b := withMonotonic(start, 0), withMonotonic(start.Add(-time.Hour), time.Minute); b.Sub(a) != time.Minute || !b.Truncate(time.Second).Equal(start.Add(-time.Hour)) {
@@ -117,13 +118,13 @@ func TestNoTimeIsCountedTwiceWhenTheClockGoesBack(t *testing.T) {
 	}
 	for _, tc := range []struct {
 		back    time.Duration
-		seconds [2]float64 // of the day, after half an hour and an hour on the corrected clock
+		seconds [3]float64 // of the day, after half an hour, an hour and one and a half on the corrected clock
 	}{
-		{time.Minute, [2]float64{7200 + 1740, 7200 + 3540}},
-		{30 * time.Minute, [2]float64{7200, 7200 + 1800}},
-		{time.Hour, [2]float64{7200, 7200}},
-		{time.Hour + 2*time.Minute, [2]float64{1740, 3540}}, // from the first decision on the corrected clock
-		{3 * time.Hour, [2]float64{1740, 3540}},
+		{time.Minute, [3]float64{7200 + 1740, 7200 + 3540, 7200 + 5340}},
+		{30 * time.Minute, [3]float64{7200, 7200 + 1800, 7200 + 3600}},
+		{time.Hour, [3]float64{7200, 7200, 7200 + 1800}},
+		{time.Hour + 2*time.Minute, [3]float64{7200, 7200, 7200 + 1680}},
+		{3 * time.Hour, [3]float64{7200, 7200, 1740}}, // from the decision an hour after the first one
 	} {
 		for _, restart := range []bool{false, true} {
 			v := newEvidenceRun(start, 100)
@@ -160,11 +161,11 @@ func TestTheVirtualFleetsDoNotWaitForAWrongClock(t *testing.T) {
 	v.now = v.now.Add(time.Minute)
 	v.decide(f64(6000), nil, false)
 	v.now = right
-	v.every(time.Minute, right.Add(time.Hour), func() { v.decide(f64(6000), nil, false) })
-	if e := v.evidence(); e.without.ready != 10 || e.with.ready != 10 || e.days[0].shortage != 0 {
-		t.Errorf("ten minutes after the correction every pod is ready: %+v, %+v", e.without, e.days)
+	v.every(time.Minute, right.Add(2*time.Hour), func() { v.decide(f64(6000), nil, false) })
+	if e := v.evidence(); e.without.ready != 10 || e.with.ready != 10 || len(e.days) != 1 || e.days[0].measured != 3540 || e.days[0].shortage != 0 {
+		t.Errorf("soon after the correction every pod is ready: %+v, %+v", e.without, e.days)
 	}
-	v.every(time.Minute, right.Add(3*time.Hour), func() { v.decide(f64(600), nil, false) })
+	v.every(time.Minute, right.Add(4*time.Hour), func() { v.decide(f64(600), nil, false) })
 	if e := v.evidence(); e.without.count != 1 || e.with.count != 1 {
 		t.Errorf("and the fleets shrink with the demand: %d and %d pods", e.without.count, e.with.count)
 	}
@@ -196,7 +197,7 @@ func TestARestartChangesNoVerdict(t *testing.T) {
 			e.days[2].saved, e.days[2].extra, e.days[2].replicaTime = 0, 3, 299.5
 		}
 		_, before, text := e.verdict(now, cost)
-		_, after, again := publishedEvidence(e.status(false, "", "")).verdict(now, cost)
+		_, after, again := publishedEvidence(e.status(false, "", ""), now).verdict(now, cost)
 		if before != after {
 			t.Fatalf("%+v\nbefore a restart %s (%s)\nafter it %s (%s)", e.days, before, text, after, again)
 		}
@@ -220,6 +221,68 @@ func TestARestartChangesNoVerdict(t *testing.T) {
 	}
 }
 
+// Four days of the same demand: a burst every three hours that the forecast foresees, and between the bursts a forecast that is
+// always too high. The price is one at which it just does not pay. Restarts do not make it look cheaper: the virtual fleet
+// without a forecast goes on where it was, not at the count that the forecast has asked for.
+func TestRestartsDoNotMakeTheForecastLookCheaper(t *testing.T) {
+	first := time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC)
+	run := func(every time.Duration, cost int32) (string, centralDay) {
+		v := newEvidenceRun(first, cost)
+		v.startup, v.current = 120, 7
+		v.every(time.Minute, first.AddDate(0, 0, 4), func() {
+			if since := v.now.Sub(first); every > 0 && since > 0 && since%every == 0 {
+				v.current = v.evidence().with.count // the target runs what the forecast asked for
+				v.restart()
+			}
+			rate := 3000.0
+			if second := v.now.Unix() % 10800; second >= 5400 && second < 6900 {
+				rate = 4200
+			}
+			v.decide(f64(rate), f64(80), false)
+		})
+		return v.verdict(), v.evidence().entry("2026-12-23").whole()
+	}
+	_, day := run(0, 1)
+	price := int32(0.9 * day.extra / day.saved)
+	for _, every := range []time.Duration{0, 6 * time.Hour, time.Hour, 20 * time.Minute} {
+		if reason, d := run(every, price); reason != "NoNetBenefit" || d.extra/d.measured < 0.95*day.extra/day.measured {
+			t.Errorf("a restart every %s: %s, %.2f extra pods, without one %.2f", every, reason, d.extra/d.measured, day.extra/day.measured)
+		}
+	}
+}
+
+// A process that begins in a pause knows from the status that there is evidence: the pause is observed, and not replayed.
+func TestAPauseIsObservedAfterARestart(t *testing.T) {
+	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	v := newEvidenceRun(noon, 100)
+	v.every(time.Minute, noon.Add(3*time.Minute), func() { v.decide(f64(1200), f64(50), false) })
+	v.restart()
+	v.every(time.Minute, noon.Add(63*time.Minute), func() { v.skip(false) })
+	if d := v.a.Status.CentralForecast.Days; len(d) != 1 || d[0].ObservedSeconds != 120+59*60 || d[0].MeasuredSeconds != 120 {
+		t.Errorf("an hour of a pause after a restart: %+v", d)
+	}
+}
+
+// After midnight the pods go down, the clock goes back over midnight, and the settings change then: only the outage is known to
+// the new evidence, and its day has not begun yet.
+func TestNoDateIsListedTwiceWhenTheSettingsChangeBeforeMidnightAgain(t *testing.T) {
+	midnight := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	v := newEvidenceRun(midnight.Add(-10*time.Minute), 100)
+	v.every(time.Minute, midnight.Add(20*time.Minute), func() { v.decide(f64(1200), f64(50), v.now.After(midnight)) })
+	v.now = v.now.Add(-40 * time.Minute)
+	v.p.Max++
+	v.every(time.Minute, midnight.Add(30*time.Minute), func() {
+		v.decide(f64(1200), f64(50), false)
+		if days := v.evidence().days; !slices.IsSortedFunc(days, func(a, b centralDay) int { return strings.Compare(a.date, b.date) }) ||
+			len(days) > 1 && days[0].date == days[1].date {
+			t.Fatalf("at %s: %+v", v.now, days)
+		}
+	})
+	if days := v.evidence().days; len(days) != 2 || days[1].measured != 29*60 {
+		t.Fatalf("half an hour after midnight: %+v", days)
+	}
+}
+
 // Codex's probe: 21 hours of yesterday were measured, and the forecast lost. The replay of the same day has a profit, and it
 // replaced them. The loss keeps the forecast out today, also after a restart.
 func TestAReplayDoesNotHideAnObservedLoss(t *testing.T) {
@@ -236,12 +299,12 @@ func TestAReplayDoesNotHideAnObservedLoss(t *testing.T) {
 			t.Fatalf("%s (%s)", reason, text)
 		}
 		e.takeHistory(s, now)
-		e = publishedEvidence(e.status(false, "", ""))
+		e = publishedEvidence(e.status(false, "", ""), now)
 	}
 }
 
 // The day the evidence begins on is replayed up to the first decision and goes on live. When the replay comes hours later, and
-// the recording has gone on, it still ends there, and it is added once.
+// the recording has gone on, or the operator was restarted before it came, it still ends there, and it is added once.
 func TestTheFirstDayIsReplayedUpToTheFirstDecision(t *testing.T) {
 	const install = 6*1440 + 727
 	h := recordedDemand(historyT0, 8, never, false)
@@ -261,6 +324,10 @@ func TestTheFirstDayIsReplayedUpToTheFirstDecision(t *testing.T) {
 		l.step(late, i)
 		if minutes := (ts - begin) / 60; minutes == 0 || minutes%400 != 0 {
 			continue
+		}
+		again := publishedEvidence(late.status(false, "", ""), l.now)
+		if late.begin, late.until = again.begin, again.until; !late.begin.Equal(time.Unix(begin, 0)) || !late.until.Equal(l.now) {
+			t.Fatalf("published: from %s until %s at %s", late.begin, late.until, l.now)
 		}
 		c := between(h, historyT0, ts-120)
 		c.begin = late.begin
@@ -358,8 +425,9 @@ func TestTuningInAnOutageDoesNotHideIt(t *testing.T) {
 type slowEvidence struct {
 	days     map[int64]*slowDay // by the number of the day since 1970
 	reached  int64              // the end of the last second that is in them
-	begin    int64              // the first decision; 0: not known to this process
+	begin    int64              // the first decision
 	previous int64              // the decision before; 0: none in this process
+	behind   int64              // the seconds for which the clock has been more than an hour behind reached
 	compared bool               // it took part in the comparison
 	forecast bool               // it had a forecast
 	pods     [2][]int64
@@ -390,9 +458,14 @@ func (s *slowEvidence) pass(now time.Time, rpm *float64, outage bool) {
 	if t < s.previous {
 		s.startFleets(now, [2]int{len(s.pods[0]), len(s.pods[1])})
 	}
-	if s.reached-t > 3600 {
+	if since := t - s.previous; s.reached-t <= 3600 || since < 0 || since > 3600 {
+		s.behind = 0
+	} else {
+		s.behind += since
+	}
+	if s.behind >= 3600 {
 		maps.DeleteFunc(s.days, func(n int64, _ *slowDay) bool { return n >= today })
-		s.reached, s.begin = t, t
+		s.reached, s.begin, s.behind = t, t, 0
 	}
 	if from := s.previous; from > 0 && t-from <= 150 {
 		for sec := from; sec < t; sec++ {
@@ -456,12 +529,13 @@ func (s *slowEvidence) decide(v *evidenceRun, rpm, central *float64, outage bool
 	s.compared, s.forecast = true, central != nil
 }
 
-// restart keeps the published numbers. The first decision after it has nothing to look back on.
-func (s *slowEvidence) restart() {
+// restart keeps the published numbers. The first decision after it, at now, has nothing to look back on.
+func (s *slowEvidence) restart(now time.Time) {
 	for _, d := range s.days {
 		d.saved = math.Floor(d.saved)
 	}
-	s.begin, s.previous, s.pods = 0, 0, [2][]int64{}
+	s.previous, s.behind = 0, 0
+	s.startFleets(now, [2]int{len(s.pods[0]), len(s.pods[1])})
 }
 
 // change is another basis: only the outages are still known.
@@ -672,9 +746,8 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 			if chance(wild) {
 				v.publish(&centralOutcome{evidence: v.evidence()})
 				v.restart()
-				s.restart()
-				v.r.evidenceOf("shop/web", v.a)
-				if again := v.verdict(); again != reason {
+				s.restart(next)
+				if _, again, _ := publishedEvidence(v.a.Status.CentralForecast, v.now).verdict(v.now, v.a.Spec.Behavior.CentralForecast.ShortageCost); again != reason {
 					t.Fatalf("seed %d at %s: %s, after a restart %s", seed, v.now, reason, again)
 				}
 				seen["restart"]++

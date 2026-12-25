@@ -114,7 +114,7 @@ class VictoriaMetricsCollector:
         logger.info(f"Fetching CPU usage for {namespace}/{pod_pattern}/{container} (step={step}, hours={hours})")
         result = self.query_range(query, start_time, end_time, step=step)
 
-        return self._parse_result_to_dataframe(result)
+        return self._parse_result_to_dataframe(result, start_time, end_time)
 
     def get_memory_usage(
         self,
@@ -153,7 +153,7 @@ class VictoriaMetricsCollector:
         logger.info(f"Fetching memory usage for {namespace}/{pod_pattern}/{container} (step={step}, hours={hours})")
         result = self.query_range(query, start_time, end_time, step=step)
 
-        return self._parse_result_to_dataframe(result)
+        return self._parse_result_to_dataframe(result, start_time, end_time)
 
     def get_cpu_usage_percent(
         self,
@@ -311,7 +311,7 @@ class VictoriaMetricsCollector:
         logger.info(f"Fetching Istio request rate for {destination_workload} (step={step}, hours={hours})")
         result = self.query_range(query, start_time, end_time, step=step)
         
-        df = self._parse_result_to_dataframe(result)
+        df = self._parse_result_to_dataframe(result, start_time, end_time)
         
         if not df.empty:
             logger.info(f"Collected {len(df)} request rate data points")
@@ -409,9 +409,11 @@ class VictoriaMetricsCollector:
         
         return metrics
 
-    def _parse_result_to_dataframe(self, result: Dict) -> pd.DataFrame:
-        """Parse VictoriaMetrics query result into DataFrame."""
+    def _parse_result_to_dataframe(self, result: Dict, start_time: datetime, end_time: datetime) -> pd.DataFrame:
+        """Parse VictoriaMetrics query result into DataFrame. A sample outside the queried window is left out: its time is
+        not one that was asked for, and callers show the times (data.metrics_store)."""
         data = []
+        first, last = start_time.timestamp() - 600, end_time.timestamp() + 600   # the store may round both to the step
 
         if result.get("status") != "success":
             return pd.DataFrame()
@@ -423,6 +425,8 @@ class VictoriaMetricsCollector:
 
             for timestamp, value in values:
                 try:
+                    if not first <= float(timestamp) <= last:
+                        continue
                     data.append({
                         "timestamp": pd.to_datetime(timestamp, unit="s"),
                         "value": float(value)

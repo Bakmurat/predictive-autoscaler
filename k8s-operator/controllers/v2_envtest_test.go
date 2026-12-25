@@ -3,11 +3,11 @@ package controllers
 import (
 	"context"
 	"encoding/json"
-	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -235,7 +235,7 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 
 	now := time.Date(2026, 12, 25, 0, 1, 0, 0, time.UTC)
 	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
-	e := &centralEvidence{without: newShadowFleet(now, 1), with: newShadowFleet(now, 1), days: goodDays(now, 1, 1)}
+	e := &centralEvidence{basis: "b", begin: now, without: newShadowFleet(now, 1), with: newShadowFleet(now, 2), days: goodDays(now, 1, 1)}
 	for _, minutes := range []int{0, 1, -5, 1, 1, 1, 1, 1, 1} {
 		now, e.outage = now.Add(time.Duration(minutes)*time.Minute), minutes == 1
 		e.step(r, policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, f64(1200), nil)
@@ -249,8 +249,9 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	if err := update(st); err != nil || len(st.Days) != 4 || st.Days[3].OutageSeconds != 120 {
 		t.Fatalf("after the clock stepped back: %v, %+v", err, st.Days)
 	}
-	if again := publishedEvidence(read().Status.CentralForecast); !again.until.Equal(now) || !reflect.DeepEqual(again.status(false, "EvidenceCollecting", "").Days, st.Days) {
-		t.Fatalf("after a restart: %+v until %s, was %+v until %s", again.days, again.until, st.Days, now)
+	if again := publishedEvidence(read().Status.CentralForecast, now).status(false, "EvidenceCollecting", ""); st.VirtualReplicas != 2 ||
+		!st.ObservedUntil.Time.Equal(now) || !equality.Semantic.DeepEqual(again, st) {
+		t.Fatalf("after a restart: %+v, was %+v", again, st)
 	}
 	st.Days[2].Date = st.Days[3].Date
 	if err := update(st); err == nil {

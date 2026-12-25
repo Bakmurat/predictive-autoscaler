@@ -63,7 +63,8 @@ long to start that scaling after the rise is too late.
 
 ### The query
 
-The query must return **exactly one number: the requests per second that arrive at this Deployment**. For Prometheus:
+The query must return **exactly one number: the requests per second that arrive at this Deployment**. It is the value of
+a single series, as `sum()` gives it; `scalar()` gives none, and is refused. For Prometheus:
 
 ```promql
 sum(rate(http_requests_total{namespace="shop",service="web"}[2m]))

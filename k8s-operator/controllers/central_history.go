@@ -60,7 +60,7 @@ type centralHistory struct {
 	RPS            []*float64 `json:"rps"`
 	Base           []*float64 `json:"base_window_max_rps"`
 
-	begin time.Time // the first decision of the evidence it is replayed for (zero: not known), not a part of the answer
+	begin time.Time // from when on the operator observed that day itself (zero: it did not), not a part of the answer
 }
 
 // decodeCentralHistory accepts only the history that was asked for: the request's identity, settings and lead, forecasts
@@ -410,7 +410,9 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 		r.Log.Info("No replay of the recorded demand", "predictiveautoscaler", key, "error", conditionMessage(err.Error()))
 		return
 	}
-	h.begin = e.begin
+	if d := e.entry(utcDate(e.begin)); d != nil && d.observed > 0 {
+		h.begin = e.begin
+	}
 	replayed, report := h.replay(e.basis, out.central.policy, time.Duration(out.Binding.Lead.StartupDelaySeconds)*time.Second,
 		period, cost)
 	e.report, e.note = report, ""

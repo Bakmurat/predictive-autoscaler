@@ -325,7 +325,10 @@ func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 		reason    string
 		want, not []string
 	}{
-		"a day with a gap, a day without an entry": {func(d []centralDay) []centralDay { d[1].measured = 77759; return d[1:] }, "EvidenceCollecting",
+		"a day with a gap, a day without an entry": {func(d []centralDay) []centralDay {
+			d[1].measured, d[2].measured = 77759, 86341 // the whole day: the time before midnight is never compared
+			return d[1:]
+		}, "EvidenceCollecting",
 			[]string{"1 of the last 7", "3 are needed", "2026-12-21 0 % (24.0 h missing)", "2026-12-22 89 % (2.4 h missing)", "2026-12-23 100 %"},
 			[]string{"2026-12-24", "2026-12-20", "100 % ("}},
 		"nothing yet": {func([]centralDay) []centralDay { return nil }, "EvidenceCollecting",
@@ -343,10 +346,10 @@ func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 			[]string{"h missing", "2026-12-23 100 % ("}},
 		"days without forecasts": {func(d []centralDay) []centralDay {
 			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 0, 43200, 21600
+			d[1].measured = 86000
 			return d
 		}, "EvidenceCollecting",
-			[]string{"1 of the last 7", "2026-12-21 100 % (no forecast for 24.0 h)", "2026-12-23 100 % (no forecast for 18.0 h)", "the day before has no data"},
-			[]string{"2026-12-22 100 % ("}},
+			[]string{"1 of the last 7", "2026-12-21 100 % (no forecast for 24.0 h)", "2026-12-22 99 %,", "2026-12-23 100 % (no forecast for 18.0 h)", "the day before has no data"}, nil},
 		"no benefit, forecasts for half of the time": {func(d []centralDay) []centralDay {
 			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 43200, 43200, 43200
 			return d
@@ -897,13 +900,15 @@ func TestCentralEvidenceListsADateOnce(t *testing.T) {
 	want("after the step back", first, 86400, 86400, 86400, 120)
 	run(midnight.Add(4*time.Minute), 1) // and now there is new time
 	want("past the time it had reached", first, 86400, 86400, 86400, 240)
-	run(midnight.AddDate(0, 0, -20), 5) // the later dates were a clock that was ahead: the evidence begins there
+	run(midnight.AddDate(0, 0, -20), 59)
+	want("a clock that is far behind for less than an hour", first, 86400, 86400, 86400, 240)
+	run(midnight.AddDate(0, 0, -20), 65) // it stays: the later dates were a clock that was ahead, and the evidence begins there
 	want("a date older than the list", midnight.AddDate(0, 0, -20), 300)
 }
 
 // A clock that is a month ahead for two decisions leaves a date that nobody will reach for a month, also in the published days
-// that a restart continues from. It goes with the first decision on the right clock, and the days after that are recorded whole
-// (but for the last minute of each, which is never compared). It must not matter whether there was any evidence before.
+// that a restart continues from. It goes an hour after the clock is right again, and the time after that is recorded whole (but for
+// the last minute of each day, which is never compared). It must not matter whether there was any evidence before.
 func TestAClockFarAheadDoesNotStopTheEvidence(t *testing.T) {
 	midnight := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 	now := midnight
@@ -926,27 +931,69 @@ func TestAClockFarAheadDoesNotStopTheEvidence(t *testing.T) {
 				t.Fatalf("%s: precondition: %+v", name, e.days)
 			}
 			if restart {
-				e = publishedEvidence(e.status(false, "", ""))
-				e.without, e.with = newShadowFleet(midnight, 1), newShadowFleet(midnight, 1)
+				e = publishedEvidence(e.status(false, "", ""), midnight)
 			}
 			run(e, midnight, 8*1440)
 			if len(e.days) != 8 {
 				t.Fatalf("%s, restart %v: %+v", name, restart, e.days)
 			}
 			for i, d := range e.days {
-				if date := utcDate(midnight.AddDate(0, 0, i)); d.date != date || d.measured != 86340 || d.replicaTime != 2*86340 {
-					t.Fatalf("%s, restart %v: day %d is %+v, want %s measured whole", name, restart, i, d, date)
+				want := 86340.0
+				if i == 0 {
+					want -= 3600
 				}
+				if date := utcDate(midnight.AddDate(0, 0, i)); d.date != date || d.measured != want || d.replicaTime != 2*want {
+					t.Fatalf("%s, restart %v: day %d is %+v, want %s with %v s", name, restart, i, d, date, want)
+				}
+			}
+			if e.days[0].counts() != true {
+				t.Fatalf("%s, restart %v: the day of the correction counts: %+v", name, restart, e.days[0])
 			}
 		}
 	}
-	// A clock that is two days behind looks the same: the later days go, and the replay brings back what is missing once it is
-	// right again. The earlier days stay, also when the date itself has no entry (the operator was away).
+	// The earlier days stay, also when the date itself has no entry (the operator was away).
 	e := evidence(slices.Delete(goodDays(midnight, 1, 1), 1, 2))
 	e.until = midnight
-	run(e, midnight.AddDate(0, 0, -2), 1)
+	run(e, midnight.AddDate(0, 0, -2), 61)
 	if len(e.days) != 2 || e.days[0].measured != 86400 || e.days[1].date != "2026-12-23" || e.days[1].measured != 60 {
-		t.Fatalf("a clock two days behind: %+v", e.days)
+		t.Fatalf("a clock that was two days ahead: %+v", e.days)
+	}
+}
+
+// For some minutes the leader is a process whose clock is days behind. What the operator knows of the days it is behind stays: the
+// loss that keeps the forecast out today, and an outage, which a replay would take for a low demand.
+func TestAClockThatIsBehindTakesNothingAway(t *testing.T) {
+	for _, minutes := range []int{2, 59} {
+		for _, restart := range []bool{false, true} {
+			v := newEvidenceRun(time.Date(2026, 12, 25, 6, 0, 0, 0, time.UTC), 100)
+			served := func() { v.decide(f64(1200), f64(50), false) }
+			served()
+			e := v.evidence()
+			e.days = goodDays(v.now, 1000, 2000)
+			e.days[2].saved, e.days[2].extra, e.days[2].outage = 0, 60000, 7200
+			v.every(time.Minute, v.now.Add(10*time.Minute), served)
+			before, right := slices.Clone(v.evidence().days), v.now
+			for _, days := range []int{-2, -1} {
+				if restart {
+					v.restart()
+				}
+				v.now = right.AddDate(0, 0, days)
+				v.every(time.Minute, v.now.Add(time.Duration(minutes)*time.Minute), served)
+			}
+			if restart {
+				v.restart()
+			}
+			v.now = right.Add(time.Duration(2*minutes) * time.Minute)
+			served()
+			after := v.evidence()
+			for i := range before { // the report's sum is not published
+				before[i] = before[i].whole()
+				before[i].shortage, after.days[i].shortage = 0, 0
+			}
+			if reason := v.verdict(); !slices.Equal(after.days, before) || reason != "NoNetBenefit" {
+				t.Errorf("behind for %d min, restart %v: %s\n%+v\nwas\n%+v", minutes, restart, reason, after.days, before)
+			}
+		}
 	}
 }
 

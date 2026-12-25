@@ -421,6 +421,69 @@ func TestTheStoreCAIsVerifiedOnEveryQuery(t *testing.T) {
 	}
 }
 
+// A store that offers HTTP/2 is asked over HTTP/1.1, with a private CA and without one: in HTTP/2 a server can hold Go's client
+// past every deadline (storeTransport).
+func TestTheStoreIsAskedOverHTTP1(t *testing.T) {
+	seen := &storeSeen{}
+	srv := httptest.NewUnstartedServer(measuring(seen))
+	srv.EnableHTTP2 = true
+	srv.StartTLS()
+	t.Cleanup(srv.Close)
+	before := http.DefaultTransport
+	http.DefaultTransport = srv.Client().Transport // it trusts this store, in place of the system's CAs
+	t.Cleanup(func() { http.DefaultTransport = before })
+	resp, err := http.Get(srv.URL) // and it is in use: from here on its settings offer HTTP/2
+	if err != nil || resp.ProtoMajor != 2 {
+		t.Fatalf("the store does not speak HTTP/2: %v %v", resp, err)
+	}
+	_ = resp.Body.Close()
+	token := map[string]string{"PROMETHEUS_AUTH_DIR": secretDir(t, map[string]string{"token": "tok-1"})}
+	for _, env := range []map[string]string{nil, token, {"PROMETHEUS_CA_FILE": caFileOf(t, srv)}} {
+		seen.reqs = nil
+		r := storeAt(t, srv.URL, env)
+		for i := 0; i < 2; i++ {
+			if rpm, err := measure(r); err != nil || rpm != 60 {
+				t.Fatalf("%v: %v %v", env, rpm, err)
+			}
+		}
+		if first, second := seen.reqs[0], seen.reqs[1]; first.ProtoMajor != 1 || second.ProtoMajor != 1 || first.RemoteAddr != second.RemoteAddr {
+			t.Fatalf("%v: %s and %s, want HTTP/1.1 on one connection", env, first.Proto, second.Proto)
+		}
+	}
+}
+
+// A library that hangs holds the one worker for all autoscalers, whatever deadline the request has. The liveness check says so for
+// as long as it lasts.
+func TestAReconcileThatDoesNotEndFailsTheLivenessCheck(t *testing.T) {
+	r, req, _, _ := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "600")
+	asked, answer, ended := make(chan struct{}, 9), make(chan struct{}), make(chan struct{})
+	transport, limit := http.DefaultTransport, stuckAfter
+	t.Cleanup(func() { http.DefaultTransport, stuckAfter = transport, limit })
+	stuckAfter = 50 * time.Millisecond
+	http.DefaultTransport = attemptRoundTripper(func(*http.Request) (*http.Response, error) {
+		asked <- struct{}{}
+		<-answer
+		return nil, io.ErrUnexpectedEOF
+	})
+	if err := r.Alive(nil); err != nil {
+		t.Fatalf("before the first decision: %v", err)
+	}
+	go func() {
+		defer close(ended)
+		_, _ = r.Reconcile(context.Background(), req)
+	}()
+	<-asked
+	time.Sleep(2 * stuckAfter)
+	if err := r.Alive(nil); err == nil {
+		t.Error("the check passes while a reconcile hangs")
+	}
+	close(answer)
+	<-ended
+	if err := r.Alive(nil); err != nil {
+		t.Errorf("after it has ended: %v", err)
+	}
+}
+
 // net/http repeats Authorization to the same host (another port or plain http included) and every other header to any
 // host a redirect names. With credentials or headers configured nothing is followed; a store without them behaves as
 // before.
@@ -774,25 +837,28 @@ func TestAFailedExchangeNamesItsClassAndQuotesNothing(t *testing.T) {
 			return "http://" + ln.Addr().String()
 		}
 	}
-	// secure is a peer with a certificate named after the token; the client trusts ca, or the certificate itself.
-	secure := func(change func(*x509.Certificate), ca []byte, talk func(net.Conn), protocols ...string) func(*testing.T) string {
+	// secure is a peer with cert that ends each connection; the client trusts ca.
+	secure := func(cert tls.Certificate, ca []byte) func(*testing.T) string {
 		return func(t *testing.T) string {
-			cert, own := secretCertificate(t, change)
-			if ca == nil {
-				ca = own
-			}
 			path := filepath.Join(t.TempDir(), "ca.crt")
 			if err := os.WriteFile(path, ca, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			t.Setenv("PROMETHEUS_CA_FILE", path)
 			ln := loopback(t)
-			hostileStore(t, tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}, NextProtos: protocols}), talk)
+			hostileStore(t, tls.NewListener(ln, &tls.Config{Certificates: []tls.Certificate{cert}}), said("", ends))
 			return "https://localhost:" + fmt.Sprint(ln.Addr().(*net.TCPAddr).Port)
 		}
 	}
-	unchanged := func(*x509.Certificate) {}
-	_, namesake := secretCertificate(t, unchanged) // another CA of the same name: x509 then quotes the name
+	// named is one with a certificate named after the token, which the client trusts.
+	named := func(change func(*x509.Certificate)) func(*testing.T) string {
+		return secure(secretCertificate(t, change))
+	}
+	// Two CAs of the same name, where x509 quotes the name: one signed itself, one signed the store's certificate.
+	own, _ := secretCertificate(t, func(*x509.Certificate) {})
+	_, namesake := secretCertificate(t, func(*x509.Certificate) {})
+	issued, _ := issuedCert(t)
+	_, renewed := issuedCert(t)
 	// through puts tr in place of the transport of a store without a private CA.
 	through := func(tr *http.Transport, url string) func(*testing.T) string {
 		return func(t *testing.T) string {
@@ -807,17 +873,6 @@ func TestAFailedExchangeNamesItsClassAndQuotesNothing(t *testing.T) {
 			return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: echo, Name: "store.example", Server: echo, IsTimeout: timeout}}
 		}}, "http://store.example")
 	}
-	// goAway waits for the query, a HEADERS frame (type 1) somewhere behind the 24 bytes of an HTTP/2 preface. Its answer is two
-	// frames: SETTINGS, and a GOAWAY with a text that leaves every stream open (up to the highest number) when the connection ends.
-	goAway := func(conn net.Conn) {
-		_, err := io.CopyN(io.Discard, conn, 24)
-		for frame := make([]byte, 9); err == nil && frame[3] != 1; {
-			if _, err = io.ReadFull(conn, frame); err == nil {
-				_, err = io.CopyN(io.Discard, conn, int64(frame[0])<<16|int64(frame[1])<<8|int64(frame[2]))
-			}
-		}
-		_, _ = conn.Write(append([]byte{0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, byte(8 + len(echo)), 7, 0, 0, 0, 0, 0, 127, 255, 255, 255, 0, 0, 0, 11}, echo...))
-	}
 	stores := map[string]func(*testing.T) string{
 		"a closed port": func(*testing.T) string { return "http://127.0.0.1:1" },
 		"a reset": plain(said("", func(conn net.Conn) {
@@ -831,7 +886,6 @@ func TestAFailedExchangeNamesItsClassAndQuotesNothing(t *testing.T) {
 		"plain HTTP behind https": func(t *testing.T) string {
 			return strings.Replace(plain(said("HTTP/1.1 400 "+echo+"\r\n\r\n", ends))(t), "http", "https", 1)
 		},
-		"the last words of an HTTP/2 connection": secure(unchanged, nil, goAway, "h2"),
 		"a proxy's refusal": func(t *testing.T) string {
 			proxy, err := url.Parse(plain(said("HTTP/1.1 407 "+echo+"\r\nProxy-Authenticate: "+echo+"\r\n\r\n", ends))(t))
 			if err != nil {
@@ -839,10 +893,13 @@ func TestAFailedExchangeNamesItsClassAndQuotesNothing(t *testing.T) {
 			}
 			return through(&http.Transport{Proxy: http.ProxyURL(proxy)}, "https://store.example")(t)
 		},
-		"another CA":                     secure(unchanged, namesake, said("", ends)),
-		"a certificate for another host": secure(func(c *x509.Certificate) { c.DNSNames = []string{secretToken} }, nil, said("", ends)),
-		"an expired certificate":         secure(func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) }, nil, said("", ends)),
-		"a certificate for clients":      secure(func(c *x509.Certificate) { c.ExtKeyUsage[0] = x509.ExtKeyUsageClientAuth }, nil, said("", ends)),
+		"another CA": secure(own, namesake),
+		"a new CA of the same name": func(t *testing.T) string { // its certificate is for the number
+			return strings.Replace(secure(issued, renewed)(t), "localhost", "127.0.0.1", 1)
+		},
+		"a certificate for another host": named(func(c *x509.Certificate) { c.DNSNames = []string{secretToken} }),
+		"an expired certificate":         named(func(c *x509.Certificate) { c.NotAfter = time.Now().Add(-time.Minute) }),
+		"a certificate for clients":      named(func(c *x509.Certificate) { c.ExtKeyUsage[0] = x509.ExtKeyUsageClientAuth }),
 	}
 	for _, tc := range readMetricsStoreParity(t).Failures {
 		t.Run(tc.Name, func(t *testing.T) {
