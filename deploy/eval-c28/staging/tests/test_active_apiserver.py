@@ -1,0 +1,414 @@
+"""active.py against a REAL kube-apiserver (apiserver.py), every command as its own process with the real kubectl. The
+operator's identity has the rights that this repository's chart renders for it, and a token of its own; the watchdog is the
+program out of its own ConfigMap, as a process with its ServiceAccount's token. `Hands` does what no controller does here.
+
+Times are real. C28_TIME_SCALE (3) shortens the decision interval of a minute and the outages alike; with 1 the API server
+is away for 30 seconds, 2 minutes and 5 minutes. A loaded machine needs the seconds that a higher scale would save."""
+import http.client
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+import active as A
+import active_world as AW
+import apiserver
+import transition_objects as T
+import transition_watchdog as W
+from active_world import CTL, FULL, N, NS, OP, R
+
+pytestmark = apiserver.needed
+SCALE = float(os.environ.get("C28_TIME_SCALE", "3"))
+INTERVAL = int(60 / SCALE)
+STAGING = os.path.dirname(os.path.abspath(A.__file__))
+CHART = os.path.join(STAGING, "..", "..", "..", "charts", "predictive-autoscaler")
+RBAC, APPS, PAS, LEASES = (f"/apis/{g}/namespaces" for g in ("rbac.authorization.k8s.io/v1", "apps/v1",
+                                                             "autoscaling.devkuban.com/v1alpha1", "coordination.k8s.io/v1"))
+BINDING = f"{RBAC}/{NS}/rolebindings/{T.PERMISSION}"
+VERBS = ("get", "list", "watch", "create", "update", "patch", "delete", "deletecollection", "bind", "escalate",
+         "impersonate", "use", "approve", "sign", "*")
+# The pod's file paths are the defaults of KubeApi; here they are this ServiceAccount's token and this server's certificate.
+IN_POD = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import transition_watchdog as W; "
+          "W.KubeApi.__init__.__defaults__ = (sys.argv.pop(1), sys.argv.pop(1), W.CALL_TIMEOUT_SECONDS); sys.exit(W.main())")
+
+
+class Cluster:
+    def __init__(self, d):
+        self.d, self.server, self.over = d, apiserver.Server(d), threading.Event()
+        self.kids, self.dogs, self.decided = [], {}, {}
+        self.hands = threading.Thread(target=self._hands, daemon=True)
+
+    def install(self):
+        """The demonstration as release revision 3 leaves it."""
+        self.server.start()
+        self.admin, k = self.server.client(), self.server.kubectl
+        for ns in (NS, CTL, "other"):
+            self.post("/api/v1/namespaces", {"metadata": {"name": ns}})
+        k("apply", "-f", os.path.join(CHART, "crds"))
+        self.until(60, lambda: self.get(f"{PAS}/{NS}/predictiveautoscalers"))           # the new kind is served
+        pod = {"metadata": {"labels": {"a": "b"}}, "spec": {"containers": [{"name": "c", "image": "x"}]}}
+        for name in (N, R):
+            self.post(f"{APPS}/{NS}/deployments", {"metadata": {"name": name}, "spec": {
+                "replicas": 12, "selector": {"matchLabels": {"a": "b"}}, "template": pod}})
+            self.post(f"{PAS}/{NS}/predictiveautoscalers", {
+                "apiVersion": "autoscaling.devkuban.com/v1alpha1", "kind": "PredictiveAutoscaler",
+                "metadata": {"name": name}, "spec": AW.spec(name)})
+        rendered = self.chart(self.get(f"{APPS}/{NS}/deployments/{N}")["metadata"]["uid"])
+        self.rules = [r for o in rendered if o["kind"] in ("ClusterRole", "Role") for r in o["rules"]]
+        node = self.post("/api/v1/nodes", {"metadata": {"name": "cp-1", "labels": {A.CONTROL_PLANE: "true"}}})
+        api = next(o for o in AW.objects() if o["metadata"]["name"] == "kube-apiserver-cp-1")
+        api["spec"]["containers"][0]["command"] = ["kube-apiserver", "--request-timeout=3s"]
+        self.pod("kube-system", api["metadata"]["name"], {"component": "kube-apiserver"}, api["spec"], api["status"])
+        self.operator = self.server.client(self.token(CTL, OP))
+        self.hands.start()
+        self.path, self.doc = self.record(node)
+        self.until(60, lambda: A.serving(self.get(f"{APPS}/{CTL}/deployments/{OP}"), 1) and all(
+            A.serving(self.get(f"{APPS}/{NS}/deployments/{name}"), 12) and
+            A.confirms(self.get(f"{PAS}/{NS}/predictiveautoscalers/{name}"), "Recommend") for name in (N, R)))
+
+    def get(self, path):
+        code, o = self.admin.call("GET", path)
+        return o if code == 200 else None
+
+    def post(self, path, o):
+        code, out = self.admin.call("POST", path, o)
+        assert code == 201, out
+        return out
+
+    def pod(self, ns, name, labels, spec, status):
+        o = self.post(f"/api/v1/namespaces/{ns}/pods", {"metadata": {"name": name, "labels": labels}, "spec": spec})
+        assert self.admin.call("PUT", f"/api/v1/namespaces/{ns}/pods/{name}/status", dict(o, status=status))[0] == 200
+
+    def token(self, ns, sa):
+        return self.post(f"/api/v1/namespaces/{ns}/serviceaccounts/{sa}/token", {
+            "apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest",
+            "spec": {"expirationSeconds": 7200}})["status"]["token"]
+
+    def chart(self, target_uid):
+        """The operator as this repository's chart installs it: the allowlist entry, and no write role."""
+        assert shutil.which("helm"), "helm is needed for the operator's real rights"
+        (self.d / "values.json").write_text(json.dumps({
+            "prometheus": {"url": "http://p:80"}, "networkPolicy": {"prometheus": {"ipBlocks": ["10.0.0.0/8"]}},
+            "operator": {"watchNamespaces": [NS], "rbac": {"scaleWrite": False},
+                         "writeAllowlist": [{"namespace": NS, "name": N, "uid": target_uid}]}}))
+        text = subprocess.run([
+            "helm", "template", FULL.split("-predictive")[0], CHART, "-n", CTL, "-f", str(self.d / "values.json"),
+            "--show-only", "templates/operator.yaml", "--show-only", "templates/operator-rbac.yaml"], check=True,
+            capture_output=True, text=True, env=dict(os.environ, KUBECONFIG="/dev/null")).stdout
+        text, made = self.server.kubectl("create", "-f", "-", "-o", "json", input=text), []
+        while text.strip():
+            o, end = json.JSONDecoder().raw_decode(text)
+            made, text = [*made, o], text[end:].lstrip()
+        assert [o["metadata"]["name"] for o in made if o["kind"] == "Deployment"] == [OP]
+        return made
+
+    def record(self, node):
+        path, doc = AW.record(
+            str(self.d / "rec"), kubeconfig=self.server.kubeconfig, decision_interval_seconds=INTERVAL,
+            cluster_uid=self.get("/api/v1/namespaces/kube-system")["metadata"]["uid"],
+            apiserver={"control_plane_nodes": [{k: node["metadata"][k] for k in ("name", "uid")}], "defaults": {}})
+        for t in ("target", "copy"):
+            pa = self.get(f"{PAS}/{NS}/predictiveautoscalers/{doc[t]['name']}")
+            doc[t].update(uid=self.get(f"{APPS}/{NS}/deployments/{doc[t]['name']}")["metadata"]["uid"],
+                          autoscaler_uid=pa["metadata"]["uid"], settings_sha256=A.settings_sha256(pa["spec"]))
+        for what, content in (("operator_rules", self.rules), ("schedule", {
+                "origin_ms": int(time.time() - 600) * 1000, "per_minute_days": [[100] * 300 + [1000] * 60]})):
+            data = json.dumps(content).encode()
+            with open(doc[what]["path"], "wb") as fh:
+                fh.write(data)
+            doc[what]["sha256"] = AW.hashlib.sha256(data).hexdigest()
+        with open(path, "w") as fh:
+            json.dump(doc, fh)
+        return path, doc
+
+    # --- the program ---
+
+    def start(self, command, *args):
+        p = subprocess.Popen(
+            [sys.executable, "-B", os.path.join(STAGING, "active.py"), "--record", self.path, command, *args],
+            env=self.server.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            preexec_fn=apiserver.die_with_me)
+        self.kids.append(p)
+        return p
+
+    def run(self, command, *args, code=0):
+        p = self.start(command, *args)
+        out = p.communicate(timeout=1200)[0]
+        assert p.returncode == code, out
+        return out
+
+    def there(self, *upto):
+        self.run("arm")
+        watch = self.start("watch")
+        self.until(20, self.beat)
+        first = self.beat()
+        self.until(90, lambda: self.beat() > first)            # its first proof is over: `grant` refuses while that takes long
+        for command in upto:
+            self.run(command)
+        return watch
+
+    def beat(self):
+        return W.renew_stamp(self.get(f"{LEASES}/{CTL}/leases/{T.PREFIX}-heartbeat-act1"))
+
+    def holder(self):
+        return A.holder(self.get(f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1"))
+
+    def until(self, seconds, check):
+        end = time.time() + seconds
+        while not check():
+            assert time.time() < end, "it did not happen in time"
+            time.sleep(0.2)
+
+    def at_rest(self):
+        return self.get(f"{PAS}/{NS}/predictiveautoscalers/{N}")["spec"]["mode"] == "Recommend" and \
+            self.get(f"{APPS}/{NS}/deployments/{N}")["spec"]["replicas"] == 12
+
+    # --- controllers, kubelet and operator ---
+
+    def _hands(self):
+        me = self.server.client()
+        while not self.over.wait(0.3):
+            try:
+                self._pass(me)
+            except (OSError, http.client.HTTPException, ValueError, KeyError):
+                pass                                           # the API server is away, or something just changed
+
+    def _pass(self, me):
+        for ns in (NS, CTL):
+            deps = me.call("GET", f"{APPS}/{ns}/deployments")[1]["items"]
+            for dep in deps:
+                n, m = dep["spec"]["replicas"], dep["metadata"]
+                st = dict(observedGeneration=m["generation"], **{k: n for k in (
+                    "replicas", "updatedReplicas", "readyReplicas", "availableReplicas")})
+                if not A.serving(dep, n):
+                    me.call("PUT", f"{APPS}/{ns}/deployments/{m['name']}/status", dict(dep, status=st))
+                if m["name"].startswith(T.PREFIX) and m["uid"] not in self.dogs:
+                    self.dogs[m["uid"]] = self._dog(dep)
+            if ns == CTL:
+                for u in [u for u in self.dogs if u not in {d["metadata"]["uid"] for d in deps}]:
+                    self.dogs.pop(u).kill()
+                    me.call("DELETE", f"/api/v1/namespaces/{CTL}/pods/dog", {
+                        "kind": "DeleteOptions", "apiVersion": "v1", "gracePeriodSeconds": 0})
+        for name in (N, R):
+            pa = me.call("GET", f"{PAS}/{NS}/predictiveautoscalers/{name}")[1]
+            self._decide(name, pa, me.call("GET", f"{APPS}/{NS}/deployments/{name}")[1])
+
+    def _dog(self, dep):
+        """The watchdog's one pod: the ConfigMap's script with the Deployment's arguments."""
+        spec = dep["spec"]["template"]["spec"]
+        home = self.d / dep["metadata"]["uid"]
+        home.mkdir()
+        script = self.server.client().call(
+            "GET", f"/api/v1/namespaces/{CTL}/configmaps/{spec['volumes'][0]['configMap']['name']}")[1]
+        (home / T.SCRIPT_KEY).write_text(script["data"][T.SCRIPT_KEY])
+        (home / "token").write_text(self.token(CTL, spec["serviceAccountName"]))
+        self.pod(CTL, "dog", dep["spec"]["template"]["metadata"]["labels"], dict(nodeName="worker-other", containers=[
+            {"name": "watchdog", "image": "x"}]), {"phase": "Running", "containerStatuses": [
+                {"name": "watchdog", "ready": True, "restartCount": 0, "image": "x", "imageID": "x"}]})
+        log = open(home / "log", "w")
+        return subprocess.Popen(
+            [sys.executable, "-B", "-c", IN_POD, str(home), str(home / "token"), self.server.ca,
+             *spec["containers"][0]["args"]], stdout=log, stderr=subprocess.STDOUT,
+            env={"KUBERNETES_SERVICE_HOST": "127.0.0.1", "KUBERNETES_SERVICE_PORT": str(self.server.port)},
+            preexec_fn=apiserver.die_with_me)
+
+    def _decide(self, name, pa, dep):
+        """The operator: it reports with its own token, on a new spec and four times in an interval; in Active it asks for
+        4 pods."""
+        gen, mode, now = pa["metadata"]["generation"], pa["spec"]["mode"], AW.C.utc_now(time.time)
+        if self.decided.get(name) == (gen, time.time() // (INTERVAL / 4)):
+            return
+        self.decided[name] = gen, time.time() // (INTERVAL / 4)
+        said = {"Ready": "True", "CapacityConfigured": "True", "TelemetryAvailable": "True", "ConflictDetected": "False",
+                "ScalingActive": "True" if mode == "Active" else "False"}
+        code, out = self.operator.call("PUT", f"{PAS}/{NS}/predictiveautoscalers/{name}/status", dict(pa, status={
+            "observedGeneration": gen, "mode": mode, "targetUID": dep["metadata"]["uid"],
+            "prediction": {"decisionOrigin": now, "calibrationWindows": 0, "prospectiveWindows": 0, "capBinding": False,
+                           "eligible": False},
+            "conditions": [{"type": k, "status": v, "reason": "Active" if mode == "Active" else "x", "message": "",
+                            "lastTransitionTime": now, "observedGeneration": gen} for k, v in said.items()]}))
+        assert code in (200, 409), out
+        if mode == "Active" and dep["spec"]["replicas"] != 4:
+            self.scale(name, 4)
+
+    def scale(self, name, count):
+        path = f"{APPS}/{NS}/deployments/{name}/scale"
+        code, o = self.operator.call("GET", path)
+        return self.operator.call("PUT", path, dict(o, spec={"replicas": count}))[0]
+
+    # --- the authorizer ---
+
+    def rights(self):
+        """Everything the authorizer allows the operator's identity: every served resource, every verb, in four namespaces
+        and cluster-wide, without a name and with the names that matter."""
+        served, out = set(), set()
+        for prefix in ["/api/v1"] + [f"/apis/{g['preferredVersion']['groupVersion']}" for g in self.get("/apis")["groups"]]:
+            group = prefix.split("/")[2] if prefix != "/api/v1" else ""
+            served |= {(group, r["name"], r["namespaced"]) for r in self.get(prefix)["resources"]}
+        who = {"user": f"system:serviceaccount:{CTL}:{OP}", "groups": A.P.groups_of(CTL)}
+        for group, resource, namespaced in sorted(served):
+            plural, _, sub = resource.partition("/")
+            for name in ("", N, R) if plural in ("deployments", "predictiveautoscalers", "replicasets",
+                                                 "statefulsets") else ("", T.PERMISSION):
+                for ns in (NS, CTL, "other", "") if namespaced else ("",):
+                    for verb in VERBS:
+                        about = {k: v for k, v in dict(verb=verb, group=group, resource=plural, subresource=sub,
+                                                       namespace=ns, name=name).items() if v}
+                        if self.post("/apis/authorization.k8s.io/v1/subjectaccessreviews", {"spec": {
+                                **who, "resourceAttributes": about}})["status"]["allowed"]:
+                            out.add((verb, f"{resource}.{group}", ns, name))
+        assert len(served) > 60
+        return out
+
+    def close(self):
+        self.over.set()
+        if self.hands.is_alive():
+            self.hands.join(30)
+        for p in [*self.kids, *self.dogs.values()]:
+            p.kill()
+            p.wait()
+        self.server.kill()
+
+
+@pytest.fixture
+def cluster(tmp_path):
+    c = Cluster(tmp_path)
+    try:
+        c.install()
+        yield c
+    finally:
+        c.close()
+
+
+def test_the_whole_period_gives_exactly_one_right_and_takes_it_back(cluster):
+    c, permission = cluster, ("update", "deployments/scale.apps", NS, N)
+    before = c.rights()
+    assert "nothing. A new period begins with" in c.run("status")
+    c.there()
+    out = c.run("arm")
+    assert "ARMED" in out and "create" not in out                                     # with all that the server filled in
+    assert c.rights() == before                                                       # the allowlist entry gives nothing
+    assert c.scale(N, 11) == 403
+    c.run("grant")
+    assert c.rights() - before == {permission} and before <= c.rights()
+    path = f"{APPS}/{NS}/deployments/{N}"
+    old = c.operator.call("GET", f"{path}/scale")[1]                                  # the operator computes, and meanwhile
+    for count in (11, 12):                                                            # `stop` restores the count
+        assert c.admin.call("PATCH", path, {"spec": {"replicas": count}}, "application/merge-patch+json")[0] == 200
+    assert c.operator.call("PUT", f"{path}/scale", dict(old, spec={"replicas": 4}))[0] == 409
+    c.run("activate")
+    c.until(20, lambda: c.get(f"{APPS}/{NS}/deployments/{N}")["spec"]["replicas"] == 4)          # a real request
+    target = c.get(f"{APPS}/{NS}/deployments/{N}")
+    role = {"metadata": {"name": "more"}, "rules": [{"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]}
+    refused = [c.scale(R, 4), *(c.operator.call(*request)[0] for request in (
+        ("PATCH", f"{APPS}/{NS}/deployments/{N}/scale", {"spec": {"replicas": 5}}, "application/merge-patch+json"),
+        ("PUT", f"{APPS}/{NS}/deployments/{N}", dict(target, spec=dict(target["spec"], replicas=5))),
+        ("DELETE", f"{APPS}/{NS}/deployments/{N}"), ("POST", f"{RBAC}/{NS}/roles", role), ("DELETE", BINDING),
+        ("POST", f"/api/v1/namespaces/{CTL}/serviceaccounts/{T.PREFIX}-watchdog-act1/token", {"spec": {}})))]
+    assert set(refused) == {403} and "the period runs" in c.run("status")
+    out = c.run("stop")
+    assert "PERMISSION REVOKED, and proven" in out and c.rights() == before and c.scale(N, 3) == 403 and c.at_rest()
+    assert [p.wait(120) for p in c.kids if "watch" in p.args] == [3]
+    again = A.Active(c.doc, None).permission()[1]
+    c.post(f"{RBAC}/{NS}/rolebindings", again)
+    assert c.scale(N, 3) == 403                                                       # without its Role it permits nothing
+    c.until(12, lambda: c.get(BINDING) is None)                                       # the triggered watchdog is still there
+    c.run("back")
+    left = [o["metadata"]["name"] for kind in (f"{RBAC}/{NS}/roles", f"{RBAC}/{NS}/rolebindings", f"{LEASES}/{CTL}/leases",
+                                               f"{APPS}/{CTL}/deployments", f"/api/v1/namespaces/{CTL}/configmaps",
+                                               f"/api/v1/namespaces/{CTL}/serviceaccounts") for o in c.get(kind)["items"]]
+    assert not [n for n in left if n.startswith(T.PREFIX) or n == T.PERMISSION]
+    assert c.get(f"{APPS}/{NS}/deployments/{N}")["spec"]["replicas"] == 12 and c.rights() == before
+    assert "nothing. A new period begins with" in c.run("status")
+
+
+def test_a_right_of_another_session_holds_up_only_the_last_step(cluster):
+    """Every ServiceAccount of the cluster may create events: nobody can write a count with that. Then the tool is
+    uninstalled, but for its binding: the authorizer's "no" has an explanation behind it from then on."""
+    c, cluster_rbac = cluster, RBAC.removesuffix("/namespaces")
+    c.there("grant", "activate")
+    c.until(20, lambda: c.get(f"{APPS}/{NS}/deployments/{N}")["spec"]["replicas"] == 4)
+    c.post(f"{cluster_rbac}/clusterroles", {"metadata": {"name": "other-tool"}, "rules": [
+        {"apiGroups": [""], "resources": ["events"], "verbs": ["create"]}]})
+    c.post(f"{cluster_rbac}/clusterrolebindings", {
+        "metadata": {"name": "other-tool"}, "subjects": [{"kind": "Group", "name": "system:serviceaccounts"}],
+        "roleRef": {"apiGroup": AW.RBAC, "kind": "ClusterRole", "name": "other-tool"}})
+    out = c.run("stop", code=2)
+    assert "NOT PROVEN" in out and "let the operator write" not in out and c.scale(N, 3) == 403 and c.at_rest()
+    out = c.run("back", code=1)
+    assert "ClusterRoleBinding/other-tool -> ClusterRole/other-tool authorizes ['create'] on ['events']" in out
+    assert "the watchdog stays until what is named above is done" in out and c.holder()[0] == "triggered"
+    assert c.admin.call("DELETE", f"{cluster_rbac}/clusterroles/other-tool")[0] == 200
+    back, line = c.start("back"), ""
+    while "proof: unproven" not in line:
+        line = back.stdout.readline()
+        assert line, "it ended"
+    assert "ClusterRoleBinding/other-tool refers to ClusterRole/other-tool, which was not found" in back.stdout.readline()
+    assert c.admin.call("DELETE", f"{cluster_rbac}/clusterrolebindings/other-tool")[0] == 200
+    assert "BACK: Recommend" in back.communicate(timeout=300)[0] and back.returncode == 0
+
+
+@pytest.mark.parametrize("reason", ["stale-heartbeat", "deadline", "a-person"])
+def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterwards(cluster, reason):
+    c = cluster
+    c.doc = dict(c.doc, decision_interval_seconds=2)
+    a = A.Active(c.doc, A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw)), "x")
+    deadline, trigger = time.time() + (14 if reason == "deadline" else 3600), "-"
+    for i in range(len(a.guard())):
+        uid = a.ensure(a.guard(deadline, trigger)[i])
+        trigger = uid if i == 0 else trigger
+    c.until(20, lambda: c.holder()[0] == "armed")
+    assert a.not_the_watchdog() == []
+    role = f"{RBAC}/{NS}/roles/{T.PREFIX}-watchdog-act1"
+    former = c.get(role)
+    assert c.admin.call("DELETE", role)[0] == 200
+    assert a.not_the_watchdog() == [f"may the watchdog {verb} the binding: no, not yes" for verb in ("get", "delete")]
+    c.post(role.rsplit("/", 1)[0], {k: former[k] for k in ("metadata", "rules")} | {
+        "metadata": {k: former["metadata"][k] for k in ("name", "labels")}})
+    for o in a.permission():
+        a.ensure(o)
+    beats = time.time() + (100 if reason == "deadline" else 7)
+    while c.get(BINDING) and time.time() < beats:
+        a.beat(a.get("Lease", a.n["heartbeat"], CTL))
+        time.sleep(0.5)
+    if reason == "deadline":
+        assert deadline <= time.time() < deadline + 8                                 # and not before it
+    else:
+        assert c.get(BINDING)                                                         # it lives as long as it is watched
+        if reason == "a-person":                               # the watchdog may renew the Lease in that moment
+            c.until(8, lambda: a.until(1, lambda: a.trip(reason) or True, every=0.2))
+        c.until(6 + 8, lambda: c.get(BINDING) is None)
+    assert c.holder() == ("triggered", reason)
+    for _ in range(2):
+        a.ensure(a.permission()[1])
+        c.until(8, lambda: c.get(BINDING) is None)
+    assert [p.poll() for p in c.dogs.values()] == [None]                              # it never ends by itself
+
+
+def test_the_api_server_is_away_for_half_a_minute_for_two_and_for_five(cluster):
+    c = cluster
+    watch = c.there("grant")
+    for minutes in (0.5, 2):                                   # shorter than three intervals: the period goes on
+        c.server.kill("kube-apiserver")
+        time.sleep(minutes * 60 / SCALE)
+        c.server.start("kube-apiserver")
+        back = time.time()
+        c.until(2 * INTERVAL, lambda: c.beat().timestamp() > back)
+        time.sleep(INTERVAL)
+        assert c.get(BINDING) and c.holder()[0] == "armed" and watch.poll() is None
+    c.server.kill("kube-apiserver")
+    time.sleep(4 * 60 / SCALE)
+    stop = c.start("stop")                                     # typed while nothing answers
+    time.sleep(60 / SCALE)
+    c.server.start("kube-apiserver")
+    c.until(20, lambda: c.get(BINDING) is None)
+    out = stop.communicate(timeout=300)[0]
+    assert stop.returncode == 0 and "no answer: " in out and "PERMISSION REVOKED, and proven" in out, out
+    out = watch.communicate(timeout=300)[0]
+    assert watch.returncode == 3 and "not a clean look: " in out and "no clean look for 3 decision intervals" in out, out
+    c.run("back")

@@ -1,4 +1,5 @@
-"""The objects that run the transition watchdog (transition_objects.py): its whole authority is two Roles."""
+"""The objects of the Active period (transition_objects.py): the watchdog, whose whole authority is two Roles, and the
+permission it guards."""
 import os
 import re
 
@@ -7,7 +8,7 @@ import pytest
 import transition_objects as O
 import transition_watchdog as W
 
-RUN, REL, CTL, NS, ACT = "c28-demo-1", "pa-eval-predictive-autoscaler", "pa-eval-system", "demo", "reh1"
+RUN, BIND, CTL, NS, ACT = "c28-demo-1", O.PERMISSION, "pa-eval-system", "demo", "reh1"
 IMAGE = "harbor.devkuban.com/autoscaler/statistical-evaluation@sha256:" + "ab" * 32
 SCRIPT = open(os.path.join(os.path.dirname(W.__file__), "transition_watchdog.py")).read()
 
@@ -16,16 +17,16 @@ def dep(**kw):
     args = dict(image=IMAGE, script=SCRIPT, deadline_epoch=1_800_000_000.5, trigger_lease_uid="uid-1",
                 excluded_nodes=["kg699-2nsgd", "kg699-8vnbw"])
     args.update(kw)
-    return O.deployment(RUN, REL, CTL, NS, ACT, **args)
+    return O.deployment(RUN, BIND, CTL, NS, ACT, **args)
 
 
 def everything():
-    return O.rbac(RUN, REL, CTL, NS, ACT) + O.leases(RUN, REL, CTL, ACT) + [
-        O.configmap(RUN, REL, CTL, ACT, SCRIPT), dep()]
+    return O.rbac(RUN, BIND, CTL, NS, ACT) + O.leases(RUN, CTL, ACT) + [
+        O.configmap(RUN, CTL, ACT, SCRIPT), dep()]
 
 
 def test_the_authority_is_exactly_two_namespaced_roles():
-    objs = O.rbac(RUN, REL, CTL, NS, ACT)
+    objs = O.rbac(RUN, BIND, CTL, NS, ACT)
     assert [o["kind"] for o in objs] == ["ServiceAccount", "Role", "RoleBinding", "Role", "RoleBinding"]
     assert not [o for o in everything() if o["kind"].startswith("Cluster")]
     sa, target_role, target_bind, control_role, control_bind = objs
@@ -34,7 +35,7 @@ def test_the_authority_is_exactly_two_namespaced_roles():
     # In the target namespace: get and delete on ONE RoleBinding, by name. Nothing else.
     assert target_role["metadata"]["namespace"] == NS and target_role["rules"] == [
         {"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["rolebindings"],
-         "resourceNames": ["pa-eval-predictive-autoscaler-operator-scale"], "verbs": ["get", "delete"]}]
+         "resourceNames": ["pa-demo-active"], "verbs": ["get", "delete"]}]
     # In the control namespace: get on the heartbeat, get and update on the trigger Lease, each by name.
     assert control_role["metadata"]["namespace"] == CTL and control_role["rules"] == [
         {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"],
@@ -63,7 +64,7 @@ def test_no_rule_can_grant_scale_or_change_an_autoscaler():
 
 
 def test_the_trigger_lease_starts_in_the_state_the_watchdog_arms_from():
-    heartbeat, trigger = O.leases(RUN, REL, CTL, ACT)
+    heartbeat, trigger = O.leases(RUN, CTL, ACT)
     assert trigger["metadata"]["name"] == "c28-transition-trigger-reh1" and trigger["metadata"]["namespace"] == CTL
     holder = trigger["spec"]["holderIdentity"]
     assert W.parse_holder(holder) == ("unarmed", ACT) and W.forward(holder, "armed:abc")
@@ -83,12 +84,12 @@ def test_the_deployment_passes_arguments_the_watchdog_accepts():
     assert required and required <= set(flags), required - set(flags)
     assert flags == {
         "--activation": "reh1", "--deadline-epoch": "1800000000.5", "--binding-namespace": "demo",
-        "--binding": "pa-eval-predictive-autoscaler-operator-scale", "--lease-namespace": "pa-eval-system",
+        "--binding": "pa-demo-active", "--lease-namespace": "pa-eval-system",
         "--trigger-lease": "c28-transition-trigger-reh1", "--trigger-lease-uid": "uid-1",
         "--heartbeat-lease": "c28-transition-heartbeat-reh1", "--interval-seconds": "60.0",
         "--stale-intervals": "3", "--pass-seconds": "5.0"}
     # The names in the arguments are the ones the Roles allow.
-    target_role, control_role = [o for o in O.rbac(RUN, REL, CTL, NS, ACT) if o["kind"] == "Role"]
+    target_role, control_role = [o for o in O.rbac(RUN, BIND, CTL, NS, ACT) if o["kind"] == "Role"]
     assert [flags["--binding"]] == target_role["rules"][0]["resourceNames"]
     assert [flags["--heartbeat-lease"]] == control_role["rules"][0]["resourceNames"]
     assert [flags["--trigger-lease"]] == control_role["rules"][1]["resourceNames"]
@@ -106,10 +107,14 @@ def test_the_deployment_runs_one_unprivileged_pod_off_the_reserved_nodes_without
     spec, pod = d["spec"], d["spec"]["template"]["spec"]
     assert d["kind"] == "Deployment" and spec["replicas"] == 1 and spec["strategy"] == {"type": "Recreate"}
     assert "activeDeadlineSeconds" not in pod and pod["restartPolicy"] == "Always"
-    assert spec["selector"]["matchLabels"] == spec["template"]["metadata"]["labels"] == O.labels(RUN, ACT)
+    assert spec["selector"]["matchLabels"] == O.labels(RUN, ACT)
+    assert spec["template"]["metadata"]["labels"] == {**O.labels(RUN, ACT), "sidecar.istio.io/inject": "false"}
     assert pod["serviceAccountName"] == "c28-transition-watchdog-reh1" and pod["automountServiceAccountToken"] is True
     assert pod["securityContext"] == {"runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001,
                                       "seccompProfile": {"type": "RuntimeDefault"}}
+    # The traffic observer (it lives elsewhere) passes over exactly this role beside the operator: another word stops the
+    # traffic at `arm`.
+    assert spec["template"]["metadata"]["labels"]["c28.devkuban.com/role"] == "transition-watchdog"
     (c,) = pod["containers"]
     assert c["image"] == IMAGE
     assert c["securityContext"] == {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
@@ -165,7 +170,7 @@ def test_a_reserved_node_is_excluded_by_its_name_whatever_its_hostname_label_say
 
 
 def test_the_script_is_pinned_by_its_sha256_everywhere():
-    cm, d = O.configmap(RUN, REL, CTL, ACT, SCRIPT), dep()
+    cm, d = O.configmap(RUN, CTL, ACT, SCRIPT), dep()
     sha = O.script_sha256(SCRIPT)
     assert cm["data"] == {"transition_watchdog.py": SCRIPT} and cm["immutable"] is True
     assert cm["metadata"]["annotations"] == {"c28.devkuban.com/script-sha256": sha}
@@ -177,7 +182,7 @@ def test_the_script_is_pinned_by_its_sha256_everywhere():
 
 def test_two_activations_share_no_object_name_and_no_allowed_lease():
     def keys(act):
-        objs = O.rbac(RUN, REL, CTL, NS, act) + O.leases(RUN, REL, CTL, act) + [O.configmap(RUN, REL, CTL, act, SCRIPT)]
+        objs = O.rbac(RUN, BIND, CTL, NS, act) + O.leases(RUN, CTL, act) + [O.configmap(RUN, CTL, act, SCRIPT)]
         named = {(o["kind"], o["metadata"]["namespace"], o["metadata"]["name"]) for o in objs}
         allowed = {n for o in objs for r in o.get("rules", []) if r["resources"] == ["leases"] for n in r["resourceNames"]}
         return named, allowed
@@ -203,17 +208,46 @@ def test_a_deployment_that_could_not_bound_anything_is_refused(kw):
 
 @pytest.mark.parametrize("act", ["", "Reh1", "reh_1", "-reh1", "reh1-", "a" * 33, "reh 1", "reh1\n", None, 7])
 def test_an_activation_id_that_is_not_a_short_dns_label_is_refused(act):
-    for call in (lambda: O.names(REL, act), lambda: O.leases(RUN, REL, CTL, act),
-                 lambda: O.rbac(RUN, REL, CTL, NS, act), lambda: O.configmap(RUN, REL, CTL, act, SCRIPT)):
+    for call in (lambda: O.names(act), lambda: O.leases(RUN, CTL, act),
+                 lambda: O.rbac(RUN, BIND, CTL, NS, act), lambda: O.configmap(RUN, CTL, act, SCRIPT)):
         with pytest.raises(ValueError):
             call()
 
 
 def test_other_inputs_that_would_blur_the_scope_are_refused():
     with pytest.raises(ValueError):
-        O.rbac(RUN, REL, CTL, CTL, ACT)                             # one namespace for both Roles
+        O.rbac(RUN, BIND, CTL, CTL, ACT)                             # one namespace for both Roles
     with pytest.raises(ValueError):
-        O.names("Not A Name", ACT)
+        O.rbac(RUN, "Not A Name", CTL, NS, ACT)
     with pytest.raises(ValueError):
-        O.configmap(RUN, REL, CTL, ACT, "   ")
-    assert max(len(v) for v in O.names(REL, "a" * 32).values() if v.startswith("c28-")) <= 63
+        O.configmap(RUN, CTL, ACT, "   ")
+    assert max(len(v) for v in O.names("a" * 32).values()) <= 63
+
+
+# --- the permission ---------------------------------------------------------------------------------------------------
+
+SA = "pa-eval-predictive-autoscaler-operator"
+
+
+def test_the_permission_is_one_rule_for_one_name_and_one_subject():
+    role, binding = O.permission(RUN, NS, "c28-demo-pa-n", CTL, SA, ACT)
+    assert role["kind"] == "Role" and role["rules"] == [
+        {"apiGroups": ["apps"], "resources": ["deployments/scale"], "resourceNames": ["c28-demo-pa-n"], "verbs": ["update"]}]
+    assert binding["kind"] == "RoleBinding" and binding["subjects"] == [
+        {"kind": "ServiceAccount", "name": SA, "namespace": CTL}]
+    assert binding["roleRef"] == {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "pa-demo-active"}
+    for o in (role, binding):
+        assert (o["metadata"]["name"], o["metadata"]["namespace"]) == ("pa-demo-active", NS)
+        assert o["metadata"]["labels"][O.ROLE_LABEL] != O.labels(RUN, ACT)[O.ROLE_LABEL]     # it is not the watchdog's
+        # A daily backup of the Active days, restored later, must not bring the permission back.
+        assert o["metadata"]["labels"]["velero.io/exclude-from-backup"] == "true"
+    # What the watchdog may delete is exactly this binding.
+    target_role = O.rbac(RUN, BIND, CTL, NS, ACT)[1]
+    assert target_role["rules"][0]["resourceNames"] == [binding["metadata"]["name"]]
+
+
+@pytest.mark.parametrize("bad", [dict(name=""), dict(name="*"), dict(name=None), dict(sa=""), dict(ns="a b"), dict(ctl="")])
+def test_a_permission_without_a_name_is_refused(bad):
+    a = {**dict(ns=NS, name="c28-demo-pa-n", ctl=CTL, sa=SA), **bad}
+    with pytest.raises(ValueError):                                 # an empty resourceNames would mean every Deployment
+        O.permission(RUN, a["ns"], a["name"], a["ctl"], a["sa"], ACT)

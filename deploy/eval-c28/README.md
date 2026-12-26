@@ -191,7 +191,8 @@ It is not real business demand, not a comparison result, and it earns no confirm
 study. It is a stage of these tools (`harness/c28/demo.py`, `demo_reduce.py`, `load/c28-demo.js`,
 `staging/prepare.py` with `prepare.stage: "demonstration"`), with no experiment-only field and no dummy value.
 
-**Not in this stage:** the Active transition, the demonstration qualification and its mount, the chart's
+**Not in this stage:** the Active period of one autoscaler (a tool of its own, whose text is its operator's page:
+[staging/active.py](staging/active.py)), the demonstration qualification and its mount, the chart's
 `operator.rbac.scaleTargets`, the dashboard, and the admission exercise's executor. Every PredictiveAutoscaler is
 rendered in Recommend and the release overlay withholds the scale write.
 
@@ -596,9 +597,7 @@ imageroll.py --record R plan-open-recover | plan-void | recover-plan ->  open-re
   appends `transition-open`. From the first receipt until `transition-complete` every other helper is refused at the
   shared mutation entry (`execlib.mutating`), in recovery follow-ups and, visibly, in its plans; `prepare.py verify`
   answers `IN_TRANSITION` (exit 5), never PASS. The fence is read from the run's receipts, so loading an archived
-  record does not lift it. One operation is exempt: the ordinary revocation of the operator's replica-write
-  permission (`transition.py revoke` and its reviewed recovery), which removes a permission and touches no
-  Deployment; its plans show the open transition as a note, and its lock, journal and proofs are unchanged. Ids are `ir-<sequence>-<hash over the binding and a nonce>`: a later attempt at the same
+  record does not lift it. Ids are `ir-<sequence>-<hash over the binding and a nonce>`: a later attempt at the same
   change never shares an id, and a completion closes only the transition it names.
 - **One member at a time.** Each Deployment gets ONE JSON Patch whose `test` operations (UID, resourceVersion,
   container name, old image) the API server enforces in the same request, and which writes the operation id into the
@@ -700,9 +699,25 @@ fixture's unit tests do). A fixture built locally can be used through an owned l
 
 ## Upgrading the release of an existing installation: `staging/release.py`
 
-The chart release is changed by one reviewed helper, never by a typed `helm upgrade`. Version 1 does exactly one
-thing: the forecaster's image and one added environment entry (`WATCH_NAMESPACES=<the demonstration namespace>`),
-with the operator in Recommend and no replica-write permission. It is not a grant-capable upgrade.
+The chart release is changed by one reviewed helper, never by a typed `helm upgrade`. An upgrade is exactly one
+declared change set, planned with the operator in Recommend and no replica-write permission.
+
+| `release_upgrade.change` | What may differ between the two renderings |
+|---|---|
+| `forecaster` (default) | the forecaster's image and one added environment entry, `WATCH_NAMESPACES=<the demonstration namespace>` |
+| `operator` | the operator's image; with `"central_forecast": true` also the one added entry `CENTRAL_FORECAST_USE=enabled`; with `write_allowlist` (namespace, name, UID of ONE Deployment) also its `SCALE_WRITE_ALLOWLIST` entry, which permits nothing by itself |
+| `operator-config` | on the same image, that one entry `CENTRAL_FORECAST_USE=enabled`: added (`"central_forecast": true`) or taken out (`false`) |
+
+No rendering may let the operator write replicas: that permission is two objects of their own, which
+[staging/active.py](staging/active.py) alone creates and deletes, so that no revision of the release can bring it back.
+While they or their watchdog exist, this helper plans nothing that Helm may run.
+
+For `operator` the live CRD must already BE the new chart's own CRD: the same revision label, the same whole spec (an old
+schema under the new label is refused, and so is a newer revision) and Established; the plan binds both digests and the
+apply computes them again. Helm never upgrades a CRD: `kubectl apply --server-side` of that file is a separate reviewed
+step before the plan. The live forecaster must
+equal the installed rendering as well. A rollback restores the previous operator and leaves the CRD; the previous
+operator's first status write erases status fields it does not know, the central forecast's evidence days among them.
 
 ```
 release.py --record R status
@@ -725,9 +740,9 @@ clean executing checkout.
   Output is counted and hashed, never stored; a read's answer is parsed in memory and dropped.
 - **The plan** renders the installed chart tree with the installed values and the new tree with the new values,
   offline, and compares the UNSANITIZED documents in memory, Secrets included (a redacted value equals every other
-  redacted value, so the sanitized renderings are only hashed and shown). It refuses any difference but the two
-  allowed ones: an added, removed or renamed object, a Role, a NetworkPolicy, a ConfigMap, a Secret, a literal value,
-  another field of the forecaster. The one exception is the forecaster's generated TLS Secret: offline each
+  redacted value, so the sanitized renderings are only hashed and shown). It refuses any difference but the
+  declared ones: an added, removed or renamed object, a Role, a NetworkPolicy, a ConfigMap, a Secret, a literal value,
+  another field of the changed Deployment. The one exception is the forecaster's generated TLS Secret: offline each
   rendering makes a new certificate, so only its shape is compared. A plan names objects and paths, never values.
 - **What the offline renderings cannot show.** The plan lists every template of both chart trees that reads the live
   cluster (`lookup`, `.Capabilities`). The one reviewed `lookup` keeps the forecaster's TLS Secret across
@@ -749,7 +764,7 @@ clean executing checkout.
   is not ours, a missing or replaced storage Secret, a group not proven empty or a failed read all keep the lock.
   Nothing is retried, and the same operation identifier is never submitted twice. A command whose gate was never
   opened certainly did not execute and may be planned again.
-- **Rollback** is `helm rollback` to the installed revision: a NEW revision that restores the unfixed forecaster.
+- **Rollback** is `helm rollback` to the installed revision: a NEW revision that restores the installed chart and values.
   After an applied upgrade it is an ordinary reviewed operation. For a failed or pending upgrade it runs under the
   recovery guard, with the dead executor's lock retained and only that upgrade's intent open. Helm does not mark a
   rollback as ours, so it counts only when our own Helm process ended cleanly and the expected revision appeared as
@@ -797,6 +812,7 @@ cluster:
 | H | a guarded rollback interrupted inside the recovery guard, both intents open: one disposition settles both, entering through the takeover of the dead recoverer's guard record |
 | F | finalize: the guarded rollback runs in a child interpreter that kills itself (SIGKILL) right before the upgrade's reconciliation (a wrapper around the receipt writer in that child only); the next plan is `finalize` for the same revision and storage UID; applying it takes the guard over and submits no further upgrade or rollback |
 | G, K | no revision evidence for an upgrade (G) and for a rollback (K), by a RECORDED SHIM in place of Helm that passes every read to the real Helm and exits 1 on the mutating command without contacting the cluster: `unresolved`; `plan-dispose` refuses three times; the lock stays; nothing is submitted again. A synthetic refusal test, not transport-loss evidence |
+| O | the change set `operator`, with `--new-operator` instead of `--new-statistical` and `--from-commit` naming the installed chart: on the older CRD the plan names the CRD, applying that plan is refused and no Helm runs; the working tree's CRD is applied server-side without force to the same object; then upgrade and rollback as in A, with the OPERATOR's Deployment, ReplicaSets, pods and EndpointSlices the only changed objects, and the forecaster's pod, its served certificate and the TLS Secret the same ones throughout |
 
 A kill is injected only after the driver has seen the real command progress (its launch receipt, its revision in the
 history, its recorded leader alive); a boundary that is not reached is reported as an unsuccessful scenario setup,
@@ -842,6 +858,10 @@ problem and not followed; only a path that does not exist at all counts as never
 
 `clear` means no lock, no recovery guard, nothing unexpected and nothing unreadable. It says nothing about open
 intents or obligations: those are each helper's own `status`.
+
+[staging/active.py](staging/active.py) leaves nothing here. Its `arm`, `grant`, `activate` and `back` hold a flock on the
+directory itself, which ends with them. The first three do not start while a mutation lock exists; the way back (`stop`,
+`back`) never waits for one.
 
 ## Restore to the common starting count
 

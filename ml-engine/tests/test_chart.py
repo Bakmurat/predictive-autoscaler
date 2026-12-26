@@ -331,6 +331,18 @@ def test_no_write_allowlist_by_default_and_the_listed_uids_reach_the_operator(re
     assert _operator_env(docs)["SCALE_WRITE_ALLOWLIST"] == f"shop/web={UID_WEB}"
 
 
+def test_the_allowlist_without_the_write_role_grants_nothing(render):
+    """Installed first, for a permission that is given outside the chart and for a limited time only."""
+    shadow = {"watchNamespaces": ["shop"], "rbac": {"scaleWrite": False}}
+    without = render({"operator": shadow})
+    docs = render({"operator": {**shadow, "writeAllowlist": [{"namespace": "shop", "name": "web", "uid": UID_WEB}]}})
+    assert _operator_env(docs)["SCALE_WRITE_ALLOWLIST"] == f"shop/web={UID_WEB}"
+    kinds = ("Role", "ClusterRole", "RoleBinding", "ClusterRoleBinding")
+    assert [d for d in docs if d["kind"] in kinds] == [d for d in without if d["kind"] in kinds]
+    assert not [r for k in kinds[:2] for d in by_kind(docs, k) for r in d["rules"]
+                if "deployments/scale" in r["resources"] and set(r["verbs"]) != {"get"}]
+
+
 @pytest.mark.parametrize("skip_schema", [False, True], ids=["schema", "template"])
 def test_a_write_allowlist_that_cannot_be_applied_exactly_is_refused(tmp_path, skip_schema):
     def run(operator):
@@ -360,13 +372,13 @@ def test_a_write_allowlist_that_cannot_be_applied_exactly_is_refused(tmp_path, s
             ({"writeAllowlist": [web, dict(web, uid=UID_API)]}, "writeAllowlist"),            # one UID per Deployment
             ({"writeAllowlist": [web, dict(web)]}, "writeAllowlist"),
             ({"writeAllowlist": [dict(web, name=f"d{i}") for i in range(65)]}, "writeAllowlist"),
-            ({"writeAllowlist": [web], "rbac": {"scaleWrite": False}}, "operator.rbac.scaleWrite is false"),
             ({"writeAllowlist": [web], "watchNamespaces": ["payments"]}, "outside operator.watchNamespaces"),
             ({"writeAllowlist": [web], "rbac": {"scaleTargets": ["api"]}}, "not in operator.rbac.scaleTargets")):
         p = run(operator)
         assert p.returncode != 0 and want in p.stderr, (operator, p.stderr[-300:])
     assert run({"writeAllowlist": [dict(web, name=f"d{i}") for i in range(64)]}).returncode == 0
-    assert run({"writeAllowlist": [], "rbac": {"scaleWrite": False}}).returncode == 0
+    for allowlist in ([], [web]):                               # it restricts a write that somebody else grants, too
+        assert run({"writeAllowlist": allowlist, "rbac": {"scaleWrite": False}}).returncode == 0
     # The value itself must be a list. null removes the chart's default before the schema sees it, and a map or a
     # scalar has nothing to iterate: each would render an operator with no restriction at all.
     for not_a_list in (None, {}, {"shop/web": UID_WEB}, "", f"shop/web={UID_WEB}", 0, False):

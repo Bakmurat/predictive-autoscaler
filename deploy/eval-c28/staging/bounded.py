@@ -131,12 +131,16 @@ class Ctx:
 
 # --- the shared fence -------------------------------------------------------------------------------------------------
 
-def fence_problems(c: Ctx, own_run: Optional[str] = None, image_roll: bool = False) -> List[str]:
+def fence_problems(c: Ctx, own_run: Optional[str] = None, image_roll: bool = False, serving: bool = False) -> List[str]:
     """Any generator-like workload in the namespace, by name label or component, a Terminating pod included, any
     unresolved intent of this helper or prepare's, or an open image transition: refuse. Listings are strict (a failed
-    list is never "none"). image_roll: the caller is the image roll itself, checking that no load is present."""
+    list is never "none"). image_roll: the caller is the image roll itself, checking that no load is present.
+    serving: the caller works while THIS run's continuous generator serves the targets; the generator this run's
+    prepare created is then no problem here (prepare.verify proves that it is the only one)."""
     out = [] if image_roll else X.image_fence_problems(c.record)
-    names = [c.c28.demo.GENERATOR_NAME] + [c.c28.demo.bounded_name(lab) for lab in LABELS]
+    names = [c.c28.demo.bounded_name(lab) for lab in LABELS]
+    if not serving or ("StatefulSet", c.ns, c.c28.demo.GENERATOR_NAME) not in prepare.created_objects(c.record):
+        names.append(c.c28.demo.GENERATOR_NAME)
     for kind in ("StatefulSet", "Job", "Deployment", "Pod", "ConfigMap"):
         for o in c.kube.list(kind, c.ns, strict=True):
             ls = (o.get("metadata") or {}).get("labels") or {}

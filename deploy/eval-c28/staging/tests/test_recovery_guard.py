@@ -196,7 +196,6 @@ def _leave_guard(rec, **change):
 
 @pytest.mark.parametrize("change,text", [
     (dict(host="another-host"), "taken on host 'another-host'"),
-    (dict(boot_id="another-boot"), "another boot"),
     (dict(pid=None), "owner record is incomplete"),
     (dict(pid_start=None), "owner record is incomplete"),
     (dict(pid_start=""), "owner record is incomplete"),
@@ -217,6 +216,14 @@ def test_a_guard_whose_recoverer_is_not_proven_gone_is_never_taken_over(rec, cha
     assert guard_of(rec) == left and recover_receipts(rec) == []
     with pytest.raises(C.StagingError):                                # and the refusal released the coordination lock
         C.recovery_guard(rec, SCOPE, sha).__enter__()
+
+
+def test_a_guard_left_by_another_boot_of_this_host_is_taken_over(rec):
+    """The host restarted in the middle of a recovery: nothing of that boot can still write."""
+    _path, sha = stale_lock(rec)
+    left = _leave_guard(rec, boot_id="another-boot", pid=os.getpid(), pid_start=C.process_start(os.getpid()))
+    with C.recovery_guard(rec, SCOPE, sha):
+        assert guard_of(rec)["token"] != left["token"]
 
 
 @pytest.mark.parametrize("content", [b"", b"not json", b"[1, 2]", b'"a string"'])
@@ -492,7 +499,10 @@ def test_an_owner_is_terminated_only_on_evidence(monkeypatch):
                        _owner(pid=0), _owner(pid="1"), _owner(pid_start=5), {}):
         assert C.owner_state(incomplete)[0] == "unknown" and C.owner_terminated(incomplete)[0] is False
     assert C.owner_state(_owner(host="elsewhere"))[0] == "unknown"
-    assert C.owner_state(_owner(boot_id="another"))[0] == "unknown"
+    state, why = C.owner_state(_owner(boot_id="another"))               # a restart of the host ends every process
+    assert state == "terminated" and "another boot" in why
+    for unproven in (_owner(boot_id="another", host="elsewhere"), _owner(boot_id="another", pid_start="x"), _owner(boot_id="another", pid=0)):
+        assert C.owner_state(unproven)[0] == "unknown", unproven
     monkeypatch.setattr(C, "_boot_id", lambda: "")                     # this host's boot id cannot be read
     assert C.owner_state(_owner(boot_id=""))[0] == "unknown" and C.owner_state(_owner())[0] == "unknown"
 

@@ -1,7 +1,8 @@
-"""The in-cluster watchdog of the Active transition (transition_watchdog.py), against an in-memory API.
+"""The in-cluster watchdog of the Active period (transition_watchdog.py), against an in-memory API.
 
-Every rule of TRANSITION-DESIGN draft 6, section 3a, and the three items of Review 6 (a lost arming response, renewals
-under conflicts and overlapping processes, the failed-trigger-write / crash / recreation sequence).
+Every rule of TRANSITION-DESIGN draft 6, section 3a, with draft 7's rule for a Lease that cannot be read, and the three
+items of Review 6 (a lost arming response, renewals under conflicts and overlapping processes, the failed-trigger-write /
+crash / recreation sequence). The program as a process on a real API server: test_active_apiserver.py.
 """
 import copy
 
@@ -257,11 +258,11 @@ def test_the_deadline_records_then_deletes_and_never_ends():
     assert api.holder() == "triggered:deadline" and api.binding is None
     i = names(api)
     assert i.index("update_lease") < i.index("delete_binding")
-    # A delayed grant recreates the binding, repeatedly: deleted every time, counted, and the run never returns.
+    # A delayed grant recreates the binding, repeatedly: deleted every time, and the run never returns.
     for k in range(3):
         api.recreate_binding(f"b-late-{k}")
         assert w.step() == W.REVOCATION and api.binding is None
-    assert w.deletions == 4 and api.leases[TRIGGER]["spec"]["leaseTransitions"] == 4
+    assert w.deletions == 4
     assert w.run(pass_seconds=0, sleep=lambda _s: None, passes=5) == W.REVOCATION
     last = w.logs[-1]
     assert last["binding_observation"] == "absent" and "not a completed revocation" in last["note"]
@@ -286,6 +287,24 @@ def test_a_stale_heartbeat_triggers_and_a_resumed_one_does_not_clear_it():
         api.recreate_binding("b-back")
         assert w.step() == W.REVOCATION and api.binding is None
     assert api.holder() == "triggered:stale-heartbeat"
+
+
+def test_the_first_heartbeat_counts_when_it_comes_after_a_look_that_found_none():
+    # `active.py arm` makes the Lease without a renewTime. Its page gives a person two minutes to start `watch`, whose
+    # first proof can take another one: a first heartbeat that is only remembered ended the period before it began.
+    api, clock = FakeApi(), Clock()
+    del api.leases[HEARTBEAT]["spec"]["renewTime"]
+    w = dog(api, clock)
+    w.step()
+    for _ in range(28):
+        clock.advance(5)
+        assert w.step() == W.MONITORING
+    api.beat()                                                            # 140 s after the arming, and no other for a while
+    for _ in range(37):
+        clock.advance(5)
+        assert w.step() == W.MONITORING                                   # 185 s: seen 5 s after it was written
+    clock.advance(5)
+    assert w.step() == W.REVOCATION and w.reason == "stale-heartbeat"
 
 
 def test_a_heartbeat_that_is_present_but_never_changes_is_stale():
@@ -593,21 +612,30 @@ def test_a_trickled_answer_cannot_outlast_the_total_deadline(tmp_path):
     assert elapsed < 0.6, elapsed                      # the 400 bytes would take 20 s; the call ended at its deadline
 
 
-def test_an_unreadable_trigger_lease_while_monitoring_is_revocation():
-    # Finding 2: trigger reads denied, heartbeats continuing. It must not keep monitoring: the deletion is attempted.
+def trigger_unreadable(api):
+    api.fail["get_lease"] = lambda _api, name: deny(_api) if name == TRIGGER else None
+
+
+def test_a_trigger_lease_that_cannot_be_read_is_revocation_only_after_the_stale_limit():
+    # Draft 6 revoked after three failed reads within seconds: ten seconds without the API server ended the seven days.
     api, clock = FakeApi(), Clock()
     w = dog(api, clock)
     w.step()
     clock.advance(5)
     api.beat()
     assert w.step() == W.MONITORING
-    api.fail["get_lease"] = lambda _api, name: deny(_api) if name == TRIGGER else None
+    trigger_unreadable(api)
+    api.calls.clear()
+    for _ in range(36):                                                   # 180 s: exactly the limit, the heartbeat fresh
+        clock.advance(5)
+        api.beat()
+        assert w.step() == W.MONITORING and api.binding is not None
+    assert api.calls.count(("get_lease", TRIGGER)) == 36                  # one bounded read a pass
     clock.advance(5)
     api.beat()
     api.calls.clear()
     assert w.step() == W.REVOCATION and w.reason == "trigger-state-unreadable" and not w.recorded
-    assert api.binding is None
-    assert names(api).count("get_lease") == W.READ_ATTEMPTS + 1          # bounded reads, one record attempt
+    assert api.binding is None and "delete_binding" in names(api)         # the deletion does not wait for the Lease
     for _ in range(3):                                                    # fresh heartbeats never bring it back
         clock.advance(60)
         api.beat()
@@ -616,6 +644,42 @@ def test_an_unreadable_trigger_lease_while_monitoring_is_revocation():
     del api.fail["get_lease"]
     assert w.step() == W.REVOCATION and w.recorded
     assert api.holder() == "triggered:trigger-state-unreadable"
+
+
+def test_an_api_server_that_is_away_for_two_minutes_changes_nothing_however_often():
+    api, clock = FakeApi(), Clock()
+    w = dog(api, clock)
+    w.step()
+    for _ in range(3):                                                    # each outage has the whole limit to itself
+        for _ in range(8):
+            clock.advance(30)
+            api.beat()
+            assert w.step() == W.MONITORING
+        api.fail.update(get_lease=deny, update_lease=deny, get_binding=deny)
+        for _ in range(24):
+            clock.advance(5)
+            assert w.step() == W.MONITORING
+        api.fail.clear()
+    clock.advance(30)
+    api.beat()
+    assert w.step() == W.MONITORING and api.holder() == "armed:n1" and api.binding is not None
+
+
+def test_the_binding_need_not_exist_when_the_watchdog_is_armed():
+    # Draft 7 arms before the permission exists. It appears while the watchdog is armed: nothing. After the trigger: gone.
+    api, clock = FakeApi(), Clock()
+    api.binding = None
+    w = dog(api, clock)
+    assert w.step() == W.MONITORING and "get_binding" not in names(api)
+    api.recreate_binding("b-granted")
+    clock.advance(5)
+    api.beat()
+    assert w.step() == W.MONITORING and api.binding is not None
+    api.binding = None
+    clock.advance(300)
+    assert w.step() == W.REVOCATION and w.last_binding == "absent"
+    api.recreate_binding("b-late")                                        # a request that was held on its way
+    assert w.step() == W.REVOCATION and api.binding is None and w.last_binding == "deleted"
 
 
 def test_a_lease_of_another_activation_is_never_written_on_any_path():
@@ -742,18 +806,6 @@ def test_only_an_advancing_valid_renew_time_is_a_heartbeat():
                 break
         assert outcome == W.REVOCATION and w.reason == "stale-heartbeat", kind
         assert api.binding is None
-
-
-def test_the_deletion_count_in_the_lease_survives_a_restart():
-    api, clock = FakeApi(holder="triggered:deadline"), Clock()
-    api.leases[TRIGGER]["spec"]["leaseTransitions"] = 5                   # an earlier process deleted five times
-    w = dog(api, clock, nonce="later")
-    assert w.step() == W.REVOCATION and w.deletions == 1                 # the first pass records before it deletes
-    assert api.leases[TRIGGER]["spec"]["leaseTransitions"] == 5
-    api.recreate_binding("b-z")
-    assert w.step() == W.REVOCATION and w.deletions == 2
-    assert api.leases[TRIGGER]["spec"]["leaseTransitions"] == 7           # 5 + this process's two, counted once each
-    assert w.step() == W.REVOCATION and api.leases[TRIGGER]["spec"]["leaseTransitions"] == 7
 
 
 # --- second code review: nothing may outlive a call; a stalled Lease request must not block the deletion --------------
@@ -932,10 +984,31 @@ def test_a_complete_answer_does_not_wait_for_the_server_to_close(tmp_path):
         server.close()
 
 
+def test_an_answer_that_is_read_only_after_the_deadline_is_not_used(tmp_path, monkeypatch):
+    # The process was stopped while it read: what the answer says may have changed since.
+    import time
+    server, read = RawServer(lambda _s, conn, _m, _p: reply(conn, b"200 OK", {"a": 1})), W.http.client.HTTPResponse.read
+    try:
+        assert real_api(server, tmp_path).get_lease(CTL, TRIGGER) == {"a": 1}
+        monkeypatch.setattr(W.http.client.HTTPResponse, "read", lambda self, n: (read(self, n), time.sleep(0.3))[0])
+        with pytest.raises(W.ApiError, match="no answer within 0.2 s"):
+            real_api(server, tmp_path).get_lease(CTL, TRIGGER)
+    finally:
+        server.close()
+
+
 def test_a_cut_malformed_or_oversized_answer_is_a_failed_call(tmp_path, monkeypatch):
+    chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
     def behave(_server, conn, _method, path):
         if path.endswith("cut"):
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"a\":")       # then closes
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"a\": 1}")     # whole JSON, one byte short; closes
+        elif path.endswith("without-its-last-chunk"):
+            conn.sendall(chunked + chunk(b"{\"a\": 1}"))
+        elif path.endswith("in-a-chunk"):
+            conn.sendall(chunked + chunk(b"{\"a\": 1}")[:-3])
+        elif path.endswith("many-chunks"):
+            conn.sendall(chunked + chunk(b" " * 100) * 1000 + chunk(b"{}") + b"0\r\n\r\n")
         elif path.endswith("garbage"):
             conn.sendall(b"not http at all\r\n\r\n")
         elif path.endswith("notjson"):
@@ -943,12 +1016,12 @@ def test_a_cut_malformed_or_oversized_answer_is_a_failed_call(tmp_path, monkeypa
         elif path.endswith("empty"):
             pass                                                           # closes without a byte
         else:
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + b"x" * 100000)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + b"{}".rjust(100000))
     server = RawServer(behave)
     try:
         api = real_api(server, tmp_path, timeout=1.0)
         monkeypatch.setattr(W, "MAX_ANSWER_BYTES", 1000)
-        for name in ("cut", "garbage", "notjson", "empty", "big"):
+        for name in ("cut", "without-its-last-chunk", "in-a-chunk", "garbage", "notjson", "empty", "big", "many-chunks"):
             with pytest.raises(W.ApiError):
                 api.get_lease(CTL, name)
     finally:
@@ -986,34 +1059,6 @@ def test_the_client_accepts_only_a_numeric_address(tmp_path):
 def chunk(data):
     """One chunk, its size computed (hand-counted sizes were wrong twice in the first version of these tests)."""
     return b"%x\r\n" % len(data) + data + b"\r\n"
-
-
-ZERO_INSIDE = b"0\r\n\r\n"            # five bytes of chunk DATA that look like the end of a chunked body
-
-
-@pytest.mark.parametrize("body,whole", [
-    (b"5\r\nhello\r\n0\r\n\r\n", True),
-    (b"5\r\nhello\r\n0\r\n", False),                                  # the zero chunk's trailer section not ended
-    (b"5\r\nhello\r\n", False),
-    (b"5\r\nhel", False),
-    (b"", False),
-    (chunk(ZERO_INSIDE), False),                                      # "0 CR LF CR LF" is DATA of this chunk
-    (chunk(ZERO_INSIDE)[:-2], False),                                 # ...also when the bytes stop right after it
-    (chunk(ZERO_INSIDE) + b"0\r\n\r\n", True),
-    (b"5\r\nhello\r\n0\r\nX-Trailer: v\r\n\r\n", True),               # trailers, then the empty line
-    (b"5\r\nhello\r\n0\r\nX-Trailer: v\r\n", False),
-    (b"5;ext=1\r\nhello\r\n0\r\n\r\n", True),                         # a chunk extension
-    (b"A\r\n0123456789\r\n0\r\n\r\n", True),                          # hexadecimal size
-])
-def test_chunk_framing_is_parsed_not_guessed(body, whole):
-    assert W._chunked_complete(body) is whole
-
-
-@pytest.mark.parametrize("body", [b"zz\r\nhello\r\n0\r\n\r\n", b"-1\r\n\r\n", b"0x5\r\nhello\r\n", b"+5\r\nhello\r\n",
-                                  b"\r\n", b"5\r\nhelloXX0\r\n\r\n"])
-def test_malformed_chunk_framing_is_a_failed_call(body):
-    with pytest.raises(W.ApiError):
-        W._chunked_complete(body)
 
 
 def test_chunked_answers_end_exactly_where_the_framing_says(tmp_path):

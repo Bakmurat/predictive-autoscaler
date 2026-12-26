@@ -10,10 +10,24 @@
     release.py --record R dispose        --plan F --plan-digest D
     release.py --record R recover-plan | recover --plan F --plan-digest D
 
-Version 1 changes exactly one thing: the forecaster Deployment's image, and one added environment entry
-(WATCH_NAMESPACES=<the demonstration namespace>). The plan renders the installed chart tree with the installed values
-and the new chart tree with the new values, offline, and refuses any other difference (an added or removed object, a
-Role, a NetworkPolicy, a ConfigMap, another field). It is not a grant-capable upgrade.
+An upgrade is ONE declared change set (release_upgrade.change); every other difference is refused:
+
+    forecaster  (the default, version 1) the forecaster Deployment's image, and one added environment entry
+                (WATCH_NAMESPACES=<the demonstration namespace>)
+    operator    the operator Deployment's image and nothing else; with "forecaster_image": true also the forecaster
+                Deployment's image (a new version of the product is both); with "central_forecast": true also the one
+                added entry CENTRAL_FORECAST_USE=enabled; with "write_allowlist": {namespace, name, uid} also the one
+                added entry SCALE_WRITE_ALLOWLIST=<namespace>/<name>=<uid>, which permits nothing by itself. The live
+                CRD must already BE the new chart's own CRD: Helm never upgrades a CRD, applying it is a separate
+                reviewed step before this one. The live forecaster must equal the installed rendering too, whether
+                this upgrade changes its image or leaves it alone.
+    operator-config   on the image the operator already runs: the one entry CENTRAL_FORECAST_USE=enabled, added
+                ("central_forecast": true) or taken out (false), and nothing else
+
+The plan renders the installed chart tree with the installed values and the new chart tree with the new values,
+offline, and refuses any other difference (an added or removed object, a Role, a NetworkPolicy, a ConfigMap, another
+field). No rendering may hold a role that writes replicas: that permission is active.py's alone, so that no revision of
+this release can ever bring it back. While it exists, or its watchdog is there, Helm does not run.
 
 What the plan binds: the record and its commit, the release's history (revision, status, chart, the CLASS of each
 description and its sha256, never its text), the storage Secret of the current revision by UID (metadata only, through
@@ -37,12 +51,12 @@ inferred from the exit status:
 Only `applied` resolves the intent. Nothing is retried; the same operation identifier is never submitted twice. A
 command that was never released (the identity could not be recorded) certainly did not execute: step-<n> not-applied.
 
-Rollback (`helm rollback <release> <from revision>`, a NEW revision that restores the unfixed forecaster; the write
-gate stays closed after it) has two forms. After an applied upgrade it is an ordinary reviewed operation. For a failed
-or pending upgrade it runs under the recovery guard, with the stale lock retained and only that upgrade's own intent
-open. Helm copies the destination's labels and writes a generic description, so a rollback is ours only when our own
-Helm process ended cleanly AND the expected revision number appeared as "Rollback to <n>", `deployed`; an interrupted
-rollback stays unresolved.
+Rollback (`helm rollback <release> <from revision>`, a NEW revision that restores what the change set replaced; the
+write gate stays closed after it) has two forms. After an applied upgrade it is an ordinary reviewed operation. For a
+failed or pending upgrade it runs under the recovery guard, with the stale lock retained and only that upgrade's own
+intent open. Helm copies the destination's labels and writes a generic description, so a rollback is ours only when our
+own Helm process ended cleanly AND the expected revision number appeared as "Rollback to <n>", `deployed`; an
+interrupted rollback stays unresolved.
 
 The application read-back (pods, certificate, PredictiveAutoscalers, ledger, permissions) is a separate reviewed step:
 `applied` means "Helm recorded our revision as deployed", nothing about the application."""
@@ -52,6 +66,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import glob
 import hashlib
 import importlib.util
 import io
@@ -68,8 +83,10 @@ import yaml
 import common_records as C
 import execlib as X
 import imageroll
+import permissions
 import prepare
 import procgroup
+import transition_objects
 
 HELPER = "release"
 UPGRADE_OP, ROLLBACK_OP = "helm-upgrade", "helm-rollback"
@@ -77,6 +94,18 @@ OP_LABEL = "c28.devkuban.com/release-op"
 CHART = "charts/predictive-autoscaler"
 COMPONENT_LABEL, INSTANCE_LABEL = "app.kubernetes.io/component", "app.kubernetes.io/instance"
 FORECASTER, WATCH_ENV = "forecaster", "WATCH_NAMESPACES"
+OPERATOR, CENTRAL_ENV, CRD_REVISION = "operator", "CENTRAL_FORECAST_USE", "autoscaling.devkuban.com/crd-revision"
+OPERATOR_CONFIG, ALLOWLIST_ENV = "operator-config", "SCALE_WRITE_ALLOWLIST"
+# change set -> (the Deployment it changes, the record's image for it, what else must equal its rendering live)
+CHANGES = {FORECASTER: (FORECASTER, "statistical_image", ()),
+           **{c: (OPERATOR, "operator_image", (FORECASTER,)) for c in (OPERATOR, OPERATOR_CONFIG)}}
+IMAGE_NAMES = {FORECASTER: "statistical", OPERATOR: "operator"}
+# What a rollback of each change set restores, for its plan.
+RESTORES = {FORECASTER: "the unfixed forecaster",
+            OPERATOR: "the previous operator, and the previous forecaster where the upgrade changed it; the CRD keeps its "
+                      "revision, and the previous operator's first status write erases status fields it does not know "
+                      "(the central forecast's evidence days)",
+            OPERATOR_CONFIG: "the operator's previous environment"}
 MARGIN_S, READ_DEADLINE_S, HISTORY_MAX, HISTORY_BYTES, RENDER_BYTES, META_BYTES = 90, 120, 20, 1 << 20, 8 << 20, 1 << 16
 # Flags that must never reach a mutating Helm call of this helper.
 FORBIDDEN = ("--atomic", "--rollback-on-failure", "--cleanup-on-fail", "--force", "--take-ownership", "--install",
@@ -92,10 +121,12 @@ ENV_KEEP = ("PATH", "HOME", "LANG")       # the whole environment of every comma
 TLS_TYPE = "kubernetes.io/tls"
 # The ONE reviewed use of `lookup`: the forecaster's TLS Secret is kept across upgrades by looking up the existing
 # Secret of the release's own namespace. The exception is this template CONTENT (and the helpers it includes), by
-# sha256: a changed template, or another lookup under the same file name, is not covered and needs a new review.
+# sha256: a changed template, or another lookup under the same file name, is not covered and needs a new review. Both
+# charts of an upgrade are read: the installed one (source 0c125cc) and this commit's.
 REVIEWED_LOOKUP = {"templates/forecaster-tls.yaml": {
     "sha256": ("e106607acb395f1965acec2ead357658b66e0ca024b0b357bc128fc950af0418",),
-    "with": {"templates/_helpers.tpl": ("0b1c0afdd2669dd516c8a0b1217d990d0ae06bf9d964265792456f31742517fc",)}}}
+    "with": {"templates/_helpers.tpl": ("cc5fe690f32d54b39d139f2e3e033af4412c441ba246277fb5d9c7090d724901",
+                                        "0b1c0afdd2669dd516c8a0b1217d990d0ae06bf9d964265792456f31742517fc")}}}
 # A finding about the live object, in fixed words: never the text of imageroll.spec_findings, which quotes values.
 FINDING = {"absent-live": "rendered, absent live", "live-only": "live only",
            "entries": "the number of entries differs", "values": "the values differ"}
@@ -125,9 +156,21 @@ class Ctx:
             raise X.StagingError("the release helper belongs to the demonstration stage")
         self.params = prepare.load_params(record, "demonstration")
         self.cfg = record.section("release_upgrade")
+        self.change = self.cfg.get("change", FORECASTER)
+        if self.change not in CHANGES:
+            raise X.StagingError(f"release_upgrade.change is one of {sorted(CHANGES)}")
+        self.subject = CHANGES[self.change][0]
+        self.central = self.cfg.get("central_forecast", None if self.change == OPERATOR_CONFIG else False)
+        if not isinstance(self.central, bool) or (self.central and self.change not in (OPERATOR, OPERATOR_CONFIG)):
+            raise X.StagingError("release_upgrade.central_forecast is true or false, and true only with the "
+                                 "operator change or with operator-config, which must state it")
+        self.both = self.cfg.get("forecaster_image", False)
+        if not isinstance(self.both, bool) or (self.both and self.change != OPERATOR):
+            raise X.StagingError("release_upgrade.forecaster_image is true or false, and true only with the operator change")
         self.c28 = X.import_harness()
         self.ns, self.control_ns, self.release = (self.params["namespace"], self.params["control_namespace"],
                                                   self.params["release"])
+        self.allowlist = declared_allowlist(self)
         self.runner = runner or RUNNER
         self.charts = charts or CHARTS or (lambda commit: chart_artifact(record, commit))
         self.permission_check = permission_check or PERMISSIONS or (lambda: _permissions(self))
@@ -147,6 +190,16 @@ class Ctx:
         empty)."""
         require_tool(self, argv[0])
         return self.runner(argv, env=environment(), cwd="/", **kw)
+
+
+def declared_allowlist(c: Ctx) -> Optional[Dict]:
+    """release_upgrade.write_allowlist: the ONE Deployment that the operator's allowlist entry names."""
+    a, names = c.cfg.get("write_allowlist"), c.c28.demo.target_names(c.params)
+    if a is not None and (c.change != OPERATOR or not isinstance(a, dict) or set(a) != {"namespace", "name", "uid"} or
+                          a["namespace"] != c.ns or a["name"] not in names or not X._UUID.match(str(a["uid"]))):
+        raise X.StagingError(f"release_upgrade.write_allowlist belongs to the change set operator and is exactly the "
+                             f"namespace {c.ns}, the name of ONE of {names} and that Deployment's UID")
+    return a
 
 
 def environment() -> Dict[str, str]:
@@ -184,7 +237,6 @@ class _Capture:
 
 def _permissions(c: Ctx) -> Dict[str, Dict]:
     """The permissions helper's proof, in process, for each of the release's three identities."""
-    import permissions
     targets = c.c28.demo.target_names(c.params)
 
     def kubectl(args):
@@ -407,18 +459,22 @@ def _sha(obj) -> str:
     return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _forecaster(docs: List[Dict]) -> Dict:
+def _component(docs: List[Dict], component: str) -> Dict:
     hits = [d for d in docs if d.get("kind") == "Deployment" and
-            ((d.get("metadata") or {}).get("labels") or {}).get(COMPONENT_LABEL) == FORECASTER]
+            ((d.get("metadata") or {}).get("labels") or {}).get(COMPONENT_LABEL) == component]
     if len(hits) != 1:
-        raise X.StagingError(f"the rendering holds {len(hits)} forecaster Deployments, not one")
+        raise X.StagingError(f"the rendering holds {len(hits)} {component} Deployments, not one")
     return hits[0]
 
 
-def _container(dep: Dict) -> Dict:
-    hits = [x for x in dep["spec"]["template"]["spec"]["containers"] if x.get("name") == FORECASTER]
+def _forecaster(docs: List[Dict]) -> Dict:
+    return _component(docs, FORECASTER)
+
+
+def _container(dep: Dict, name: str = FORECASTER) -> Dict:
+    hits = [x for x in dep["spec"]["template"]["spec"]["containers"] if x.get("name") == name]
     if len(hits) != 1:
-        raise X.StagingError("the forecaster Deployment does not have exactly one container named forecaster")
+        raise X.StagingError(f"the {name} Deployment does not have exactly one container named {name}")
     return hits[0]
 
 
@@ -443,43 +499,149 @@ def _same(key: str, a: Dict, b: Dict, tls_key: str) -> bool:
     return (a.get("data"), a.get("stringData")) == (b.get("data"), b.get("stringData"))
 
 
+def _tls_key(docs: List[Dict]) -> str:
+    fc = _forecaster(docs)
+    return f"Secret/{fc['metadata'].get('namespace') or ''}/{fc['metadata']['name']}-tls"
+
+
+def write_roles(docs: List[Dict]) -> List[str]:
+    """The rendered roles that allow a replica write (or a write of Deployments or pods)."""
+    return sorted(_key(d) for d in docs if d.get("kind") in ("Role", "ClusterRole")
+                  and any(permissions.rule_writes(r) for r in d.get("rules") or []))
+
+
+def _image_problems(what: str, old: Dict, new: Dict, want_to: str) -> List[str]:
+    """One container goes from one digest to the record's own image for it, and not to the one it runs already."""
+    out = []
+    if new.get("image") != want_to:
+        out.append(f"the new rendering's {what} image is not the record's {IMAGE_NAMES[what]} image")
+    if old.get("image") == want_to or "@sha256:" not in str(old.get("image")) or "@sha256:" not in str(want_to):
+        out.append(f"the {what} image does not change from one digest to another")
+    return out
+
+
 def difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
-    """What the upgrade changes, and why it is refused if it is anything but: the forecaster container's image
-    (installed digest -> the record's statistical image) and exactly one added environment entry. Every document of
-    both renderings takes part, Secrets included; the result names objects, never values."""
+    """What the upgrade changes, and why it is refused if it is anything but the declared change set: the subject
+    container's image (installed digest -> the record's image for it; operator-config: the same image) and the set's
+    environment entries (forecaster: exactly one added; operator: exactly those declared, added; operator-config:
+    exactly one added or taken out); and, when the operator's set says so, the forecaster container's image and nothing
+    else of that Deployment. Every document of both renderings takes part, Secrets included; the result names objects,
+    never values."""
     a, b = _index(frm["raw"]), _index(to["raw"])
-    fc = _forecaster(frm["raw"])
-    key, tls_key = _key(fc), f"Secret/{fc['metadata'].get('namespace') or ''}/{fc['metadata']['name']}-tls"
+    subject, what, config = _component(frm["raw"], c.subject), c.subject, c.change == OPERATOR_CONFIG
+    key, tls_key, also = _key(subject), _tls_key(frm["raw"]), _key(_forecaster(frm["raw"])) if c.both else None
+    entries = [{"name": WATCH_ENV, "value": c.ns}] if what == FORECASTER else \
+        [{"name": CENTRAL_ENV, "value": "enabled"}] * (c.central or config) + \
+        ([{"name": ALLOWLIST_ENV, "value": "{namespace}/{name}={uid}".format(**c.allowlist)}] if c.allowlist else [])
+    allowed = "one environment entry" if config else "image and one environment entry" if entries else "image"
     diff = {"added": sorted(set(b) - set(a)), "removed": sorted(set(a) - set(b)),
-            "changed": sorted(k for k in set(a) & set(b) if not _same(k, a[k], b[k], tls_key)), "forecaster": key,
+            "changed": sorted(k for k in set(a) & set(b) if not _same(k, a[k], b[k], tls_key)), what: key,
             "tls_exception": tls_key if a.get(tls_key, {}).get("type") == TLS_TYPE and tls_key in b else None}
     problems = [f"the new rendering adds {k}" for k in diff["added"]] + \
                [f"the new rendering removes {k}" for k in diff["removed"]] + \
-               [f"{k} differs between the renderings (only the forecaster's image and one environment entry may)"
-                for k in diff["changed"] if k != key]
+               [f"{k} differs between the renderings (only the {what}'s {allowed}{' and the forecaster image' * c.both} may)"
+                for k in diff["changed"] if k not in (key, also)]
+    if also in b:
+        old, new, want_to = _container(a[also]), _container(b[also]), c.s["release"][CHANGES[FORECASTER][1]]
+        expected = copy.deepcopy(a[also])
+        _container(expected)["image"] = want_to
+        problems += _image_problems(FORECASTER, old, new, want_to)
+        if expected != b[also]:
+            problems.append("the forecaster Deployment differs in more than its image")
+        diff[FORECASTER], diff["forecaster_images"] = also, [old.get("image"), new.get("image")]
     if key not in b:
         return diff, problems
-    old, new = _container(a[key]), _container(b[key])
-    want_to = c.s["release"]["statistical_image"]
-    entry = {"name": WATCH_ENV, "value": c.ns}
+    old, new = _container(a[key], what), _container(b[key], what)
+    want_to = c.s["release"][CHANGES[c.change][1]]
     old_env, new_env = list(old.get("env") or []), list(new.get("env") or [])
-    env_ok = entry not in old_env and new_env.count(entry) == 1 and [e for e in new_env if e != entry] == old_env
-    expected = copy.deepcopy(a[key])                  # the installed object with exactly the two allowed changes
-    ctr = _container(expected)
+    less, more = (new_env, old_env) if config and not c.central else (old_env, new_env)
+    env_ok = all(e not in less and more.count(e) == 1 for e in entries) and [e for e in more if e not in entries] == less
+    if not env_ok:
+        problems.append(f"the new rendering does not {'add' if more is new_env else 'take out'} exactly the one environment "
+                        "entry " + " and the one ".join("{name}={value}".format(**e) for e in entries) if entries else
+                        "the new rendering changes the environment, and the change set declares no entry")
+    expected = copy.deepcopy(a[key])                  # the installed object with exactly the allowed changes
+    ctr = _container(expected, what)
     ctr["image"] = want_to
-    if env_ok:
+    if env_ok and entries:
         ctr["env"] = new_env
-    else:
-        problems.append(f"the new rendering does not add exactly the one environment entry {WATCH_ENV}={c.ns}")
-    if new.get("image") != want_to:
-        problems.append("the new rendering's forecaster image is not the record's statistical image")
-    if old.get("image") == want_to or "@sha256:" not in str(old.get("image")) or "@sha256:" not in str(want_to):
-        problems.append("the forecaster image does not change from one digest to another")
+    if not config:
+        problems += _image_problems(what, old, new, want_to)
+    elif new.get("image") != want_to:
+        problems.append(f"the new rendering's {what} image is not the record's {IMAGE_NAMES[what]} image")
+    if config and (old.get("image") != want_to or "@sha256:" not in str(want_to)):
+        problems.append(f"operator-config keeps the image: the installed rendering does not run the record's "
+                        f"{IMAGE_NAMES[what]} image")
     if expected != b[key]:
-        problems.append("the forecaster Deployment differs in more than its image and that environment entry")
+        problems.append(f"the {what} Deployment differs in more than its {allowed}" if config else
+                        f"the {what} Deployment differs in more than its image" +
+                        (" and that environment entry" if entries else ""))
     diff.update(from_image=old.get("image"), to_image=new.get("image"),
-                added_env_names=sorted(str(e.get("name")) for e in new_env if e not in old_env))
+                added_env_names=sorted(str(e.get("name")) for e in new_env if e not in old_env),
+                **({"removed_env_names": sorted(str(e.get("name")) for e in old_env if e not in new_env)}
+                   if config else {}))
     return diff, problems
+
+
+def _crd_spec(doc: Dict) -> Dict:
+    """What a CRD says: its whole spec, without the one value the API server fills in (conversion: None)."""
+    spec = copy.deepcopy(doc.get("spec")) if isinstance(doc.get("spec"), dict) else {}
+    if spec.get("conversion") == {"strategy": "None"}:
+        del spec["conversion"]
+    return spec
+
+
+def _first_difference(want, have, path_: str = "spec") -> str:
+    """The first path at which the live content is not the chart's, made of the CHART's keys and fixed words only."""
+    if isinstance(want, dict) and isinstance(have, dict):
+        for k in sorted(want):
+            if k not in have or want[k] != have[k]:
+                return _first_difference(want[k], have.get(k), f"{path_}.{k}")
+        return f"{_safe_path(path_)}.<a key the chart does not have>"
+    if isinstance(want, list) and isinstance(have, list) and len(want) == len(have):
+        for i, (x, y) in enumerate(zip(want, have)):
+            if x != y:
+                return _first_difference(x, y, f"{path_}[{i}]")
+    return _safe_path(path_)
+
+
+def crd_state(c: Ctx, chart_dir: str) -> Tuple[Dict, List[str]]:
+    """The live CRD must BE the new chart's own, for a change of the operator: an operator on an older CRD waits unready,
+    and a pruned field is a setting that silently does nothing. The revision label is only a name for the content, so the
+    whole spec is compared (an old schema that carries the new label is refused), and a NEWER revision is refused too:
+    nothing here knows whether this operator works with it. The plan binds both digests; the apply computes them again."""
+    files = sorted(glob.glob(os.path.join(chart_dir, "crds", "*.yaml")))
+    if len(files) != 1:
+        return {"files": len(files)}, [f"the new chart holds {len(files)} CRD files, not one"]
+    with open(files[0], "rb") as fh:
+        data = fh.read()
+    try:
+        doc = yaml.safe_load(data)
+        name, need = doc["metadata"]["name"], int(doc["metadata"]["labels"][CRD_REVISION])
+    except (yaml.YAMLError, KeyError, TypeError, ValueError):
+        return {"files": 1}, ["the new chart's CRD has no readable name and revision label"]
+    live = c.kube.get("CustomResourceDefinition", name)
+    if live is None:
+        return {"name": name, "chart_revision": need}, [f"the CRD {name} is not installed"]
+    have = (live["metadata"].get("labels") or {}).get(CRD_REVISION)
+    want_spec, live_spec = _crd_spec(doc), _crd_spec(live)
+    established = any(isinstance(x, dict) and (x.get("type"), x.get("status")) == ("Established", "True")
+                      for x in (live.get("status") or {}).get("conditions") or [])
+    out = {"name": name, "uid": live["metadata"]["uid"], "chart_sha256": hashlib.sha256(data).hexdigest(),
+           "chart_revision": need, "live_revision": have, "chart_spec_sha256": X.json_digest(want_spec),
+           "live_spec_sha256": X.json_digest(live_spec), "established": established}
+    shown = have if re.fullmatch(r"[1-9][0-9]*", str(have or "")) else "unknown"
+    if shown == "unknown" or int(have) < need:
+        return out, [f"the live CRD is revision {shown} and the new chart's is {need}: apply that CRD first, as its own "
+                     "reviewed step"]
+    if int(have) > need:
+        return out, [f"the live CRD is revision {have}, newer than the new chart's {need}: whether this operator works "
+                     "with it is not established here"]
+    problems = [] if established else ["the live CRD is not Established"]
+    if not want_spec or want_spec != live_spec:
+        problems.append(f"the live CRD carries revision {have} but is not the new chart's CRD: it differs at "
+                        f"{_first_difference(want_spec, live_spec)}")
+    return out, problems
 
 
 def _safe_path(path_: str) -> str:
@@ -495,16 +657,26 @@ def _shown(path_: str, kind: str, parent: str) -> str:
 
 
 def live_problems(c: Ctx, rendered: Dict) -> Tuple[Dict, List[str]]:
-    """The live forecaster against the UNSANITIZED rendering: every field, minus the enumerated server defaults,
+    """One live Deployment of the release against the UNSANITIZED rendering: every field, minus the enumerated server defaults,
     compared in memory; a finding names the path, never a value."""
     name = rendered["metadata"]["name"]
     live = c.kube.get("Deployment", name, c.control_ns)
     if live is None:
         return {"name": name}, [f"Deployment {name} does not exist"]
     findings = imageroll.spec_findings(rendered["spec"], live["spec"])
+    what = rendered["metadata"]["labels"][COMPONENT_LABEL]
     return ({"name": name, "uid": live["metadata"]["uid"], "generation": live["metadata"].get("generation")},
-            [f"the live forecaster differs from the rendering: {_shown(p, kind, parent)}"
+            [f"the live {what} differs from the rendering: {_shown(p, kind, parent)}"
              for p, kind, _text_that_may_quote_values, parent in findings])
+
+
+def live_release(c: Ctx, docs: List[Dict]) -> Tuple[Dict[str, Dict], List[str]]:
+    """The Deployment the change set changes, and those it must leave alone, live against one rendering."""
+    out, problems = {}, []
+    for component in (c.subject, *CHANGES[c.change][2]):
+        out[component], p = live_problems(c, _component(docs, component))
+        problems += p
+    return out, problems
 
 
 def live_dependence(c: Ctx, chart_dir: str) -> Tuple[Dict, List[str]]:
@@ -570,11 +742,16 @@ def safety_problems(c: Ctx, admit: Optional[Dict[str, List[str]]] = None) -> Lis
     """What must hold whenever Helm is about to change the release. admit: the one open intent a rollback of an
     unresolved upgrade is allowed to find."""
     import bounded
-    out = list(bounded.fence_problems(bounded.Ctx(c.record, c.kube)))
+    # The operator's change sets are made while this run's own demand serves the targets (history and the Active period
+    # need it). The forecaster's was made before any demand and stays as it was reviewed.
+    out = list(bounded.fence_problems(bounded.Ctx(c.record, c.kube), serving=c.subject == OPERATOR))
     left = C.unresolved_intents(c.record.doc)
     if left != (admit or {}):
         out.append(f"intents with unknown outcomes {left}: recover first")
-    out += prepare.verify(c.record, c.kube)["problems"]
+    if c.kube.get("RoleBinding", transition_objects.PERMISSION, c.ns) is not None or \
+            c.kube.list("Lease", c.control_ns, {transition_objects.ROLE_LABEL: transition_objects.WATCHDOG}, strict=True):
+        out.append("an Active period is open: its permission or its watchdog is there (active.py status, then back)")
+    out += prepare.verify(c.record, c.kube, at_rest=True)["problems"]      # a stopped load is no reason to keep a bad release
     out += prepare.demonstration_gate(c.record, c.kube, c.params, c.s, prepare.split(c.params, "demonstration"))[1]
     perms = c.permission_check()
     for role in ROLES:                                     # each of the release's identities, none assumed
@@ -652,9 +829,11 @@ def _common(c: Ctx) -> Tuple[Dict, List[str], Dict, Dict, Dict]:
     frm_r = render(c, frm["dir"], c.record.resolve(cfg["from"]["values"]))
     to_r = render(c, to["dir"], c.record.resolve(cfg["to"]["values"]))
     diff, dp = difference(c, frm_r, to_r)
+    dp += [f"{k} of the {which} rendering allows a replica write: no revision of this release may hold that permission"
+           for which, r in (("installed", frm_r), ("new", to_r)) for k in write_roles(r["raw"])]
     problems += p1 + p2
     bound = {"release": c.release, "namespace": c.control_ns, "cluster_uid": c.record.cluster_uid,
-             "source_commit": c.record.commit,
+             "source_commit": c.record.commit, "change": c.change,
              "helm": {"binary": cfg["helm"]["binary"], "sha256": cfg["helm"]["sha256"], "version": version},
              "charts": {"from": frm, "to": to},
              "values": {"from": {"path": cfg["from"]["values"], "sha256": cfg["from"]["values_sha256"]},
@@ -677,7 +856,15 @@ def plan_upgrade(c: Ctx) -> Dict:
     if not st["helm_object"]:
         problems.append(f"the storage Secret of revision {frm_rev} was not found as Helm's object for this release")
     fc = _forecaster(frm_r["raw"])
-    live, lp = live_problems(c, fc)
+    live, lp = live_release(c, frm_r["raw"])
+    crd = {}
+    if c.change == OPERATOR:
+        crd["crd"], cp = crd_state(c, charts["to"]["dir"])
+        problems += cp
+    if c.allowlist:
+        dep = c.kube.get("Deployment", c.allowlist["name"], c.allowlist["namespace"])
+        if dep is None or dep["metadata"]["uid"] != c.allowlist["uid"]:
+            problems.append(f"Deployment {c.allowlist['name']} is gone or is not the object the allowlist names by UID")
     tls = secret_meta(c, f"{fc['metadata']['name']}-tls")
     if not tls["found"]:
         problems.append("the forecaster's TLS Secret was not found")
@@ -692,7 +879,7 @@ def plan_upgrade(c: Ctx) -> Dict:
     action = {"op": UPGRADE_OP, "argv": argv, "deadline_s": _timeout_s(timeout) + MARGIN_S,
               "from_revision": frm_rev, "expected_revision": frm_rev + 1, "rollback_to": frm_rev}
     return X.new_plan(HELPER, c.record, [action], kind="upgrade", operation=op, history=hist,
-                      storage={"revision": frm_rev, "name": st["name"], "uid": st["uid"]}, forecaster=live,
+                      storage={"revision": frm_rev, "name": st["name"], "uid": st["uid"]}, **live, **crd,
                       tls={k: tls[k] for k in ("name", "uid", "resourceVersion")}, pods=release_pods(c),
                       notes=["applied means Helm recorded this revision as deployed; the application read-back is a "
                              "separate reviewed step",
@@ -889,13 +1076,13 @@ def plan_rollback(c: Ctx) -> Dict:
                             "rolled back under the recovery guard")
         if not lock_sha:
             problems.append("an intent is open but no lock is held")
-        live, _lp = live_problems(c, _forecaster(to_docs))      # partially applied: recorded, not required to match
+        live, _lp = live_release(c, to_docs)                    # partially applied: recorded, not required to match
     else:
         if cur["status"] != "deployed":
             problems.append(f"the newest revision is {cur['status']}, not deployed")
         if not _submitted(c, op):
             problems.append("this record's journal holds no upgrade of this operation")
-        live, lp = live_problems(c, _forecaster(to_docs))
+        live, lp = live_release(c, to_docs)
         problems += lp
     timeout = cfg["helm"]["timeout"]
     argv = [c.helm, "rollback", c.release, str(dest), *c.conn(), "--wait", "--timeout", timeout]
@@ -903,9 +1090,9 @@ def plan_rollback(c: Ctx) -> Dict:
     action = {"op": ROLLBACK_OP, "argv": argv, "deadline_s": _timeout_s(timeout) + MARGIN_S,
               "from_revision": cur["revision"], "expected_revision": cur["revision"] + 1, "destination": dest}
     return X.new_plan(HELPER, c.record, [action], kind="rollback", form=form, operation=op, history=hist,
-                      storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]}, forecaster=live,
+                      storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]}, **live,
                       lock_sha256=lock_sha, pods=release_pods(c),
-                      notes=["a rollback is a NEW revision that restores the unfixed forecaster",
+                      notes=["a rollback is a NEW revision that restores " + RESTORES[c.change],
                              "the Active / write-grant gate stays closed after a rollback",
                              "a rollback is ours only when our own Helm process ended cleanly and the expected "
                              "revision appeared as a rollback to the destination; an interrupted one stays unresolved"],
@@ -964,10 +1151,6 @@ def _settle(c: Ctx, guard, steps: List[str], observed: str, by: str, op: str, di
         if n in still:
             last = X.receipt(c.record, HELPER, f"reconciled-{n}", {
                 "observed": observed, "by": by, "plan_sha256": digest, "context": {"release_op": op}, **extra})
-    import transition_records
-    held = transition_records.release_problem(c.record, guard)
-    if held:
-        raise X.StagingError(f"settled, but the Active transition still needs handling ({held}): the lock stays")
     guard.release_stale()
     X.receipt(c.record, "recover", "lock-recovered", {"plan_sha256": digest,
                                                       "lock_sha256": reviewed.get("lock_sha256", ""),
@@ -1071,14 +1254,14 @@ def plan_dispose(c: Ctx) -> Dict:
     if not st["helm_object"]:
         problems.append("the newest revision's storage Secret was not found as Helm's object")
     bound_uid = next((it["data"]["pre"].get("storage_uid") for it in open_ if it["data"]["op"] == UPGRADE_OP), None)
-    live_from, d_from = live_problems(c, _forecaster(frm_r["raw"]))
-    _live_to, d_to = live_problems(c, _forecaster(to_r["raw"]))
+    live_from, d_from = live_release(c, frm_r["raw"])
+    _live_to, d_to = live_release(c, to_r["raw"])
     installed_rev = (cur["revision"] == frm_rev and (bound_uid is None or st["uid"] == bound_uid)) or \
         cur["description_class"] == f"Rollback to {frm_rev}"
     upgraded_rev = cur["revision"] == frm_rev + 1 and st["operation"] == op
     state = "installed" if not d_from and installed_rev else "upgraded" if not d_to and upgraded_rev else None
     if state is None:
-        problems.append(f"the release is in neither reviewed state (the live forecaster differs from the installed "
+        problems.append(f"the release is in neither reviewed state (the live {c.subject} differs from the installed "
                         f"rendering in {len(d_from)} fields and from the new one in {len(d_to)}; newest revision "
                         f"{cur['revision']}, {cur['description_class']}): bring it into one by hand, then plan again")
     perms = c.permission_check()
@@ -1089,7 +1272,7 @@ def plan_dispose(c: Ctx) -> Dict:
     actions = [{"op": "dispose", "step": it["step"], "intent_op": it["data"]["op"], "state": state} for it in open_]
     return X.new_plan(HELPER, c.record, actions, kind="dispose", operation=op, state=state, history=hist,
                       storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]},
-                      forecaster=live_from, groups=groups, lock_sha256=lock_sha, pods=release_pods(c),
+                      **live_from, groups=groups, lock_sha256=lock_sha, pods=release_pods(c),
                       evidence={"differs_from_installed": len(d_from), "differs_from_new": len(d_to)},
                       notes=["a disposition is a reviewed statement that the release is in the named state; it runs "
                              "no Helm and changes nothing in the cluster",

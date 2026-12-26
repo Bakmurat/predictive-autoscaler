@@ -133,11 +133,14 @@ def members(pgid: int) -> Optional[List[int]]:
 def group_state(identity: Dict) -> str:
     """"empty" | "alive" | "unknown" for a recorded identity. A process group id can be reused after its group has
     ended, so "alive" is claimed only while the recorded leader (same PID and start time) or a process of the group
-    exists; another host or another boot cannot be judged here."""
+    exists. No process outlives a boot, so a group of another boot of this host is empty; another host cannot be judged
+    here, nor can anything when a boot id is missing."""
     try:
-        if identity.get("host") != socket.gethostname() or not identity.get("boot_id") or \
-                identity.get("boot_id") != boot_id():
+        mine = boot_id()
+        if identity.get("host") != socket.gethostname() or not identity.get("boot_id") or not mine:
             return "unknown"
+        if identity["boot_id"] != mine:
+            return "empty" if int(identity["pgid"]) > 0 and int(identity["pid"]) > 0 else "unknown"
         pgid, pid = int(identity["pgid"]), int(identity["pid"])
         leader = _stat(pid)
     except (OSError, KeyError, TypeError, ValueError):

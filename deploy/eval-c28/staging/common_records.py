@@ -232,15 +232,17 @@ class KubectlApi:
                                            "propagationPolicy": "Background"})
 
     def json_patch(self, path: str, ops: Sequence[Mapping]) -> Dict:
-        """PATCH application/json-patch+json through `kubectl patch --type=json` (kubectl has no raw PATCH). Only a
-        namespaced apps/v1 Deployment path is accepted. The API server applies the operations atomically: a failed
-        `test` (or any invalid patch) refuses the whole request with 422 and changes nothing (observed against
-        kube-apiserver 1.35: "The request is invalid", reason Invalid). An answer without the object is an error with
-        no status: the caller must treat the outcome as unknown."""
-        m = _DEPLOYMENT_PATH.match(path)
-        if not m:
-            raise StagingError(f"json_patch: only an apps/v1 Deployment path is supported, not {path!r}")
-        args = self.base + ["patch", "deployments.v1.apps", m.group(3), "-n", m.group(1), "--type=json",
+        """PATCH application/json-patch+json through `kubectl patch --type=json` (kubectl has no raw PATCH). Only the
+        path of a namespaced apps/v1 Deployment or PredictiveAutoscaler is accepted. The API server applies the
+        operations atomically: a failed `test` (or any invalid patch) refuses the whole request with 422 and changes
+        nothing (observed against kube-apiserver 1.35: "The request is invalid", reason Invalid). An answer without
+        the object is an error with no status: the caller must treat the outcome as unknown."""
+        m = _PATCH_PATH.match(path)
+        resource = _PATCH_RESOURCES.get((m.group("api"), m.group("plural"))) if m else None
+        if resource is None:
+            raise StagingError(f"json_patch: only an apps/v1 Deployment or a PredictiveAutoscaler path is supported, "
+                               f"not {path!r}")
+        args = self.base + ["patch", resource, m.group("name"), "-n", m.group("ns"), "--type=json",
                             "-p", json.dumps([dict(o) for o in ops], sort_keys=True), "-o", "json"]
         p = self.run(args, input=None, capture_output=True, text=True)
         if p.returncode != 0:
@@ -257,8 +259,11 @@ class KubectlApi:
         return out
 
 
-_DEPLOYMENT_PATH = re.compile(r"^/apis/apps/v1/namespaces/([a-z0-9]([-a-z0-9]*[a-z0-9])?)/deployments/"
-                              r"([a-z0-9]([-a-z0-9.]*[a-z0-9])?)$")
+_PATCH_PATH = re.compile(r"^/apis/(?P<api>[a-z0-9.]+/v[0-9a-z]+)/namespaces/(?P<ns>[a-z0-9]([-a-z0-9]*[a-z0-9])?)/"
+                         r"(?P<plural>[a-z]+)/(?P<name>[a-z0-9]([-a-z0-9.]*[a-z0-9])?)$")
+_PATCH_RESOURCES = {("apps/v1", "deployments"): "deployments.v1.apps",
+                    ("autoscaling.devkuban.com/v1alpha1", "predictiveautoscalers"):
+                        "predictiveautoscalers.v1alpha1.autoscaling.devkuban.com"}
 
 # Resource kinds the helpers read: name -> (API prefix, plural, namespaced).
 KINDS = {
@@ -472,9 +477,9 @@ def _process_state(pid: int) -> Tuple[str, Optional[str]]:
 
 def owner_state(body: Mapping) -> Tuple[str, str]:
     """"terminated" | "alive" | "unknown" for the process an owner record names, with the reason. Terminated ONLY on
-    evidence: a complete record (a positive pid, its start time, host, boot id), this host, this boot, and either no
-    such process or a process with that pid that started at another time. An incomplete record, another host or
-    boot, or a /proc that cannot be read is unknown, never terminated."""
+    evidence: a complete record (a positive pid, its start time, host, boot id), this host, and either another boot of
+    it (no process outlives a boot), or no such process, or a process with that pid that started at another time. An
+    incomplete record, another host, a boot id or a /proc that cannot be read is unknown, never terminated."""
     import socket
     pid, start, host, boot = body.get("pid"), body.get("pid_start"), body.get("host"), body.get("boot_id")
     if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
@@ -484,8 +489,10 @@ def owner_state(body: Mapping) -> Tuple[str, str]:
     if host != socket.gethostname():
         return "unknown", f"the lock was taken on host {host!r}: verify and recover there"
     mine = _boot_id()
-    if not mine or boot != mine:
-        return "unknown", "the lock was taken in another boot of this host: its executor cannot be checked"
+    if not mine:
+        return "unknown", "the boot id of this host could not be read: its executor cannot be checked"
+    if boot != mine:
+        return "terminated", "the lock was taken in another boot of this host: its executor ended with it"
     state, now = _process_state(pid)
     if state == "unknown":
         return "unknown", f"the state of its executor (pid {pid}) could not be read from /proc"

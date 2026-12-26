@@ -192,6 +192,11 @@ def renderings(release, control_ns, ns, to_image):
 
 class RW(W):
     """The installed demonstration plus the release as Helm installed it, and the record's release_upgrade section."""
+    EXTRA = {}                                             # more of the release_upgrade section (another change set)
+    TREES = "/evidence"
+
+    def make_docs(self):
+        return renderings(self.release, self.control_ns, self.ns, self.to_image)
 
     def __init__(self, world):  # noqa: F811
         tmp = world.tmp
@@ -204,7 +209,7 @@ class RW(W):
                "to": {"values": files["values-2.yaml"][0], "values_sha256": files["values-2.yaml"][1]},
                "helm": {"binary": files[HELM][0], "sha256": files[HELM][1], "version": "v3.19.0", "timeout": "5m",
                         "kube_version": "1.35.9"},
-               "metadata_reader": {"binary": files[META][0], "sha256": files[META][1]}}
+               "metadata_reader": {"binary": files[META][0], "sha256": files[META][1]}, **self.EXTRA}
 
         def build():
             return world(release_upgrade=cfg)
@@ -214,11 +219,12 @@ class RW(W):
         self.release, self.control_ns, self.ns = p["release"], p["control_namespace"], p["namespace"]
         import prepare
         self.to_image = prepare._section(X.load_record(self.path, ("prepare",)))["release"]["statistical_image"]
-        self.from_docs, self.to_docs = renderings(self.release, self.control_ns, self.ns, self.to_image)
+        self.from_docs, self.to_docs = self.make_docs()
         self.helm = FakeHelm(self, self.from_docs, self.to_docs)
-        self.api.put({"apiVersion": "apps/v1", "kind": "Deployment",
-                      "metadata": copy.deepcopy(self.from_docs[-1]["metadata"]),
-                      "spec": served(self.from_docs[-1]["spec"])})
+        for d in self.from_docs:
+            if d["kind"] == "Deployment":
+                self.api.put({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": copy.deepcopy(d["metadata"]),
+                              "spec": served(d["spec"])})
         self.api.put({"apiVersion": "v1", "kind": "Pod", "metadata": {
             "name": f"{self.release}-forecaster-0", "namespace": self.control_ns,
             "labels": {"app.kubernetes.io/instance": self.release}},
@@ -242,7 +248,7 @@ class RW(W):
         def charts(commit):
             which = "from" if commit == "f" * 40 else "to"
             return {"commit": commit, "tree": which[0] * 40, "archive_sha256": which[0] * 64,
-                    "dir": f"/evidence/{which}-tree/charts/predictive-autoscaler", "files": 12}
+                    "dir": f"{self.TREES}/{which}-tree/charts/predictive-autoscaler", "files": 12}
         return R.Ctx(record, record.kube(self.api), runner=self.helm, charts=charts,
                      permission_check=permission_check, checkout=lambda: list(self.checkout))
 
@@ -568,6 +574,17 @@ def test_a_rollback_after_an_applied_upgrade_is_a_new_revision_bound_by_our_own_
     assert len(w.helm.mutating()) == 2 and MARKER.encode() not in w.everything_written()
     up, _ = w.plan()                                       # revision 3 is not the record's installed revision
     assert any("the newest revision is 3" in p for p in up["problems"])
+
+
+def test_a_stopped_load_keeps_nobody_from_changing_or_taking_back_the_release(w, monkeypatch):
+    """The observer stops the traffic when a new release is wrong. The rollback was refused then, because the generator
+    had no replica (rehearsal of 2026-12-26). What verify allows at rest: test_prepare_demo.py."""
+    import prepare
+    real, asked = prepare.verify, []
+    monkeypatch.setattr(prepare, "verify", lambda *a, **k: (asked.append(k), real(*a, **k))[1])
+    w.upgrade()
+    assert w.plan(R.plan_rollback, "plan-rollback")[0]["problems"] == []
+    assert len(asked) >= 2 and all(k == {"at_rest": True} for k in asked)
 
 
 @pytest.mark.parametrize("mode,classification", [("fail", "failed"), ("lost", "unresolved"), ("hang", "unresolved"),
@@ -1188,6 +1205,8 @@ def test_the_charts_own_tls_template_and_helpers_are_the_reviewed_content(w):
     change is reviewed and the constant updated."""
     found, problems = R.live_dependence(w.ctx(), os.path.join(R.repo_root(), R.CHART))
     assert problems == [] and list(found["lookup"]) == ["templates/forecaster-tls.yaml"] and found["capabilities"] == {}
+    installed, own = R.REVIEWED_LOOKUP["templates/forecaster-tls.yaml"]["with"]["templates/_helpers.tpl"]      # both, or no plan
+    assert installed.startswith("cc5fe690f32d54b3") and own != installed       # git show 0c125cc:<the file> | sha256sum
 
 
 def test_the_mutating_calls_shape_is_an_exact_allowlist(w):

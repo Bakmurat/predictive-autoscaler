@@ -5,6 +5,7 @@ namespace/name=uid). The schema checks the same; the template repeats it for --s
 a schema cannot: one entry per Deployment, and every entry inside the namespaces and names the write role covers (an
 entry outside them could never be written, so it is a mistake, not a narrower grant). The value itself must be a
 list: null (which removes the default before the schema sees it) or a map would otherwise render no restriction.
+With rbac.scaleWrite false the list grants nothing either: it stands ready for a permission given outside this chart.
 */}}
 {{- if not (kindIs "slice" .Values.operator.writeAllowlist) }}
 {{- fail "operator.writeAllowlist must be a list (use [] for no restriction by UID): null or any other value would silently remove the restriction" }}
@@ -26,9 +27,6 @@ list: null (which removes the default before the schema sees it) or a map would 
 {{- $allowlist = append $allowlist (printf "%s=%s" $key $e.uid) }}
 {{- end }}
 {{- if gt (len $allowlist) 64 }}{{ fail "operator.writeAllowlist lists more than 64 Deployments" }}{{ end }}
-{{- if and $allowlist (not .Values.operator.rbac.scaleWrite) }}
-{{- fail "operator.writeAllowlist names Deployments the operator may scale, but operator.rbac.scaleWrite is false (no replica write at all): set scaleWrite true or empty writeAllowlist" }}
-{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

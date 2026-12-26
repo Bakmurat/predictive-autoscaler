@@ -89,7 +89,8 @@ KIND_KEY = {
     "CronHorizontalPodAutoscaler": "cronhpas", "VerticalPodAutoscaler": "vpas",
     "ServiceAccount": "serviceaccounts", "Role": "roles", "RoleBinding": "rolebindings",
     "EndpointSlice": "endpointslices",
-    "Lease": "leases",                 # the transition watchdog's heartbeat and trigger (coordination.k8s.io)
+    "CustomResourceDefinition": "customresourcedefinitions",
+    "Lease": "leases",                 # the Active period's watchdog: its heartbeat and trigger (active.py)
 }
 if C.KINDS["pa-legacy"][0] != f"/apis/{legacy_allowlist.LEGACY_GROUP}/v1alpha1":     # pragma: no cover
     raise ImportError("common_records and legacy_allowlist disagree on the legacy API group")
@@ -192,12 +193,8 @@ LOCK_SCOPE = "evaluation"                 # ONE lock (common_records.exclusive_l
 INTENT_ANNOTATION = "c28.devkuban.com/intent"
 DEFINITIVE = (400, 401, 403, 404, 409, 422, 429)   # the API refused: nothing was applied
 PART2_HELPERS = ("reserve", "prepare", "session", "calibrate", "ledger_read", "bounded", "boundary",
-                 "transition", "imageroll", "release")   # journals under the shared evaluation lock
+                 "imageroll", "release")          # journals under the shared evaluation lock
 IMAGEROLL = "imageroll"                   # the image-transition helper: its journal carries the transition fence
-# (helper, context["operation"]) that an open image transition does NOT fence: the ordinary revocation REMOVES the
-# operator's replica-write permission and touches no Deployment; it must never wait for an image roll. Nothing else
-# of that helper is exempt (a grant stays fenced), and the lock, the journal and every proof are unchanged.
-IMAGE_FENCE_EXEMPT = (("transition", "revoke"),)
 
 
 def lock_file(record: "Record") -> str:
@@ -417,27 +414,18 @@ def recover_plan(record: "Record", kube: "Kube") -> Dict:
 
 def recover(record: "Record", kube: "Kube", reviewed: Dict, reviewed_digest: str,
             follow_up: Optional[Callable[[List[Dict]], None]] = None, *,
-            guard_factory: Optional[Callable] = None,
-            follow_up_guarded: Optional[Callable[[List[Dict], object], None]] = None,
-            image_transition: Optional[str] = None, revocation: bool = False) -> Dict:
+            image_transition: Optional[str] = None) -> Dict:
     """common_records.recovery_guard (one recoverer, the lock's executor proven terminated), then reconciled-<n> for
-    every decided outcome; the stale lock is released only when nothing stays unresolved, and not while the Active
-    transition has an executor that is neither finished nor fenced or a revocation that proved nothing
-    (transition_records.release_problem): reconciled intents say nothing about those."""
+    every decided outcome; the stale lock is released only when nothing stays unresolved."""
     live = recover_plan(record, kube)
     require_live(reviewed, reviewed_digest, "recover", record, live)
-    # guard_factory(record, lock_sha256): a recovery guard of another kind (it must enter the shared one and offer
-    # release_stale()); follow_up_guarded(actions, guard) gets the ENTERED guard. Both raise to keep the lock.
-    factory = guard_factory or (lambda rec, sha: C.recovery_guard(rec.doc, LOCK_SCOPE, sha))
-    with factory(record, live["lock_sha256"]) as guard:
+    with C.recovery_guard(record.doc, LOCK_SCOPE, live["lock_sha256"]) as guard:
         C.require_cluster(kube.api, record.cluster_uid)
-        # An open image transition fences recovery's follow-ups too (they act on the installation): only the
-        # recovery of THAT transition (image_transition: its id, passed by imageroll) may run one, and the reviewed
-        # recovery of a revocation (revocation=True, passed by transition_revoke.recover_apply alone: it fences an
-        # executor and settles a revocation, it grants nothing). Reconciling intents and releasing the stale lock
-        # stay possible; the release never lifts the fence.
+        # An open image transition fences recovery's follow-up too (it acts on the installation): only the recovery
+        # of THAT transition (image_transition: its id, passed by imageroll) may run one. Reconciling intents and
+        # releasing the stale lock stay possible; the release never lifts the fence.
         fence = image_fence(record)
-        if fence and (follow_up or follow_up_guarded) and image_transition != fence and not revocation:
+        if fence and follow_up and image_transition != fence:
             raise StagingError(f"image transition {fence} is open: this recovery's follow-up is refused; the lock "
                                "stays (recover through the imageroll helper)")
         for a in live["actions"]:
@@ -451,13 +439,6 @@ def recover(record: "Record", kube: "Kube", reviewed: Dict, reviewed_digest: str
                                "the lock stays; reconcile them by hand")
         if follow_up:
             follow_up(live["actions"])
-        if follow_up_guarded:
-            follow_up_guarded(live["actions"], guard)
-        import transition_records                         # here: transition_records imports this module
-        held = transition_records.release_problem(record, guard)
-        if held:
-            receipt(record, "recover", "recovery-unresolved", {"plan_sha256": reviewed_digest, "transition": held})
-            raise StagingError(f"the Active transition still needs handling ({held}): the lock stays")
         guard.release_stale()
         return receipt(record, "recover", "lock-recovered", {"plan_sha256": reviewed_digest,
                                                               "lock_sha256": live["lock_sha256"],
@@ -687,12 +668,9 @@ class mutating:
     def _image_fence(self) -> None:
         """Under the lock, before any journal is attached: while an image transition fences the installation, every
         helper is refused except imageroll acting for exactly that transition (context transition == the open id) or
-        preparing its reviewed successor (context supersedes == the open id), and the operations of
-        IMAGE_FENCE_EXEMPT (the revocation of the operator's write permission)."""
+        preparing its reviewed successor (context supersedes == the open id)."""
         fence = image_fence(self.record)
         ctx = self.context or {}
-        if fence and (self.helper, ctx.get("operation")) in IMAGE_FENCE_EXEMPT:
-            return
         if fence and not (self.helper == IMAGEROLL and fence in (ctx.get("transition"), ctx.get("supersedes"))):
             raise StagingError(f"image transition {fence} is open: {self.helper} is refused until the imageroll "
                                "helper completes it")

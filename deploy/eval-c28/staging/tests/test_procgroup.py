@@ -278,7 +278,9 @@ def test_group_state_from_a_recorded_identity():
         identity = P.identity_of(p.pid)
         assert identity["pgid"] == p.pid and P.group_state(identity) == "alive"
         assert P.group_state(dict(identity, host="another-host")) == "unknown"
-        assert P.group_state(dict(identity, boot_id="another-boot")) == "unknown"
+        assert P.group_state(dict(identity, boot_id="another-boot")) == "empty"      # no process outlives a boot
+        assert P.group_state(dict(identity, boot_id="another-boot", host="another-host")) == "unknown"
+        assert P.group_state(dict(identity, boot_id="another-boot", pgid=None)) == "unknown"
         assert P.group_state(dict(identity, boot_id="")) == "unknown"
         assert P.group_state({"pid": "x"}) == "unknown"
         # the recorded leader's start time differs (its PID was reused), but the group still has a live process
