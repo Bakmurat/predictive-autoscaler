@@ -35,7 +35,8 @@ const (
 	// a restart would forget it, the outages too). 7 to 9 were steps of it that were never released;
 	// 11: the default engine is statistical, and one decision every 60 s on a grid of 60 s (an older CRD writes 300 s into
 	// every new autoscaler and refuses spec.behavior.centralForecast without the fields that now have defaults), and
-	// status.prediction.decisionIntervalSeconds
+	// status.prediction.decisionIntervalSeconds, and startup.replicaSetUID and starts in it (an older CRD would prune them, and a
+	// restart would forget the measured starts)
 )
 
 // applyCRD is what to do about an older CRD. --force-conflicts, because Helm created the CRD as another field manager:

@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Forecast contract v2 (window-max-rps/v1, design C2): the settings the statistical forecasting service resolves from
@@ -267,6 +268,14 @@ type PredictionLead struct {
 	ObservedGeneration int64 `json:"observedGeneration"`
 }
 
+// PodStart is one start of a pod that the operator watched.
+type PodStart struct {
+	// CreatedAt is the time at which the pod was created.
+	CreatedAt metav1.Time `json:"createdAt"`
+	// Seconds is the time from then until the pod was Ready.
+	Seconds int32 `json:"seconds"`
+}
+
 // StartupStatus is the operator's startup-delay measurement for the target.
 type StartupStatus struct {
 	// Measures names what a measured budget covers: podCreationToReady. It excludes the time from the scale request to
@@ -279,8 +288,8 @@ type StartupStatus struct {
 	// Method is configured, measured or none.
 	// +optional
 	Method string `json:"method,omitempty"`
-	// SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days that the
-	// operator watched (it saw the pod before it was Ready, then Ready). Pods that were already Ready when first
+	// SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days, at most the newest 40,
+	// that the operator watched (it saw the pod before it was Ready, then Ready). Pods that were already Ready when first
 	// seen, for example after an operator restart, and pods that recovered readiness are not samples. The samples are
 	// therefore observed starts only, not an unbiased sample of the startup distribution: a slow start is more likely
 	// to be watched than a fast one, so they skew towards slow starts.
@@ -288,6 +297,14 @@ type StartupStatus struct {
 	// MeasuredP90Seconds is the 90th percentile of those starts (absent with fewer than 20).
 	// +optional
 	MeasuredP90Seconds *int32 `json:"measuredP90Seconds,omitempty"`
+	// ReplicaSetUID names the ReplicaSet whose pods the starts are of.
+	// +optional
+	ReplicaSetUID types.UID `json:"replicaSetUID,omitempty"`
+	// Starts are these samples, oldest first. After a restart the operator goes on from them while the ReplicaSet is the same.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=40
+	// +optional
+	Starts []PodStart `json:"starts,omitempty"`
 	// PendingSeconds is the age of the oldest pod of the current ReplicaSet that has never been Ready (absent when
 	// none); a pending start longer than the budget raises the budget, and it is never cut to fit the horizon. Pods
 	// that were Ready before (a failed readiness probe, a restarted container), terminal pods (Failed, Succeeded) and

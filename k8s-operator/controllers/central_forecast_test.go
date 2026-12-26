@@ -1146,8 +1146,9 @@ func TestAMissingDeploymentIsLookedAtOnceAMinute(t *testing.T) {
 	}
 }
 
-// Without a configured fallback a failed list, an operator restart and a rollout each leave the autoscaler without a lead
-// for a moment. That interrupts the evidence like a pause: the days stay and the time around the gap is not compared.
+// Without a configured fallback a failed list and a rollout each leave the autoscaler without a lead for a moment. That interrupts the
+// evidence like a pause: the days stay and the time around the gap is not compared. After a restart the lead is there: the starts are
+// published.
 func TestAMomentWithoutALeadKeepsTheEvidence(t *testing.T) {
 	for _, what := range []string{"a failed list", "an operator restart", "a rollout"} {
 		t.Run(what, func(t *testing.T) {
@@ -1186,7 +1187,14 @@ func TestAMomentWithoutALeadKeepsTheEvidence(t *testing.T) {
 				f.r.startupTrackers[key].rsUID = "rs-previous"
 			}
 			f.at(190)
-			if d := f.reconcile(t); d.ForecastStatus != "lead_insufficient" || d.DesiredReplicas != 5 {
+			d := f.reconcile(t)
+			if what == "an operator restart" {
+				if f.wantCentral(t, what, "NetBenefit", 120); d.ForecastStatus != "used" || d.DesiredReplicas != 7 {
+					t.Fatalf("after a restart the decision goes on with the forecast: %+v", d)
+				}
+				return
+			}
+			if d.ForecastStatus != "lead_insufficient" || d.DesiredReplicas != 5 {
 				t.Fatalf("without a lead the decision is reactive: %+v", d)
 			}
 			if st := f.wantCentral(t, "without a lead", "NotEvaluated", 120); !strings.Contains(st.Message, "fallbackDelaySeconds") {

@@ -921,9 +921,10 @@ def test_the_pages_say_where_the_evidence_is_blind():
     starts = constant("startupMinSamples", "startup.go")
     rules = said(DOCS / "configuration.md", "### Central forecast (preview)")
     assert "startupWindow        = 7 * 24 * time.Hour" in (CONTROLLERS / "startup.go").read_text(encoding="utf-8")
-    assert f"Until the operator has watched {starts} pod starts within seven days, since the last release and its own last restart" in limits
+    assert f"Until the operator has watched {starts} pod starts within seven days, since the last release of the workload" in limits
     assert "With fewer starts it always does" in limits
-    assert f"`behavior.startup.fallbackDelaySeconds` until {starts} starts were measured within seven days" in rules and "keep it close to what your pods take" in rules
+    assert f"Until {starts} starts of its pods were measured within seven days, `behavior.startup.fallbackDelaySeconds` applies" in rules
+    assert "keep it close to what your pods take" in rules and "it goes on from `status.prediction.startup.starts`" in rules
     assert f"With fewer than {starts} starts in seven days, or between two releases, the fallback always counts" in rules
     assert f"If fewer than {starts} pods start between two releases, your number always counts" in said(PAGE, "### How long a pod takes to start")
     assert f"`fallbackDelaySeconds` applies until {starts} of them are known" in said(PAGE, "## 7. When something fails")

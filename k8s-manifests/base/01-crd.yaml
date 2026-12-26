@@ -1241,15 +1241,44 @@ spec:
                           terminating pods are not pending starts.
                         format: int32
                         type: integer
+                      replicaSetUID:
+                        description: ReplicaSetUID names the ReplicaSet whose pods
+                          the starts are of.
+                        type: string
                       sampleCount:
                         description: |-
-                          SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days that the
-                          operator watched (it saw the pod before it was Ready, then Ready). Pods that were already Ready when first
+                          SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days, at most the newest 40,
+                          that the operator watched (it saw the pod before it was Ready, then Ready). Pods that were already Ready when first
                           seen, for example after an operator restart, and pods that recovered readiness are not samples. The samples are
                           therefore observed starts only, not an unbiased sample of the startup distribution: a slow start is more likely
                           to be watched than a fast one, so they skew towards slow starts.
                         format: int32
                         type: integer
+                      starts:
+                        description: Starts are these samples, oldest first. After
+                          a restart the operator goes on from them while the ReplicaSet
+                          is the same.
+                        items:
+                          description: PodStart is one start of a pod that the operator
+                            watched.
+                          properties:
+                            createdAt:
+                              description: CreatedAt is the time at which the pod
+                                was created.
+                              format: date-time
+                              type: string
+                            seconds:
+                              description: Seconds is the time from then until the
+                                pod was Ready.
+                              format: int32
+                              type: integer
+                          required:
+                          - createdAt
+                          - seconds
+                          type: object
+                        maxItems: 40
+                        type: array
+                        x-kubernetes-list-type: atomic
                     required:
                     - observable
                     - sampleCount

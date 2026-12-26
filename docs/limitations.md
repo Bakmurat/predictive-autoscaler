@@ -38,9 +38,9 @@ production-ready. Known limits, most important first:
    - An outage that nobody saw is low demand in the recording, and can make the forecast look better than it is: one before
      the autoscaler existed, one while the operator was away, or one that the readiness of the pods does not show, such as a
      broken ingress. What is recorded in one that the operator saw can only keep the forecast out.
-   - Until the operator has watched 20 pod starts within seven days, since the last release and its own last restart, the
-     configured `fallbackDelaySeconds` counts as the start time for all days. With fewer starts it always does. A value that
-     is far too high can let in a forecast that does not pay.
+   - Until the operator has watched 20 pod starts within seven days, since the last release of the workload, the configured
+     `fallbackDelaySeconds` counts as the start time for all days. With fewer starts it always does. A value that is far too
+     high can let in a forecast that does not pay.
    - The recorded days are replayed as if every forecast had come in time. When some do not come, the forecast saves less
      than that. The operator's own comparison keeps it out only after a day on which it lost more than 1 % that way.
    - With more than about sixteen outages a day fewer than three days are left as evidence, and the forecast is not used.

@@ -255,8 +255,8 @@ operator:
   `status.prediction`; 5 = adds `spec.prediction.families`; 6 = adds `spec.behavior.scaleDown.demandMemorySeconds`; 10 =
   adds `spec.behavior.centralForecast` and `status.centralForecast` (7 to 9 were steps of this preview, never released);
   11 = makes `statistical` the default of `spec.prediction.engine` and 60 that of `updateIntervalSeconds` and
-  `sampleIntervalSeconds` beside it, and adds `status.prediction.decisionIntervalSeconds` ([before you apply
-  it](upgrading.md#the-statistical-engine-is-the-default-crd-revision-11)).
+  `sampleIntervalSeconds` beside it, and adds `decisionIntervalSeconds`, `startup.replicaSetUID` and `startup.starts`
+  to `status.prediction` ([before you apply it](upgrading.md#the-statistical-engine-is-the-default-crd-revision-11)).
   While the installed CRD is older than it needs, the operator starts no controller and does not campaign for leadership: its liveness probe passes and its readiness probe fails, with the
   reason in the log.
 - `helm uninstall` keeps the CRD, and with it every PredictiveAutoscaler. Delete the CRD by hand only if you want them

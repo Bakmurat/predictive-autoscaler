@@ -366,7 +366,7 @@ func TestWhatIsKeptUnderANameKnowsWhoseItIs(t *testing.T) {
 		"scaleStates":       "begins again for another autoscaler or target",
 		"predictionCache":   "is bound to the autoscaler, the target and the signal (forecastBinding)",
 		"v2Cache":           "is bound to the request, which names the autoscaler and the target (v2Binding.key)",
-		"startupTrackers":   "is about the target's pods, whoever scales it, and begins again for another target",
+		"startupTrackers":   "is about the pods of one ReplicaSet, whoever scales it, and begins again for another one",
 		"lastReconcileMap":  "only spaces reconciles",
 		"v2LastOrigin":      "only spaces reconciles",
 		"writeRetryAt":      "only spaces reconciles",

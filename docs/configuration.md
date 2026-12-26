@@ -399,15 +399,16 @@ has the evidence, a calibrated **upper bound** `U` of that peak, in requests per
    start still pending for longer than the budget becomes the budget. A measured start is **pod creation to Ready** of a
    pod of the target's current ReplicaSet (controlled by the Deployment, at its revision, with its pod template) that
    never restarted **and that the operator watched start**: it saw the pod while it had not been Ready yet, and then
-   Ready. A pod that is already Ready when the operator first sees it (after an operator restart or a leadership
-   change, or a pod that started between two reconciles) gives no sample, and neither does a pod that lost readiness
-   and recovered: a pod's `Ready` condition keeps only its latest transition, which says nothing reliable about the
-   first. So samples accumulate more slowly than pods start, slow starts are more likely to be watched than fast
-   ones, and until 20 watched starts exist the configured fallback applies. The samples are **observed starts only**
-   (pods the operator watched from never Ready to Ready), not an unbiased sample of the startup distribution: they
-   skew towards slow starts, so the measured budget tends to be longer than the typical start, never a fair estimate
-   of it. Only Ready pods count as serving, and
-   pods of other owners or older ReplicaSets that share the selector are ignored. It does not include the time from the scale request to the pod's creation, which the actuation
+   Ready. A pod that is already Ready when the operator first sees it (after an operator restart or a leadership change,
+   or a pod that started between two reconciles) gives no sample, and neither does a pod that lost readiness and
+   recovered: a pod's `Ready` condition keeps only its latest transition, which says nothing reliable about the first.
+   So samples accumulate more slowly than pods start, slow starts are more likely to be watched than fast ones, and
+   until 20 watched starts exist the configured fallback applies. The newest 40 of them are the measure, and
+   `status.prediction.startup.starts` lists them, so another operator process goes on from them. The samples are
+   **observed starts only** (pods the operator watched from never Ready to Ready), not an unbiased sample of the startup
+   distribution: they skew towards slow starts, so the measured budget tends to be longer than the typical start, never
+   a fair estimate of it. Only Ready pods count as serving, and pods of other owners or older ReplicaSets that share the
+   selector are ignored. It does not include the time from the scale request to the pod's creation, which the actuation
    allowance `A` covers (`status.prediction.startup.measures: podCreationToReady`); the configured fallback should cover
    the whole scale request to Ready. When the current ReplicaSet cannot be identified with certainty, nothing is
    measured and the fallback applies. A new current ReplicaSet (a rollout) discards the samples.
@@ -563,13 +564,13 @@ coverage trust does not apply to the central value. It has evidence of its own:
   comes back drops nothing, and neither does a change of `shortageCost`: the same days are judged at the new price. When
   `behavior.centralForecast` is removed, everything is forgotten, the outages too. So it is when the autoscaler is
   deleted and created again under its name, unless a backup restores its status with it.
-- **The measured start times do not survive a restart.** A new operator process, and a new pod template, use
-  `behavior.startup.fallbackDelaySeconds` until 20 starts were measured within seven days, for the lead and for the virtual
-  pods of all days that are replayed meanwhile. So keep it close to what your pods take. The longer the virtual pods take,
-  the more the forecast seems to save: with a fallback that is far too high, a forecast that does not pay may be let in.
-  The first replay with the measured time judges all days anew, usually on the next morning. With fewer than 20 starts in
-  seven days, or between two releases, the fallback always counts. Without a fallback there is no lead until then, and
-  nothing is replayed.
+- **A new pod template starts the measured start times again.** Until 20 starts of its pods were measured within seven
+  days, `behavior.startup.fallbackDelaySeconds` applies, for the lead and for the virtual pods of all days that are
+  replayed meanwhile. So keep it close to what your pods take. The longer the virtual pods take, the more the forecast
+  seems to save: with a fallback that is far too high, a forecast that does not pay may be let in. The first replay with
+  the measured time judges all days anew, usually on the next morning. With fewer than 20 starts in seven days, or between
+  two releases, the fallback always counts. Without a fallback there is no lead until then, and nothing is replayed. A
+  restart of the operator changes none of this: it goes on from `status.prediction.startup.starts`.
 - **No decision uses it by default**: the operator needs `CENTRAL_FORECAST_USE=enabled` (chart:
   `operator.useCentralForecast: true`). Without it the evidence is only collected, every message says so, and the reason is
   `NotReleased` once the evidence is positive.

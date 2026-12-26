@@ -1,9 +1,11 @@
 package controllers
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -29,14 +31,15 @@ import (
 // configured budget applies for longer. Only Ready pods count as serving. This is
 // not the whole startup: the time from the scale request to the pod's creation (the ReplicaSet controller's work) is not
 // in it, and the actuation allowance covers it. With at least startupMinSamples such starts in the last 7 days the
-// budget is their 90th percentile plus startupMarginPercent; otherwise the configured
+// budget is the 90th percentile of the newest startupMaxSamples of them plus startupMarginPercent; otherwise the configured
 // spec.behavior.startup.fallbackDelaySeconds, and without that there is no budget (and so no predictive lead). A pod
 // that has never been Ready is a censored start: when it is already older than the budget, its age becomes the budget.
 // A pod that was Ready and is not Ready now (a failed readiness probe, a crashed container), a terminal pod (Failed,
 // Succeeded: an evicted pod stays listed until pod garbage collection) and a terminating pod are not starts and leave
 // the budget alone (classifyNotReady). A new current ReplicaSet (a rollout, a rollback) discards the samples. When the
 // current ReplicaSet cannot be identified with certainty, nothing is measured and nothing is attributed: the configured
-// budget applies.
+// budget applies. The samples are published, and another operator process goes on from them: a restart changes no budget, and
+// so neither a lead nor the evidence for the central forecast, whose virtual pods take this long to start.
 //
 // The same observation surfaces scale-outs that cannot complete: pods of the current ReplicaSet the scheduler cannot
 // place (Unschedulable) and pods the ReplicaSet cannot create (the Deployment's ReplicaFailure condition, for example an
@@ -45,7 +48,7 @@ import (
 const (
 	startupMinSamples    = 20
 	startupWindow        = 7 * 24 * time.Hour
-	startupMaxSamples    = 512
+	startupMaxSamples    = 40 // of status.prediction.startup.starts (its MaxItems)
 	startupPercentile    = 90
 	startupMarginPercent = 25
 	podTemplateHashLabel = "pod-template-hash"
@@ -64,7 +67,8 @@ type startupSample struct {
 	seconds int64
 }
 
-// startupTracker holds one target's samples in memory (an operator restart starts again from the configured budget).
+// startupTracker holds what is known of the starts of one target's pods. A new process begins with the published samples; what it has
+// not seen of the pods themselves it learns again.
 type startupTracker struct {
 	targetUID types.UID
 	rsUID     types.UID // the current ReplicaSet the samples belong to
@@ -89,6 +93,8 @@ type startupObservation struct {
 	ReadError   string // why not
 	Unresolved  bool   // the reads worked, but the current ReplicaSet could not be identified with certainty
 	SampleCount int
+	Starts      []autoscalerv1alpha1.PodStart // the samples of ReplicaSet, oldest first, also while it cannot be identified
+	ReplicaSet  types.UID
 	Lost        int32  // the target's pods that were Ready and are not now (lostReadiness)
 	P90         *int64 // seconds, with at least startupMinSamples samples
 	Pending     *int64 // age of the oldest pod of the current ReplicaSet that has never been Ready, seconds
@@ -251,13 +257,22 @@ func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, 
 
 // observeStartup updates the target's samples from its current ReplicaSet's pods and reports the startup budget inputs
 // and blockers.
-func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key string, dep *appsv1.Deployment, now time.Time) startupObservation {
+// published is what was published last: a new process goes on from the samples in it. They belong to one ReplicaSet, and with another
+// current one they are dropped below like those in memory.
+func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key string, dep *appsv1.Deployment,
+	published *autoscalerv1alpha1.PredictionStatus, now time.Time) startupObservation {
 	if r.startupTrackers == nil {
 		r.startupTrackers = map[string]*startupTracker{}
 	}
 	tr := r.startupTrackers[key]
 	if tr == nil || tr.targetUID != dep.UID {
 		tr = &startupTracker{targetUID: dep.UID, samples: map[types.UID]startupSample{}}
+		if published != nil && published.Startup != nil {
+			tr.rsUID = published.Startup.ReplicaSetUID
+			for i, s := range published.Startup.Starts {
+				tr.samples[types.UID(fmt.Sprintf("published-%d", i))] = startupSample{created: s.CreatedAt.Time, seconds: int64(s.Seconds)}
+			}
+		}
 		r.startupTrackers[key] = tr
 	}
 	var obs startupObservation
@@ -320,6 +335,13 @@ func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key
 		}
 		delete(tr.samples, oldest)
 	}
+	obs.ReplicaSet = tr.rsUID
+	for _, s := range tr.samples {
+		obs.Starts = append(obs.Starts, autoscalerv1alpha1.PodStart{CreatedAt: metav1.NewTime(s.created), Seconds: *int32Ptr(s.seconds)})
+	}
+	slices.SortFunc(obs.Starts, func(a, b autoscalerv1alpha1.PodStart) int {
+		return cmp.Or(a.CreatedAt.Time.Compare(b.CreatedAt.Time), cmp.Compare(a.Seconds, b.Seconds))
+	})
 	obs.SampleCount = len(tr.samples)
 	if !obs.Observable {
 		obs.SampleCount = 0 // nothing attributable this time: the configured budget applies
@@ -456,7 +478,7 @@ func int32Ptr(v int64) *int32 {
 // status is the startup part of status.prediction.
 func (obs startupObservation) status(delay int64, method string, ok bool) *autoscalerv1alpha1.StartupStatus {
 	st := &autoscalerv1alpha1.StartupStatus{Method: method, SampleCount: int32(obs.SampleCount), Observable: obs.Observable,
-		Measures: "podCreationToReady"}
+		Measures: "podCreationToReady", ReplicaSetUID: obs.ReplicaSet, Starts: obs.Starts}
 	if ok {
 		st.DelaySeconds = int32Ptr(delay)
 	}

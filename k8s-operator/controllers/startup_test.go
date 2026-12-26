@@ -2,13 +2,16 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -145,7 +148,7 @@ func watchedStarts(t *testing.T, key string, pods ...*corev1.Pod) *PredictiveAut
 		starting = append(starting, q)
 	}
 	first := startupReconciler(t, starting...)
-	if obs := first.observeStartup(context.Background(), key, startupDeployment(), startupNow.Add(-time.Minute)); !obs.Observable {
+	if obs := first.observeStartup(context.Background(), key, startupDeployment(), nil, startupNow.Add(-time.Minute)); !obs.Observable {
 		t.Fatalf("precondition: %+v", obs)
 	}
 	second := startupReconciler(t, pods...)
@@ -165,7 +168,7 @@ func TestStartupSamplesCountOnlyCompletedStartsOfTheCurrentTemplate(t *testing.T
 		startupPod(podSpec{name: "terminating", hash: "h2", createdAgo: time.Hour, readyAfter: 700 * time.Second, terminating: true}),
 		startupPod(podSpec{name: "eight-days-old", hash: "h2", createdAgo: 8 * 24 * time.Hour, readyAfter: 600 * time.Second}))
 	r := watchedStarts(t, "shop/web-pa", pods...)
-	obs := r.observeStartup(context.Background(), "shop/web-pa", startupDeployment(), startupNow)
+	obs := r.observeStartup(context.Background(), "shop/web-pa", startupDeployment(), nil, startupNow)
 	if !obs.Observable || obs.SampleCount != 20 || obs.P90 == nil || *obs.P90 != 27 || obs.Pending != nil || obs.Blocked != "" {
 		t.Fatalf("observation: %+v (p90 %v)", obs, obs.P90)
 	}
@@ -176,17 +179,17 @@ func TestStartupSamplesCountOnlyCompletedStartsOfTheCurrentTemplate(t *testing.T
 	// The samples outlive their pods (until 7 days), and a pod is sampled once.
 	r2 := startupReconciler(t)
 	r2.startupTrackers = r.startupTrackers // the same ReplicaSet: its samples stay
-	if obs := r2.observeStartup(context.Background(), "shop/web-pa", startupDeployment(), startupNow.Add(time.Minute)); obs.SampleCount != 20 {
+	if obs := r2.observeStartup(context.Background(), "shop/web-pa", startupDeployment(), nil, startupNow.Add(time.Minute)); obs.SampleCount != 20 {
 		t.Fatalf("samples after the pods left: %d", obs.SampleCount)
 	}
-	if obs := r2.observeStartup(context.Background(), "shop/web-pa", startupDeployment(), startupNow.Add(7*24*time.Hour)); obs.SampleCount != 0 {
+	if obs := r2.observeStartup(context.Background(), "shop/web-pa", startupDeployment(), nil, startupNow.Add(7*24*time.Hour)); obs.SampleCount != 0 {
 		t.Fatalf("samples older than 7 days: %d", obs.SampleCount)
 	}
 }
 
 func TestStartupBudgetFallsBackAndNeverGuesses(t *testing.T) {
 	r := watchedStarts(t, "k", startupPod(podSpec{name: "a", hash: "h2", createdAgo: time.Hour, readyAfter: 20 * time.Second}))
-	obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+	obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	if obs.SampleCount != 1 || obs.P90 != nil {
 		t.Fatalf("one sample is not a measurement: %+v", obs)
 	}
@@ -203,7 +206,7 @@ func TestStartupBudgetFallsBackAndNeverGuesses(t *testing.T) {
 func TestStartupPendingScaleOutRaisesTheBudget(t *testing.T) {
 	pods := []*corev1.Pod{startupPod(podSpec{name: "slow", hash: "h2", createdAgo: 400 * time.Second})}
 	r := startupReconciler(t, pods...)
-	obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+	obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	fb := int64(120)
 	if obs.Pending == nil || *obs.Pending != 400 {
 		t.Fatalf("pending: %+v", obs)
@@ -212,7 +215,7 @@ func TestStartupPendingScaleOutRaisesTheBudget(t *testing.T) {
 		t.Fatalf("a pending start older than the budget must raise it: %d", d)
 	}
 	young := startupReconciler(t, startupPod(podSpec{name: "young", hash: "h2", createdAgo: 30 * time.Second}))
-	obs = young.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+	obs = young.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	if d, _, _ := startupBudget(obs, startupConfig{Fallback: &fb}); d != 120 {
 		t.Fatalf("a younger pending start leaves the budget: %d", d)
 	}
@@ -270,13 +273,13 @@ func TestStartupPendingCountsOnlyPodsThatWereNeverReady(t *testing.T) {
 				if tc.before != nil && !restart {
 					r := startupReconciler(t, startupPod(*tc.before))
 					r.startupTrackers = trackers
-					if obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow.Add(-time.Minute)); obs.Pending != nil {
+					if obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow.Add(-time.Minute)); obs.Pending != nil {
 						t.Fatalf("precondition: %+v", obs)
 					}
 				}
 				r := startupReconciler(t, startupPod(tc.pod))
 				r.startupTrackers = trackers
-				obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+				obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 				d, l := lead(obs)
 				if tc.pending == 0 {
 					if !obs.Observable || obs.Pending != nil || obs.PendingEvidence != "" || d != 120 || l != 900 {
@@ -299,20 +302,20 @@ func TestStartupUncertainHistoryIsAPendingStartUnlessTheOperatorSawThePodReady(t
 	served := startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: 25 * time.Minute, readyAfter: 20 * time.Second})
 	bare := startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: 25 * time.Minute, bareNotReady: true})
 	r := startupReconciler(t, served)
-	if obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow.Add(-time.Minute)); obs.Pending != nil {
+	if obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow.Add(-time.Minute)); obs.Pending != nil {
 		t.Fatalf("precondition: %+v", obs)
 	}
 	seen := startupReconciler(t, bare)
 	seen.startupTrackers = r.startupTrackers
-	if obs := seen.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Pending != nil {
+	if obs := seen.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Pending != nil {
 		t.Fatalf("the operator saw this pod Ready: it is a readiness loss, not a start: pending %d", *obs.Pending)
 	}
 	// It stays known while the pod is listed, also over several reconciles.
-	if obs := seen.observeStartup(context.Background(), "k", startupDeployment(), startupNow.Add(time.Minute)); obs.Pending != nil {
+	if obs := seen.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow.Add(time.Minute)); obs.Pending != nil {
 		t.Fatalf("still the same pod: pending %d", *obs.Pending)
 	}
 	restarted := startupReconciler(t, bare)
-	if obs := restarted.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Pending == nil ||
+	if obs := restarted.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Pending == nil ||
 		*obs.Pending != 1500 || obs.PendingEvidence != "uncertain" {
 		t.Fatalf("without proof either way the pod is a pending start, marked uncertain: %+v", obs)
 	}
@@ -324,14 +327,14 @@ func TestStartupUncertainHistoryIsAPendingStartUnlessTheOperatorSawThePodReady(t
 			odd.Status.Conditions[i].LastTransitionTime = *odd.Status.StartTime
 		}
 	}
-	if obs := startupReconciler(t, odd).observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Pending == nil ||
+	if obs := startupReconciler(t, odd).observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Pending == nil ||
 		obs.PendingEvidence != "uncertain" {
 		t.Fatalf("a contradictory status is uncertain: %+v", obs)
 	}
 	// The oldest pending start decides the budget, and its evidence is the one reported.
 	both := startupReconciler(t, startupPod(podSpec{name: "web-x", hash: "h2", createdAgo: 300 * time.Second, bareNotReady: true}),
 		startupPod(podSpec{name: "web-n", hash: "h2", createdAgo: 400 * time.Second}))
-	if obs := both.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Pending == nil ||
+	if obs := both.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Pending == nil ||
 		*obs.Pending != 400 || obs.PendingEvidence != "neverReady" {
 		t.Fatalf("the oldest pending start: %+v", obs)
 	}
@@ -350,13 +353,13 @@ func TestStartupSamplesOnlyStartsItWatchedNeverARecovery(t *testing.T) {
 	// Repro 1: after an operator restart a 20-minute-old pod is not Ready (a proven readiness loss); it recovers.
 	lost := podSpec{name: "web-a", hash: "h2", createdAgo: 20 * time.Minute, readyAfter: 20 * time.Second, lostReadyAgo: time.Minute}
 	r := startupReconciler(t, startupPod(lost))
-	if obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Pending != nil || obs.SampleCount != 0 {
+	if obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Pending != nil || obs.SampleCount != 0 {
 		t.Fatalf("a readiness loss: %+v", obs)
 	}
 	recovered := startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: 20 * time.Minute, readyAfter: 20 * time.Minute}) // Ready again now
 	r2 := startupReconciler(t, recovered)
 	r2.startupTrackers = r.startupTrackers
-	obs := r2.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+	obs := r2.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	if d, method, _ := startupBudget(obs, cfg); obs.SampleCount != 0 || obs.Pending != nil || d != 120 || method != "configured" {
 		t.Fatalf("a recovery must not be sampled as a 1200 s start: %+v budget %d %s", obs, d, method)
 	}
@@ -372,7 +375,7 @@ func TestStartupSamplesOnlyStartsItWatchedNeverARecovery(t *testing.T) {
 	}
 	fresh := startupReconciler(t, pods...)
 	for i := 0; i < 2; i++ { // also on the following reconciles: still the same already-Ready pods
-		obs = fresh.observeStartup(context.Background(), "k", startupDeployment(), startupNow.Add(time.Duration(i)*time.Minute))
+		obs = fresh.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow.Add(time.Duration(i)*time.Minute))
 		if d, method, _ := startupBudget(obs, cfg); obs.SampleCount != 0 || obs.P90 != nil || d != 120 || method != "configured" {
 			t.Fatalf("already-Ready pods give no sample (the reviewer measured P90 1140 s): %+v budget %d %s", obs, d, method)
 		}
@@ -383,33 +386,33 @@ func TestStartupSamplesOnlyStartsItWatchedNeverARecovery(t *testing.T) {
 	for i := 0; i < 20; i++ {
 		unseen = append(unseen, startupPod(podSpec{name: fmt.Sprintf("new-%d", i), hash: "h2", createdAgo: time.Minute, readyAfter: 20 * time.Second}))
 	}
-	if obs := startupReconciler(t, unseen...).observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.SampleCount != 0 {
+	if obs := startupReconciler(t, unseen...).observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.SampleCount != 0 {
 		t.Fatalf("a pod first seen Ready is not a watched start: %+v", obs)
 	}
 	// A pod whose history was uncertain while it was not Ready is no watched start either when it turns Ready.
 	bare := startupReconciler(t, startupPod(podSpec{name: "web-x", hash: "h2", createdAgo: 400 * time.Second, bareNotReady: true}))
-	if obs := bare.observeStartup(context.Background(), "k", startupDeployment(), startupNow.Add(-time.Minute)); obs.PendingEvidence != "uncertain" {
+	if obs := bare.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow.Add(-time.Minute)); obs.PendingEvidence != "uncertain" {
 		t.Fatalf("precondition: %+v", obs)
 	}
 	later := startupReconciler(t, startupPod(podSpec{name: "web-x", hash: "h2", createdAgo: 400 * time.Second, readyAfter: 390 * time.Second}))
 	later.startupTrackers = bare.startupTrackers
-	if obs := later.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.SampleCount != 0 {
+	if obs := later.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.SampleCount != 0 {
 		t.Fatalf("an uncertain pod turning Ready is not sampled: %+v", obs)
 	}
 	// What it did watch is sampled once, at the pod's Ready transition, and stays when the pod flaps afterwards.
 	slow := podSpec{name: "web-s", hash: "h2", createdAgo: 10 * time.Minute, readyAfter: 300 * time.Second}
 	w := watchedStarts(t, "k", startupPod(slow))
-	if obs := w.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.SampleCount != 1 ||
+	if obs := w.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.SampleCount != 1 ||
 		w.startupTrackers["k"].samples["uid-web-s"].seconds != 300 {
 		t.Fatalf("a watched start: %+v %+v", obs, w.startupTrackers["k"].samples)
 	}
 	slow.lostReadyAgo = 2 * time.Minute
 	flap := startupReconciler(t, startupPod(slow))
 	flap.startupTrackers = w.startupTrackers
-	flap.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+	flap.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	again := startupReconciler(t, startupPod(podSpec{name: "web-s", hash: "h2", createdAgo: 10 * time.Minute, readyAfter: 590 * time.Second}))
 	again.startupTrackers = w.startupTrackers
-	if obs := again.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.SampleCount != 1 ||
+	if obs := again.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.SampleCount != 1 ||
 		again.startupTrackers["k"].samples["uid-web-s"].seconds != 300 {
 		t.Fatalf("the sample of a watched start must survive a later flap unchanged: %+v", again.startupTrackers["k"].samples)
 	}
@@ -417,19 +420,79 @@ func TestStartupSamplesOnlyStartsItWatchedNeverARecovery(t *testing.T) {
 
 func TestStartupSurfacesBlockedScaleOuts(t *testing.T) {
 	r := startupReconciler(t, startupPod(podSpec{name: "stuck", hash: "h2", createdAgo: time.Minute, unschedulable: true}))
-	if obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Blocked != "Unschedulable" ||
+	if obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Blocked != "Unschedulable" ||
 		!strings.Contains(obs.BlockedMsg, "insufficient cpu") {
 		t.Fatalf("unschedulable: %+v", obs)
 	}
 	dep := startupDeployment()
 	dep.Status.Conditions = []appsv1.DeploymentCondition{{Type: appsv1.DeploymentReplicaFailure, Status: corev1.ConditionTrue,
 		Reason: "FailedCreate", Message: `pods "web-x" is forbidden: exceeded quota: compute, requested: cpu=1`}}
-	if obs := startupReconciler(t).observeStartup(context.Background(), "k", dep, startupNow); obs.Blocked != "QuotaExceeded" {
+	if obs := startupReconciler(t).observeStartup(context.Background(), "k", dep, nil, startupNow); obs.Blocked != "QuotaExceeded" {
 		t.Fatalf("quota: %+v", obs)
 	}
 	dep.Status.Conditions[0].Message = "some other failure"
-	if obs := startupReconciler(t).observeStartup(context.Background(), "k", dep, startupNow); obs.Blocked != "FailedCreate" {
+	if obs := startupReconciler(t).observeStartup(context.Background(), "k", dep, nil, startupNow); obs.Blocked != "FailedCreate" {
 		t.Fatalf("failed create: %+v", obs)
+	}
+}
+
+// Another operator process goes on from the published starts, and the measure is the newest forty of them: the budget is the one that it would
+// have been without the restart, now and after the next start, however many were watched before. What belongs to another ReplicaSet or
+// is older than seven days is not taken over.
+func TestStartupARestartChangesNoBudget(t *testing.T) {
+	ctx, dep := context.Background(), startupDeployment()
+	next := startupPod(podSpec{name: "next", hash: "h2", createdAgo: time.Minute, readyAfter: 58 * time.Second})
+	for _, n := range []int{0, 1, 19, 20, 39, 40, 41, 55} {
+		var pods []*corev1.Pod
+		for i := range n { // the later they were created, the longer they took
+			pods = append(pods, startupPod(podSpec{name: fmt.Sprintf("p%02d", i), hash: "h2", createdAgo: 2*time.Hour - time.Duration(i)*time.Minute, readyAfter: time.Duration(i+1) * time.Second}))
+		}
+		one := watchedStarts(t, "k", pods...)
+		before := one.observeStartup(ctx, "k", dep, nil, startupNow)
+		if count := min(n, 40); before.SampleCount != count || (before.P90 != nil) != (n >= 20) || n == 55 && *before.P90 != 51 {
+			t.Fatalf("%d watched starts: %+v", n, before)
+		}
+		raw, err := json.Marshal(autoscalerv1alpha1.PredictionStatus{Startup: before.status(0, "", false)})
+		published := &autoscalerv1alpha1.PredictionStatus{}
+		if err != nil || json.Unmarshal(raw, published) != nil {
+			t.Fatal(err)
+		}
+		other := startupReconciler(t, pods...) // it sees every pod Ready, and no start of it
+		after := other.observeStartup(ctx, "k", dep, published, startupNow)
+		if !apiequality.Semantic.DeepEqual(after, before) {
+			t.Errorf("%d watched starts, after a restart: %+v, before it %+v", n, after, before)
+		}
+		for _, r := range []*PredictiveAutoscalerReconciler{one, other} { // both see the next start
+			r.startupTrackers["k"].starting[next.UID] = struct{}{}
+			if err := r.Client.Create(ctx, next.DeepCopy()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		a, b := one.observeStartup(ctx, "k", dep, published, startupNow), other.observeStartup(ctx, "k", dep, published, startupNow)
+		if a.SampleCount != min(n+1, 40) || !apiequality.Semantic.DeepEqual(a, b) {
+			t.Errorf("%d watched starts and one more: %+v, after a restart %+v", n, a, b)
+		}
+		if !slices.IsSortedFunc(a.Starts, func(x, y autoscalerv1alpha1.PodStart) int { return x.CreatedAt.Compare(y.CreatedAt.Time) }) {
+			t.Errorf("%d watched starts and one more are not listed oldest first: %+v", n, a.Starts)
+		}
+		// While nobody can say which ReplicaSet is the current one, they do not count, and a process that begins then does not lose them.
+		unsure, again := dep.DeepCopy(), startupReconciler(t)
+		unsure.Annotations[revisionAnnotation] = "9"
+		status := &autoscalerv1alpha1.PredictionStatus{Startup: a.status(0, "", false)}
+		if of := again.observeStartup(ctx, "k", unsure, status, startupNow); of.Observable || of.SampleCount != 0 || of.ReplicaSet != a.ReplicaSet ||
+			!apiequality.Semantic.DeepEqual(of.Starts, a.Starts) {
+			t.Errorf("%d watched starts and one more, no certain ReplicaSet: %+v", n, of)
+		}
+		if of := again.observeStartup(ctx, "k", dep, status, startupNow); of.SampleCount != a.SampleCount || !apiequality.Semantic.DeepEqual(of.P90, a.P90) {
+			t.Errorf("%d watched starts and one more, the ReplicaSet is certain again: %+v", n, of)
+		}
+		if late := startupReconciler(t).observeStartup(ctx, "k", dep, published, startupNow.Add(7*24*time.Hour)); late.SampleCount != 0 || late.P90 != nil {
+			t.Errorf("%d watched starts, a week later: %+v", n, late)
+		}
+		published.Startup.ReplicaSetUID = "another"
+		if of := startupReconciler(t).observeStartup(ctx, "k", dep, published, startupNow); of.SampleCount != 0 || len(of.Starts) != 0 || of.ReplicaSet != "rs-h2" {
+			t.Errorf("%d watched starts of another ReplicaSet: %+v", n, of)
+		}
 	}
 }
 
@@ -440,7 +503,7 @@ func TestStartupTemplateChangeDiscardsTheSamples(t *testing.T) {
 	}
 	r := watchedStarts(t, "k", pods...)
 	dep := startupDeployment()
-	if obs := r.observeStartup(context.Background(), "k", dep, startupNow); obs.P90 == nil {
+	if obs := r.observeStartup(context.Background(), "k", dep, nil, startupNow); obs.P90 == nil {
 		t.Fatal("precondition: measured")
 	}
 	// A rollout: the Deployment's new template, revision and ReplicaSet (per-replica startup may have changed).
@@ -449,7 +512,7 @@ func TestStartupTemplateChangeDiscardsTheSamples(t *testing.T) {
 	if err := r.Client.Create(context.Background(), startupReplicaSet("h3", "3", dep.Spec.Template, dep.UID)); err != nil {
 		t.Fatal(err)
 	}
-	obs := r.observeStartup(context.Background(), "k", dep, startupNow.Add(time.Minute))
+	obs := r.observeStartup(context.Background(), "k", dep, nil, startupNow.Add(time.Minute))
 	if !obs.Observable || obs.SampleCount != 0 || obs.P90 != nil {
 		t.Fatalf("a new ReplicaSet must discard the samples: %+v", obs)
 	}
@@ -480,17 +543,17 @@ func TestStartupCountsThePodsThatLostReadiness(t *testing.T) {
 		pod := lost
 		pod.name = "web-a"
 		tc.edit(&pod)
-		obs := startupReconciler(t, startupPod(pod)).observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+		obs := startupReconciler(t, startupPod(pod)).observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 		if !obs.Observable || obs.Lost != tc.want {
 			t.Errorf("%s: %+v, want %d", name, obs, tc.want)
 		}
 	}
 	// A pod this process saw Ready needs no proof from its status.
 	served := startupReconciler(t, startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, readyAfter: 20 * time.Second}))
-	served.observeStartup(context.Background(), "k", startupDeployment(), startupNow.Add(-time.Minute))
+	served.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow.Add(-time.Minute))
 	now := startupReconciler(t, startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, bareNotReady: true}))
 	now.startupTrackers = served.startupTrackers
-	if obs := now.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Lost != 1 {
+	if obs := now.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Lost != 1 {
 		t.Errorf("seen Ready a minute ago: %+v, want 1", obs)
 	}
 }
@@ -502,7 +565,7 @@ func TestStartupUnreadablePodsAreReportedNotGuessed(t *testing.T) {
 			return fmt.Errorf("pods is forbidden")
 		},
 	})
-	obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+	obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	if obs.Observable || !strings.Contains(obs.ReadError, "forbidden") || obs.SampleCount != 0 || obs.Lost != 0 {
 		t.Fatalf("observation: %+v", obs)
 	}
@@ -520,7 +583,7 @@ func TestStartupCountsOnlyTheCurrentReplicaSetsPods(t *testing.T) {
 	pods = append(pods, startupPod(podSpec{name: "foreign-stuck", hash: "", createdAgo: time.Hour, unschedulable: true}),
 		startupPod(podSpec{name: "target-stuck", hash: "h2", createdAgo: 2 * time.Hour, unschedulable: true}))
 	r := startupReconciler(t, pods...)
-	obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+	obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	if !obs.Observable || obs.SampleCount != 0 || obs.P90 != nil || obs.Blocked != "Unschedulable" ||
 		!strings.Contains(obs.BlockedMsg, "target-stuck") || obs.Pending == nil || *obs.Pending != 7200 {
 		t.Fatalf("observation: %+v", obs)
@@ -545,7 +608,7 @@ func TestStartupWithoutACertainReplicaSetAttributesNothing(t *testing.T) {
 			startupReplicaSet("h9", "2", dep.Spec.Template, dep.UID)},
 	} {
 		r := startupReconcilerWith(t, sets, pods...)
-		obs := r.observeStartup(context.Background(), "k", dep, startupNow)
+		obs := r.observeStartup(context.Background(), "k", dep, nil, startupNow)
 		if obs.Observable || !obs.Unresolved || obs.SampleCount != 0 || obs.P90 != nil || obs.Pending != nil || obs.Blocked != "" {
 			t.Errorf("%s: %+v", name, obs)
 		}
@@ -582,14 +645,14 @@ func TestLostReadinessNeedsNoCurrentReplicaSet(t *testing.T) {
 		"no ReplicaSet at all":                   {dep, nil, lost, 0},
 		"without proof":                          {changed, []client.Object{h1, h2}, silent, 0},
 	} {
-		obs := startupReconcilerWith(t, tc.sets, startupPod(tc.pod)).observeStartup(context.Background(), "k", tc.dep, startupNow)
+		obs := startupReconcilerWith(t, tc.sets, startupPod(tc.pod)).observeStartup(context.Background(), "k", tc.dep, nil, startupNow)
 		if !obs.Unresolved || obs.Observable || obs.Lost != tc.want {
 			t.Errorf("%s: %+v, want %d lost", name, obs, tc.want)
 		}
 	}
 	// Seen Ready, then lost, while the Deployment rolls to a new ReplicaSet.
 	r := startupReconcilerWith(t, []client.Object{h2}, startupPod(served))
-	r.observeStartup(context.Background(), "k", dep, startupNow.Add(-2*time.Minute))
+	r.observeStartup(context.Background(), "k", dep, nil, startupNow.Add(-2*time.Minute))
 	for i, sets := range [][]client.Object{{h2}, {h2, h3}, {h2, h3}} {
 		next := startupReconcilerWith(t, sets, startupPod(silent))
 		next.startupTrackers = r.startupTrackers
@@ -597,7 +660,7 @@ func TestLostReadinessNeedsNoCurrentReplicaSet(t *testing.T) {
 		if i > 0 {
 			dep.Annotations[revisionAnnotation] = "3"
 		}
-		if obs := next.observeStartup(context.Background(), "k", dep, startupNow.Add(time.Duration(i)*time.Minute)); obs.Lost != 1 {
+		if obs := next.observeStartup(context.Background(), "k", dep, nil, startupNow.Add(time.Duration(i)*time.Minute)); obs.Lost != 1 {
 			t.Errorf("step %d of the rollout: %+v, want 1 lost", i, obs)
 		}
 	}
@@ -608,7 +671,7 @@ func TestLostReadinessNeedsNoCurrentReplicaSet(t *testing.T) {
 		}})
 	seen := startupNow.Add(2 * time.Minute) // the last look above
 	for after, want := range map[time.Duration]int32{time.Minute: 1, lostReadinessMemory: 1, lostReadinessMemory + time.Second: 0} {
-		if obs := r.observeStartup(context.Background(), "k", dep, seen.Add(after)); obs.Lost != want || obs.ReadError == "" {
+		if obs := r.observeStartup(context.Background(), "k", dep, nil, seen.Add(after)); obs.Lost != want || obs.ReadError == "" {
 			t.Errorf("%s after the last look: %+v, want %d lost", after, obs, want)
 		}
 	}

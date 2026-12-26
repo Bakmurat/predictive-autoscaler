@@ -2828,3 +2828,33 @@ func TestThePublishedReportIsACopy(t *testing.T) {
 		t.Fatalf("%+v", e.report)
 	}
 }
+
+// The pods take 20 seconds, and the fallback for them is 300. A restart does not bring the fallback back, neither for the lead nor for the
+// virtual pods, for which the forecast would then seem to save more than it does.
+func TestARestartKeepsTheMeasuredStarts(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+		fewDays(a)
+		a.Spec.Behavior.Startup = &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: int32Ptr(300)}
+	})
+	serveReplicaSetPods(t, f)()
+	setReplicas(t, f.r, f.req, 7)
+	f.minute(t, 0)
+	for i := range 20 {
+		f.r.startupTrackers[f.req.String()].samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now.Add(-time.Hour), seconds: 20}
+	}
+	for m := 1; m <= 1450; m++ {
+		if m > 3 && m < 1438 {
+			continue
+		}
+		if m == 2 || m == 1442 {
+			f.restart()
+		}
+		st, l := f.minute(t, m), f.pa(t).Status.Prediction
+		if l.Lead.Method != "measured" || l.Lead.StartupDelaySeconds != 25 || l.Startup.SampleCount != 20 || len(l.Startup.Starts) != 20 {
+			t.Fatalf("minute %d: %+v, %+v", m, l.Lead, l.Startup)
+		}
+		if m > 1445 && (st.History.StartupDelaySeconds != 25 || rec.asked.Load() < 2) {
+			t.Fatalf("minute %d: the replay takes %d s for a pod", m, st.History.StartupDelaySeconds)
+		}
+	}
+}

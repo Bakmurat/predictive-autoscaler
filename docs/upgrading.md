@@ -180,9 +180,9 @@ Nothing changes for an autoscaler that does not set `behavior.centralForecast`. 
   message says so.
 - **The look-ahead comes back after a slow start.** Without `behavior.centralForecast` it keeps the longest value it ever
   had, as before.
-- **Check `behavior.startup.fallbackDelaySeconds`** before every upgrade of the operator: the new process has not measured
-  a start yet, so the forecast is judged with this value until it knows 20. It should be [close to what your pods
-  take](predictive-scaling.md#how-long-a-pod-takes-to-start).
+- **Check `behavior.startup.fallbackDelaySeconds`** before this upgrade: the starts that the operator has measured were not
+  published until now, so the forecast is judged with this value until the new process knows 20. It should be [close to
+  what your pods take](predictive-scaling.md#how-long-a-pod-takes-to-start).
 
 ## Steps down after a forecast, and the minute of a decision (behaviour change)
 
