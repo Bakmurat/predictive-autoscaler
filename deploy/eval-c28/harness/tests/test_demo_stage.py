@@ -309,7 +309,7 @@ def test_shadow_replicas_within_the_bounds_are_rendered(n):
     ("demonstration.schedule_origin_utc", "2026-11-12T00:00:00+00:00", "must be a UTC midnight"),
     ("demonstration.schedule_origin_utc", "2026-02-30T00:00:00Z", "must be a UTC midnight"),
     ("demonstration.schedule_origin_utc", 1793491200, "must be a UTC midnight"),
-    ("demonstration.program.kind", "scored", "program.kind must be ordinary"),
+    ("demonstration.program.kind", "scored", "program.kind must be one of ordinary, recurring"),
     ("demonstration.program.seed", 201, "must not be a tuning or confirmation seed"),
     ("demonstration.program.seed", 103, "must not be a tuning or confirmation seed"),
     ("demonstration.program.seed", 180, "the schedule's seeds 180..207 include [201, 202, 203, 204, 205]"),   # a LATER day
@@ -644,6 +644,19 @@ def test_the_generator_config_is_the_finite_schedule_of_28_days_from_one_origin(
     assert smoke["digest"] != cfg["digest"]
 
 
+def test_the_recurring_program_is_rendered_like_the_ordinary_one_and_never_asks_for_more():
+    from c28 import schedule
+    ordinary, p = prod_like(), changed(changed(prod_like(), "demonstration.program.kind", "recurring"),
+                                       "demonstration.program.seed", 501)
+    assert demo.problems(p) == []
+    cfg = demo.generator_config(p)
+    assert cfg["program"]["kind"] == "recurring" and cfg["seeds"] == list(range(501, 529)) and demo.config_problems(cfg) == []
+    for d in (0, 27):
+        assert cfg["per_minute_days"][d] == [round(u * 17.5 * 60) for u in schedule.program("recurring", 501 + d)]
+    assert demo.generator_sizing(p)["peak_per_minute_per_target"] <= demo.generator_sizing(ordinary)["peak_per_minute_per_target"]
+    assert demo.sizing_problems(p) == []
+
+
 def test_the_digest_binds_every_day_every_seed_the_origin_and_the_schema():
     """Whatever is changed in the schedule, the digest changes: through the params (another base seed, day count or
     origin) and in the configuration itself (one count of one day, one seed, the origin, the schema)."""
@@ -652,6 +665,7 @@ def test_the_digest_binds_every_day_every_seed_the_origin_and_the_schema():
     cfg = demo.generator_config(p)
     seen = {cfg["digest"]}
     for path, value in (("demonstration.program.seed", 302), ("demonstration.program.seed", 300),
+                        ("demonstration.program.kind", "recurring"),
                         ("demonstration.schedule_origin_utc", "2026-11-02T00:00:00Z"),
                         ("demonstration.capacity_per_replica_rps", 17.6)):
         other = demo.generator_config(changed(p, path, value))

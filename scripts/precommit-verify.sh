@@ -64,7 +64,7 @@ fi
 # --- 3. Bind the pass to the verifier as well as the tree -----------------------------------
 verifier_fingerprint() {
   local f
-  for f in scripts/verify.sh scripts/precommit-verify.sh Makefile \
+  for f in scripts/verify.sh scripts/pytest_files.py scripts/precommit-verify.sh Makefile \
            ml-engine/requirements.txt ml-engine/requirements-dev.txt k8s-operator/go.mod; do
     if [ -f "$f" ]; then
       printf '%s  %s\n' "$(git hash-object "$f" 2>/dev/null || echo missing)" "$f"

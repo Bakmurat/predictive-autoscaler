@@ -53,6 +53,30 @@ def scored_points() -> List[Tuple[float, float]]:
     return [(float(t), float(u)) for t, u in pts]
 
 
+# The demonstration's recurring day: (start minute, minutes to the end, level in c) of the rises that come back every day.
+# The ordinary day rises by one replica in half an hour, which a rule on the measured rate follows without a shortage;
+# these rises take one minute. Their starts drift by whole minutes from day to day and their levels by a few per cent;
+# their ends are fixed. Once a day, at a minute no other day can tell, a rise comes that only the measured rate can show.
+RECURRING_RISES = ((60, 30, 8.0), (740, 100, 7.0), (860, 100, 7.0), (975, 105, 8.0), (1215, 105, 8.0))
+RECURRING_DRIFT_MIN = 3
+RECURRING_SPREAD = 0.08
+SURPRISE = {"level": 6.0, "minutes": 15, "earliest": 570, "latest": 675}
+
+
+def recurring_minutes(seed: int) -> List[float]:
+    """The recurring day of this seed, per minute, without the minute perturbation. Never above the ordinary peak."""
+    h = 3600.0
+    rng = random.Random(f"c28-recurring-{seed}")
+    u = minute_means([(0, 2.0), (6 * h, 2.0), (9 * h, 8.0), (9 * h, 2.0), (12 * h, 2.0), (12 * h, 3.0), (18 * h, 3.0),
+                      (18 * h, 8.8), (20 * h, 5.0), (20 * h, 3.0), (22 * h, 3.0), (24 * h, 2.0)])
+    for start, minutes, level in RECURRING_RISES:
+        first = start + rng.randint(-RECURRING_DRIFT_MIN, RECURRING_DRIFT_MIN)
+        u[first:start + minutes] = [level * rng.uniform(1 - RECURRING_SPREAD, 1 + RECURRING_SPREAD)] * (start + minutes - first)
+    first = rng.randint(SURPRISE["earliest"], SURPRISE["latest"])
+    u[first:first + SURPRISE["minutes"]] = [SURPRISE["level"]] * SURPRISE["minutes"]
+    return u
+
+
 def minute_means(points: List[Tuple[float, float]]) -> List[float]:
     """Mean u over each minute (exact for piecewise-linear segments; steps fall on minute boundaries)."""
     out = []
@@ -70,10 +94,12 @@ def perturbation(seed: int) -> List[float]:
 
 
 def program(kind: str, seed: int) -> List[float]:
-    """Per-minute demand in units of c: kind 'ordinary' (warm-up, qualification) or 'scored' (challenge day)."""
-    if kind not in ("ordinary", "scored"):
+    """Per-minute demand in units of c: kind 'ordinary' (warm-up, qualification), 'scored' (challenge day) or
+    'recurring' (the demonstration's day with sudden rises, never part of the comparison)."""
+    if kind not in ("ordinary", "scored", "recurring"):
         raise ValueError(f"unknown program {kind!r}")
-    base = minute_means(scored_points() if kind == "scored" else ordinary_points())
+    base = recurring_minutes(seed) if kind == "recurring" else \
+        minute_means(scored_points() if kind == "scored" else ordinary_points())
     m = perturbation(seed)
     return [u * f for u, f in zip(base, m)]
 
