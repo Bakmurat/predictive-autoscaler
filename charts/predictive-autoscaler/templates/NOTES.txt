@@ -6,16 +6,18 @@ New autoscalers run in Recommend mode: they publish recommendations and change n
 spec.mode: Active on each one.
 
 Forecasts come from the statistical engine. There is no training: the forecasting service loads the autoscaler's request
-history from your metrics store once, and then asks only for what is new. An autoscaler uses a forecast only with all of
-these:
+history from your metrics store once, and each day again once a day, or every hour while points are missing in it.
+An autoscaler uses a forecast with all of these:
   spec.prediction.engine: statistical
+  spec.prediction.families: [seasonalNaive]       yesterday's traffic; only this forecast can be judged
   spec.prediction.sampleIntervalSeconds: 60 and spec.prediction.updateIntervalSeconds: 60 (the defaults are too slow)
-  spec.behavior.startup.fallbackDelaySeconds      how long a new pod takes until it is Ready
+  spec.behavior.startup.fallbackDelaySeconds      how long a new pod takes until it is Ready, until 20 starts were measured
   spec.behavior.centralForecast.shortageCost      how many idle replica-minutes one replica-minute of shortage is worth
   spec.metrics.requests.capacityPerReplica        requests per second one replica serves
-and only on days for which the measured days of the last week, at least three, say that it pays (condition
-PredictionReady). With four complete UTC days of history in the store that can be within minutes, otherwise once four
-such days have passed. Until then, and on every other day, the reactive rule applies.
+and only on days for which the last week says that it pays (condition PredictionReady). The operator judges that on the
+demand your metrics store has recorded. It takes three days that were measured and had forecasts, and yesterday must be
+one that was measured. With four complete UTC days in the store it can be within minutes, else after three or four. Until
+then, and on every other day, the reactive rule applies.
 {{- if .Values.operator.useCentralForecast }}
 
 operator.useCentralForecast is true: on those days the forecast may raise the decision.

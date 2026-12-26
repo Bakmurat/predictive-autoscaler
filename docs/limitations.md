@@ -31,6 +31,20 @@ production-ready. Known limits, most important first:
    more than 1 % of the pod time it stays out for a day. The check compares calculated pod counts, not latency, and the
    method was tuned offline on public traces; it is not validated for any release. How to use it:
    [predictive-scaling.md](predictive-scaling.md).
+
+   **What the check does not see** ([the rules](configuration.md#central-forecast-preview)):
+   - A Deployment that is at 0 replicas for more than a tenth of every day never collects evidence, so its forecast is never
+     used. One that is at 0 from Friday evening to Monday morning, in UTC, uses it from Wednesday to Friday at most.
+   - An outage that nobody saw is low demand in the recording, and can make the forecast look better than it is: one before
+     the autoscaler existed, one while the operator was away, or one that the readiness of the pods does not show, such as a
+     broken ingress. What is recorded in one that the operator saw can only keep the forecast out.
+   - Until the operator has watched 20 pod starts within seven days, since the last release and its own last restart, the
+     configured `fallbackDelaySeconds` counts as the start time for all days. With fewer starts it always does. A value that
+     is far too high can let in a forecast that does not pay.
+   - The recorded days are replayed as if every forecast had come in time. When some do not come, the forecast saves less
+     than that. The operator's own comparison keeps it out only after a day on which it lost more than 1 % that way.
+   - With more than about sixteen outages a day fewer than three days are left as evidence, and the forecast is not used.
+   - Where the query or the settings allow no replay there is no evidence, and the forecast is not used.
 7. **One workload per trainer** (engine `legacyLstm`). The training CronJob trains for one PredictiveAutoscaler
    (`TRAINING_TARGET`), on its compiled query. A workload without a model gets no forecast (422) and runs reactive-only.
    Models are keyed by namespace and name. Models from earlier versions carry no query provenance and must be retrained

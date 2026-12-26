@@ -241,7 +241,8 @@ func TestTheVirtualFleetsMeasureGapsByTheTargetsInterval(t *testing.T) {
 		f.at(at)
 		f.reconcile(t)
 		e := f.evidence(t)
-		return []time.Time{f.r.scaleStates[f.req.NamespacedName.String()].demand.since, e.without.state.demand.since, e.with.state.demand.since}
+		return []time.Time{f.r.scaleStates[f.req.NamespacedName.String()].demand.since, e.fleets.without.state.demand.since,
+			e.fleets.with.state.demand.since}
 	}
 	for _, at := range []int{10, 130, 250, 490, 610} { // the measurement at 370 s is missing: one missing is no gap
 		for i, got := range since(at, rateBody(t, "3000")) {

@@ -3,7 +3,6 @@ package controllers
 import (
 	stderrors "errors"
 	"sync"
-	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -110,11 +109,11 @@ var (
 	}, stageLabels)
 	centralDaysGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_central_forecast_evidence_days",
-		Help: "Measured UTC days among the last seven: those the central forecast is judged by today",
+		Help: "Days of evidence for the central forecast among the last seven UTC days: measured for at least 90 % and with a forecast for at least half of the day, in the replay of the recorded demand",
 	}, stageLabels)
 	centralSavedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_central_forecast_shortage_saved_replica_seconds",
-		Help: "Shortage the central forecast saved on those days, and on each of the others on which it lost, in the comparison of two virtual fleets on the measured rate (negative: it caused some)",
+		Help: "Shortage the central forecast saved on those days, and on each of the others on which it lost, in the replay of the recorded demand with two virtual fleets (negative: it caused some)",
 	}, stageLabels)
 	centralExtraGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_central_forecast_extra_replica_seconds",
@@ -341,12 +340,15 @@ func forgetPredictionWindow(ns, name string) {
 }
 
 // recordCentral publishes whether the central forecast may be used now and what the verdict is formed from.
-func recordCentral(ns, name string, inUse bool, e *centralEvidence, now time.Time, shortageCost int32) {
+func recordCentral(ns, name string, inUse bool, e *centralEvidence, shortageCost int32) {
 	forgetCentral(ns, name)
 	centralInUseGauge.WithLabelValues(ns, name).Set(map[bool]float64{true: 1}[inUse])
-	w := e.window(now, shortageCost)
-	centralDaysGauge.WithLabelValues(ns, name).Set(float64(w.measuredDays))
-	if w.measuredDays > 0 {
+	w := centralWindow{}
+	if e.report != nil {
+		w = e.window(e.report.To.Time, shortageCost)
+	}
+	centralDaysGauge.WithLabelValues(ns, name).Set(float64(w.evidenceDays))
+	if w.evidenceDays > 0 {
 		centralSavedGauge.WithLabelValues(ns, name).Set(w.sum.saved)
 		centralExtraGauge.WithLabelValues(ns, name).Set(w.sum.extra)
 	}

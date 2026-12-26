@@ -233,16 +233,14 @@ operator:
   if you rely on the forecast's lead time.
 
 - The CRD carries a revision label (`autoscaling.devkuban.com/crd-revision`). The operator reads it before starting.
-  Revisions: 1 = the first `autoscaling.devkuban.com` schema; 2 = adds `spec.behavior.scaleDown.headroomPercent`;
-  3 = adds `spec.metrics.requests.capacityPerReplica` and deprecates `targetRPS` ([upgrading.md](upgrading.md));
-  4 = adds the forecast contract v2 settings (`spec.prediction.engine` and the keys after it), `spec.behavior.startup`
-  and `status.prediction`; 5 = adds `spec.prediction.families`; 6 = adds `spec.behavior.scaleDown.demandMemorySeconds`;
-  7 = adds `spec.behavior.centralForecast` and `status.centralForecast`; 8 = adds `status.centralForecast.history` and
-  `status.centralForecast.days[].historySeconds`; 9 = adds `observedFrom`, `observedUntil`, `virtualReplicas` and
-  `virtualReplicasWithForecast` to `status.centralForecast`, and `observedSeconds`, `outageSeconds` and `recorded` to its
-  `days[]`.
-  While the installed CRD is older than it needs, the operator starts no controller and does not campaign for
-  leadership: its liveness probe passes and its readiness probe fails, with the reason in the log.
+  Revisions: 1 = the first `autoscaling.devkuban.com` schema; 2 = adds `spec.behavior.scaleDown.headroomPercent`; 3 =
+  adds `spec.metrics.requests.capacityPerReplica` and deprecates `targetRPS` ([upgrading.md](upgrading.md)); 4 = adds
+  the forecast contract v2 settings (`spec.prediction.engine` and the keys after it), `spec.behavior.startup` and
+  `status.prediction`; 5 = adds `spec.prediction.families`; 6 = adds `spec.behavior.scaleDown.demandMemorySeconds`; 10 =
+  adds `spec.behavior.centralForecast` and `status.centralForecast` (7 to 9 were steps of this preview, never released).
+  While the installed CRD is older than it needs, the operator starts no
+  controller and does not campaign for leadership: its liveness probe passes and its readiness probe fails, with the
+  reason in the log.
 - `helm uninstall` keeps the CRD, and with it every PredictiveAutoscaler. Delete the CRD by hand only if you want them
   gone.
 

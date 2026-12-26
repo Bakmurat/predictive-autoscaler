@@ -404,7 +404,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 				st.belowCurrentSince, st.windowDue = time.Time{}, true
 			}
 			if e := r.central[key]; e != nil { // the virtual fleets are to do what the target would
-				e.without.state.belowCurrentSince, e.with.state.belowCurrentSince = time.Time{}, time.Time{}
+				e.fleets.without.state.belowCurrentSince, e.fleets.with.state.belowCurrentSince = time.Time{}, time.Time{}
 			}
 		}
 	}()
@@ -418,16 +418,22 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	if tns := autoscaler.Spec.TargetDeployment.Namespace; tns != "" && tns != autoscaler.Namespace {
 		recordIdentity(autoscaler.Namespace, autoscaler.Name, string(autoscaler.UID), "")
 		return r.updateStatusWithError(ctx, &autoscaler, "CrossNamespaceTarget",
-			fmt.Sprintf("targetDeployment.namespace %q differs from the autoscaler's namespace %q", tns, autoscaler.Namespace), nil)
+			fmt.Sprintf("targetDeployment.namespace %q differs from the autoscaler's namespace %q", tns, autoscaler.Namespace),
+			r.skipCentral(key, &autoscaler, "NotEvaluated", "the target is in another namespace", podCount{absent: true}))
 	}
 
 	// Get target deployment
 	deployment, err := r.getTargetDeployment(ctx, &autoscaler)
 	if err != nil {
 		log.Error(err, "Failed to get target deployment")
-		delete(r.lastReconcileMap, key) // Allow fast retry on error
 		recordIdentity(autoscaler.Namespace, autoscaler.Name, string(autoscaler.UID), "")
-		return r.updateStatusWithError(ctx, &autoscaler, "DeploymentNotFound", err.Error(), nil)
+		var central *centralOutcome
+		if !errors.IsNotFound(err) || autoscaler.Spec.CentralForecast() == nil {
+			delete(r.lastReconcileMap, key) // Allow fast retry on error
+		} else { // the time of this look is in the status: without the throttle the event of its write would bring the next one
+			central = r.skipCentral(key, &autoscaler, "NotEvaluated", "the target Deployment is not there", podCount{absent: true})
+		}
+		return r.updateStatusWithError(ctx, &autoscaler, "DeploymentNotFound", err.Error(), central)
 	}
 	recordIdentity(autoscaler.Namespace, autoscaler.Name, string(autoscaler.UID), string(deployment.UID))
 	currentReplicas := *deployment.Spec.Replicas
@@ -462,7 +468,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		log.Info("A pod that is not Ready does not show whether it was Ready before; counting it as a pending start",
 			"pod", startup.PendingPod, "pendingSeconds", *startup.Pending)
 	}
-	outage := inOutage(deployment.Status.ReadyReplicas, startup.Lost, currentReplicas)
+	pods := podCount{ready: deployment.Status.ReadyReplicas, lost: startup.Lost, current: currentReplicas}
 	var central *centralOutcome // nil without spec.behavior.centralForecast
 
 	// --- METRIC SOURCE ---
@@ -472,9 +478,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	if err != nil {
 		autoscaler.Status.MetricSource = nil
 		delete(r.predictionCache, key)
-		if autoscaler.Spec.CentralForecast() != nil {
-			central = r.idleCentral(key, &autoscaler, "the metric query is invalid", outage)
-		}
+		central = r.skipCentral(key, &autoscaler, "NotEvaluated", "the metric query is invalid", pods)
 		return r.updateStatusWithError(ctx, &autoscaler, "InvalidMetricQuery", err.Error(), central)
 	}
 	if st := r.getOrCreateScaleState(key); st.signal != compiled.SHA256 {
@@ -589,7 +593,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	centralSet := useV2 && autoscaler.Spec.CentralForecast() != nil
 	if centralSet {
 		if reason, detail := centralGap(v2out, capacityOK && autoscaler.Status.MetricSource != nil, paused); reason != "" {
-			v2out.central = r.interruptCentral(key, &autoscaler, reason, detail, outage)
+			v2out.central = r.skipCentral(key, &autoscaler, reason, detail, pods)
 		} else {
 			var rate *float64
 			if needMeasured {
@@ -599,15 +603,15 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 				Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM, HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(),
 				MaxExtraReplicas: v2out.Settings.ExtraMaxReplicas, MaxExtraPercent: v2out.Settings.ExtraMaxPercent,
 				DemandMemorySeconds:     autoscaler.Spec.ScaleDownDemandMemorySeconds(),
-				DecisionIntervalSeconds: int32(decisionInterval / time.Second)}, currentReplicas, rate, outage)
+				DecisionIntervalSeconds: int32(decisionInterval / time.Second)}, pods, rate)
 		}
 		if central = v2out.central; central.Use {
 			dec.ForecastStatus = "used"
 		} else if dec.ForecastStatus == "used" {
 			dec.ForecastStatus = "not_eligible" // the eligible bound is not what this autoscaler asked for
 		}
-	} else if autoscaler.Spec.CentralForecast() != nil {
-		central = r.idleCentral(key, &autoscaler, "forecasting is switched off", outage)
+	} else {
+		central = r.skipCentral(key, &autoscaler, "NotEvaluated", "forecasting is switched off", pods)
 	}
 	if useV2 && capacityOK && dec.ForecastStatus != "used" {
 		_, reason, detail := v2out.readiness(capacityOK, mode)
@@ -894,7 +898,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			forgetPredictionWindow(ns, name)
 		}
 		if central != nil {
-			recordCentral(ns, name, central.Use, r.central[key], r.now(), autoscaler.Spec.CentralForecast().ShortageCost)
+			recordCentral(ns, name, central.Use, r.central[key], autoscaler.Spec.CentralForecast().ShortageCost)
 		} else {
 			forgetCentral(ns, name)
 		}
@@ -1947,7 +1951,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		set("TelemetryAvailable", false, "MetricsUnavailable", msg)
 	}
 	if in.forecastStatus == "used" {
-		set("ForecastAvailable", true, "Used", "a forecast was used in the decision")
+		set("ForecastAvailable", true, "Used", forecastUsed)
 	} else {
 		reason, msg := forecastReasons[in.forecastStatus], "forecast status: "+in.forecastStatus
 		if reason == "" {
@@ -2212,8 +2216,11 @@ func shorten(msg string, limit int) string {
 	return msg[:cut] + marker
 }
 
+const forecastUsed = "a forecast was used in the decision" // of ForecastAvailable
+
 // updateStatusWithError records a failed reconcile (Ready=False, transition time preserved). When it got as far as the evidence of
-// the central forecast (central), that is published too: only the status survives a restart.
+// the central forecast (central), that is published too: only the status survives a restart. What is said about the forecast elsewhere
+// says the same then, and no longer what the decision before found.
 func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 	ctx context.Context,
 	autoscaler *autoscalerv1alpha1.PredictiveAutoscaler,
@@ -2224,12 +2231,23 @@ func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 	before := autoscaler.Status.DeepCopy()
 	autoscaler.Status.ObservedGeneration = autoscaler.Generation
 	autoscaler.Status.Mode = autoscaler.Spec.EffectiveMode()
-	for _, c := range []string{"Ready", "ScalingActive"} {
-		meta.SetStatusCondition(&autoscaler.Status.Conditions, metav1.Condition{Type: c, Status: metav1.ConditionFalse,
-			Reason: reason, Message: conditionMessage(message), ObservedGeneration: autoscaler.Generation})
+	set := func(t string, ok bool, reason, msg string) {
+		meta.SetStatusCondition(&autoscaler.Status.Conditions, metav1.Condition{Type: t, Reason: reason, Message: conditionMessage(msg),
+			Status:             map[bool]metav1.ConditionStatus{false: metav1.ConditionFalse, true: metav1.ConditionTrue}[ok],
+			ObservedGeneration: autoscaler.Generation})
 	}
+	set("Ready", false, reason, message)
+	set("ScalingActive", false, reason, message)
 	if central != nil || autoscaler.Spec.CentralForecast() == nil {
 		autoscaler.Status.CentralForecast = central.status()
+	}
+	if p := autoscaler.Status.Prediction; p != nil && central != nil {
+		ready, why, detail := central.readiness(autoscaler.Spec.EffectiveMode())
+		p.Eligible, p.Reason = ready, why
+		if set("PredictionReady", ready, why, detail); ready {
+			why, detail = "Used", forecastUsed
+		}
+		set("ForecastAvailable", ready, why, detail)
 	}
 	if !statusEqual(before, &autoscaler.Status) {
 		wctx, cancel := context.WithTimeout(ctx, scaleWriteTimeout)

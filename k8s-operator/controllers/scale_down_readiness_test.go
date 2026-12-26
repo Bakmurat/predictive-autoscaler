@@ -350,7 +350,7 @@ func TestTheVirtualFleetsWaitAsTheTargetDoes(t *testing.T) {
 			if err := f.r.Get(context.Background(), types.NamespacedName{Namespace: f.req.Namespace, Name: good.TargetDeployment.Name}, &dep); err != nil {
 				t.Fatal(err)
 			}
-			if e := f.evidence(t); e.without.count != *dep.Spec.Replicas || e.with.count < e.without.count {
+			if e := f.evidence(t).fleets; e.without.count != *dep.Spec.Replicas || e.with.count < e.without.count {
 				t.Errorf("%s, minute %d: the target has %d pods, the virtual fleets %d and %d", name, m, *dep.Spec.Replicas, e.without.count, e.with.count)
 			}
 			counts = append(counts, *dep.Spec.Replicas)

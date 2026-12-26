@@ -36,82 +36,55 @@ The sections below say what changed. The steps are always the same:
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
 
-## What counts as evidence for the central forecast (CRD revision 9)
+## Central forecast, preview (CRD revision 10)
 
-This concerns autoscalers with `behavior.centralForecast`. The last two points concern others, too: the one about removing
-pods every autoscaler, and the one about the start of decisions every one with engine `statistical`. There is no new spec
-field. Revision 9 adds `observedFrom`, `observedUntil`, `virtualReplicas` and `virtualReplicasWithForecast` to
-`status.centralForecast`, and `observedSeconds`, `outageSeconds` and `recorded` to its `days[]`. Apply the CRD before the
-operator, as for every revision: an older one would drop these fields, so the operator waits, unready, until revision 9 is
-installed.
+Revision 10 adds `spec.behavior.centralForecast` and `status.centralForecast`: a forecast's central value may raise a
+decision, on days for which the operator's own evidence says that it pays
+([configuration.md](configuration.md#central-forecast-preview), step by step in
+[predictive-scaling.md](predictive-scaling.md)). Apply the CRD before the operator, as for every revision: an older one
+would drop these fields, so the operator waits, unready, until revision 10 is installed. Revisions 7 to 9 were previews of
+it: a cluster that ran one of them begins its evidence anew.
 
-- **The evidence starts again once**, because its days are counted in another way: each second once, on its own day, and
-  the last minute of a day not at all ([configuration.md](configuration.md#central-forecast-preview)). The rule for scaling
-  down has changed too (below), and the evidence of one rule says nothing about another. Where the recorded demand can be
-  replayed, it is there again within two decisions. Otherwise the forecast is out until enough days are collected.
-- **What the operator saw itself is no longer replaced by a replay.** A day that it missed for some hours used to be filled
-  from the metrics store. It now keeps what was seen, and does not count when more than a tenth is missing. A day that the
-  operator missed whole is replayed as before.
-- **Yesterday has to be known.** The forecast stays out on the day after one that was measured for less than 90 %. After a
-  day that the operator missed whole it waits for the replay.
-- **A loss counts, however little of its day is known.** A day that was measured for less than 90 % used to say nothing.
-  What the forecast lost on it now counts in the week. And when more than 864 seconds of a day that the operator watched
-  are missing, the replay of the whole day (`recorded`) is judged instead if the forecast did worse in it. So a forecast
-  that was used until now may be out for up to a week: the message then says `NoNetBenefit`.
-- **An outage that the evidence did not see is no longer taken for low demand.** This is about a quarter of the pods or more
-  that were out of service for more than 864 seconds of a day, before the evidence started again, or while the query was
-  invalid or forecasting switched off. Whatever the settings, the target or the query are later, a replay of that day then
-  counts only against the forecast, and the forecast stays out on the day after it. When the evidence has seen the outage, that
-  time is not compared, and the rest of the day counts, unless the forecast did worse in the recording of the whole day.
-- **Queries with `delta` or `idelta` are no longer replayed**: next to a gap in the samples VictoriaMetrics answers them
-  differently for a past time. Write the rate with `rate`, in [your store's form](configuration.md#the-request-rate-query).
-  Another query starts the evidence again, too.
-- **Pods that a forecast asked for no longer go with the first decision without one.** After a peak, when the count was
-  already above what the forecast asked for, a missing forecast could remove pods that it had wanted a minute before. No
-  step now goes below the highest count that a decision of the last five minutes asked for within the present
-  `maxReplicas`. After that the pods go step by step, so a wrong forecast can cost more than five minutes. And the five
-  minutes for which the need must stay below the count start again after a time without decisions, as with an invalid query
-  or a missing Deployment. This holds for every autoscaler, whatever its engine. The ledger and
-  `predictive_autoscaler_decision_action` have a new action, `hold_recent_decision`, for what was asked for.
-- **Decisions now start at the multiples of the decision interval**, so that a live day and a replayed one see the same
-  rates. With `prediction.updateIntervalSeconds: 120` on a grid of 60 seconds these are the even minutes.
+Nothing changes for an autoscaler that does not set `behavior.centralForecast`. For one that does:
 
-## Evidence from history for the central forecast (CRD revision 8)
+- **The API server accepts it only** with `prediction.engine: statistical`, and with `prediction.sampleIntervalSeconds` and
+  `prediction.updateIntervalSeconds` of 60 (up to 120 each). Both are 300 when absent, so write them out.
+- **No decision uses it** unless the operator is installed with `operator.useCentralForecast: true`. Without that the
+  evidence is only collected and published.
+- **It can act within minutes.** The demand that your metrics store already holds is the evidence. So with
+  `spec.mode: Active`, `prediction.families: [seasonalNaive]`, four complete UTC days in the store and an operator that is
+  released for it, a central forecast that paid for itself on these days raises the replica count from the decision after
+  the first forecast on, usually the third. The limits are the predictive-extra cap (2 replicas or 50 % by default) and
+  `maxReplicas`. To read the report first, set `spec.mode: Recommend`.
+- **It needs `prediction.families: [seasonalNaive]` and `prediction.historyDays` of 9 or more** (14 when absent). With other
+  values the recorded demand cannot be judged, the forecast is not used, and the message says so.
+- **The forecasting service needs this release too** (`POST /v2/history`). With an older one there is no evidence, and the
+  message says so.
+- **The look-ahead comes back after a slow start.** Without `behavior.centralForecast` it keeps the longest value it ever
+  had, as before.
+- **Check `behavior.startup.fallbackDelaySeconds`** before every upgrade of the operator: the new process has not measured
+  a start yet, so the forecast is judged with this value until it knows 20. It should be [close to what your pods
+  take](predictive-scaling.md#how-long-a-pod-takes-to-start).
 
-**Before you apply this CRD, look at the autoscalers that set `behavior.centralForecast`.** Revision 8 accepts it only
-with `prediction.engine: statistical`, `prediction.sampleIntervalSeconds: 60` and `prediction.updateIntervalSeconds: 60`
-(up to 120 each). Revision 7 took it without them. An autoscaler like that goes on running, but the API server then
-refuses every change of its spec that does not set all three as well, even `mode: Recommend`. So set them first. The
-evidence collected under revision 7 no longer counts, and starts again.
+## Steps down after a forecast, and the minute of a decision (behaviour change)
 
-Revision 8 adds `status.centralForecast.history` and, in `status.centralForecast.days[]`, `historySeconds` and
-`replicaSeconds`: the evidence for a central forecast can come from the demand the metrics store already holds
-([configuration.md](configuration.md#evidence-from-the-recorded-demand)). There is no new spec field. Apply the CRD
-before the operator, as for every revision: an older one would drop these fields, so the operator waits, unready, until
-revision 8 is installed. The forecasting service needs this release too (`POST /v2/history`); with an older one the live
-days are collected as before, and the message says so.
-
-**The verdict takes the last seven days** instead of three, and keeps the forecast out of a day after one on which it
-lost. It needs at least three days that were measured and had a forecast for at least half of the time, so the first day
-of a new workload no longer counts ([configuration.md](configuration.md#central-forecast-preview)).
-
-**The look-ahead comes back after a slow start** when `spec.behavior.centralForecast` is set. Until now it kept the
-longest value it ever had. An autoscaler that still looks further ahead than its pods need returns to the shorter time
-with the first decision after the upgrade.
-
-**An autoscaler may start predicting minutes after the upgrade.** This concerns only an autoscaler that has all four:
-`spec.mode: Active`, `spec.behavior.centralForecast`, `prediction.families: [seasonalNaive]`, and an operator installed
-with `operator.useCentralForecast: true`. Until now it needed three live days of evidence. Now the recorded days count,
-and a central forecast that paid for itself on them raises the replica count from the second decision on. The limits do
-not change: the predictive-extra cap (2 replicas or 50 % by default) and `maxReplicas`. To read the report first, set
-`spec.mode: Recommend` before you upgrade.
+- **Pods that a forecast asked for no longer go with the first decision without one.** This holds for every autoscaler,
+  whatever its engine. After a peak, when the count was already above what the forecast asked for, a missing forecast could
+  remove pods that it had wanted a minute before. No step now goes below the highest count that a decision of the last five
+  minutes asked for within the present `maxReplicas`. After that the pods go step by step, so a wrong forecast can cost more
+  than five minutes. And the five minutes for which the need must stay below the count start again after a time without
+  decisions, as with an invalid query or a missing Deployment. The ledger and `predictive_autoscaler_decision_action` have a
+  new action, `hold_recent_decision`, for what was asked for.
+- **Decisions of engine `statistical` now start at the multiples of the decision interval.** With
+  `prediction.updateIntervalSeconds: 120` on a grid of 60 seconds these are the even minutes.
 
 ## Statistical engine: the history is read once, short gaps are bridged (no new CRD revision)
 
 This concerns only autoscalers with `engine: statistical`.
 
 - **Much smaller queries.** The forecasting service read the whole history again for every request: 20,160 points a
-  minute with 14 days and a 60-second step. It now keeps the history in memory and asks only for what is new
+  minute with 14 days and a 60-second step. It now keeps the history in memory, reads each day again once a day (every
+  hour while points are missing in it), and otherwise asks only for what is new
   ([numbers](configuration.md#what-the-statistical-service-reads-from-the-metrics-store)). After the upgrade, and after
   every restart of the service, the history is loaded once, in one query per day. Until then decisions are reactive and
   `PredictionReady` says how many days are loaded.
@@ -125,7 +98,7 @@ This concerns only autoscalers with `engine: statistical`.
   has a new recipe name, `seasonal-naive/daily/v2`, and old results do not count for it. A forecast that was `Trusted`
   has to earn it again: **about three days with the validated configuration, and decisions are reactive meanwhile**. A
   trusted statistical (E1) forecast waits with it. The evidence for a [central
-  forecast](configuration.md#central-forecast-preview) is the operator's own and goes on.
+  forecast](configuration.md#central-forecast-preview) is the operator's own and has nothing to do with it.
 - **`PredictionReady` shows the forecasting service's own reason** when the service cannot answer:
   `HistoryInsufficient`, `StateUnavailable`, `LeadInsufficient` or `IdentityMismatch`. Until now all of them were
   `DataUnavailable`. If you have alerts or dashboards of your own on
@@ -135,14 +108,6 @@ This concerns only autoscalers with `engine: statistical`.
 answers until the first forecast it made itself has its outcome, which takes the lead and the settlement time (about
 twelve minutes with a lead of ten). After that it answers HTTP 500 and decisions are reactive. Move
 `/state/journal.sqlite*` away on its volume and restart it. It then starts without evidence.
-
-## Central forecast, preview (CRD revision 7)
-
-Revision 7 adds `spec.behavior.centralForecast` and `status.centralForecast`
-([configuration.md](configuration.md#central-forecast-preview)). Apply the CRD before the operator, as for every
-revision. Nothing changes for an autoscaler that does not set it, and no decision uses a central forecast unless the
-operator is installed with `operator.useCentralForecast: true`. An autoscaler that sets it needs engine `statistical` and
-the intervals named there; from revision 8 on the API server refuses it otherwise.
 
 ## A target that cannot serve is not scaled down (behaviour change)
 
@@ -200,12 +165,12 @@ Revision 4 adds the statistical engine's settings (`spec.prediction.engine` and 
 waits, unready, on an older one). Autoscalers without `engine: statistical` behave exactly as before.
 
 An autoscaler switched to `engine: statistical` needs a startup budget for its forecasts to count: set
-`spec.behavior.startup.fallbackDelaySeconds` to a conservative scale-out-to-Ready time, or let the operator measure 20
-starts. It also reads the target's ReplicaSets and pods (`get`/`list`) to measure starts and to report
-`ScaleOutBlocked`. The chart grants these with a new role, `<release>-operator-targets`, bound like the write role (only
-in `operator.watchNamespaces` when set); the plain manifests in `k8s-manifests/` grant them cluster-wide. Where they are
-not granted it reports `PodsUnreadable` and uses only the configured budget. Switching back (`engine: legacyLstm` or no
-engine) returns to the v1 path; `status.prediction` and `PredictionReady` are removed.
+`spec.behavior.startup.fallbackDelaySeconds` to the time from scale-out to Ready that nine of ten of your starts need,
+or let the operator measure 20 starts. It also reads the target's ReplicaSets and pods (`get`/`list`) to measure starts
+and to report `ScaleOutBlocked`. The chart grants these with a new role, `<release>-operator-targets`, bound like the
+write role (only in `operator.watchNamespaces` when set); the plain manifests in `k8s-manifests/` grant them
+cluster-wide. Where they are not granted it reports `PodsUnreadable` and uses only the configured budget. Switching back
+(`engine: legacyLstm` or no engine) returns to the v1 path; `status.prediction` and `PredictionReady` are removed.
 
 ## capacityPerReplica replaces the hidden defaults
 

@@ -210,8 +210,8 @@ func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 }
 
 // What the operator publishes about the central forecast is accepted by the API server and stored whole: what it saw while there
-// is no lead, and so no basis, and the days after the clock stepped back over midnight. It keys the days by date, so a date in the
-// list twice would cost the autoscaler its whole status.
+// is no lead, and so no basis, the days after the clock stepped back over midnight, and the longest lists. It keys the days by date,
+// so a date in the list twice would cost the autoscaler its whole status.
 func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	f, _, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -234,30 +234,59 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		now = now.Add(time.Minute)
 		reconcileOnce(t, f.r, f.req)
 	}
-	if st := read().Status.CentralForecast; st == nil || st.Reason != "NotEvaluated" || st.Basis != "" || len(st.Days) != 1 ||
-		st.Days[0].ObservedSeconds != 60 || !equality.Semantic.DeepEqual(publishedEvidence(st, now).status(false, st.Reason, st.Message), st) {
+	if st := read().Status.CentralForecast; st == nil || st.Reason != "NotEvaluated" || st.Basis != "" || len(st.Days) != 0 || !st.LastLook.Time.Equal(now) ||
+		!equality.Semantic.DeepEqual(publishedEvidence(st, now).status(false, st.Reason, st.Message), st) {
 		t.Fatalf("status.centralForecast without a lead: %+v", st)
 	}
 
 	now = time.Date(2026, 12, 25, 0, 1, 0, 0, time.UTC)
 	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
-	e := &centralEvidence{basis: "b", begin: now, without: newShadowFleet(now, 1), with: newShadowFleet(now, 2), days: goodDays(now, 1, 1)}
-	for _, minutes := range []int{0, 1, -5, 1, 1, 1, 1, 1, 1} {
-		now, e.outage = now.Add(time.Duration(minutes)*time.Minute), minutes == 1
-		e.step(r, policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, f64(1200), nil)
+	e := &centralEvidence{basis: "b", fleets: shadowPair{without: newShadowFleet(now, 1), with: newShadowFleet(now, 2)}}
+	e.know(now, goodDays(now, 1, 1))
+	step := func(minutes int, pods podCount) {
+		now = now.Add(time.Duration(minutes) * time.Minute)
+		e.step(r, policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, pods, f64(1200), f64(20))
 	}
+	for _, minutes := range []int{0, 1, 1, -5, 1, 1, 1, 1, 1, 1, 1} {
+		step(minutes, podCount{ready: 2, current: 2})
+	}
+	step(1, podCount{ready: 1, lost: 1, current: 2})
 	update := func(st *autoscalerv1alpha1.CentralForecastStatus) error {
 		pa := read()
 		pa.Status.CentralForecast = st
 		return f.c.Status().Update(ctx, pa)
 	}
-	st := e.status(false, "EvidenceCollecting", "")
-	if err := update(st); err != nil || len(st.Days) != 4 || st.Days[2].OutageSeconds != 120 || st.Days[3].OutageSeconds != 240 {
-		t.Fatalf("after the clock stepped back: %v, %+v", err, st.Days)
+	accepted := func(what string) *autoscalerv1alpha1.CentralForecastStatus {
+		st := e.status(false, "EvidenceCollecting", "")
+		if err := update(st); err != nil {
+			t.Fatalf("%s: %v, %+v", what, err, st)
+		}
+		if again := publishedEvidence(read().Status.CentralForecast, now).status(false, "EvidenceCollecting", ""); !equality.Semantic.DeepEqual(again, st) {
+			t.Fatalf("%s, after a restart: %+v, was %+v", what, again, st)
+		}
+		return st
 	}
-	if again := publishedEvidence(read().Status.CentralForecast, now).status(false, "EvidenceCollecting", ""); st.VirtualReplicas != 2 ||
-		!st.ObservedUntil.Time.Equal(now) || !equality.Semantic.DeepEqual(again, st) {
-		t.Fatalf("after a restart: %+v, was %+v", again, st)
+	if st := accepted("after the clock stepped back"); len(st.Days) != 3 || len(st.Live) != 2 || st.Live[1].MeasuredSeconds != 300 || st.VirtualReplicas != 2 ||
+		!st.InOutage || len(st.Outages) != 1 || !st.LastLook.Time.Equal(now) {
+		t.Fatalf("%+v", st)
+	}
+	for range 2 * centralMaxOutages { // an outage every five hours, after which some minutes are compared
+		step(1, podCount{ready: 1, lost: 1, current: 2})
+		for range 5 {
+			step(1, podCount{ready: 2, current: 2})
+		}
+		step(300, podCount{ready: 2, current: 2})
+	}
+	h := &centralHistory{Start: (now.Unix()/60 - 10*1440) * 60, Interval: 60, RPS: make([]*float64, 10*1440), Base: make([]*float64, 10*1440)}
+	e.take(h, 60, 120)
+	accepted("the report of a recording without a rate")
+	for i := range h.RPS {
+		h.RPS[i] = f64(10)
+	}
+	e.take(h, 60, 120)
+	st := accepted("the longest lists")
+	if len(st.Days) != centralWindowDays || len(st.Live) != 2 || len(st.Outages) != centralMaxOutages {
+		t.Fatalf("setup: %d days, %d live, %d outages", len(st.Days), len(st.Live), len(st.Outages))
 	}
 	st.Days[2].Date = st.Days[3].Date
 	if err := update(st); err == nil {
@@ -319,7 +348,8 @@ func TestEnvtestV2SchemaValidates(t *testing.T) {
 	}
 }
 
-// The evidence and the report of a replay as the API server stores them: the CRD has every field and accepts the values.
+// The evidence and the report of a replay as the API server stores them: the CRD has every field and accepts the values. The longest recording has
+// 28 days. It is replayed from its first midnight on, so the report never has more dates than that, and the CRD allows no more.
 func TestEnvtestCentralHistoryIsStored(t *testing.T) {
 	f, stub, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -364,7 +394,8 @@ func TestEnvtestCentralHistoryIsStored(t *testing.T) {
 	if string(got) != string(want) || len(st.History.Days) != 28 {
 		t.Fatalf("stored report (%d days)\n%s\nwant\n%s", len(st.History.Days), got, want)
 	}
-	if len(st.Days) != 8 || st.Days[0].HistorySeconds != 86340 || st.Days[0].ReplicaSeconds < 86340 || st.Reason != "NotReleased" {
+	if len(st.Days) != 7 || st.Days[0].MeasuredSeconds != 86340 || st.Days[0].ForecastSeconds != 86340 || st.Days[0].ReplicaSeconds < 86340 ||
+		len(st.Live) != 1 || st.Live[0].MeasuredSeconds != 60 || st.Reason != "NotReleased" {
 		t.Fatalf("stored evidence: %+v", st)
 	}
 }

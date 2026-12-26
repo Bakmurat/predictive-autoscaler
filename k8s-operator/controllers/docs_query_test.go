@@ -60,12 +60,8 @@ func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 				t.Errorf("%s: %s: %v", page, q, err)
 				continue
 			}
-			want := ""
-			if strings.Contains(q, "offset") { // the page says so
-				want = "offset"
-			}
-			if got := notReplayable(compiled.Query); got != want {
-				t.Errorf("%s: %s: not replayable for %q, want %q", page, q, got, want)
+			if got := notReplayable(compiled.Query); got != "" {
+				t.Errorf("%s: %s: not replayable for %q", page, q, got)
 			}
 		}
 		if checked < least {

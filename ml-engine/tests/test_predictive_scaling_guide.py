@@ -7,11 +7,16 @@ the autoscaler and the patches (schema and CEL rules) is tested on a real one:
 k8s-operator/controllers/docs_envtest_test.go."""
 
 import json
+import operator
 import os
+import random
 import re
 import shutil
 import subprocess
 import textwrap
+from collections import Counter
+from datetime import date as day
+from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
 
@@ -363,6 +368,27 @@ def test_the_form_for_victoriametrics_while_pods_come_and_go(tmp_path, change, e
         vmalert(tmp_path, 5, series, [(f"max_over_time((sum(rate(http_requests_total{{{LABELS}}}[{range_}s])) / 40)[{end - at}s:5s]) >= bool 1.9", end, [1])])
 
 
+def test_what_the_reference_says_of_replayable_queries_is_true_for_victoriametrics(tmp_path):
+    """The service asks for the past with a step of 60 s, the operator for now without one: VictoriaMetrics takes 5 minutes then."""
+    said = re.search(r"^- A query that gives for a past time .*?\n\n", (DOCS / "configuration.md").read_text(), re.M | re.S)[0]
+    same = ["sum(rate(x[2m])) and count(last_over_time(x[30s]))", "max_over_time(rate(x[1m])[30m:1m])"]
+    other = ["rate(x)", "rate(x[5i])", "max_over_time(rate(x[1m])[30m])", "rate(x[1m] + y)"]
+    assert [q for q in re.findall(r"`([^`]+)`", said) if "(" in q] == [same[0], *other] and "`[30m:1m]`" in said
+    queries = same + [same[0].replace("]", "] offset 30s")] + other
+    (tmp_path / "rules.yaml").write_text(json.dumps({"groups": [
+        {"name": name, "interval": "1m", "params": params, "rules": [{"record": f"{name}{i}", "expr": f"sum({q})"} for i, q in enumerate(queries)]}
+        for name, params in (("past", {"step": ["60s"], "max_lookback": ["5m"]}), ("live", {}))]}))
+    (tmp_path / "t.yaml").write_text(json.dumps({"rule_files": ["rules.yaml"], "evaluation_interval": "1m", "tests": [{
+        "interval": "15s", "input_series": [{"series": "x", "values": "0+10x248 3480+1000x3 6490+10x300"}, {"series": "y", "values": "0+1x560"}],     # a burst
+        "metricsql_expr_test": [{"expr": f"max_over_time((abs(sum(past{i}) - sum(live{i})) > bool 0.000001)[40m:1m])", "eval_time": "90m",
+                                 "exp_samples": [{"labels": "{}", "value": int(q in other)}]} for i, q in enumerate(queries)]}]}))
+    if not shutil.which("vmalert-tool"):
+        assert os.environ.get("PROMQL_ENGINES_REQUIRED") != "1", "vmalert-tool not found"
+        pytest.skip("vmalert-tool not found")
+    p = subprocess.run(["vmalert-tool", "unittest", "--files", str(tmp_path / "t.yaml")], capture_output=True, text=True, timeout=120)
+    assert p.returncode == 0, p.stdout + p.stderr
+
+
 def test_the_reference_gives_each_store_its_own_form():
     text = section(DOCS / "configuration.md", "### The request-rate query")
     for store, form in (("Prometheus", PROMETHEUS), ("VictoriaMetrics", VICTORIAMETRICS)):
@@ -441,94 +467,298 @@ def test_an_upgrade_begins_with_new_images_and_ends_with_a_look_at_the_pods():
     assert set(re.findall(r"^docker .*$", commands, re.M)) == set(re.findall(r"^docker .*$", built, re.M))
 
 
-def test_the_upgrade_notes_say_what_revision_8_newly_refuses():
+# --- the evidence for the central forecast -------------------------------------------------------------------------
+# The rules are the operator's (k8s-operator/controllers/central_forecast.go). The Go side checks the sum of the guide against its
+# verdict (TestTheSumInTheGuideIsTheVerdict); here the words of the pages are followed as a reader follows them.
+
+CENTRAL = CRD["properties"]["status"]["properties"]["centralForecast"]["properties"]
+WORDS = {"one": 1, "two": 2, "three": 3, "seven": 7}
+COMPARE = {"below": operator.lt, "more than": operator.gt, "or more": operator.ge, "above": operator.gt}
+NUMBERS = ("shortageSavedSeconds", "extraReplicaSeconds", "measuredSeconds", "forecastSeconds", "replicaSeconds")       # of a day
+
+
+def said(path, heading):
+    return " ".join(section(path, heading).split())
+
+
+def constant(name, file="central_forecast.go"):
+    """A number of the operator's code, a duration in seconds."""
+    (text,) = re.findall(rf"^\s*{name}\s+= ([^/\n]+?)\s*(?://.*)?$", (CONTROLLERS / file).read_text(encoding="utf-8"), re.M)
+    for unit, value in (("time.Second", "1"), ("time.Minute", "60"), ("time.Hour", "3600")):
+        text = text.replace(unit, value)
+    assert re.fullmatch(r"[\d.*+ ]+", text), f"{name} = {text}"
+    return eval(text)  # noqa: S307 - digits and * and + only
+
+
+def printed(status, days):
+    """What the guide's command prints of a status: kubectl's JSONPath, as far as the command uses it. The page gives it for `days` and says
+    that it works for `live`."""
+    (command,) = re.findall(r" -o jsonpath='(\{range \.status\.centralForecast\.days.*)'$", PAGE.read_text(), re.M)
+    line = re.fullmatch(r"\{range \.status\.centralForecast\.days\[\*\]\}(.*)\{\"\\n\"\}\{end\}", command)[1]
+    assert set(re.findall(r"\{\.(\w+)\}", line)) == {"date", *NUMBERS} == set(CENTRAL[days]["items"]["properties"]), "every field of a day"
+    return [re.sub(r"\{\.(\w+)\}", lambda m: str(d[m[1]]), line) for d in status[days]]
+
+
+DAY_LINE = re.compile(r"(\S+) saved=(-?\d+) extra=(-?\d+) measured=(\d+) forecast=(\d+) pods=(\d+)")
+
+
+def as_the_guide_says(lines, live, price, today):
+    """Follows "Add it up yourself" word for word. Every number and every comparison is taken from the text."""
+    text = said(PAGE, "## 5. Read the status")
+    text = text[text.index("**Add it up yourself:**"):]
+    number = r"([\d,]+|[a-z]+)"
+
+    def told(pattern):
+        (found,) = re.findall(pattern, text)
+        return [COMPARE.get(w) or WORDS.get(w) or int(w.replace(",", "")) for w in ([found] if isinstance(found, str) else found)]
+    (days,) = told(rf"Take all lines\. They are the {number} days before today, in UTC\.")
+    few, least, less, half, lost = told(rf"Leave out each day with `measured` (below) {number} \(90 % of the day\) or `forecast` (below) {number} "
+                                        r"\(half of it\), unless the forecast lost on it: `extra` is (more than) `shortageCost` x `saved`\.")
+    (pays,) = told(r"The forecast pays when `shortageCost` x the sum of `saved` is (more than) the sum of `extra`\.")
+    enough, whole, much, share, most = told(rf"At least {number} of the seven days have `measured` of {number} (or more) and `forecast` of {number} "
+                                            r"(or more)\.")
+    known, reached = told(rf"- `measured` of yesterday is {number} (or more)\.")
+    percent, above = told(rf"Yesterday alone did not lose more than {number} % of its `pods`: `extra` - `shortageCost` x `saved` is not (above) that\.")
+    seen, saw = told(r"The same holds for yesterday as the operator saw it itself\. .*? with `live` in the place of `days`\. "
+                     rf"It counts when `measured` of yesterday is {number} (or more) there\.")
+
+    def rows(printed_lines):
+        found = [DAY_LINE.fullmatch(line).groups() for line in printed_lines]
+        return {day.fromisoformat(date): [int(n) for n in numbers] for date, *numbers in found}
+    week, own, yesterday = rows(lines), rows(live), today - timedelta(days=1)
+    assert len(week) == len(lines) and all(1 <= (today - d).days <= days for d in week)
+    left = [(s, x) for s, x, m, f, _ in week.values() if not (few(m, least) or less(f, half)) or lost(x, price * s)]
+    sums = sum(s for s, _ in left), sum(x for _, x in left)
+
+    def lost_alone(row):
+        s, x, _, _, p = row
+        return above(100 * (x - price * s), percent * p)
+    last, itself = week.get(yesterday, [0] * 5), own.get(yesterday, [0] * 5)
+    if sum(much(m, whole) and most(f, share) for _, _, m, f, _ in week.values()) < enough or not reached(last[2], known):
+        return "EvidenceCollecting", sums
+    stays_out = lost_alone(last) or saw(itself[2], seen) and lost_alone(itself)
+    return "NetBenefit" if pays(price * sums[0], sums[1]) and not stays_out else "NoNetBenefit", sums
+
+
+def the_rule(status, price, today, live=True):
+    """The verdict of a UTC day: from the seven days before it, and from what the operator saw itself on the last of them."""
+    ago = {n: [d for d in status[n] if d["date"] == str(today - timedelta(days=1))] for n in ("days", "live")}
+    loss = {d["date"]: d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"] for d in status["days"]}
+    known = {d["date"] for d in status["days"] if d["measuredSeconds"] >= 0.9 * 86400}
+    evidence = {d["date"] for d in status["days"] if d["date"] in known and d["forecastSeconds"] >= 0.5 * 86400}
+    if len(evidence) < 3 or not known & {d["date"] for d in ago["days"]}:
+        return "EvidenceCollecting"
+    if sum(v for d, v in loss.items() if d in evidence or v > 0) >= 0:
+        return "NoNetBenefit"
+    alone = ago["days"] + [d for d in ago["live"] if live and d["measuredSeconds"] >= 0.9 * 86400]
+    return "NoNetBenefit" if any(100 * (d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"]) > d["replicaSeconds"] for d in alone) \
+        else "NetBenefit"
+
+
+def some_status(rng, price, today):
+    """Up to seven days of a replay, and what the operator compared itself yesterday and today: known or not, on the edge of every bound."""
+    def some_day(ago):
+        measured = rng.choice([86340, 86340, 86340, 86340, 77760, 77759, 40000])
+        forecast = min(measured, rng.choice([measured, measured, measured, 43200, 43199, 0]))
+        saved, pods = rng.choice([-300, -20, 0, 0, 20, 300, 5000]), 500 * rng.randrange(400, 900)
+        gain = rng.choice([-pods, -pods // 100 - 1, -pods // 100, -1, 0, 1, 1000, pods // 100, pods, pods])
+        return dict(zip(NUMBERS, [saved, price * saved - gain, measured, forecast, pods]), date=str(today - timedelta(days=ago)))
+    return {"days": [some_day(ago) for ago in sorted(rng.sample(range(1, 8), rng.choice([4, 6, 7, 7])), reverse=True)],
+            "live": [some_day(ago) for ago in rng.choice([[], [0], [1, 0], [1, 0], [1, 0]])]}
+
+
+def test_the_sum_in_the_guide_is_the_operators_rule():
+    rng, today, seen = random.Random(1), day(2026, 12, 26), Counter()
+    for _ in range(4000):
+        price = rng.choice([1, 15, 120])
+        status = some_status(rng, price, today)
+        lines, live, want = printed(status, "days"), printed(status, "live"), the_rule(status, price, today)
+        got, (saved, extra) = as_the_guide_says(lines, live, price, today)
+        assert got == want, "\n".join([f"price {price}", *lines, "live", *live])
+        seen[want] += 1
+        seen["negative"] += saved < 0
+        seen["a division misleads"] += saved < 0 and extra < 0 and (price > extra / saved) != (price * saved > extra)
+        seen["what the operator saw decides"] += want != the_rule(status, price, today, live=False)
+    assert len(seen) == 6 and min(seen.values()) > 50, seen
+
+
+def test_the_example_in_the_guide_adds_up_as_the_page_says():
+    text = section(PAGE, "## 5. Read the status")
+    (example,) = re.findall(r"^For example, on (\S+) with `shortageCost: (\d+)`.*?\n```\n(.*?)^```$", text, re.M | re.S)
+    today, price, lines = day.fromisoformat(example[0]), int(example[1]), example[2].splitlines()
+    status = {"days": [], "live": []}
+    for line in lines:                                                      # the lines are what the command prints
+        date, *numbers = DAY_LINE.fullmatch(line).groups()
+        status["days"].append(dict(zip(NUMBERS, map(int, numbers)), date=date))
+    assert printed(status, "days") == lines
+    assert [d["date"] for d in status["days"]] == [str(today - timedelta(days=n)) for n in range(7, 0, -1)]
+    reason, (saved, extra) = as_the_guide_says(lines, [], price, today)
+    assert reason == the_rule(status, price, today) == "NetBenefit"
+    assert f"add up to `saved` {saved:,} and `extra` {extra:,}. {price} x {saved:,} = {price * saved:,} is more than {extra:,}" in " ".join(text.split())
+
+
+def test_the_status_in_the_reference_is_one_that_the_operator_writes():
+    """A replayed day is whole but for the last minute before midnight and the outages; live there is only what the operator was there for."""
+    text = section(DOCS / "configuration.md", "#### The evidence in the status")
+    (block,) = code(text, "yaml")
+    status = yaml.safe_load(block)["centralForecast"]
+    assert set(status) <= set(CENTRAL) and {"days", "live", "outages"} <= set(status)
+    created = datetime.fromisoformat("{}T{}:00Z".format(*re.search(r"An autoscaler that was created on (\S+) at (\d\d:\d\d), seen the next morning", text).groups()))
+    last = datetime.fromisoformat(status["lastLook"])
+    assert last.date() == created.date() + timedelta(days=1)
+    outages = [tuple(datetime.fromisoformat(o[e]) for e in ("from", "until")) for o in status["outages"]]
+
+    def seconds_of(date, since, until):
+        midnight = datetime.fromisoformat(f"{date}T00:00:00Z")
+        since, until = max(since, midnight), min(until, midnight + timedelta(seconds=86340))
+        out = sum(max(0, (min(b, until) - max(a, since)).total_seconds()) for a, b in outages)
+        return (until - since).total_seconds() - out
+    for d in status["days"] + status["live"]:
+        assert set(d) == {"date", *NUMBERS}
+    today = last.date()
+    assert [d["date"] for d in status["days"]] == [str(today - timedelta(days=2)), str(today - timedelta(days=1))]      # the text: the last two
+    assert [d["date"] for d in status["live"]] == [str(today - timedelta(days=1)), str(today)]
+    for d in status["days"]:
+        assert d["measuredSeconds"] == d["forecastSeconds"] == seconds_of(d["date"], datetime.min.replace(tzinfo=last.tzinfo), last)
+    for d in status["live"]:
+        assert d["measuredSeconds"] == d["forecastSeconds"] == seconds_of(d["date"], created, last)
+
+
+def test_the_reference_gives_the_verdict_with_the_operators_numbers():
+    text = said(DOCS / "configuration.md", "### Central forecast (preview)")
+    steps = re.search(r"\*\*The verdict of a UTC day\*\* comes from the (\w+) days before it, in this order: "
+                      r"1\. (.*?) 2\. (.*?) 3\. (.*?) 4\. (.*?) 5\. (.*?) A week", text).groups()
+    assert WORDS[steps[0]] == constant("centralWindowDays") == CENTRAL["days"]["maxItems"]
+    assert re.fullmatch(r"Fewer than (\w+) of them are evidence: `EvidenceCollecting`\.", steps[1])[1] == \
+        {v: k for k, v in WORDS.items()}[constant("centralEvidenceDays")]
+    assert steps[2] == "Yesterday is not known: `EvidenceCollecting`."
+    assert steps[3].startswith("`shortageCost × shortage saved` is not more than the extra replica-time") and "`NoNetBenefit`" in steps[3]
+    assert "over the days that are evidence and every other day on which the forecast lost" in steps[3]
+    percent = f"{100 * constant('centralMaxDayLoss'):.0f} %"
+    assert steps[4] == f"Yesterday alone lost more than {percent} of its replica-time without the forecast: `NoNetBenefit`."
+    assert steps[5].startswith("Otherwise `NetBenefit`")
+    known = f"measured for at least 90 % ({constant('centralMinMeasured'):,.0f} seconds)"
+    forecast = f"had a forecast for at least half of the day ({constant('centralMinForecast'):,.0f} seconds)"
+    assert f"A day is **known** when it was {known}. It is **evidence** when it is known and {forecast}." in text
+    # How long a verdict holds, and what else can keep the forecast out.
+    assert constant("centralVerdictHolds") == 25 * 3600 and "no longer than until 01:00" in text
+    assert f"When it saw yesterday for at least 90 %, and the forecast lost more than {percent} there, the forecast stays out today" in text
+    assert "It can only keep a forecast out, never let one in." in text and CENTRAL["live"]["maxItems"] == 2
+    status = said(DOCS / "configuration.md", "#### The evidence in the status")
+    assert CENTRAL["outages"]["maxItems"] == constant("centralMaxOutages") == 50
+    assert "at most 50. Of more, the two oldest become one" in status and "**`live[]`** is the present day and the one before it" in status
+    assert f"decisions more than {constant('centralMaxStep')} seconds apart" in text
+    assert f"A decision at least every {constant('centralMaxStep')} seconds" in text
+    assert constant("centralMaxGap") == 300 and "After more than five minutes without a recorded rate" in text
+
+
+def test_the_pages_say_that_an_outage_can_only_keep_the_forecast_out():
+    text = said(DOCS / "configuration.md", "#### Evidence from the recorded demand")
+    (rule,) = re.findall(r"\*\*An outage that the operator saw\*\* (.*?) \*\*When it asks\.\*\*", text)
+    assert "It begins when a quarter of the pods or more were Ready and are not now, or are gone, and lasts until fewer than a quarter are missing." in rule
+    assert "A target without pods is in an outage, too: one that somebody scaled to 0, or whose Deployment is gone." in rule
+    assert "When the operator has seen neither a Ready pod of the target nor the target at 0, a Deployment that is not there only has a wrong name." in rule
+    assert "of every day the smaller saving and the larger cost count" in rule
+    assert "Outages stay in the status when you change the settings, the target or the query" in rule
+    assert 86340 - 2.4 * 3600 == pytest.approx(constant("centralMinMeasured"), abs=100) and "up to about 2.4 hours still counts" in rule
+
+
+def test_the_pages_say_where_the_evidence_is_blind():
+    """Where a user looks for it: before he begins, at the reason that does not go away, and in the list of limits."""
+    row = next(line for line in PAGE.read_text().splitlines() if line.startswith("| `EvidenceCollecting`"))
+    first, days = said(PAGE, "## 1. What it does, and for which workloads"), said(PAGE, "## 5. Read the status")
+    limits = " ".join((DOCS / "limitations.md").read_text().split())
+    reference = said(DOCS / "configuration.md", "#### Evidence from the recorded demand")
+    for text in (first, row, days, limits, reference):
+        assert re.search(r"at 0 replicas for more than a tenth of every day.{0,120}(?:forecast is never used|stays here for good)", text), text[:80]
+    for text in (limits, reference):
+        assert re.search(r"outage (?:of the pods )?that nobody saw.{0,120}low demand in the recording", text)
+        # The replay takes every forecast as if it had come; what the operator saw helps only after a day that lost.
+        assert re.search(r"as if (?:every forecast|it) had come in time\. When some do not come, the forecast saves less than", text.replace("*", ""))
+        # Without a replay nothing is judged.
+        assert re.search(r"there is no evidence, and the forecast is not used", text)
+    # And it helps for one day, no longer.
+    assert "keeps it out only after a day on which it lost more than 1 % that way" in limits
+    assert "after a day that lost more than 1 % because of that the forecast stays out of the next one" in said(PAGE, "## 7. When something fails")
+    # At 0 from Friday evening to Monday morning: Tuesday, Wednesday and Thursday are the three days of evidence, and the day after each is known.
+    assert constant("centralEvidenceDays") == 3
+    for text, when in ((first, "from Wednesday to Friday at most"), (limits, "from Wednesday to Friday at most"),
+                       (reference, "on Wednesday, Thursday and Friday at most")):
+        assert when in text, text[:80]
+    # So many outages a day fill the list in the three days that a verdict needs.
+    assert constant("centralMaxOutages") // 3 == 16
+    assert "With more than about sixteen a day that is less than three days" in reference
+    assert f"of more, the last {constant('centralMaxOutages') - 1} stay as they are, and all before them become one" in reference
+    assert "With more than about sixteen outages a day fewer than three days are left as evidence" in limits
+    starts = constant("startupMinSamples", "startup.go")
+    rules = said(DOCS / "configuration.md", "### Central forecast (preview)")
+    assert "startupWindow        = 7 * 24 * time.Hour" in (CONTROLLERS / "startup.go").read_text(encoding="utf-8")
+    assert f"Until the operator has watched {starts} pod starts within seven days, since the last release and its own last restart" in limits
+    assert "With fewer starts it always does" in limits
+    assert f"`behavior.startup.fallbackDelaySeconds` until {starts} starts were measured within seven days" in rules and "keep it close to what your pods take" in rules
+    assert f"With fewer than {starts} starts in seven days, or between two releases, the fallback always counts" in rules
+    assert f"If fewer than {starts} pods start between two releases, your number always counts" in said(PAGE, "### How long a pod takes to start")
+    assert f"`fallbackDelaySeconds` applies until {starts} of them are known" in said(PAGE, "## 7. When something fails")
+
+
+def test_the_pages_say_what_a_replay_needs():
+    """The two settings without which the forecast is never used, wherever somebody looks for the reason."""
+    least = constant("centralWindowDays") + 2
+    assert "centralHistoryMinDays = centralWindowDays + 2" in (CONTROLLERS / "central_history.go").read_text(encoding="utf-8")
+    (row,) = [line for line in (DOCS / "configuration.md").read_text().splitlines() if line.startswith("| `behavior.centralForecast.shortageCost` |")]
+    rules = said(DOCS / "configuration.md", "### Central forecast (preview)")
+    for text in (row, rules[:rules.index("Soon after every midnight UTC")], said(DOCS / "configuration.md", "#### Evidence from the recorded demand"),
+                 said(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 10)")):
+        assert "`prediction.families: [seasonalNaive]`" in text and f"`prediction.historyDays` of {least} or more" in text, text[:80]
+    guide = " ".join((DOCS / "user-guide.md").read_text().split())
+    assert f"Not used for decisions without `prediction.families: [seasonalNaive]`, with `prediction.historyDays` below {least}, or unless" in guide
+    notes = (CHART / "templates" / "NOTES.txt").read_text()
+    assert "spec.prediction.families: [seasonalNaive]" in notes
+    assert autoscaler()["spec"]["prediction"]["families"] == ["seasonalNaive"]
+    assert resolve_settings(autoscaler()).history_days >= least            # it leaves the default
+
+
+def test_no_page_names_a_field_or_a_rule_that_the_evidence_no_longer_has():
+    gone = (r"observedSeconds|historySeconds|outageSeconds|observedFrom|observedUntil|\b864 seconds|85,536|300 seconds of|"
+            r"`(?:observed|outage|recorded|compared|open)(?:\[\])?`|days\[\]\.(?:recorded|open)|CentralForecastOpen|"
+            r"[Aa] day that the operator (?:watched|missed whole)|compared it(?:self)?,? or (?:else )?as|only what the operator\s+compared itself counts|"
+            r"[Bb]etween midnight UTC and the replay|usually five to eight minutes|live days|collects the\s+missing days live")
+    texts = [*DOCS.glob("*.md"), *(CHART / "templates").iterdir(), CHART / "values.yaml", *(CHART / "crds").iterdir(),
+             CHART / "dashboards" / "overview.json", *(ROOT / "quickstart").rglob("*.*"), *(ROOT / "k8s-operator" / "api").rglob("*.go"),
+             CONTROLLERS / "crd_gate.go", CONTROLLERS / "stage_metrics.go"]
+    assert len(texts) > 20
+    assert not [(p.name, m) for p in texts if p.is_file() and p.suffix != ".pyc" for m in re.findall(gone, p.read_text(encoding="utf-8"))]
+    # What the reference names in the status is there.
+    named = re.findall(r"`(?:status\.centralForecast\.)?(\w+)(?:\[\])?(?:\.(\w+))?`", section(DOCS / "configuration.md", "#### The evidence in the status"))
+    fields = {n for pair in named for n in pair if n}
+
+    def names(node):
+        for k, v in node.get("properties", {}).items():
+            yield k
+            yield from names(v.get("items", v))
+    assert len(fields) > 12 and not fields - set(names({"properties": CENTRAL}))
+
+
+def test_the_central_forecast_is_one_revision_in_the_notes_for_an_upgrade():
+    page = (DOCS / "upgrading.md").read_text()
+    revisions = [int(n) for n in re.findall(r"^## .*\(CRD revision (\d+)\)$", page, re.M)]
+    assert revisions == [10, 6, 5, 4]                                       # 7 to 9 were never released
+    note = said(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 10)")
+    assert "Revisions 7 to 9 were previews of it: a cluster that ran one of them begins its evidence anew." in note
+    assert "Nothing changes for an autoscaler that does not set `behavior.centralForecast`." in note
     rules = " ".join(r["message"] for r in CRD["properties"]["spec"]["x-kubernetes-validations"] if "centralForecast" in r["message"])
-    note = section(DOCS / "upgrading.md", "## Evidence from history for the central forecast (CRD revision 8)").split("\n\n")[0]
+    (refused,) = re.findall(r"\*\*The API server accepts it only\*\* (.*?) - \*\*", note)
     for field in ("prediction.engine", "prediction.sampleIntervalSeconds", "prediction.updateIntervalSeconds"):
-        assert field in rules and field in note
-    assert "`mode: Recommend`" in note                     # not even switching it off is accepted before that
-    assert "refuses" not in section(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 7)").split("revision 8")[0]
+        assert field in rules and field in refused
+    # What concerns the others does not stand in a section that they skip.
+    others = said(DOCS / "upgrading.md", "## Steps down after a forecast, and the minute of a decision (behaviour change)")
+    assert "This holds for every autoscaler" in others and "every autoscaler" not in note and "Decisions of engine `statistical` now start" in others
+    listed = re.search(r"Revisions: (.*?) While the installed CRD", " ".join((DOCS / "helm.md").read_text().split()))[1]
+    assert re.findall(r"(\d+) = +", listed) == ["1", "2", "3", "4", "5", "6", "10"]
+    assert "10 = adds `spec.behavior.centralForecast` and `status.centralForecast`" in listed and constant("RequiredCRDRevision", "crd_gate.go") == 10
 
 
-def test_the_upgrade_note_of_revision_9_names_the_points_that_concern_others():
-    """Whoever does not use the central forecast reads the first sentence and skips the rest."""
-    note = section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)")
-    first, *points = (" ".join(p.split()) for p in re.split(r"^- |\n\n", note, flags=re.M) if p.strip())
-    others = [i for i, p in enumerate(points) if "every autoscaler" in p]
-    assert others == [len(points) - 2] and points[-1].startswith("**Decisions now start")
-    assert "The last two points concern others" in first and "every autoscaler" in first and "engine `statistical`" in first
-
-
-def test_a_watched_day_is_left_to_the_replay_by_the_first_lead_and_by_other_settings():
-    text = " ".join(section(DOCS / "configuration.md", "#### Evidence from the recorded demand").split())
-    (after,) = re.findall(r"`observedSeconds` is the time between two decisions of the same operator process (.{330})", text)
-    assert "first lead" in after and "settings" in after and "864 seconds of outage" in after, after
-
-
-def test_the_pages_say_that_yesterday_has_to_be_known():
-    """Whether the operator missed it whole or in part, and whether it can be replayed or not."""
-    text = " ".join(section(DOCS / "configuration.md", "### Central forecast (preview)").split())
-    (rule,) = re.findall(r"On a day the central forecast may be used only if (.*?) - `status", text)
-    assert "yesterday alone did not lose more than 1 %" in rule and "nobody knows whether it lost: it was measured for less than 90 %, or an outage hides it" in rule
-    (missed,) = re.findall(r"When it was away all day yesterday, (.*?) \*\*", text)
-    assert missed.startswith("the forecast stays out until that day is replayed") and "a part of yesterday" in missed
-    assert "more than a tenth is missing" in missed and "the forecast stays out today" in missed and "cannot be replayed" in missed
-    guide = " ".join(section(PAGE, "## 5. Read the status").split())
-    assert "After a change, and after a day that it missed whole, the forecast is out until the replay" in guide
-    assert "When more than a tenth of a day is missing, the forecast stays out on the next one." in guide
-    upgrade = " ".join(section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)").split())
-    assert "The forecast stays out on the day after one that was measured for less than 90 %." in upgrade
-
-
-def test_the_pages_say_what_becomes_of_an_outage():
-    """It outlives a wrong clock, other settings, another workload and a time without decisions. When the evidence did not see it, its day
-    counts only against the forecast, and the forecast is out on the next one. When it did, the rest of the day counts as ever."""
-    text = " ".join(section(DOCS / "configuration.md", "### Central forecast (preview)").split())
-    (clock,) = re.findall(r"No time is compared twice when the operator's clock is set back(.*?) - \*\*", text)
-    assert "An outage is written down whatever the clock says." in clock and "as an outage of the present day" in clock
-    ((day, kept),) = re.findall(r"\*\*An outage hides a day\.\*\* (.*?) Outages are written down from the first decision(.*?) \*\*", text)
-    assert "more than 864 seconds" in day and "the replay of it is no evidence" in day and "it stays out on the day after it" in day
-    assert "seems to have saved on it does not count. What it seems to have lost does" in day
-    assert "no lead" in kept and "an invalid query" in kept and "whatever the target or the query becomes" in kept
-    assert "they can only keep the forecast out" in kept
-    guide = " ".join(section(PAGE, "## 5. Read the status").split())
-    assert re.search(r"more than 864 seconds of that, .* it counts only if the forecast lost on it, and the forecast stays out on the next day\. .*another Deployment", guide)
-    upgrade = " ".join(section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)").split())
-    ((name, change),) = re.findall(r"- \*\*(An outage [^*]*)\*\* (.*?) - \*\*", upgrade)
-    assert "that the evidence did not see" in name and "before the evidence started again, or while the query was invalid or forecasting switched off" in change
-    assert "counts only against the forecast" in change
-    assert "When the evidence has seen the outage, that time is not compared, and the rest of the day counts, unless the forecast did worse" in change
-
-
-def test_the_pages_say_what_a_loss_counts():
-    """A loss counts whoever saw it, what was saved only on a day of evidence, and the recording only for what the operator missed."""
-    code = (CONTROLLERS / "central_forecast.go").read_text(encoding="utf-8")
-    (hidden,) = re.findall(r"centralMaxHidden = (\d+)", code)
-    text = " ".join(section(DOCS / "configuration.md", "#### Evidence from the recorded demand").split())
-    (rule,) = re.findall(r"\*\*A loss counts, whoever saw it\.\*\* (.*?) \*\*", text)
-    assert "What it saved counts only on a day that is evidence." in rule and "but they do not let it in" in rule
-    assert f"When more than {hidden} seconds (1 %) of it are missing in what the operator measured, and the forecast did worse in it" in rule
-    assert "(`recorded`)" in rule
-    assert "A day that the operator watched whole is judged by what it saw" in rule
-    assert "Until the replay comes" in rule and "the operator has only what it measured" in rule
-    assert f"after an outage of more than {hidden} seconds, a forecast that only just pays may stay out for up to a week" in rule
-    guide = " ".join(section(PAGE, "## 5. Read the status").split())
-    assert f"When it has over {hidden} seconds more than `measured`, and the forecast did worse in it, it is judged instead." in guide
-    assert "recorded={.recorded}" in guide and "of the others each one on which the forecast lost" in guide
-    upgrade = " ".join(section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)").split())
-    ((name, change),) = re.findall(r"- \*\*(A loss counts, however little of its day is known)\.\*\*(.*?) - \*\*", upgrade)
-    assert f"more than {hidden} seconds" in change and "may be out for up to a week" in change
-
-
-def test_the_pages_say_that_a_restart_forgets_the_measured_starts():
-    """The fallback decides then, also about the evidence: too high a one makes the forecast look better than it is."""
-    starts = re.search(r"startupMinSamples\s+= (\d+)", (CONTROLLERS / "startup.go").read_text(encoding="utf-8")).group(1)
-    text = " ".join(section(DOCS / "configuration.md", "### Central forecast (preview)").split())
-    (rule,) = re.findall(r"\*\*The measured start times do not survive a restart\.\*\* (.*?) - No time", text)
-    assert f"`behavior.startup.fallbackDelaySeconds` until {starts} starts were measured" in rule and "keep it close to what your pods take" in rule
-    guide = " ".join(section(PAGE, "## 7. When something fails").split())
-    assert f"`fallbackDelaySeconds` applies until {starts} of them are known" in guide
-
+# --- the other documents ---------------------------------------------------------------------------------------------
 
 def test_going_back_to_the_other_engine_does_not_rely_on_a_helm_rollback():
     # Helm before 3.22 stops there: the claim that the chart keeps is not part of the release it leaves.

@@ -898,7 +898,7 @@
     {
       "type": "timeseries",
       "title": "Central forecast: what it saves and what it costs (seconds of one replica)",
-      "description": "Over the measured days of the last seven, and each of the others on which the forecast lost: the shortage it saved and the replica-time it added, in the operator's comparison of two virtual fleets on the measured request rate. A calculation about ready capacity, not a latency measurement. The forecast is used while shortageCost x saved is more than added and yesterday was measured and alone did not lose more than 1 % of the replica-time. Empty without spec.behavior.centralForecast, and until a day is measured.",
+      "description": "Over the days of evidence among the last seven, and each of the others on which the forecast lost: the shortage it saved and the replica-time it added, in the operator's replay of the request rate that the metrics store recorded, with two virtual fleets. A calculation about ready capacity, not a latency measurement. The forecast is used while there are three days of evidence, shortageCost x saved is more than added, and yesterday was measured and alone did not lose more than 1 % of the replica-time, nor in the operator's own comparison of that day. Empty without spec.behavior.centralForecast, and until there is a day of evidence.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -948,8 +948,8 @@
     },
     {
       "type": "timeseries",
-      "title": "Central forecast: in use (1 or 0) and measured days (of 7)",
-      "description": "1 while the forecast may raise a decision, 0 while it may not; status.centralForecast.message says why. Three days are needed that were measured and had forecasts; days the metrics store recorded count too. Recommend still makes no writes.",
+      "title": "Central forecast: in use (1 or 0) and days of evidence (of 7)",
+      "description": "1 while the forecast may raise a decision, 0 while it may not; status.centralForecast.message says why. A day is evidence when it was measured for at least 90 % and had a forecast for at least half of the day, in the replay of the request rate that the metrics store recorded. Three are needed, and yesterday must have been measured. Recommend still makes no writes.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"
@@ -977,7 +977,7 @@
           },
           "expr": "predictive_autoscaler_central_forecast_evidence_days{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}",
           "refId": "B",
-          "legendFormat": "{{namespace}}/{{autoscaler}} measured days"
+          "legendFormat": "{{namespace}}/{{autoscaler}} days of evidence"
         }
       ],
       "fieldConfig": {

@@ -1,271 +1,395 @@
 package controllers
 
 import (
+	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/util/jsonpath"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
 
-// Twins: two operators that watch the same workload, with the same recording of it. One of them is restarted now and then, or sees
-// outages that the other one does not see. What they may use tells what these events do to the evidence.
+// Twins: two operators that watch the same workload, with the same recording of it. Something happens to one of them only. What they may use tells
+// what that does to the evidence: nothing, to the second and at every price, as long as both saw the same outages.
 
-// twinWorld is what happens to a workload: its demand, the forecasts of it, and what somebody does to its autoscaler and its operator.
-type twinWorld struct {
-	h       *centralHistory
-	cost    int32
-	install int                     // the minute of h with the first decision
-	idle    []bool                  // by minute: the query is invalid, or forecasting is switched off
-	paused  []bool                  // the target is
-	away    []bool                  // the operator is
-	outage  []bool                  // a quarter of the pods is out
-	restart []bool                  // another operator process makes this decision
-	replays map[[2]int64]twinReplay // by their end and the first decision: the twins ask for the same ones
+// replayedToday says that this morning's replay is there: what was missing of yesterday is known.
+func (t *twin) replayedToday() bool {
+	r := t.evidence().report
+	return r != nil && utcDate(r.To.Time) == utcDate(t.now)
 }
 
-type twinReplay struct {
-	evidence *centralEvidence
-	report   *autoscalerv1alpha1.CentralForecastHistory
-}
-
-const twinPast, twinDays = 9, 6 // the days recorded before the first decision, and those after it
-
-// twinSeeds are the worlds that are tried. CENTRAL_TWINS=N tries N of them, from CENTRAL_TWINS_FROM on.
-func twinSeeds(n int64) (seeds []int64) {
-	from := int64(1)
-	if v, err := strconv.ParseInt(os.Getenv("CENTRAL_TWINS"), 10, 64); err == nil {
-		n = v
-	}
-	if v, err := strconv.ParseInt(os.Getenv("CENTRAL_TWINS_FROM"), 10, 64); err == nil {
-		from = v
-	}
-	for i := range n {
-		seeds = append(seeds, from+i)
-	}
-	return seeds
-}
-
-func newTwinWorld(seed int64) *twinWorld {
-	rng := rand.New(rand.NewSource(seed))
-	turn := []int{never, twinPast + 1 + rng.Intn(4)}[rng.Intn(4)/3]
-	w := &twinWorld{h: recordedDemand(historyT0, twinPast+twinDays, turn, false), cost: []int32{15, 25, 60, 120}[rng.Intn(4)],
-		install: twinPast*1440 + rng.Intn(1440), replays: map[[2]int64]twinReplay{}}
-	for day := 1; day < twinPast+twinDays; day++ { // on some days the forecast is far too high, for some hours or all day
-		if from, hours := rng.Intn(24), []int{0, 0, 0, 0, 0, 3, 8, 24}[rng.Intn(8)]; hours > 0 {
-			for i := day*1440 + from*60%(1441-60*hours+1); i < day*1440+1440 && hours > 0; i++ {
-				if v := w.h.Base[i]; v != nil && i < day*1440+from*60%(1441-60*hours+1)+60*hours {
-					w.h.Base[i] = f64(*v*4 + 200)
-				}
-			}
+// table prints two evidences of the same days beside each other: saved, extra, measured.
+func table(a, b *centralEvidence) (text string) {
+	for _, d := range a.days {
+		text += "\n" + d.date
+		for _, e := range []*centralEvidence{a, b} {
+			c := recordOf(e.days, d.date)
+			text += fmt.Sprintf(" | %6.0f %7.0f %6.0f", c.saved, c.extra, c.measured)
 		}
 	}
-	some := func(perDay float64, lengths ...int) []bool {
-		on := make([]bool, len(w.h.RPS))
-		for i := range on {
-			if rng.Float64() < perDay/1440 {
-				for n, k := i, lengths[rng.Intn(len(lengths))]; n < min(i+k, len(on)); n++ {
-					on[n] = true
-				}
-			}
-		}
-		return on
-	}
-	rate := []float64{0.1, 0.3, 1}[rng.Intn(3)]
-	w.idle, w.paused, w.away = some(rate, 5, 60, 700, 1440, 2000), some(rate, 5, 60, 300), some(rate, 2, 30, 600, 1500)
-	w.outage, w.restart = some(1, 1, 6, 14, 15, 40, 200, 400), some(3, 1)
-	return w
+	return text
 }
 
-// undisturbed is the same world without any of these events.
-func (w *twinWorld) undisturbed() *twinWorld {
-	calm, never := *w, make([]bool, len(w.h.RPS))
-	calm.idle, calm.paused, calm.away, calm.outage, calm.restart = never, never, never, never, never
-	return &calm
+// ruledReplayed is an evidence without the operator's own comparison: what is left comes from the recording and from the outages.
+func ruledReplayed(e *centralEvidence) *centralEvidence {
+	c := *e
+	c.live = nil
+	return &c
 }
 
-type twin struct {
-	*evidenceRun
-	w         *twinWorld
-	restarted int
+// ruledPrices are the prices at which it matters what two evidences say at a time: some, and those at which one of them turns.
+func ruledPrices(now time.Time, evidences ...*centralEvidence) (prices []int32) {
+	for _, e := range evidences {
+		prices = append(prices, ruledTurns([]int32{1, 2, 4, 7, 12, 20, 35, 60, 120, 250, 600, 2000, 100000}, func(price int32) string {
+			_, reason, _ := e.verdict(now, price)
+			return reason
+		})...)
+	}
+	slices.Sort(prices)
+	return slices.Compact(prices)
 }
 
-func (w *twinWorld) twin() *twin {
-	t := &twin{newEvidenceRun(time.Unix(w.h.Start+int64(w.install)*60, 0).UTC(), w.cost), w, 0}
-	t.p, t.startup, t.current = historyPolicy, int32(historyStartup/time.Second), 5
-	return t
-}
-
-// minute is the reconcile of minute i of the recording, with the replay that follows a decision (seedCentral).
-func (t *twin) minute(i int) {
-	w, ts := t.w, t.w.h.Start+int64(i)*60
-	if t.now = time.Unix(ts, 0).UTC(); w.away[i] {
-		return
-	}
-	if w.restart[i] {
-		t.restart()
-		t.restarted++
-	}
-	switch outage := w.outage[i]; {
-	case w.idle[i]:
-		t.idle(outage)
-		return
-	case w.paused[i]:
-		t.skip(outage)
-		return
-	default:
-		t.decide(f64(*w.h.RPS[i]*60), w.h.Base[i], outage)
-	}
-	e := t.evidence()
-	if e.report != nil && utcDate(e.report.To.Time) == utcDate(t.now) || e.report != nil && ts%86400 < 300 {
-		return
-	}
-	begin := time.Time{}
-	if d := e.entry(utcDate(e.begin)); d != nil && d.live() {
-		begin = e.begin
-	}
-	key := [2]int64{ts, begin.Unix()}
-	r, known := w.replays[key]
-	if !known {
-		c := between(w.h, w.h.Start, ts-120)
-		c.begin = begin
-		r.evidence, r.report = c.replay("b", t.p, historyStartup, 60, w.cost)
-		w.replays[key] = r
-	}
-	e.report = r.report
-	past := *r.evidence // its fleets go on in the one that takes them
-	past.without.starting, past.with.starting = slices.Clone(past.without.starting), slices.Clone(past.with.starting)
-	e.takeHistory(&past, t.now)
-	t.publish(&centralOutcome{evidence: e})
-}
-
-// allows says whether the forecast may be used now, and whether it may at a price that is a few percent higher or lower as well.
-func (t *twin) allows() (now, clearly bool) {
-	at := func(cost int32) bool { use, _, _ := t.evidence().verdict(t.now, cost); return use }
-	now = at(t.w.cost)
-	return now, at(t.w.cost*11/10+1) == now && at(t.w.cost*9/10-1) == now
-}
-
-// A restart hides no second of an outage and makes none, and it does not change which day was watched. The minute over it is neither
-// observed nor compared, and that alone never decides, unless it was close.
+// A restart changes nothing in the evidence: what is published of the outages and of the days stays the same to the second, and so does the verdict,
+// at every price. Only the operator's own comparison lacks the minute over it, and that comparison lets no forecast in.
 func TestARestartChangesNothingButOneMinute(t *testing.T) {
+	calculates(t)
+	const worlds = 8
 	seen := map[string]int{}
-	for _, seed := range twinSeeds(8) {
+	published := func(v *twin) string { // but for the operator's own comparison
+		st := v.evidence().status(false, "", "")
+		st.Live, st.VirtualReplicas, st.VirtualReplicasWithForecast = nil, 0, 0
+		text, _ := json.Marshal(st)
+		return string(text)
+	}
+	for _, seed := range twinSeeds(worlds) {
 		w := newTwinWorld(seed)
+		for i := 2; i < len(w.restart); i += 2 { // often just when an outage begins, or is over
+			w.restart[i] = w.restart[i] || w.outage[i] != w.outage[i-1]
+		}
 		without := *w
 		without.restart = make([]bool, len(w.h.RPS))
 		one, other := without.twin(), w.twin()
+		compared, missing := map[string]float64{}, map[string]float64{} // by date: the seconds of the first operator, and those of them over the restarts
 		for i := w.install; i < len(w.h.RPS); i++ {
 			one.minute(i)
-			other.minute(i)
-			if w.away[i] {
+			if other.minute(i); w.away[i] {
 				continue
 			}
-			a, b := one.evidence(), other.evidence()
-			if len(a.days) != len(b.days) || !a.begin.Equal(b.begin) || !a.seenUntil().Equal(b.seenUntil()) {
-				t.Fatalf("seed %d at %s: %+v, with restarts %+v", seed, one.now, a, b)
+			a, b, date := one.evidence(), other.evidence(), utcDate(one.now)
+			now := recordOf(a.live, date).measured
+			if w.restart[i] {
+				missing[date] += now - compared[date]
+				seen["restarts"]++
 			}
-			if i%5 > 0 {
-				continue
-			}
-			for n, d := range a.days {
-				r, over := b.days[n], float64(60*other.restarted)
-				if d.date != r.date || d.outage != r.outage || d.history != r.history || d.recorded.measured != r.recorded.measured ||
-					r.observed > d.observed || r.observed < d.observed-over || r.measured > d.measured || r.measured < d.measured-over {
-					t.Fatalf("seed %d at %s: %+v, with restarts %+v", seed, one.now, d, r)
+			compared[date] = now
+			for _, d := range a.live {
+				if got := recordOf(b.live, d.date).measured; got != d.measured-missing[d.date] {
+					t.Fatalf("seed %d at %s: %.0f s of %s compared, %.0f s with restarts, %.0f s over them", seed, one.now, d.measured, d.date, got,
+						missing[d.date])
 				}
 			}
-			if now, clearly := one.allows(); clearly {
-				if again, _ := other.allows(); again != now {
-					if y := utcDate(one.now.AddDate(0, 0, -1)); a.entry(y) != nil && a.entry(y).known() != b.entry(y).known() {
-						continue // the minutes over the restarts were missing to 90 %
+			if i%5 == 0 || w.restart[i] {
+				if x, y := published(one), published(other); x != y {
+					t.Fatalf("seed %d at %s:\n%s, with restarts\n%s", seed, one.now, x, y)
+				}
+			}
+			if i%60 > 0 {
+				continue
+			}
+			for _, price := range append(ruledPrices(one.now, a, b), w.cost) {
+				use, reason, detail := ruledReplayed(a).verdict(one.now, price)
+				if again, reason2, detail2 := ruledReplayed(b).verdict(other.now, price); again != use || reason2 != reason || detail2 != detail {
+					t.Fatalf("seed %d at %s, price %d: %s (%s), with restarts %s (%s)", seed, one.now, price, reason, detail, reason2, detail2)
+				}
+				for _, v := range []*twin{one, other} {
+					now, _, _ := v.evidence().verdict(v.now, price)
+					if now && !use {
+						t.Fatalf("seed %d at %s, price %d: only the operator's own comparison allows it: %+v", seed, v.now, price, v.evidence().live)
 					}
-					t.Fatalf("seed %d at %s: allowed %v, with restarts %v:\n%+v\n%+v", seed, one.now, now, again, a.days, b.days)
+					seen[fmt.Sprintf("the replay allows it %v, all together %v", use, now)]++
 				}
-				seen[fmt.Sprint(now)]++
 			}
 		}
-		seen["restarts"] += other.restarted
 	}
-	if seen["true"] < 500 || seen["false"] < 500 || seen["restarts"] < 50 {
-		t.Errorf("setup: %v", seen)
+	ruledHappened(t, worlds, seen, map[string]int{"restarts": 50, "the replay allows it true, all together true": 1000,
+		"the replay allows it false, all together false": 1000, "the replay allows it true, all together false": 10})
+}
+
+// Hours that the operator misses decide nothing. One operator compares all the time. The other one has an invalid query, no lead, absences, a
+// forecasting service that does not answer, restarts, and a clock that is wrong for hours; and it forgets everything, as a new one does. After the
+// next replay both know the same days, to the second, and say the same at every price, for they replay the same recording.
+// Only what they saw of the outages can differ. When an absence of the second operator begins or ends in an outage, all of it is taken for one: then the
+// forecast may only be kept out, but for a tenth of the price. (Pods that a fleet holds because of a short outage cost nothing in a longer one.) An
+// outage that begins and ends in an absence is not known to the second operator, and its low rate is low demand to it: that is the limit of all this.
+func TestHoursThatTheOperatorMissesDecideNothing(t *testing.T) {
+	calculates(t)
+	const worlds = 12
+	seen := map[string]int{}
+	for _, seed := range twinSeeds(worlds) {
+		w, rng := newTwinWorld(seed), rand.New(rand.NewSource(seed))
+		if seed%8 > 5 {
+			w.h = recordedDemand(historyT0, twinPast+twinDays, never, false) // nothing is missing from the rate in an outage
+		}
+		hours := func(n int, lengths ...int) []bool {
+			on := make([]bool, len(w.h.RPS))
+			for range n {
+				from, minutes := w.install+rng.Intn(len(on)-w.install), lengths[rng.Intn(len(lengths))]
+				for i := from; i < min(from+minutes, len(on)); i++ {
+					on[i] = true
+				}
+			}
+			return on
+		}
+		disturbed := w.undisturbed()
+		disturbed.idle, disturbed.paused = hours(2, 20, 60, 400, 1500), hours(2, 20, 60, 140)
+		disturbed.away, disturbed.silent, disturbed.restart = hours(2, 20, 60, 140, 400, 1500), hours(2, 20, 60, 400, 1500), w.restart
+		first := slices.Index(w.outage[w.install:], true)
+		if seed%2 == 0 && first >= 0 { // an absence that begins in an outage
+			for i := w.install + first + 1; i < min(w.install+first+200, len(w.h.RPS)); i++ {
+				disturbed.away[i] = true
+			}
+			disturbed.idle[w.install+first], disturbed.away[w.install+first] = true, false
+		}
+		wrong, forgets := make([]bool, len(w.h.RPS)), make([]bool, len(w.h.RPS))
+		if first < 0 { // an outage would be written down at a wrong time, or forgotten
+			wrong, forgets = hours(3, 1, 30, 300, 1500), hours(4, 1)
+			for i, is := range wrong { // the service answers no clock that is wrong
+				disturbed.silent[i] = disturbed.silent[i] || is
+			}
+		}
+		one, other := w.undisturbed().twin(), disturbed.twin()
+		ahead, i := time.Duration(0), 0
+		other.r.Clock = func() time.Time { return withMonotonic(other.now.Add(ahead), time.Duration(i)*time.Minute) }
+		for i = w.install; i < len(w.h.RPS); i++ {
+			if !wrong[i] {
+				ahead = 0
+			} else if ahead == 0 {
+				ahead = time.Duration([]int{-3000, -200, -20, 20, 200, 3000}[rng.Intn(6)]) * time.Minute
+				seen["a wrong clock"]++
+			}
+			if forgets[i] {
+				other.r.central, other.a.Status.CentralForecast = nil, nil
+				seen["everything forgotten"]++
+			}
+			one.minute(i)
+			if other.minute(i); i%360 != 10 || disturbed.away[i] || wrong[i] || !other.replayedToday() {
+				continue
+			}
+			a, b, midnight := ruledReplayed(one.evidence()), ruledReplayed(other.evidence()), one.now.Truncate(24*time.Hour).Unix()
+			saw, knows := ruledSpans(a.outages).before(midnight), ruledSpans(b.outages).before(midnight)
+			outages, same := "the same outages", slices.Equal(saw, knows)
+			if !same {
+				outages = "an absence that is taken for an outage"
+			}
+			if slices.ContainsFunc(saw, func(o [2]int64) bool { return !slices.Equal(knows, knows.with(o[0], o[1])) }) {
+				seen["an outage that it did not see"]++
+				continue
+			}
+			if same && !slices.Equal(publishedDays(a.days), publishedDays(b.days)) {
+				t.Fatalf("seed %d at %s, saved, extra and measured, and with the hours missed:%s", seed, one.now, table(a, b))
+			}
+			for _, price := range ruledPrices(one.now, a, b) {
+				use, reason, detail := a.verdict(one.now, price)
+				nearly, _, _ := a.verdict(one.now, price+price/10+1)
+				with, reason2, detail2 := b.verdict(other.now, price)
+				if with && !use && !nearly || same && (reason != reason2 || detail != detail2) {
+					t.Fatalf("seed %d at %s, price %d, %s: %s (%s), with the hours missed %s (%s):%s", seed, one.now, price, outages, reason, detail, reason2,
+						detail2, table(a, b))
+				}
+				seen[fmt.Sprintf("%s: allowed %v, with the hours missed %v", outages, use, with)]++
+			}
+		}
+	}
+	ruledHappened(t, worlds, seen, map[string]int{"a wrong clock": 10, "everything forgotten": 10, "an outage that it did not see": 1,
+		"the same outages: allowed true, with the hours missed true": 300, "the same outages: allowed false, with the hours missed false": 300,
+		"an absence that is taken for an outage: allowed true, with the hours missed true":   50,
+		"an absence that is taken for an outage: allowed true, with the hours missed false":  20,
+		"an absence that is taken for an outage: allowed false, with the hours missed false": 50})
+}
+
+// To know of its outages can only keep the forecast out. Two operators watch the same workload with the same recording, and only one of them sees
+// them: some have a low rate, in others the pods that were left serve everything. To the one that sees them each number of each day is the same or
+// worse, and whenever it allows the forecast, at whatever price, so does the other.
+func TestAnOutageCanOnlyKeepTheForecastOut(t *testing.T) {
+	calculates(t)
+	const worlds = 8
+	seen := map[string]int{}
+	for _, seed := range twinSeeds(worlds) {
+		w := newTwinWorld(seed/4*8 + 4 + seed%4) // one of those with outages
+		if seed%2 == 0 {
+			w.h = recordedDemand(historyT0, twinPast+twinDays, []int{twinPast + 2, never}[seed/2%2], false)
+		}
+		seeing := w.undisturbed()
+		blind := *seeing
+		blind.outage = make([]bool, len(w.h.RPS))
+		one, other := blind.twin(), seeing.twin()
+		for i := w.install; i < len(w.h.RPS); i++ {
+			one.minute(i)
+			if other.minute(i); i%1440 != 30 || !other.replayedToday() {
+				continue
+			}
+			a, b := ruledReplayed(one.evidence()), ruledReplayed(other.evidence())
+			for _, d := range a.days {
+				if r := recordOf(b.days, d.date); r.saved > d.saved || r.extra < d.extra || r.measured > d.measured || r.forecast > d.forecast ||
+					r.replicaTime > d.replicaTime {
+					t.Fatalf("seed %d at %s, %s: %+v, with its outages %+v", seed, one.now, d.date, d.centralRecord, r)
+				} else if r.measured < d.measured {
+					seen["a day with an outage"]++
+				}
+			}
+			for _, price := range ruledPrices(one.now, a, b) {
+				without, _, _ := a.verdict(one.now, price)
+				with, _, _ := b.verdict(other.now, price)
+				if with && !without {
+					t.Fatalf("seed %d at %s, price %d: only the outages allow the forecast (without them, with them):%s", seed, one.now, price, table(a, b))
+				}
+				seen[fmt.Sprintf("a low rate %v: without %v, with %v", seed%2 == 1, without, with)]++
+			}
+		}
+	}
+	for _, low := range []string{"a low rate true: ", "a low rate false: "} {
+		ruledHappened(t, worlds, seen, map[string]int{"a day with an outage": 50, low + "without true, with true": 30, low + "without true, with false": 20,
+			low + "without false, with false": 30})
 	}
 }
 
-// Nothing that takes time out of the comparison lets the forecast in. One operator watches the workload all the time, the other one sees
-// outages, or has the target paused, an invalid query or absences. Whenever the evidence of the second allows the forecast, at whatever
-// price, so does that of the first, at a price 10 % higher at the latest. The recording is only asked where more than 864 seconds of a
-// day were hidden: a week with a day of which less was hidden is left out here.
-func TestNoDisturbanceLetsTheForecastIn(t *testing.T) {
+// Section 5 of docs/predictive-scaling.md prints the days with one command, yesterday as the operator saw it itself with the same one for "live", and
+// says in words how to add them up. Whoever does that when the replay of today is there finds what the operator decides, whatever happened to these
+// days, and at every price: nothing else of the status is needed.
+func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
+	calculates(t)
+	guide, err := os.ReadFile("../../docs/predictive-scaling.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	command := regexp.MustCompile(`(?m) -o jsonpath='(\{range \.status\.centralForecast\.days.*)'$`).FindSubmatch(guide)
+	if command == nil {
+		t.Fatal("no command in the guide prints the days")
+	}
+	printed := regexp.MustCompile(`^(\S+) saved=(-?\d+) extra=(-?\d+) measured=(\d+) forecast=(\d+) pods=(\d+)$`)
+	print := func(st *autoscalerv1alpha1.CentralForecastStatus, list string) (lines [][]string) {
+		var object map[string]any
+		raw, _ := json.Marshal(autoscalerv1alpha1.PredictiveAutoscaler{Status: autoscalerv1alpha1.PredictiveAutoscalerStatus{CentralForecast: st}})
+		var out bytes.Buffer
+		path := jsonpath.New(list).AllowMissingKeys(true) // as kubectl does; it can be executed once
+		if err := errors.Join(json.Unmarshal(raw, &object), path.Parse(strings.Replace(string(command[1]), ".days[", "."+list+"[", 1)),
+			path.Execute(&out, object)); err != nil {
+			t.Fatal(err)
+		}
+		for _, line := range strings.FieldsFunc(out.String(), func(r rune) bool { return r == '\n' }) {
+			m := printed.FindStringSubmatch(line)
+			if m == nil {
+				t.Fatalf("%q", line)
+			}
+			lines = append(lines, m)
+		}
+		return lines
+	}
 	seen := map[string]int{}
-	for _, seed := range twinSeeds(16) {
-		w, rng := newTwinWorld(seed), rand.New(rand.NewSource(seed))
-		hidden := make([]bool, len(w.h.RPS))
-		for range 5 {
-			from, minutes := w.install+rng.Intn(len(hidden)-w.install), []int{20, 60, 140, 400, 1500}[rng.Intn(5)]
-			for i := from; i < min(from+minutes, len(hidden)); i++ {
-				hidden[i] = true
+	sum := func(days, live [][]string, yesterday string, price float64) string {
+		n := func(m []string, i int) float64 { v, _ := strconv.ParseFloat(m[i], 64); return v }
+		tooMuch := func(m []string) bool { return n(m, 3)-price*n(m, 2) > n(m, 6)/100 }
+		saved, extra, evidence, known, much, itself := 0.0, 0.0, 0, false, false, false
+		for _, m := range days {
+			counts, lost := n(m, 4) >= 77760 && n(m, 5) >= 43200, n(m, 3) > price*n(m, 2)
+			if counts {
+				evidence++
+			}
+			if counts || lost {
+				saved, extra = saved+n(m, 2), extra+n(m, 3)
+			}
+			if lost && !counts {
+				seen["a loss on a day that does not count otherwise"]++
+			}
+			if m[1] == yesterday {
+				known, much = n(m, 4) >= 77760, tooMuch(m)
 			}
 		}
-		disturbed := w.undisturbed()
-		*[]*[]bool{&disturbed.idle, &disturbed.paused, &disturbed.away, &disturbed.outage}[seed%4] = hidden
-		one, other := w.undisturbed().twin(), disturbed.twin()
+		for _, m := range live {
+			itself = itself || m[1] == yesterday && n(m, 4) >= 77760 && tooMuch(m)
+		}
+		switch {
+		case evidence < 3 || !known:
+			return "EvidenceCollecting"
+		case price*saved <= extra || much:
+			return "NoNetBenefit"
+		case itself:
+			seen["only what the operator saw itself keeps the forecast out"]++
+			return "NoNetBenefit"
+		}
+		return "NetBenefit"
+	}
+	const worlds = 8
+	for _, seed := range twinSeeds(worlds) {
+		w := newTwinWorld(seed/4*8 + 4 + seed%4) // one of those with outages
+		v := w.twin()
 		for i := w.install; i < len(w.h.RPS); i++ {
-			one.minute(i)
-			if other.minute(i); i%360 != 6 || other.w.away[i] || other.w.paused[i] || other.w.idle[i] { // from five past midnight on yesterday's recording is there
+			if v.minute(i); w.away[i] || i%120 != 30 || !v.replayedToday() {
 				continue
 			}
-			if slices.ContainsFunc(other.evidence().days, func(d centralDay) bool {
-				return d.recorded.measured > d.measured && d.recorded.measured-d.measured <= centralMaxHidden
-			}) {
-				continue
-			}
-			for price := int32(1); price < 2000; price += price/5 + 1 {
-				with, _, _ := other.evidence().verdict(other.now, price)
-				without, _, _ := one.evidence().verdict(one.now, price)
-				if higher, _, _ := one.evidence().verdict(one.now, price*11/10+1); with && !without && !higher {
-					t.Fatalf("seed %d at %s, price %d: only what the operator missed allows the forecast:\n%+v\nwithout that\n%+v", seed, one.now, price, other.evidence().days, one.evidence().days)
+			yesterday, own := utcDate(v.now.AddDate(0, 0, -1)), *v.evidence()
+			own.live = []centralDay{{yesterday, centralRecord{extra: 4321, measured: 77760, forecast: 77760, replicaTime: 432000}}} // just more than 1 %
+			for _, e := range []*centralEvidence{v.evidence(), &own} {
+				st := e.status(false, "", "")
+				days, live := print(st, "days"), print(st, "live")
+				for _, price := range ruledPrices(v.now, ruledReplayed(e)) {
+					_, want, _ := e.verdict(v.now, price)
+					if got := sum(days, live, yesterday, float64(price)); got != want {
+						t.Fatalf("seed %d at %s, price %d: by the guide %s, the operator says %s: %+v, live %+v", seed, v.now, price, got, want, e.days, e.live)
+					}
+					seen[want]++
 				}
-				seen[fmt.Sprintf("%d: without %v, with %v", seed%4, without, with)]++
 			}
 		}
 	}
-	for kind := range 4 {
-		for _, what := range []string{"without true, with true", "without true, with false", "without false, with false"} {
-			if key := fmt.Sprintf("%d: %s", kind, what); seen[key] < 3 { // few with an invalid query: such a day is replayed
-				t.Errorf("setup: %s %d times: %v", key, seen[key], seen)
-			}
-		}
-	}
+	ruledHappened(t, worlds, seen, map[string]int{"NetBenefit": 1000, "NoNetBenefit": 1000, "EvidenceCollecting": 100,
+		"a loss on a day that does not count otherwise": 1000, "only what the operator saw itself keeps the forecast out": 1000})
 }
 
 // What the operator keeps under an autoscaler's name has to know whose it is, for another object may have that name by now. A map that is
 // not listed here needs an answer to that question first: the evidence for the central forecast had none.
 func TestWhatIsKeptUnderANameKnowsWhoseItIs(t *testing.T) {
 	kept := map[string]string{
-		"central":          "begins again for another autoscaler (evidenceOf)",
-		"scaleStates":      "begins again for another autoscaler or target",
-		"predictionCache":  "is bound to the autoscaler, the target and the signal (forecastBinding)",
-		"v2Cache":          "is bound to the request, which names the autoscaler and the target (v2Binding.key)",
-		"startupTrackers":  "is about the target's pods, whoever scales it, and begins again for another target",
-		"lastReconcileMap": "only spaces reconciles",
-		"v2LastOrigin":     "only spaces reconciles",
-		"writeRetryAt":     "only spaces reconciles",
-		"limitedEventAt":   "only spaces events",
+		"central":           "begins again for another autoscaler (evidenceOf)",
+		"scaleStates":       "begins again for another autoscaler or target",
+		"predictionCache":   "is bound to the autoscaler, the target and the signal (forecastBinding)",
+		"v2Cache":           "is bound to the request, which names the autoscaler and the target (v2Binding.key)",
+		"startupTrackers":   "is about the target's pods, whoever scales it, and begins again for another target",
+		"lastReconcileMap":  "only spaces reconciles",
+		"v2LastOrigin":      "only spaces reconciles",
+		"writeRetryAt":      "only spaces reconciles",
+		"limitedEventAt":    "only spaces events",
+		"forecastWait.keys": "only spaces requests",
+		"metricsWait.keys":  "only spaces requests",
+		"historyWait.keys":  "only spaces requests",
 	}
-	typ := reflect.TypeFor[PredictiveAutoscalerReconciler]()
-	for i := 0; i < typ.NumField(); i++ {
-		if f := typ.Field(i); f.Type.Kind() == reflect.Map && kept[f.Name] == "" {
-			t.Errorf("%s: what does it do when another object has the name?", f.Name)
-		} else if f.Type.Kind() == reflect.Map {
-			delete(kept, f.Name)
+	var walk func(prefix string, typ reflect.Type)
+	walk = func(prefix string, typ reflect.Type) {
+		for i := 0; i < typ.NumField(); i++ {
+			f := typ.Field(i)
+			switch name := prefix + f.Name; {
+			case f.Type.Kind() == reflect.Map && kept[name] == "":
+				t.Errorf("%s: what does it do when another object has the name?", name)
+			case f.Type.Kind() == reflect.Map:
+				delete(kept, name)
+			case f.Type.Kind() == reflect.Struct && f.Type.PkgPath() == typ.PkgPath():
+				walk(name+".", f.Type)
+			}
 		}
 	}
+	walk("", reflect.TypeFor[PredictiveAutoscalerReconciler]())
 	if len(kept) > 0 {
 		t.Errorf("not there any more: %v", kept)
 	}
@@ -273,42 +397,132 @@ func TestWhatIsKeptUnderANameKnowsWhoseItIs(t *testing.T) {
 
 // What an evidence remembers is either published, or a restart may lose it, for the reason that is given here. A field that is in neither
 // list needs an answer to that question first: twice a restart had changed a verdict through one that nobody had asked it of.
+// And what is published is there again after a restart: another process publishes the same.
 func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
-	published := []string{"basis", "report", "begin", "until", "days", "without", "with"} // of the virtual fleets the counts
+	published := map[reflect.Type][]string{
+		reflect.TypeFor[centralEvidence](): {"basis", "report", "days", "live", "outages", "fleets", "last", "served", "outage"},
+		reflect.TypeFor[centralDay]():      {"date", "centralRecord"},
+		reflect.TypeFor[centralRecord]():   {"saved", "extra", "measured", "forecast", "replicaTime"},
+		reflect.TypeFor[shadowPair]():      {"without", "with"},
+		reflect.TypeFor[shadowFleet]():     {"count"},
+		reflect.TypeFor[timeSpan]():        {"from", "until"},
+	}
 	lost := map[string]string{
-		"uid":            "it is the object's own",
-		"asked":          "a restart may ask for the recorded demand once more",
-		"retry":          "so it may after a failure",
-		"note":           "it is said again with the next decision",
-		"last":           "it is until: the later of the two is published",
-		"idle":           "it is true after a restart",
-		"lastHadCentral": "the time over a restart is not compared",
-		"interrupted":    "the time over a restart is not compared, whatever the decision before it was",
-		"outage":         "it is looked at in every reconcile",
-		"behind":         "the operator waits for the clock anew, and compares nothing meanwhile",
+		"centralEvidence.uid":     "it is the object's own",
+		"centralEvidence.asked":   "a restart may ask for the recorded demand once more",
+		"centralEvidence.retry":   "so it may after a failure",
+		"centralEvidence.note":    "it is said again with the next decision",
+		"centralEvidence.clock":   "after a restart the pods start anew as they do on a clock that was set",
+		"centralEvidence.decided": "the time over a restart is not compared",
+		"centralRecord.shortage":  "it is the report's",
+		"shadowPair.hadForecast":  "the time over a restart is not compared",
+		"shadowPair.measured":     "nobody knows which pods of the two were starting, as after a long time without a rate",
+		"shadowFleet.ready":       "all pods are, but for those that the fleet with the forecast has more: they start anew",
+		"shadowFleet.starting":    "the same",
+		"shadowFleet.state":       "both fleets wait a new window before they remove a pod",
 	}
-	for i, typ := 0, reflect.TypeFor[centralEvidence](); i < typ.NumField(); i++ {
-		if name := typ.Field(i).Name; slices.Contains(published, name) == (lost[name] != "") {
-			t.Errorf("%s: is it published, or why may a restart lose it?", name)
+	for typ, names := range published {
+		for i := 0; i < typ.NumField(); i++ {
+			name := typ.Name() + "." + typ.Field(i).Name
+			if slices.Contains(names, typ.Field(i).Name) == (lost[name] != "") {
+				t.Errorf("%s: is it published, or why may a restart lose it?", name)
+			}
+			delete(lost, name)
 		}
 	}
+	if len(lost) > 0 {
+		t.Errorf("not there any more: %v", lost)
+	}
+
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-	day := centralDay{date: "2026-12-24", saved: 1, extra: 2, measured: 3, forecastPresent: 4, replicaTime: 5, history: 6, observed: 7, outage: 8,
-		recorded: centralRecording{9, 10, 11}}
-	e := &centralEvidence{basis: "b", report: &autoscalerv1alpha1.CentralForecastHistory{Summary: "s"}, begin: now.Add(-time.Hour), until: now,
-		without: newShadowFleet(now, 3), with: newShadowFleet(now, 4), days: []centralDay{day, {date: "2026-12-25", outage: 60}}}
-	again := publishedEvidence(e.status(false, "", ""), now)
-	if again.basis != e.basis || !reflect.DeepEqual(again.report, e.report) || !again.begin.Equal(e.begin) || !again.until.Equal(e.until) || !again.last.Equal(e.until) ||
-		!slices.Equal(again.days, e.days) || again.without.count != 3 || again.with.count != 4 || !again.idle {
-		t.Errorf("%+v, after a restart %+v", e, again)
-	}
-	if e.last = now.Add(time.Minute); !publishedEvidence(e.status(false, "", ""), now).last.Equal(e.last) {
-		t.Errorf("the last look, which accounted for nothing, is not known to another process: %+v", e.status(false, "", ""))
-	}
-	typ, value := reflect.TypeFor[centralDay](), reflect.ValueOf(day)
-	for i := 0; i < typ.NumField(); i++ {
-		if name := typ.Field(i).Name; value.Field(i).IsZero() != (name == "shortage") { // which is the report's
-			t.Errorf("a day's %s is not in this test: is it published?", name)
+	at := func(minutes int) time.Time { return now.Add(time.Duration(minutes) * time.Minute) }
+	e := &centralEvidence{basis: "b", report: &autoscalerv1alpha1.CentralForecastHistory{From: metav1.NewTime(at(-9 * 1440)), To: metav1.NewTime(at(-700)),
+		ShortageCost: 7, StartupDelaySeconds: 90, Summary: "s"}, last: at(1), served: 5, outage: true,
+		fleets:  shadowPair{without: newShadowFleet(now, 3), with: newShadowFleet(now, 4)},
+		outages: timeSpans{{at(-200), at(-190)}, {at(-20), at(1)}},
+		days:    []centralDay{{"2026-12-24", centralRecord{saved: -1, extra: 2, measured: 3, forecast: 4, replicaTime: 5}}},
+		live:    []centralDay{{date: "2026-12-25", centralRecord: centralRecord{saved: 11.5, extra: -12.5, measured: 13, forecast: 14, replicaTime: 15.5}}}}
+	first := e.status(true, "NetBenefit", "why")
+	for i, v := 0, reflect.ValueOf(*first); i < v.NumField(); i++ {
+		if v.Field(i).IsZero() {
+			t.Errorf("%s says nothing", v.Type().Field(i).Name)
 		}
+	}
+	// In whole numbers, rounded against the forecast.
+	if got, want := first.Live, []autoscalerv1alpha1.CentralForecastDay{{Date: "2026-12-25", ShortageSavedSeconds: 11, ExtraReplicaSeconds: -12,
+		MeasuredSeconds: 13, ForecastSeconds: 14, ReplicaSeconds: 15}}; !slices.Equal(got, want) {
+		t.Errorf("%+v, want %+v", got, want)
+	}
+	var stored autoscalerv1alpha1.CentralForecastStatus
+	text, err := json.Marshal(first)
+	if err := errors.Join(err, json.Unmarshal(text, &stored)); err != nil {
+		t.Fatal(err)
+	}
+	if again, _ := json.Marshal(publishedEvidence(&stored, at(2)).status(true, "NetBenefit", "why")); !bytes.Equal(again, text) {
+		t.Errorf("%s, after a restart\n%s", text, again)
+	}
+}
+
+// A shop with the settings of docs/predictive-scaling.md needs 4.6 pods at night, and 9.3 from 06:00 to 22:00. Yesterday's rise foresees today's, and that
+// pays on every day. On Sunday, 2026-12-06, a campaign brings a peak of twelve pods from 08:00 to 08:10. So on Monday from 07:50 on the forecast asks for two
+// pods that nobody needs. One of them stays for the rest of the day: eleven pods are not reduced to ten while the demand is above nine tenths of ten.
+func campaign() *centralHistory {
+	h := &centralHistory{Start: historyT0, Interval: 60, LeadSeconds: 600} // Tuesday, 2026-12-01
+	for i := range 7*1440 + 30 {
+		pods, m := 4.6, i%1440
+		if m >= 360 && m < 1320 {
+			pods = 9.3
+		}
+		if i/1440 == 5 && m >= 480 && m < 490 {
+			pods = 12
+		}
+		h.RPS = append(h.RPS, f64(pods*40))
+	}
+	h.Base = naiveBase(h, 120)
+	return h
+}
+
+// Whatever keeps the operator from comparing the forty minutes in which the forecast asks for these pods, the recording has them, and the forecast is out on
+// Tuesday. An operator that compared the rest of the day itself knew nothing of the pod that stayed.
+func TestNoInterruptionHidesWhatAWrongForecastCost(t *testing.T) {
+	const cost = 60 // a missing pod for a minute is as bad as a spare one for an hour
+	h := campaign()
+	for _, what := range []string{"", "the operator is away until midnight", "the operator is away", "the query is invalid", "there is no lead",
+		"the metrics store does not answer the operator", "the forecasting service does not answer", "the operator restarts every minute"} {
+		v := newEvidenceRun(time.Unix(h.Start, 0).UTC(), cost)
+		v.p = policyParams{Min: 2, Max: 20, CapacityRPM: 2400, HeadroomPercent: 10, MaxExtraReplicas: 4, MaxExtraPercent: 100, DemandMemorySeconds: 600}
+		v.startup, v.current = 120, 5
+		for i := range h.RPS {
+			v.now = time.Unix(h.Start+int64(i)*60, 0).UTC()
+			v.podsNow = &podCount{ready: 5, current: 5} // Recommend mode: the target is what it is, and all of its pods are Ready
+			rate, base := f64(*h.RPS[i]*60), h.Base[i]
+			if m := i - 6*1440; m >= 465 && (m < 505 || what == "the operator is away until midnight" && m < 1440) {
+				switch what {
+				case "the operator is away", "the operator is away until midnight":
+					continue
+				case "the query is invalid":
+					v.idle(false)
+					continue
+				case "there is no lead":
+					v.skip(false)
+					continue
+				case "the metrics store does not answer the operator":
+					rate = nil
+				case "the forecasting service does not answer":
+					base = nil
+				case "the operator restarts every minute":
+					v.restart()
+				}
+			}
+			v.decide(rate, base, false)
+			if e := v.evidence(); base != nil && (e.report == nil || utcDate(e.report.To.Time) != utcDate(v.now) && v.now.Unix()%86400 >= 300) {
+				e.takeReplay(between(h, h.Start, v.now.Unix()-120).replay(centralRun{p: v.p, startup: 2 * time.Minute, period: 60, outages: e.outages}, cost))
+			}
+		}
+		monday, own := recordOf(v.evidence().days, "2026-12-07"), recordOf(v.evidence().live, "2026-12-07")
+		if got := v.verdict(); got != "NoNetBenefit" || monday.extra != 55320 || monday.saved != 540 {
+			t.Errorf("%q: Monday is %+v, and Tuesday says %s", what, monday, got)
+		}
+		t.Logf("%q: Tuesday %s; the operator itself saw %.0f s of Monday: saved %.0f, extra %.0f", what, v.verdict(), own.measured, own.saved, own.extra)
 	}
 }

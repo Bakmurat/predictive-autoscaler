@@ -247,12 +247,8 @@ func (out *v2Outcome) readiness(capacityOK bool, mode string) (bool, string, str
 		return false, v2FailureReason(out.Err), out.Err.Error()
 	case out.Response == nil:
 		return false, "DataUnavailable", "no forecast"
-	case out.central != nil && !out.central.Use:
-		return false, out.central.Reason, out.central.Detail
-	case out.central != nil && mode != autoscalerv1alpha1.ModeActive:
-		return true, out.central.Reason, "ready to activate: " + out.central.Detail + "; Recommend mode still makes no writes"
 	case out.central != nil:
-		return true, out.central.Reason, "the central forecast may raise the decision: " + out.central.Detail
+		return out.central.readiness(mode)
 	case !out.Verdict.Eligible:
 		return false, out.Verdict.Reason, out.Verdict.Detail
 	case mode != autoscalerv1alpha1.ModeActive:
@@ -363,7 +359,7 @@ func (out *v2Outcome) ledger(pol *v2Policy, capacityRPM float64, capacityOK bool
 		d.ServiceEligible, d.BaseWindowMaxRPS, d.UpperWindowMaxRPS = resp.PredictiveEligible, &base, resp.UpperWindowMaxRPS
 	}
 	if c := out.central; c != nil {
-		without, with := &c.evidence.without, &c.evidence.with
+		without, with := &c.evidence.fleets.without, &c.evidence.fleets.with
 		d.Central = &centralDetail{Use: c.Use, Reason: c.Reason, VirtualReplicas: without.count, VirtualReplicasWith: with.count,
 			VirtualReadyReplicas: without.ready, VirtualReadyWith: with.ready}
 	}
