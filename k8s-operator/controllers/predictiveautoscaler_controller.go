@@ -77,6 +77,7 @@ type scaleState struct {
 	lastRPM            float64   // Previous reconcile's current RPM (for ramp-up detection)
 	reEvalCounter      int       // Counts reconciles since last periodic re-evaluation (OPER-01)
 	overrideActive     bool      // True when overestimate cap fired; bypasses stabilization (OPER-03)
+	demand             demandMemory
 	// The state belongs to one mode and one target object: it is reset when either changes, so hypothetical
 	// (Recommend-mode) history never carries into Active mode and a re-created target starts clean. Its
 	// signal-dependent part also belongs to one compiled query (signal = its hash) and restarts when that changes.
@@ -128,6 +129,10 @@ type PredictiveAutoscalerReconciler struct {
 	// WriteAllowlist, when set, limits every replica write to the listed Deployments at their reviewed UIDs
 	// (write_allowlist.go); nil restricts nothing.
 	WriteAllowlist *WriteAllowlist
+	// CentralForecastUse releases central forecasts for decisions (CENTRAL_FORECAST_USE); false collects and publishes
+	// their evidence only.
+	CentralForecastUse bool
+	central            map[string]*centralEvidence
 }
 
 func (r *PredictiveAutoscalerReconciler) mlAPI() *mlAPIClient {
@@ -277,6 +282,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if errors.IsNotFound(err) {
 			log.Info("PredictiveAutoscaler resource not found, ignoring")
 			forgetConditionMetrics(req.Namespace, req.Name)
+			delete(r.central, req.NamespacedName.String())
 			return ctrl.Result{}, nil
 		}
 		log.Error(err, "Failed to get PredictiveAutoscaler")
@@ -373,6 +379,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		// signal; the real write timestamps (lastScaleUp/lastScaleDown) stay, so cooldowns still apply.
 		st.overestimateStreak, st.overrideActive, st.lastRPM, st.reEvalCounter = 0, false, 0, 0
 		st.belowCurrentSince = time.Time{}
+		st.demand = demandMemory{} // rates of the previous query say nothing about this one
 		st.signal = compiled.SHA256
 	}
 	wantSource := &autoscalerv1alpha1.MetricSourceStatus{Query: compiled.Query, SHA256: compiled.SHA256,
@@ -471,12 +478,47 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	// needMeasured: the measured rate converts to a replica need only with a capacity; otherwise the decision holds.
 	needMeasured := vmErr == nil && capacityOK
+	if needMeasured {
+		r.getOrCreateScaleState(key).demand.remember(r.now(), currentRPM,
+			time.Duration(autoscaler.Spec.ScaleDownDemandMemorySeconds())*time.Second)
+	}
 
 	// The v2 predictive term: ceil(U / capacity), capped at the predictive extra above the reactive need. No confidence
 	// damping, overestimate cap or divergence check runs on it (prediction stays nil on this path).
+	// With spec.behavior.centralForecast the central value takes the bound's place, on its own evidence.
 	var v2pol *v2Policy
+	var v2PeakRPS float64 // the forecast peak the predictive term was formed from
+	centralSet := useV2 && autoscaler.Spec.CentralForecast() != nil
+	if centralSet && capacityOK && !paused && v2out.SettingsErr == nil && autoscaler.Status.MetricSource != nil {
+		var rate *float64
+		if needMeasured {
+			rate = &currentRPM
+		}
+		v2out.central = r.runCentral(key, &autoscaler, v2out, string(deployment.UID), policyParams{Min: autoscaler.Spec.MinReplicas,
+			Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM, HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(),
+			MaxExtraReplicas: v2out.Settings.ExtraMaxReplicas, MaxExtraPercent: v2out.Settings.ExtraMaxPercent,
+			DemandMemorySeconds: autoscaler.Spec.ScaleDownDemandMemorySeconds()}, currentReplicas, rate)
+	} else if centralSet {
+		// A pause or an incomplete configuration interrupts the evidence, it does not erase it: the gap is not compared.
+		v2out.central = &centralOutcome{Reason: "NotEvaluated",
+			Detail: "the target is paused or the configuration is incomplete; the evidence so far is kept"}
+	} else {
+		delete(r.central, key)
+	}
+	if centralSet {
+		if v2out.central.Use {
+			dec.ForecastStatus = "used"
+		} else if dec.ForecastStatus == "used" {
+			dec.ForecastStatus = "not_eligible" // the eligible bound is not what this autoscaler asked for
+		}
+	}
 	if useV2 && dec.ForecastStatus == "used" {
-		pol := v2PredictiveReplicas(*v2out.Response.UpperWindowMaxRPS, capacityRPM, reactiveReplicas,
+		if centralSet {
+			v2PeakRPS = *v2out.central.BaseRPS
+		} else {
+			v2PeakRPS = *v2out.Response.UpperWindowMaxRPS
+		}
+		pol := v2PredictiveReplicas(v2PeakRPS, capacityRPM, reactiveReplicas,
 			autoscaler.Spec.MinReplicas, v2out.Settings.ExtraMaxReplicas, v2out.Settings.ExtraMaxPercent)
 		v2pol, predictedReplicas = &pol, pol.Capped
 		if pol.Binding {
@@ -622,8 +664,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		// Recalculating here could select a different window at a target-time boundary.
 		predictedRpmGauge.WithLabelValues(appName, appNS).Set(*dec.LeadWindowPeak)
 	} else if v2pol != nil {
-		// v2: the verified upper bound of the window peak the decision used (requests per minute).
-		predictedRpmGauge.WithLabelValues(appName, appNS).Set(*v2out.Response.UpperWindowMaxRPS * 60)
+		// v2: the window peak the decision used, the verified upper bound or the central forecast (requests per minute).
+		predictedRpmGauge.WithLabelValues(appName, appNS).Set(v2PeakRPS * 60)
 	} else {
 		// Absence distinguishes an unused/empty forecast from a usable forecast of zero RPM.
 		predictedRpmGauge.DeleteLabelValues(appName, appNS)
@@ -790,8 +832,12 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		headroomPct = autoscaler.Spec.ScaleDownHeadroomPercent()
 		floor := int32(0)
 		if needMeasured { // an unmeasured rate or a missing capacity gives no floor and records none
-			floor = headroomFloor(currentRPM, capacityRPM, headroomPct, autoscaler.Spec.MaxReplicas)
+			floor = scaleDownFloor(&state.demand, r.now(), currentRPM, capacityRPM, headroomPct, currentReplicas,
+				autoscaler.Spec.MaxReplicas)
 			dec.ScaleDownHeadroomFloor = &floor
+			if peak, _ := state.demand.peak(r.now()); state.demand.window > 0 {
+				dec.ScaleDownDemandPeakRPM = &peak
+			}
 		}
 		var eventual int32
 		eventual, headroomHold = headroomEventual(state, currentReplicas, desiredReplicas, floor)
@@ -1813,8 +1859,16 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		st.Prediction = in.v2.predictionStatus(in.v2Policy, in.capacityOK, in.mode)
 		ok, reason, msg := in.v2.readiness(in.capacityOK, in.mode)
 		set("PredictionReady", ok, reason, msg)
+		switch c := in.v2.central; {
+		case c == nil:
+			st.CentralForecast = nil
+		case c.evidence != nil:
+			st.CentralForecast = c.evidence.status(c.Use, c.Reason, c.Detail)
+		case st.CentralForecast != nil: // not evaluated now: the published days stay
+			st.CentralForecast.InUse, st.CentralForecast.Reason, st.CentralForecast.Message = false, c.Reason, c.Detail
+		}
 	} else {
-		st.Prediction = nil
+		st.Prediction, st.CentralForecast = nil, nil
 		meta.RemoveStatusCondition(&st.Conditions, "PredictionReady")
 	}
 	switch {
@@ -1822,7 +1876,8 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		setStatus("ScaleDownHeadroom", metav1.ConditionFalse, "RecommendMode", "Recommend mode applies no scale-down")
 	case in.headroomHold:
 		setStatus("ScaleDownHeadroom", metav1.ConditionTrue, "Holding", fmt.Sprintf(
-			"a lower count would leave less than %d%% spare request capacity at the measured rate; holding %d", in.headroomPercent, in.current))
+			"a lower count would leave less than %d%% spare request capacity at %s; holding %d", in.headroomPercent,
+			headroomRate(autoscaler.Spec.ScaleDownDemandMemorySeconds()), in.current))
 	default:
 		setStatus("ScaleDownHeadroom", metav1.ConditionFalse, "NotHolding", fmt.Sprintf(
 			"headroom %d%% is not blocking a scale-down", in.headroomPercent))

@@ -1,0 +1,66 @@
+package controllers
+
+import (
+	"math"
+	"time"
+
+	"github.com/go-logr/logr"
+)
+
+// policyParams is the operator's v2 decision policy for one autoscaler, as a pure step needs it.
+type policyParams struct {
+	Min, Max            int32
+	CapacityRPM         float64
+	HeadroomPercent     int32
+	MaxExtraReplicas    int64
+	MaxExtraPercent     int64
+	DemandMemorySeconds int32
+}
+
+type policyDecision struct {
+	Reactive   int32
+	Predictive *int32 // the capped predictive term, nil without a forecast
+	CapBinding bool
+	Desired    int32
+	Applied    int32
+}
+
+// policyStep is one Active decision on a virtual target: the functions Reconcile uses, in its order, on `state` and the
+// count `current`, without a cluster. rpm nil: the rate could not be measured; upperRPS nil: no forecast is used. The
+// replay harness (replayV2) and the central forecast's evidence both decide through it, and
+// TestV2ReplayMatchesReconcile and TestV2TimedReplayMatchesReconcile hold it to Reconcile.
+func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyParams, current int32, rpm, upperRPS *float64) policyDecision {
+	d := policyDecision{}
+	measured := rpm != nil
+	if measured {
+		d.Reactive = boundedReplicas(math.Ceil(*rpm / p.CapacityRPM))
+		state.demand.remember(r.now(), *rpm, time.Duration(p.DemandMemorySeconds)*time.Second)
+	}
+	predicted, used := int32(0), false
+	if upperRPS != nil {
+		v := v2PredictiveReplicas(*upperRPS, p.CapacityRPM, d.Reactive, p.Min, p.MaxExtraReplicas, p.MaxExtraPercent)
+		predicted, used, d.CapBinding = v.Capped, true, v.Binding
+		d.Predictive = &v.Capped
+	}
+	d.Desired, _ = unifiedDesired(predicted, d.Reactive, p.Min, p.Max, current, used, measured)
+	d.Applied = current
+	switch {
+	case d.Desired > current:
+		d.Applied = d.Desired
+		state.lastScaleUp, state.belowCurrentSince = r.now(), time.Time{}
+	case d.Desired < current:
+		floor := int32(0)
+		if measured {
+			floor = scaleDownFloor(&state.demand, r.now(), *rpm, p.CapacityRPM, p.HeadroomPercent, current, p.Max)
+		}
+		if eventual, hold := headroomEventual(state, current, d.Desired, floor); !hold {
+			d.Applied = r.calculateScaleDownTarget(logr.Discard(), state, current, eventual)
+		}
+		if d.Applied < current {
+			state.lastScaleDown = r.now()
+		}
+	default:
+		state.belowCurrentSince = time.Time{}
+	}
+	return d
+}

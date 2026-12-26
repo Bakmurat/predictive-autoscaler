@@ -27,17 +27,19 @@ def cases():
 def test_the_fixture_is_large_and_exercises_the_policy():
     cs = cases()
     decisions = [d for c in cs for d in c["decisions"]]
-    assert len(cs) == 48 and len(decisions) > 3000
+    assert len(cs) == 72 and len(decisions) > 3000
+    assert sum(c["input"].get("demand_memory_seconds", 0) > 0 for c in cs) == 24
     assert sum(d["applied"] < d["current"] for d in decisions) >= 50
     assert sum(d["cap_binding"] for d in decisions) >= 20
 
 
-@pytest.mark.parametrize("i", range(48))
+@pytest.mark.parametrize("i", range(72))
 def test_the_python_replay_matches_the_operators_decisions(i):
     c = cases()[i]
     inp = c["input"]
     params = P.PolicyParams(inp["Min"], inp["Max"], inp["capacity_rpm"], inp["headroom_percent"],
-                            inp["max_extra_replicas"], inp["max_extra_percent"])
+                            inp["max_extra_replicas"], inp["max_extra_percent"],
+                            demand_memory_seconds=inp.get("demand_memory_seconds", 0))
     steps = [P.Step(epoch(s["t"]), s["rpm"], s["upper_rps"]) for s in inp["Steps"]]
     got = P.replay(params, steps, inp["Min"])
     for d, want in zip(got, c["decisions"]):
@@ -45,6 +47,25 @@ def test_the_python_replay_matches_the_operators_decisions(i):
             want["current"], want["reactive"], want["predictive"], want["cap_binding"], want["desired"],
             want["applied"]), (want["t"], d)
     assert len(got) == len(c["decisions"])
+
+
+def test_a_demand_memory_holds_the_recent_peak_and_a_fresh_one_holds_everything():
+    p = P.PolicyParams(1, 12, 600, 0, 2, 50, demand_memory_seconds=1200)
+    rpm = [600] * 25 + [3000] + [600] * 40                       # a one-minute spike of five replicas at minute 25
+    got = [d.applied for d in P.replay(p, [P.Step(60 * i, r, None) for i, r in enumerate(rpm)], 3)]
+    plain = [d.applied for d in P.replay(P.PolicyParams(1, 12, 600, 0, 2, 50), [P.Step(60 * i, r, None) for i, r in enumerate(rpm)], 3)]
+    assert got[:20] == [3] * 20 and min(plain[:20]) == 1         # an incomplete memory keeps the count
+    assert got[25:50] == [5] * 25                                # held 1200 s, then the 300 s scale-down window
+    assert got[-1] == 1 and plain[25:32].count(5) == 7 and plain[40] == 1
+
+
+def test_the_policy_fingerprint_changes_only_with_a_demand_memory():
+    import dataclasses
+    from forecasting.contracts import canonical_json, sha256_hex
+    p = P.PolicyParams(1, 12, 600, 10, 2, 50)
+    old = {k: v for k, v in dataclasses.asdict(p).items() if k != "demand_memory_seconds"}
+    assert p.fingerprint() == sha256_hex(canonical_json({"schema": P.POLICY_SCHEMA, **old}))
+    assert dataclasses.replace(p, demand_memory_seconds=600).fingerprint() != p.fingerprint()
 
 
 # --- cost integrals -------------------------------------------------------------------------------------------------
@@ -224,3 +245,28 @@ def test_the_controller_sees_only_what_it_had_and_the_truth_only_scores():
     assert contemporaneous["shortage"][1] > hindsight["shortage"][1]       # reacting late costs shortage
     assert blind["replica_time"][1] == 1 * 1800                            # held at minReplicas throughout
     assert blind["shortage"][1] > contemporaneous["shortage"][1] and blind["unknown_truth_seconds"] == 0
+
+
+# --- the operator's evidence for the central forecast ------------------------------------------------------------------
+
+CENTRAL = FIXTURE.with_name("central-evidence-parity.json")
+
+
+@pytest.mark.parametrize("i", range(3))
+def test_the_operators_central_evidence_is_this_simulators(i):
+    """The operator accumulates the evidence step by step; replay and window_costs recompute each day from outside."""
+    c = json.loads(CENTRAL.read_text())[i]
+    k, rpm, central, startup, day = c["policy"], c["rpm"], c["central_rps"], c["startup_seconds"], 86400
+    p = P.PolicyParams(k["Min"], k["Max"], k["CapacityRPM"], k["HeadroomPercent"], k["MaxExtraReplicas"], k["MaxExtraPercent"],
+                       demand_memory_seconds=k["DemandMemorySeconds"])
+    truth = {60 * j: rpm[j + 1] / 60 for j in range(len(rpm) - 1)}      # the rate measured at the next decision
+    totals = []
+    for uppers in ([None] * len(rpm), central):
+        d = P.replay(p, [P.Step(60 * j, r, u) for j, (r, u) in enumerate(zip(rpm, uppers))], 1)
+        w = [P.window_costs(d, 1, truth, 60, p.capacity_rpm / 60, startup, 0, end) for end in (day, 2 * day)]
+        totals.append([(w[0][x], w[1][x] - w[0][x]) for x in ("shortage", "replica_time")])
+    without, with_ = totals
+    for n in range(2):
+        assert without[0][n] - with_[0][n] == pytest.approx(c["saved"][n], abs=2e-3)
+        assert with_[1][n] - without[1][n] == pytest.approx(c["extra"][n], abs=2e-3)
+    assert min(c["saved"]) > 0 and min(c["extra"]) > 0

@@ -1041,6 +1041,7 @@ type v2Outcome struct {
 	published   autoscalerv1alpha1.PredictionStatus // what prepareV2 published (lead and its basis)
 	startup     *autoscalerv1alpha1.StartupStatus
 	leadProblem string // why there is no lead
+	central     *centralOutcome // the central forecast's part (nil unless spec.behavior.centralForecast is set and evaluated)
 }
 
 func mlAPIBaseURL() string {

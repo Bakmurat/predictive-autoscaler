@@ -35,7 +35,9 @@ brackets (20 and 60). The same applies to `metrics.requests`. Set these fields e
 | `behavior.startup.fallbackDelaySeconds` | int 1–3600 | no | **none** | yes (engine `statistical`) | Scale-out-to-Ready budget used until enough starts are measured (20 completed starts of the current pod template in 7 days). Without it, and without measurements, no predictive lead is chosen and decisions stay reactive (`LeadInsufficient`). |
 | `behavior.startup.minimumDelaySeconds` | int 0–3600 | no | 0 | yes | A floor for the budget, kept even when measurements are lower. |
 | `behavior.startup.actuationAllowanceSeconds` | int 0–300 | no | 15 | yes | Time for the forecast request and the `/scale` write. |
+| `behavior.centralForecast.shortageCost` | int 1–100000 | yes, when `centralForecast` is set | none | evidence only, unless the operator releases it | Preview. Uses the forecast's central value instead of its upper bound, on days it paid for itself ([below](#central-forecast-preview)). Replica-minutes of idle capacity that one replica-minute of shortage is worth. |
 | `behavior.scaleDown.headroomPercent` | int 0–99 | no | 10 | yes | Spare request capacity a scale-down must leave in the resulting fleet at the measured rate (see the decision rule). `0` disables it. |
+| `behavior.scaleDown.demandMemorySeconds` | int 0–3600 | no | 0 (off) | yes | A scale-down respects the highest rate measured in the last this many seconds instead of the current one. Keeps capacity through short dips of bursty traffic for more replica-time. |
 | `resources.*` | — | no | 100 m / 128 MB / 10,000 rpm | **no** | Accepted, ignored. |
 
 ## status
@@ -85,7 +87,11 @@ Scale-up is applied at once. Scale-down never goes below the **headroom floor**:
 `ceil(rate / (capacity per replica × (1 − headroom/100)))`, capped at `maxReplicas`. For example, at 798 rpm and 2 requests/s per pod
 (120 rpm) seven pods would run at 95 % of capacity, so eight are kept; seven are allowed from 756 rpm down. While the
 floor holds the count (ledger action `hold_headroom`, condition `ScaleDownHeadroom=True`), the scale-down window starts
-again. The floor uses the measured rate only, never the forecast. It is applied after the forecast adjustments (the
+again. With `behavior.scaleDown.demandMemorySeconds` above 0 the floor is taken at the highest rate measured in that time
+(also with headroom 0; the ledger shows it as `scale_down_demand_peak_rpm`). The memory is in the operator's process:
+after a start, a leader change or a changed metric query nothing is scaled down below `maxReplicas` until it spans the
+whole time again. A minute without a measurement adds nothing to it, so a peak during a metrics outage is not remembered.
+The floor uses the measured rate only, never the forecast. It is applied after the forecast adjustments (the
 sanity check and the overestimate cap) and before the scale-down holds, so neither the overestimate override nor the
 restart floor bypasses it; a forecast-derived count above the floor still bounds the scale-down. Scale-down then needs desired below current **continuously for 5 minutes** and no scale-up in the
 last 5 minutes (stabilization), at least 2 minutes since the previous scale-down (cooldown), and then removes at most
@@ -347,6 +353,30 @@ Reading the target's ReplicaSets and pods needs `get`/`list` on `replicasets` an
 chart grants them with the write bindings). Where it may not read them, `ScaleOutBlocked` is `Unknown`
 (`PodsUnreadable`); where the current ReplicaSet is uncertain, `Unknown` (`OwnershipUnresolved`); in both cases no start
 is measured and only the configured budget applies.
+
+### Central forecast (preview)
+
+With `spec.behavior.centralForecast` (engine `statistical`, an update interval of at most 120 seconds) the predictive term
+is the forecast's **central** value (`base_window_max_rps`) instead of its upper bound `U`, under the same
+predictive-extra cap. The bound's coverage trust does not apply to it. It has evidence of its own:
+
+- The operator runs two **virtual fleets** on the measured rate through its own decision rule: one never uses a forecast,
+  the other always uses the central one. A virtual pod becomes ready the lead's startup delay after its scale-up. The
+  virtual fleets write nothing.
+- Per UTC day it adds up the **shortage saved** (demand above ready capacity, in replica-seconds) and the **extra
+  replica-time**. Time without a measured rate, or more than 150 seconds between two decisions, is not compared.
+- On a day the central forecast may be used only if each of the three days before it was measured for at least 90 % and,
+  over the three together, `shortageCost × shortage saved > extra replica-time`.
+- `status.centralForecast` shows the days, whether it is in use and why (`EvidenceCollecting`, `NoNetBenefit`,
+  `NotReleased`, `ForecastMissing`, `RateUnavailable`, `NotEvaluated`, `NetBenefit`); the ledger has `v2.central`. The days
+  survive an operator restart and a pause of the target; a change of the target, the query, the forecast settings, the lead or any policy field starts them
+  again. A change of `shortageCost` does not.
+- **No decision uses it by default**: the operator needs `CENTRAL_FORECAST_USE=enabled` (chart:
+  `operator.useCentralForecast: true`). Without it the evidence is only collected (`NotReleased`).
+
+This limits what a bad forecast can cost; it does not prove a forecast right, and shortage is a capacity proxy, not
+latency. `shortageCost` is a business decision: 120 says that being one replica short for a minute is as bad as keeping
+one spare replica for two hours.
 
 ## Operator environment
 | Variable | Default | Purpose |

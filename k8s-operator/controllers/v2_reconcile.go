@@ -242,6 +242,12 @@ func (out *v2Outcome) readiness(capacityOK bool, mode string) (bool, string, str
 		return false, v2FailureReason(out.Err), out.Err.Error()
 	case out.Response == nil:
 		return false, "DataUnavailable", "no forecast"
+	case out.central != nil && !out.central.Use:
+		return false, out.central.Reason, out.central.Detail
+	case out.central != nil && mode != autoscalerv1alpha1.ModeActive:
+		return true, out.central.Reason, "ready to activate: " + out.central.Detail + "; Recommend mode still makes no writes"
+	case out.central != nil:
+		return true, out.central.Reason, "the central forecast may raise the decision: " + out.central.Detail
 	case !out.Verdict.Eligible:
 		return false, out.Verdict.Reason, out.Verdict.Detail
 	case mode != autoscalerv1alpha1.ModeActive:
@@ -268,6 +274,9 @@ func (out *v2Outcome) predictionStatus(pol *v2Policy, capacityOK bool, mode stri
 		}
 	}
 	st.Eligible = out.Verdict.Eligible && capacityOK
+	if out.central != nil {
+		st.Eligible = out.central.Use && capacityOK
+	}
 	if pol != nil {
 		st.PredictiveReplicas, st.CappedReplicas, st.CapBinding = &pol.Uncapped, &pol.Capped, pol.Binding
 	}
@@ -314,6 +323,18 @@ type v2DecisionDetail struct {
 	StartupDelaySeconds *int32   `json:"startup_delay_seconds"`
 	StartupMethod       string   `json:"startup_method"`
 	SettingsSHA256      string   `json:"settings_sha256,omitempty"`
+	// Central is set when spec.behavior.centralForecast took the bound's place in this decision's predictive term.
+	Central *centralDetail `json:"central,omitempty"`
+}
+
+// centralDetail is the central forecast's part of a ledger line: in use or why not, and the two virtual fleets.
+type centralDetail struct {
+	Use                  bool   `json:"use"`
+	Reason               string `json:"reason"`
+	VirtualReplicas      int32  `json:"virtual_replicas_without"`
+	VirtualReplicasWith  int32  `json:"virtual_replicas_with"`
+	VirtualReadyReplicas int32  `json:"virtual_ready_without"`
+	VirtualReadyWith     int32  `json:"virtual_ready_with"`
 }
 
 func (out *v2Outcome) ledger(pol *v2Policy, capacityRPM float64, capacityOK bool, mode string) *v2DecisionDetail {
@@ -335,6 +356,13 @@ func (out *v2Outcome) ledger(pol *v2Policy, capacityRPM float64, capacityOK bool
 		ts, reason, base := resp.TrustState, resp.Reason, resp.BaseWindowMaxRPS
 		d.IssuanceID, d.DecisionOrigin, d.ValidUntil, d.TrustState, d.ServiceReason = &id, &origin, &until, &ts, &reason
 		d.ServiceEligible, d.BaseWindowMaxRPS, d.UpperWindowMaxRPS = resp.PredictiveEligible, &base, resp.UpperWindowMaxRPS
+	}
+	if c := out.central; c != nil {
+		d.Central = &centralDetail{Use: c.Use, Reason: c.Reason}
+		if e := c.evidence; e != nil {
+			d.Central.VirtualReplicas, d.Central.VirtualReplicasWith = e.without.count, e.with.count
+			d.Central.VirtualReadyReplicas, d.Central.VirtualReadyWith = e.without.ready, e.with.ready
+		}
 	}
 	if pol != nil {
 		d.Accepted = true

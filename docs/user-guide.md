@@ -173,6 +173,11 @@ The fields that matter:
   `horizonMinutes`, and `updateIntervalSeconds` (the reconcile period).
 - **`behavior.scaleDown.headroomPercent`**: spare capacity a scale-down must leave (default 10; see
   [section 9](#9-scale-down-behaviour-and-headroom)).
+- **`behavior.scaleDown.demandMemorySeconds`**: how long a scale-down remembers the highest measured rate (default 0,
+  off; `600` is a reasonable start for bursty traffic).
+- **`behavior.centralForecast.shortageCost`** (preview, engine `statistical`): lets the forecast's central value raise the
+  decision on days it recently paid for itself ([configuration.md](configuration.md#central-forecast-preview)). Not used
+  for decisions unless the operator was installed with `operator.useCentralForecast: true`.
 
 Set these fields explicitly: defaults differ depending on whether the parent object (`prediction`, `metrics.requests`)
 is present, and `metrics.requests.enabled` defaults to `false`. The CRD accepts some fields the operator ignores
@@ -358,6 +363,9 @@ Scaling down is deliberately slow and bounded; scaling up is immediate.
   10 %) spare capacity at the measured rate. Example: at 798 requests per minute and 2 requests/s (120 rpm) per pod,
   seven pods would run at 95 % of capacity, so eight are kept. While the floor holds, `ScaleDownHeadroom=True`
   (`Holding`). The floor uses the measured rate only, never the forecast. `0` switches it off.
+- **Demand memory (optional):** with `behavior.scaleDown.demandMemorySeconds: 600` the floor is taken at the highest rate
+  of the last ten minutes, so a short dip between bursts removes nothing. It costs replica-time after every peak. After an
+  operator restart nothing is scaled down until the memory spans its whole time again.
 - **Stabilization, two windows one after the other:** first, no scale-down within 5 minutes of the last scale-up (or
   of the assumed write after a fresh start); only then does the second window start: the decision must stay below the
   current count **continuously for 5 minutes**. So a fresh state waits at least 10 minutes.

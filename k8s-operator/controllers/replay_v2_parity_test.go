@@ -64,6 +64,12 @@ func v2ParityCases() []v2ParityCase {
 		}
 		cases = append(cases, v2ParityCase{Input: in, Decisions: replayV2(in, in.Min)})
 	}
+	// The first cases again with a demand memory (their own steps, so the cases above stay byte-identical).
+	for c := 0; c < 24; c++ {
+		in := cases[c].Input
+		in.DemandMemorySeconds = []int32{60, 300, 600, 1800}[c%4]
+		cases = append(cases, v2ParityCase{Input: in, Decisions: replayV2(in, in.Min)})
+	}
 	return cases
 }
 

@@ -2,12 +2,10 @@ package controllers
 
 import (
 	"encoding/json"
-	"math"
+	"fmt"
 	"os"
 	"testing"
 	"time"
-
-	"github.com/go-logr/logr"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -35,12 +33,13 @@ type replayV2Step struct {
 }
 
 type replayV2Input struct {
-	Min, Max         int32
-	CapacityRPM      float64 `json:"capacity_rpm"`
-	HeadroomPercent  int32   `json:"headroom_percent"`
-	MaxExtraReplicas int64   `json:"max_extra_replicas"`
-	MaxExtraPercent  int64   `json:"max_extra_percent"`
-	Steps            []replayV2Step
+	Min, Max            int32
+	CapacityRPM         float64 `json:"capacity_rpm"`
+	HeadroomPercent     int32   `json:"headroom_percent"`
+	MaxExtraReplicas    int64   `json:"max_extra_replicas"`
+	MaxExtraPercent     int64   `json:"max_extra_percent"`
+	DemandMemorySeconds int32   `json:"demand_memory_seconds,omitempty"`
+	Steps               []replayV2Step
 }
 
 type replayV2Decision struct {
@@ -69,42 +68,16 @@ func replayV2(in replayV2Input, current int32) []replayV2Decision {
 	state := r.getOrCreateScaleState("replay/v2")
 	now := r.now()
 	state.lastScaleUp, state.lastScaleDown = now, now // a fresh Active state
+	policy := policyParams{Min: in.Min, Max: in.Max, CapacityRPM: in.CapacityRPM, HeadroomPercent: in.HeadroomPercent,
+		MaxExtraReplicas: in.MaxExtraReplicas, MaxExtraPercent: in.MaxExtraPercent, DemandMemorySeconds: in.DemandMemorySeconds}
 	var out []replayV2Decision
 	for i, s := range in.Steps {
 		if timed {
 			clock = times[i]
 		}
-		d := replayV2Decision{T: s.T, Current: current}
-		measured := s.RPM != nil
-		if measured {
-			d.Reactive = boundedReplicas(math.Ceil(*s.RPM / in.CapacityRPM))
-		}
-		predicted, used := int32(0), false
-		if s.UpperRPS != nil {
-			p := v2PredictiveReplicas(*s.UpperRPS, in.CapacityRPM, d.Reactive, in.Min, in.MaxExtraReplicas, in.MaxExtraPercent)
-			predicted, used, d.CapBinding = p.Capped, true, p.Binding
-			d.Predictive = &p.Capped
-		}
-		desired, _ := unifiedDesired(predicted, d.Reactive, in.Min, in.Max, current, used, measured)
-		d.Desired, d.Applied = desired, current
-		switch {
-		case desired > current:
-			d.Applied = desired
-			state.lastScaleUp, state.belowCurrentSince = r.now(), time.Time{}
-		case desired < current:
-			floor := int32(0)
-			if measured {
-				floor = headroomFloor(*s.RPM, in.CapacityRPM, in.HeadroomPercent, in.Max)
-			}
-			if eventual, hold := headroomEventual(state, current, desired, floor); !hold {
-				d.Applied = r.calculateScaleDownTarget(logr.Discard(), state, current, eventual)
-			}
-			if d.Applied < current {
-				state.lastScaleDown = r.now()
-			}
-		default:
-			state.belowCurrentSince = time.Time{}
-		}
+		p := r.policyStep(state, policy, current, s.RPM, s.UpperRPS)
+		d := replayV2Decision{T: s.T, Current: current, Reactive: p.Reactive, Predictive: p.Predictive, CapBinding: p.CapBinding,
+			Desired: p.Desired, Applied: p.Applied}
 		out = append(out, d)
 		current = d.Applied
 	}
@@ -162,9 +135,16 @@ func TestV2ReplayMatchesReconcile(t *testing.T) {
 // The timed form: steps carry the very times Reconcile runs at (v2Origin + 10 s + 300 s x i), so the scale-down holds,
 // the below-current window, the cooldown and the gradual reduction are compared step by step, not just labels.
 func TestV2TimedReplayMatchesReconcile(t *testing.T) {
+	for _, memory := range []int32{0, 900} {
+		t.Run(fmt.Sprintf("demandMemory%d", memory), func(t *testing.T) { timedReplayMatchesReconcile(t, memory) })
+	}
+}
+
+func timedReplayMatchesReconcile(t *testing.T, memory int32) {
 	rates := []float64{3000, 6000, 6600, 6600, 1200, 1200, 1200, 1200, 1200, 600, 600, 600, 600, 600, 600}
 	uppers := []float64{40, 120, 0, 110, 25, 0, 20, 20, 0, 12, 12, 0, 10, 10, 10}
-	in := replayV2Input{Min: 1, Max: 12, CapacityRPM: 600, HeadroomPercent: 10, MaxExtraReplicas: 2, MaxExtraPercent: 50}
+	in := replayV2Input{Min: 1, Max: 12, CapacityRPM: 600, HeadroomPercent: 10, MaxExtraReplicas: 2, MaxExtraPercent: 50,
+		DemandMemorySeconds: memory}
 	for i := range rates {
 		s := replayV2Step{T: v2Origin.Add(time.Duration(10+300*i) * time.Second).Format(time.RFC3339), RPM: f64(rates[i])}
 		if uppers[i] > 0 {
@@ -175,6 +155,7 @@ func TestV2TimedReplayMatchesReconcile(t *testing.T) {
 	want := replayV2(in, 1)
 	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
 	f.r.scaleStates = map[string]*scaleState{}
+	setDemandMemory(t, f, memory)
 	downs := 0
 	for i, s := range in.Steps {
 		f.at(10 + 300*i)

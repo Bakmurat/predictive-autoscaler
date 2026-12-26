@@ -139,6 +139,7 @@ var (
 		"IdentityMismatch", "StateUnavailable", "ConfigurationNotValidated", "ReplayGateMissing", "Ready",
 		"NotEligible", "EvidenceInsufficient", "EvidenceStale", "IssuedInFuture", "DeadlinePassed", "ForecastRejected",
 		"RequestRefused", "AutoscalerLimitReached",
+		"NetBenefit", "EvidenceCollecting", "NoNetBenefit", "NotReleased", "ForecastMissing", "RateUnavailable", "NotEvaluated",
 	}
 	// appliedOwner remembers, per autoscaler, the autoscaler and target objects (UIDs) its applied stage belongs to.
 	appliedOwner sync.Map

@@ -44,6 +44,10 @@ operator:
   # scaleWrite true; each entry must be within watchNamespaces and scaleTargets when those are set. After a reviewed
   # replacement, update the uid here: the operator restarts with the new list.
   writeAllowlist: []
+  # true releases central forecasts (spec.behavior.centralForecast) for decisions, on the days their own evidence is
+  # positive. false (default): the operator collects and publishes that evidence, and no decision uses it. Preview: the
+  # method was tuned offline on public traces and is not validated for any release.
+  useCentralForecast: false
   # host:port the operator dials instead of the forecaster Service (empty: the Service). For an evaluation-owned route
   # in front of the forecaster (C2.8's scheduled forecast outages). With authentication on, the host must be listed in
   # forecaster.tls.extraDNSNames, so certificate verification stays on.
