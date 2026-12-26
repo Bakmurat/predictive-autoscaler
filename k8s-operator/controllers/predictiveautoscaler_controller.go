@@ -79,7 +79,7 @@ type scaleState struct {
 	lastRPM            float64   // Previous reconcile's current RPM (for ramp-up detection)
 	reEvalCounter      int       // Counts reconciles since last periodic re-evaluation (OPER-01)
 	overrideActive     bool      // True when overestimate cap fired; bypasses stabilization (OPER-03)
-	windowDue          bool      // True after the target could not serve: the next scale-down waits the window, override or not
+	windowDue          bool      // True after the target could not serve, or may not have: the next scale-down waits the window, override or not
 	demand             demandMemory
 	asked              []askedCount // what the decisions of the last scaleDownStabilization asked for
 	// The state belongs to one mode and one target object: it is reset when either changes, so hypothetical
@@ -391,11 +391,21 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	r.lastReconcileMap[key] = time.Now()
 	recordTarget(autoscaler.Namespace, autoscaler.Name, autoscaler.Spec.TargetDeployment.Name)
-	// The stage metrics describe a completed reconcile: one that ends before it has decided removes them.
+	if autoscaler.Spec.CentralForecast() == nil {
+		delete(r.central, key) // the status drops it too, also when this reconcile fails
+	}
+	// The stage metrics describe a completed reconcile: one that ends before it has decided removes them. Nor does anybody know
+	// then whether the need stayed below the count and the target could serve: the next scale-down waits its window from the start.
 	stagesPublished := false
 	defer func() {
 		if !stagesPublished {
 			clearReconcileStages(autoscaler.Namespace, autoscaler.Name)
+			if st := r.scaleStates[key]; st != nil {
+				st.belowCurrentSince, st.windowDue = time.Time{}, true
+			}
+			if e := r.central[key]; e != nil { // the virtual fleets are to do what the target would
+				e.without.state.belowCurrentSince, e.with.state.belowCurrentSince = time.Time{}, time.Time{}
+			}
 		}
 	}()
 
@@ -444,6 +454,17 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 	}
 
+	// --- STARTUP DELAY AND BLOCKED SCALE-OUTS (startup.go; every engine) ---
+	// Before the query, which ends the reconcile when it is invalid: pods start, and stop serving, all the same.
+	now := r.now()
+	startup := r.observeStartup(ctx, key, deployment, now)
+	if startup.PendingEvidence == pendingUncertain {
+		log.Info("A pod that is not Ready does not show whether it was Ready before; counting it as a pending start",
+			"pod", startup.PendingPod, "pendingSeconds", *startup.Pending)
+	}
+	outage := inOutage(deployment.Status.ReadyReplicas, startup.Lost, currentReplicas)
+	var central *centralOutcome // nil without spec.behavior.centralForecast
+
 	// --- METRIC SOURCE ---
 	// Compiled every reconcile and published in status before any consumer (the forecasting service, the trainer)
 	// resolves it; an invalid configuration withdraws the previous compiled query and the cached forecast.
@@ -451,7 +472,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	if err != nil {
 		autoscaler.Status.MetricSource = nil
 		delete(r.predictionCache, key)
-		return r.updateStatusWithError(ctx, &autoscaler, "InvalidMetricQuery", err.Error(), nil)
+		if autoscaler.Spec.CentralForecast() != nil {
+			central = r.idleCentral(key, &autoscaler, "the metric query is invalid", outage)
+		}
+		return r.updateStatusWithError(ctx, &autoscaler, "InvalidMetricQuery", err.Error(), central)
 	}
 	if st := r.getOrCreateScaleState(key); st.signal != compiled.SHA256 {
 		// Overestimate tracking, the override, the ramp reference and the scale-down timer describe the previous
@@ -464,11 +488,6 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	wantSource := &autoscalerv1alpha1.MetricSourceStatus{Query: compiled.Query, SHA256: compiled.SHA256,
 		ObservedGeneration: autoscaler.Generation, TargetUID: string(deployment.UID), Contract: metricContract}
 	if old := autoscaler.Status.MetricSource; old == nil || *old != *wantSource {
-		if old != nil && old.TargetUID != wantSource.TargetUID && old.SHA256 != wantSource.SHA256 {
-			// Another workload, and another recording: the outages that the evidence keeps (onlyOutages) are not in it.
-			autoscaler.Status.CentralForecast = nil
-			delete(r.central, key)
-		}
 		autoscaler.Status.MetricSource = wantSource
 		if err := r.Status().Update(ctx, &autoscaler); err != nil {
 			log.Error(err, "Failed to publish the compiled metric query; not forecasting before it is published")
@@ -481,14 +500,6 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	// One resolved capacity for the reactive rule, the forecast rule and the headroom floor (capacity.go). Without one
 	// no replica count is computed: the decision holds the current count and no forecast is requested.
 	capacityRPM, capacitySource, capacityOK := perReplicaCapacityRPM(autoscaler.Spec)
-
-	// --- STARTUP DELAY AND BLOCKED SCALE-OUTS (startup.go; every engine) ---
-	now := r.now()
-	startup := r.observeStartup(ctx, key, deployment, now)
-	if startup.PendingEvidence == pendingUncertain {
-		log.Info("A pod that is not Ready does not show whether it was Ready before; counting it as a pending start",
-			"pod", startup.PendingPod, "pendingSeconds", *startup.Pending)
-	}
 
 	// --- FORECAST CONTRACT V2 (engine statistical; forecast_v2.go, v2_reconcile.go) ---
 	// The settings, the startup budget and the lead are resolved, and the lead is published in status.prediction before
@@ -577,7 +588,6 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	var v2PeakRPS float64 // the forecast peak the predictive term was formed from
 	centralSet := useV2 && autoscaler.Spec.CentralForecast() != nil
 	if centralSet {
-		outage := inOutage(deployment.Status.ReadyReplicas, startup.Lost, currentReplicas)
 		if reason, detail := centralGap(v2out, capacityOK && autoscaler.Status.MetricSource != nil, paused); reason != "" {
 			v2out.central = r.interruptCentral(key, &autoscaler, reason, detail, outage)
 		} else {
@@ -591,16 +601,13 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 				DemandMemorySeconds:     autoscaler.Spec.ScaleDownDemandMemorySeconds(),
 				DecisionIntervalSeconds: int32(decisionInterval / time.Second)}, currentReplicas, rate, outage)
 		}
-		if !r.CentralForecastUse {
-			v2out.central.Detail += centralNotReleased
-		}
-		if v2out.central.Use {
+		if central = v2out.central; central.Use {
 			dec.ForecastStatus = "used"
 		} else if dec.ForecastStatus == "used" {
 			dec.ForecastStatus = "not_eligible" // the eligible bound is not what this autoscaler asked for
 		}
-	} else {
-		delete(r.central, key)
+	} else if autoscaler.Spec.CentralForecast() != nil {
+		central = r.idleCentral(key, &autoscaler, "forecasting is switched off", outage)
 	}
 	if useV2 && capacityOK && dec.ForecastStatus != "used" {
 		_, reason, detail := v2out.readiness(capacityOK, mode)
@@ -886,8 +893,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		} else {
 			forgetPredictionWindow(ns, name)
 		}
-		if centralSet {
-			recordCentral(ns, name, v2out.central.Use, r.central[key], r.now())
+		if central != nil {
+			recordCentral(ns, name, central.Use, r.central[key], r.now(), autoscaler.Spec.CentralForecast().ShortageCost)
 		} else {
 			forgetCentral(ns, name)
 		}
@@ -929,7 +936,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			log.Error(err, "Failed to scale up")
 			publishStages()
 			r.recordDecision(dec, "scale_error", currentReplicas)
-			return r.retryFailedWrite(ctx, key, &autoscaler, err, v2out)
+			return r.retryFailedWrite(ctx, key, &autoscaler, err, v2out, central)
 		}
 		if wrote {
 			r.recordDecision(dec, "scale_up", desiredReplicas)
@@ -980,7 +987,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 				log.Error(err, "Failed to scale down")
 				publishStages()
 				r.recordDecision(dec, "scale_error", currentReplicas)
-				return r.retryFailedWrite(ctx, key, &autoscaler, err, v2out)
+				return r.retryFailedWrite(ctx, key, &autoscaler, err, v2out, central)
 			}
 			if wrote {
 				r.recordDecision(dec, "scale_down", target)
@@ -1025,7 +1032,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		headroomHold: headroomHold, headroomPercent: headroomPct, capacityOK: capacityOK, startup: startup,
 		readinessHold: readinessHold, reactive: reactiveReplicas, need: dec.need(),
 		paused: paused, boundsEnforced: boundsEnforced, telemetryOK: vmErr == nil,
-		v2: v2out, v2Policy: v2pol,
+		v2: v2out, v2Policy: v2pol, central: central,
 		conflicts: check.Conflicts, writers: check.Writers, warnings: check.Warnings, vpaChecked: check.VPAChecked, checkError: checkMsg, guard: guard,
 		notAllowed: notAllowed,
 	}); err != nil {
@@ -1866,7 +1873,8 @@ type statusInputs struct {
 	startup                                                   startupObservation
 	v2                                                        *v2Outcome // nil unless engine statistical
 	v2Policy                                                  *v2Policy
-	notAllowed                                                string // why the write allowlist refuses the target ("": it does not)
+	central                                                   *centralOutcome // nil without spec.behavior.centralForecast
+	notAllowed                                                string          // why the write allowlist refuses the target ("": it does not)
 }
 
 var forecastReasons = map[string]string{"disabled": "Disabled", "unavailable": "Unavailable",
@@ -2018,13 +2026,13 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	default:
 		setStatus("ScaleOutBlocked", metav1.ConditionFalse, "None", "no unschedulable pod and no failed pod creation")
 	}
+	st.CentralForecast = in.central.status()
 	if in.v2 != nil {
 		st.Prediction = in.v2.predictionStatus(in.v2Policy, in.capacityOK, in.mode)
 		ok, reason, msg := in.v2.readiness(in.capacityOK, in.mode)
 		set("PredictionReady", ok, reason, msg)
-		st.CentralForecast = in.v2.centralStatus()
 	} else {
-		st.Prediction, st.CentralForecast = nil, nil
+		st.Prediction = nil
 		meta.RemoveStatusCondition(&st.Conditions, "PredictionReady")
 	}
 	switch {
@@ -2204,14 +2212,14 @@ func shorten(msg string, limit int) string {
 	return msg[:cut] + marker
 }
 
-// updateStatusWithError records a failed reconcile (Ready=False, transition time preserved). When it got as far as a decision
-// (v2 is set), the evidence of the central forecast went on with it and is published too: only the status survives a restart.
+// updateStatusWithError records a failed reconcile (Ready=False, transition time preserved). When it got as far as the evidence of
+// the central forecast (central), that is published too: only the status survives a restart.
 func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 	ctx context.Context,
 	autoscaler *autoscalerv1alpha1.PredictiveAutoscaler,
 	reason string,
 	message string,
-	v2 *v2Outcome,
+	central *centralOutcome,
 ) (ctrl.Result, error) {
 	before := autoscaler.Status.DeepCopy()
 	autoscaler.Status.ObservedGeneration = autoscaler.Generation
@@ -2220,8 +2228,8 @@ func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 		meta.SetStatusCondition(&autoscaler.Status.Conditions, metav1.Condition{Type: c, Status: metav1.ConditionFalse,
 			Reason: reason, Message: conditionMessage(message), ObservedGeneration: autoscaler.Generation})
 	}
-	if v2 != nil {
-		autoscaler.Status.CentralForecast = v2.centralStatus()
+	if central != nil || autoscaler.Spec.CentralForecast() == nil {
+		autoscaler.Status.CentralForecast = central.status()
 	}
 	if !statusEqual(before, &autoscaler.Status) {
 		wctx, cancel := context.WithTimeout(ctx, scaleWriteTimeout)
@@ -2238,12 +2246,12 @@ func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 // retryFailedWrite ends a reconcile whose /scale write failed: the status says so, the recorded demand is asked for as after any
 // decision, and after failedWriteRetry a complete new reconcile reads and decides again. The failed decision is never replayed.
 func (r *PredictiveAutoscalerReconciler) retryFailedWrite(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler,
-	writeErr error, v2 *v2Outcome) (ctrl.Result, error) {
+	writeErr error, v2 *v2Outcome, central *centralOutcome) (ctrl.Result, error) {
 	if r.writeRetryAt == nil {
 		r.writeRetryAt = map[string]time.Time{}
 	}
 	r.writeRetryAt[key] = r.now().Add(failedWriteRetry)
-	res, err := r.updateStatusWithError(ctx, a, "ScalingError", writeErr.Error(), v2)
+	res, err := r.updateStatusWithError(ctx, a, "ScalingError", writeErr.Error(), central)
 	r.seedCentral(ctx, key, a, v2)
 	if err == nil {
 		res.RequeueAfter = failedWriteRetry

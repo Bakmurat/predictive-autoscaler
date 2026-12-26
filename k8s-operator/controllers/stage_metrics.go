@@ -114,11 +114,11 @@ var (
 	}, stageLabels)
 	centralSavedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_central_forecast_shortage_saved_replica_seconds",
-		Help: "Shortage the central forecast saved on those days, in the comparison of two virtual fleets on the measured rate (negative: it caused some)",
+		Help: "Shortage the central forecast saved on those days, and on one that an outage hides when it lost there, in the comparison of two virtual fleets on the measured rate (negative: it caused some)",
 	}, stageLabels)
 	centralExtraGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_central_forecast_extra_replica_seconds",
-		Help: "Replica-time the central forecast added on those days, in the same comparison (negative: it needed less)",
+		Help: "Replica-time the central forecast added on the same days, in the same comparison (negative: it needed less)",
 	}, stageLabels)
 )
 
@@ -341,10 +341,10 @@ func forgetPredictionWindow(ns, name string) {
 }
 
 // recordCentral publishes whether the central forecast may be used now and what the verdict is formed from.
-func recordCentral(ns, name string, inUse bool, e *centralEvidence, now time.Time) {
+func recordCentral(ns, name string, inUse bool, e *centralEvidence, now time.Time, shortageCost int32) {
 	forgetCentral(ns, name)
 	centralInUseGauge.WithLabelValues(ns, name).Set(map[bool]float64{true: 1}[inUse])
-	w := e.window(now)
+	w := e.window(now, shortageCost)
 	centralDaysGauge.WithLabelValues(ns, name).Set(float64(w.measuredDays))
 	if w.measuredDays > 0 {
 		centralSavedGauge.WithLabelValues(ns, name).Set(w.sum.saved)

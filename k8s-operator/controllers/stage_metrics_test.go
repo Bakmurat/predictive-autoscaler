@@ -306,7 +306,7 @@ func TestADeletedAutoscalerLeavesNoStageSeries(t *testing.T) {
 	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000")
 	runRPMReconcile(t, r, req, path)
 	recordPredictionWindow(req.Namespace, req.Name, &v2Response{SelectedCandidate: "statistical", ModelFamily: "statistical"}, true)
-	recordCentral(req.Namespace, req.Name, true, &centralEvidence{days: goodDays(r.now(), 600, 60000)}, r.now())
+	recordCentral(req.Namespace, req.Name, true, &centralEvidence{days: goodDays(r.now(), 600, 60000)}, r.now(), 120)
 	collectors := map[string]prometheus.Collector{"mode": modeGauge, "reason": conditionReasonGauge, "action": decisionActionGauge,
 		"calculated": calculatedReplicasGauge, "requested": requestedReplicasGauge, "applied": appliedReplicasGauge,
 		"applied at": appliedTimestampGauge, "target": targetReplicasGauge, "ready": targetReadyReplicasGauge,

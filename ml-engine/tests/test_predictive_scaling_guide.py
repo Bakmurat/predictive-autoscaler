@@ -464,13 +464,38 @@ def test_a_watched_day_is_left_to_the_replay_by_the_first_lead_and_by_other_sett
     assert "first lead" in after and "settings" in after and "864 seconds of outage" in after, after
 
 
+def test_the_pages_say_that_yesterday_has_to_be_known():
+    """Whether the operator missed it whole or in part, and whether it can be replayed or not."""
+    text = " ".join(section(DOCS / "configuration.md", "### Central forecast (preview)").split())
+    (rule,) = re.findall(r"On a day the central forecast may be used only if (.*?) - `status", text)
+    assert "yesterday alone did not lose more than 1 %" in rule and "nobody knows whether it lost: it was measured for less than 90 %, or an outage hides it" in rule
+    (missed,) = re.findall(r"When it was away all day yesterday, (.*?) \*\*", text)
+    assert missed.startswith("the forecast stays out until that day is replayed") and "a part of yesterday" in missed
+    assert "more than a tenth is missing" in missed and "the forecast stays out today" in missed and "cannot be replayed" in missed
+    guide = " ".join(section(PAGE, "## 5. Read the status").split())
+    assert "After a change, and after a day that it missed whole, the forecast is out until the replay" in guide
+    assert "When more than a tenth of a day is missing, the forecast stays out on the next one." in guide
+    upgrade = " ".join(section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)").split())
+    assert "The forecast stays out on the day after one that was measured for less than 90 %." in upgrade
+
+
 def test_the_pages_say_what_becomes_of_an_outage():
-    """It outlives a wrong clock, other settings and a wait for the first lead, but not a change to another workload."""
+    """It outlives a wrong clock, other settings, another workload and a time without decisions. When the evidence did not see it, its day
+    counts only against the forecast, and the forecast is out on the next one. When it did, the rest of the day counts as ever."""
     text = " ".join(section(DOCS / "configuration.md", "### Central forecast (preview)").split())
     (clock,) = re.findall(r"No time is counted twice when the operator's clock is set back(.*?) - \*\*", text)
     assert "outages" in clock
-    (kept,) = re.findall(r"Outages are written down from the first decision(.{250})", text)
-    assert "no lead" in kept and "another target and another query" in kept
+    ((day, kept),) = re.findall(r"\*\*An outage hides a day\.\*\* (.*?) Outages are written down from the first decision(.*?) \*\*", text)
+    assert "more than 864 seconds" in day and "the replay of it is no evidence" in day and "it stays out on the day after it" in day
+    assert "seems to have saved on it does not count. What it seems to have lost does" in day
+    assert "no lead" in kept and "an invalid query" in kept and "whatever the target or the query becomes" in kept
+    assert "they can only keep the forecast out" in kept
+    guide = " ".join(section(PAGE, "## 5. Read the status").split())
+    assert re.search(r"more than 864 seconds of that, .* it counts only if the forecast lost on it, and the forecast stays out on the next day\. .*another Deployment", guide)
+    upgrade = " ".join(section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)").split())
+    ((name, change),) = re.findall(r"- \*\*(An outage [^*]*)\*\* (.*?) - \*\*", upgrade)
+    assert "that the evidence did not see" in name and "before the evidence started again, or while the query was invalid or forecasting switched off" in change
+    assert "counts only against the forecast" in change and "An outage that the evidence has seen changes nothing" in change
 
 
 def test_going_back_to_the_other_engine_does_not_rely_on_a_helm_rollback():

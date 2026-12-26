@@ -898,7 +898,7 @@
     {
       "type": "timeseries",
       "title": "Central forecast: what it saves and what it costs (seconds of one replica)",
-      "description": "Over the measured days of the last seven, on the measured request rate: the shortage the forecast saved and the replica-time it added, in the operator's comparison of two virtual fleets. A calculation about ready capacity, not a latency measurement. The forecast is used while shortageCost x saved is more than added and yesterday alone did not lose more than 1 % of the replica-time. Empty without spec.behavior.centralForecast, and until a day is measured.",
+      "description": "Over the measured days of the last seven, on the measured request rate: the shortage the forecast saved and the replica-time it added, in the operator's comparison of two virtual fleets. A calculation about ready capacity, not a latency measurement. The forecast is used while shortageCost x saved is more than added and yesterday was measured and alone did not lose more than 1 % of the replica-time. A day that an outage hides is in the sums only if the forecast lost on it. Empty without spec.behavior.centralForecast, and until a day is measured.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

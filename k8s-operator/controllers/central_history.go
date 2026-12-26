@@ -217,7 +217,7 @@ func historySummary(days []replayedDay, complete int, window int64) string {
 
 // takeHistory puts the replayed days of s where the operator has no record of its own. What it observed stays, whether the day
 // counts or not: the recording does not know that the forecast lost, that the pods were out or that nobody decided. So a day
-// comes from the replay when nothing of it was observed, and the day the evidence began on gets the part before that.
+// comes from the replay when nothing of it is live, and the day the evidence began on gets the part before that.
 // Replayed time is accounted for like observed time: until moves over it, and never back. Otherwise a clock that goes back into
 // a replayed day would add to it.
 func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
@@ -228,9 +228,9 @@ func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
 		if listed := e.entry(day.date); listed != nil {
 			day = *listed
 		}
-		if replayed := s.entry(day.date); replayed != nil && !day.spoiled() {
+		if replayed := s.entry(day.date); replayed != nil {
 			switch {
-			case day.observed == 0 && replayed.measured > day.measured: // not listed, or a shorter replay
+			case !day.live() && replayed.measured > day.measured: // not listed, or a shorter replay
 				day = centralDay{date: day.date, outage: day.outage}
 				day.add(*replayed)
 				// A day that is over is final, also when the replay ends within it.
@@ -241,7 +241,7 @@ func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
 				if until.After(e.until) {
 					e.until = until
 				}
-			case day.observed > 0 && day.history == 0 && day.date == utcDate(e.begin):
+			case day.live() && day.history == 0 && day.date == utcDate(e.begin):
 				day.add(*replayed)
 			}
 		}
@@ -373,7 +373,7 @@ func nextHistoryTry(asked time.Time, retry time.Duration) string {
 // settlement: a recorded day is complete then, also one the operator missed) and for a new shortageCost. It runs after the
 // decision was applied, or its write has failed, and published, so that decision does not wait for it, and it draws on a wait
 // allowance of its own, so no other autoscaler's forecast does either. Whatever fails changes only the message; the live
-// evidence goes on as before.
+// evidence goes on as before. Only after a day that the operator missed whole does the forecast wait for it (verdict).
 func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome) {
 	if out == nil || out.central == nil || out.Response == nil {
 		return
@@ -419,7 +419,7 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 		r.Log.Info("No replay of the recorded demand", "predictiveautoscaler", key, "error", conditionMessage(err.Error()))
 		return
 	}
-	if d := e.entry(utcDate(e.begin)); d != nil && d.observed > 0 {
+	if d := e.entry(utcDate(e.begin)); d != nil && d.live() {
 		h.begin = e.begin
 	}
 	replayed, report := h.replay(e.basis, out.central.policy, time.Duration(out.Binding.Lead.StartupDelaySeconds)*time.Second,

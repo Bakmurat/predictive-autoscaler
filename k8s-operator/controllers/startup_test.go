@@ -663,3 +663,24 @@ func TestScaleOutBlockedConditionAndEvents(t *testing.T) {
 		t.Fatalf("no recovery event: %s", ev)
 	}
 }
+
+// The query is invalid while a pod starts, and the reconcile ends before a decision. The start is measured all the same, as long as it
+// was. When the pod is not Ready for a moment later, it is no start of half an hour.
+func TestAStartIsMeasuredWithAnInvalidQuery(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+	serve := serveReplicaSetPods(t, f)
+	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+		a.Spec.Metrics.Requests.Source = ownQuery("{{ .Nme }}")
+	})
+	serve(podSpec{name: "new", hash: "h"})
+	f.minute(t, 0)
+	serve(podSpec{name: "new", hash: "h", readyAfter: 20 * time.Second})
+	f.minute(t, 1)
+	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Metrics.Requests.Source = nil })
+	serve(podSpec{name: "new", hash: "h", readyAfter: 30 * time.Minute})
+	f.minute(t, 31)
+	samples := f.r.startupTrackers[f.req.NamespacedName.String()].samples
+	if s, ok := samples["uid-new"]; len(samples) != 1 || !ok || s.seconds != 20 || f.cond(t, "Ready").Status != "True" {
+		t.Fatalf("%+v", samples)
+	}
+}

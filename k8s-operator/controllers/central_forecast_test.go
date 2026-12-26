@@ -217,14 +217,26 @@ func TestCentralEvidenceBelongsToOneBasis(t *testing.T) {
 	if st := f.pa(t).Status.CentralForecast; st.Basis == basis || len(st.Days) != 0 || st.Reason != "EvidenceCollecting" {
 		t.Fatalf("another policy must start again: %+v", st)
 	}
-	a = f.pa(t)
-	a.Spec.Behavior.CentralForecast = nil
-	if err := f.r.Update(context.Background(), a); err != nil {
-		t.Fatal(err)
-	}
-	f.at(250)
-	if f.reconcile(t); f.pa(t).Status.CentralForecast != nil || len(f.r.central) != 0 {
-		t.Fatal("switched off, no evidence is kept or published")
+	good := f.pa(t).Spec
+	for i, fail := range []func(*autoscalerv1alpha1.PredictiveAutoscalerSpec){
+		func(*autoscalerv1alpha1.PredictiveAutoscalerSpec) {}, // also when the reconcile ends before a decision
+		func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) {
+			s.Metrics.Requests.Source = ownQuery("{{ .Nme }}")
+		},
+		func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.TargetDeployment.Name = "wbe" },
+		func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.TargetDeployment.Namespace = "elsewhere" },
+	} {
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec = *good.DeepCopy() })
+		if f.minute(t, 4+2*i) == nil || len(f.r.central) != 1 {
+			t.Fatalf("setup: %d", i)
+		}
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			a.Spec.Behavior.CentralForecast = nil
+			fail(&a.Spec)
+		})
+		if st := f.minute(t, 5+2*i); st != nil || len(f.r.central) != 0 {
+			t.Errorf("%d: switched off, no evidence is kept or published: %+v, %+v", i, st, f.r.central)
+		}
 	}
 }
 
@@ -289,10 +301,25 @@ func TestCentralVerdictTakesTheWeekAndYesterday(t *testing.T) {
 		"yesterday made the shortage worse":           {[]centralDay{good, good, good, {saved: -101}}, false, "yesterday alone did not"},
 		"yesterday saved more than it cost":           {[]centralDay{good, good, good, {saved: 500, extra: 5000}}, true, ""},
 		"half of yesterday is measured, and it lost":  {[]centralDay{good, good, good, {extra: 501, replicaTime: fleet / 2, measured: 43200}}, false, "3 measured days of the last 7"},
-		"yesterday is not measured":                   {[]centralDay{good, good, good, {measured: -1}}, true, "3 measured days of the last 7"},
+		"yesterday is not measured":                   {[]centralDay{good, good, good, {measured: -1}}, false, "so it stays out until that is known, at most today; measured: 2026-12-28 0 % (24.0 h missing)"},
+		"a tenth of yesterday is missing":             {[]centralDay{good, good, good, {measured: 77760}}, true, "4 measured days of the last 7"},
+		"a second more, and the rest of it paid":      {[]centralDay{good, good, good, {saved: 1e6, measured: 77759}}, false, "so it stays out until that is known, at most today; measured: 2026-12-28 89 % (2.4 h missing)"},
+		"a second more of the day before yesterday":   {[]centralDay{good, good, good, {measured: 77759}, idle}, true, "4 measured days of the last 7"},
+		"there was no forecast yesterday":             {[]centralDay{good, good, good, {measured: 86340, forecastPresent: -1}}, true, "3 measured days of the last 7"},
 		"half a day with a benefit is no evidence":    {[]centralDay{good, good, {saved: 1e6, measured: 43200}}, false, "2 of the last 7"},
 		"half a day with a loss does not undo a week": {[]centralDay{good, good, good, {extra: 1e6, measured: 43200}, idle}, true, "4 measured days of the last 7"},
 		"only yesterday paid":                         {[]centralDay{bad, bad, bad, {saved: 1000}}, false, "4 measured days of the last 7"},
+		"an outage hides yesterday":                   {[]centralDay{good, good, good, {outage: 865}}, false, "3 measured days of the last 7: 50 replica-minutes of shortage saved at shortageCost 10, 100 extra replica-minutes; together they pay, but nobody can say whether the forecast lost yesterday, so it stays out until that is known, at most today; measured: 2026-12-28 0 % (0.2 h of outage"},
+		"it seems to have paid":                       {[]centralDay{good, good, good, {saved: 1000, measured: 86340, outage: 1300}}, false, "3 measured days of the last 7: 50 replica-minutes of shortage saved at shortageCost 10, 100 extra replica-minutes; together they pay, but nobody can say whether the forecast lost yesterday, so it stays out until that is known, at most today; measured: 2026-12-28 100 % (0.4 h of outage"},
+		"it seems to have lost":                       {[]centralDay{good, good, good, {extra: 5000, measured: 86340, outage: 1300}}, false, "yesterday alone did not (0 saved, 83 extra)"},
+		"an outage hides the day before":              {[]centralDay{good, good, good, {outage: 865}, idle}, true, "4 measured days of the last 7: 50"},
+		"what it seems to have saved does not count":  {[]centralDay{idle, idle, idle, {saved: 1e6, measured: 86340, outage: 865}, idle}, false, "4 measured days of the last 7: 0 replica-minutes of shortage saved"},
+		"what it seems to have lost does":             {[]centralDay{good, good, good, {extra: 24000, measured: 86340, outage: 865}, idle}, false, "4 measured days of the last 7 and a loss on 1 with an outage: 50 replica-minutes of shortage saved at shortageCost 10, 500 extra replica-minutes"},
+		"also when only a part of it is known":        {[]centralDay{good, good, good, {extra: 24000, measured: 600, outage: 865}, idle}, false, "and a loss on 1 with an outage"},
+		"the others pay for it":                       {[]centralDay{good, good, good, {extra: 23999, measured: 86340, outage: 865}, idle}, true, "and a loss on 1 with an outage"},
+		"it is no third day of evidence":              {[]centralDay{good, {extra: 1, measured: 86340, outage: 865}, good}, false, "2 of the last 7"},
+		"an outage of 1 % does not hide the day":      {[]centralDay{good, good, good, {saved: 1000, measured: 86340, outage: 864}}, true, "4 measured days of the last 7"},
+		"nor does one that this evidence has seen":    {[]centralDay{good, good, good, {saved: 1000, measured: 78000, observed: 86340, outage: 8340}}, true, "4 measured days of the last 7"},
 	} {
 		now := time.Date(2026, 12, 29, 6, 0, 0, 0, time.UTC)
 		e := &centralEvidence{}
@@ -301,10 +328,12 @@ func TestCentralVerdictTakesTheWeekAndYesterday(t *testing.T) {
 				continue
 			}
 			d.date = utcDate(now.AddDate(0, 0, i-len(tc.days)))
-			if d.measured == 0 {
+			if d.measured == 0 && d.outage == 0 {
 				d.measured = 86400
 			}
-			d.forecastPresent = d.measured
+			if d.forecastPresent == 0 {
+				d.forecastPresent = d.measured
+			}
 			if d.replicaTime == 0 {
 				d.replicaTime = fleet
 			}
@@ -341,9 +370,21 @@ func TestCentralVerdictSaysWhatIsMissing(t *testing.T) {
 			// Not more than 1 %: this day was replayed, and it counts too.
 			return append([]centralDay{{date: "2026-12-20", measured: 86340, forecastPresent: 86340, history: 86340, outage: 864}}, d...)
 		}, "EvidenceCollecting",
-			[]string{"2 of the last 7", "2026-12-21 0 % (2.0 h of outage before this evidence began)",
-				"2026-12-22 100 % (0.2 h of outage before this evidence began)", "2026-12-23 100 %"},
+			[]string{"2 of the last 7", "2026-12-21 0 % (2.0 h of outage while this evidence was not collected)",
+				"2026-12-22 100 % (0.2 h of outage while this evidence was not collected)", "2026-12-23 100 %"},
 			[]string{"h missing", "2026-12-23 100 % ("}},
+		"an outage of yesterday, and three other days that pay": {func(d []centralDay) []centralDay {
+			d[0].saved, d[1].saved, d[2] = 600, 600, centralDay{date: d[2].date, outage: 7200}
+			return append([]centralDay{{date: "2026-12-20", measured: 86340, forecastPresent: 86340, saved: 600}}, d...)
+		}, "EvidenceCollecting",
+			[]string{"3 measured days of the last 7: 30 replica-minutes of shortage saved at shortageCost 1, 0 extra replica-minutes; together they pay, " +
+				"but nobody can say whether the forecast lost yesterday, so it stays out until that is known, at most today; measured: 2026-12-23 0 % (2.0 h of outage while this evidence was not collected)"},
+			[]string{"needed", "missing", "replayed"}},
+		"the same outage, and three other days that do not pay": {func(d []centralDay) []centralDay {
+			d[0].extra, d[2] = 600, centralDay{date: d[2].date, outage: 7200}
+			return append([]centralDay{{date: "2026-12-20", measured: 86340, forecastPresent: 86340}}, d...)
+		}, "NoNetBenefit", []string{"3 measured days of the last 7: 0 replica-minutes of shortage saved at shortageCost 1, 10 extra replica-minutes"},
+			[]string{"they pay", "outage"}},
 		"days without forecasts": {func(d []centralDay) []centralDay {
 			d[0].forecastPresent, d[1].forecastPresent, d[2].forecastPresent = 0, 43200, 21600
 			d[1].measured = 86000
@@ -558,17 +599,29 @@ func TestTheCentralEvidenceIsExported(t *testing.T) {
 	f.at(130)
 	f.reconcile(t)
 	want("three measured days", 1, 3, 1800, 180000)
+	good := f.evidence(t).days
+	hidden := centralDay{date: utcDate(f.now.AddDate(0, 0, -4)), outage: 900, measured: 86340, forecastPresent: 86340, history: 86340}
+	for i, tc := range []struct{ saved, extra, savedSum, extraSum float64 }{{50, 5000, 1800, 180000}, {40, 5000, 1840, 185000}} { // at 120
+		hidden.saved, hidden.extra = tc.saved, tc.extra
+		f.evidence(t).days = append([]centralDay{hidden}, good...)
+		f.at(140 + 20*i)
+		f.reconcile(t)
+		want("an outage hides a fourth day: only its loss counts", 1, 3, tc.savedSum, tc.extraSum)
+	}
+	f.evidence(t).days = good
 	scaleTo(t, f, 0)
 	f.at(190)
 	f.reconcile(t)
 	want("paused", 0, 3, 1800, 180000)
 	scaleTo(t, f, 5)
-	a := f.pa(t)
-	a.Spec.Behavior.CentralForecast = nil
-	if err := f.r.Update(context.Background(), a); err != nil {
-		t.Fatal(err)
-	}
+	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+		withoutForecast["forecasting is switched off"](&a.Spec)
+	})
 	f.at(250)
+	f.reconcile(t)
+	want("forecasting is switched off", 0, 3, 1800, 180000)
+	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Behavior.CentralForecast = nil })
+	f.at(310)
 	f.reconcile(t)
 	for what, g := range map[string]*prometheus.GaugeVec{"in use": centralInUseGauge, "days": centralDaysGauge,
 		"saved": centralSavedGauge, "extra": centralExtraGauge} {

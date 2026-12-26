@@ -9,6 +9,7 @@ import (
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
 	ctrl "sigs.k8s.io/controller-runtime"
 
@@ -267,6 +268,96 @@ func TestARecoveredTargetWaitsTheOrdinaryWindow(t *testing.T) {
 	}
 	if ev := strings.Join(drain(f.rec), "\n"); strings.Count(ev, "Normal ScaleDownHoldEnded") != 1 || strings.Contains(ev, "Warning ScaleDownHeld") {
 		t.Fatalf("one Normal event when the hold ends: %s", ev)
+	}
+}
+
+// For twenty minutes no reconcile comes to a decision, and nobody knows whether the need stayed below the count or the pods were out.
+// So an ordinary window comes first after them, also when the forecast overestimates once more and its override skips the window.
+func TestReconcilesWithoutADecisionStartTheWindowAgain(t *testing.T) {
+	for name, spoil := range map[string]func(*autoscalerv1alpha1.PredictiveAutoscalerSpec){
+		"an invalid query": func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) {
+			s.Metrics.Requests.Source = ownQuery("{{ .Nme }}")
+		},
+		"no such Deployment":   func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.TargetDeployment.Name = "wbe" },
+		"in another namespace": func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.TargetDeployment.Namespace = "elsewhere" },
+	} {
+		for _, override := range []bool{false, true} {
+			f := readinessHarness(t)
+			if override {
+				forecastServer(t).Store(6000.0) // the 10 replicas in place
+			}
+			f.becomes(t, 10, "600") // needs 1, 2 with the headroom
+			for i := 0; i < 2; i++ {
+				if d := f.after(t, time.Minute); (d.ForecastStatus == "used") != override || d.AppliedReplicas != 10 || (d.Action == "hold_stabilizing") == override {
+					t.Fatalf("setup: %s, %+v", name, d)
+				}
+			}
+			good := getPA(t, f.r, f.req).Spec
+			set := func(edit func(*autoscalerv1alpha1.PredictiveAutoscalerSpec)) {
+				a := getPA(t, f.r, f.req)
+				edit(&a.Spec)
+				if err := f.r.Update(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			set(spoil)
+			for i := 0; i < 20; i++ {
+				f.now = f.now.Add(time.Minute)
+				reconcileOnce(t, f.r, f.req)
+			}
+			if c := condition(t, f.r, f.req.NamespacedName, "Ready"); c.Status != "False" {
+				t.Fatalf("setup: %s, %+v", name, c)
+			}
+			set(func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { *s = good })
+			for i := 0; i < 5; i++ {
+				if d := f.after(t, time.Minute); d.Action != "hold_stabilizing" || d.AppliedReplicas != 10 || f.state().overrideActive != override {
+					t.Errorf("%s, override %v, minute %d after it: %s, %d pods (override %v)", name, override, i+1, d.Action, d.AppliedReplicas, f.state().overrideActive)
+				}
+			}
+			if d := f.after(t, time.Minute); d.Action != "scale_down" || d.AppliedReplicas != 8 {
+				t.Errorf("%s, override %v, after the window: %s, %d pods", name, override, d.Action, d.AppliedReplicas)
+			}
+		}
+	}
+}
+
+// The virtual fleets of the central forecast show what the target would do, so they wait again when it does. The need falls at minute 7,
+// and from minute 9 on no reconcile comes to a decision for six minutes. In every minute the target, which uses no forecast here, and
+// the virtual fleet without one have the same count.
+func TestTheVirtualFleetsWaitAsTheTargetDoes(t *testing.T) {
+	for name, spoil := range map[string]func(*autoscalerv1alpha1.PredictiveAutoscalerSpec){
+		"nothing":              func(*autoscalerv1alpha1.PredictiveAutoscalerSpec) {},
+		"an invalid query":     withoutForecast["the metric query is invalid"],
+		"no such Deployment":   func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.TargetDeployment.Name = "wbe" },
+		"in another namespace": func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.TargetDeployment.Namespace = "elsewhere" },
+	} {
+		f := centralHarness(t, autoscalerv1alpha1.ModeActive, "6000", 120)
+		f.stub.set("shadow", 100)
+		setReplicas(t, f.r, f.req, 10)
+		setReadyPods(t, f.r, f.req, 10)
+		good, counts := f.pa(t).Spec, []int32{}
+		for m := 0; m < 30; m++ {
+			switch m {
+			case 7:
+				vmServer(t, rateBody(t, "600"), 200) // needs 1, 2 with the headroom
+			case 9:
+				f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { spoil(&a.Spec) })
+			case 15:
+				f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec = good })
+			}
+			f.minute(t, m)
+			var dep appsv1.Deployment
+			if err := f.r.Get(context.Background(), types.NamespacedName{Namespace: f.req.Namespace, Name: good.TargetDeployment.Name}, &dep); err != nil {
+				t.Fatal(err)
+			}
+			if e := f.evidence(t); e.without.count != *dep.Spec.Replicas || e.with.count < e.without.count {
+				t.Errorf("%s, minute %d: the target has %d pods, the virtual fleets %d and %d", name, m, *dep.Spec.Replicas, e.without.count, e.with.count)
+			}
+			counts = append(counts, *dep.Spec.Replicas)
+		}
+		if waits := name != "nothing"; (counts[19] == 10) != waits || counts[29] > 2 {
+			t.Fatalf("setup: %s: %v", name, counts)
+		}
 	}
 }
 

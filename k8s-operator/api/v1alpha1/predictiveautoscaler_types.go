@@ -67,8 +67,9 @@ type CentralForecastBehavior struct {
 	// ShortageCost is the price of being short: how many replica-minutes of idle capacity one replica-minute of
 	// shortage (demand above ready capacity) is worth. The central forecast is used on a day only when, over the days of
 	// the week before it that are evidence (at least three), shortageCost x (shortage saved) exceeds the replica-time it
-	// added, and yesterday alone did not lose more than 1 % of the replica-time. 120 means that being one replica short for
-	// a minute is as bad as keeping one spare replica for two hours.
+	// added, and yesterday alone did not lose more than 1 % of the replica-time. When nobody knows whether it did, the forecast
+	// is not used either: yesterday was measured for less than 90 %, or an outage hides it. 120 means that being one replica
+	// short for a minute is as bad as keeping one spare replica for two hours.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100000
 	ShortageCost int32 `json:"shortageCost"`
@@ -80,15 +81,15 @@ type CentralForecastStatus struct {
 	InUse bool `json:"inUse"`
 	// Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
 	// ForecastMissing, RateUnavailable, DeadlinePassed (the forecast expired before the write), CadenceTooSlow (decisions
-	// are too far apart to be compared) or NotEvaluated (the target is paused, or there is no lead). The last two compare
-	// nothing and keep the evidence.
+	// are too far apart to be compared) or NotEvaluated (the target is paused, there is no lead, the configuration is
+	// incomplete, the query is invalid, or forecasting is switched off). The last two compare nothing and keep the evidence.
 	Reason string `json:"reason"`
 	// +optional
 	Message string `json:"message,omitempty"`
 	// Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy, and the
-	// operator's own scale-down rule). A change starts the evidence again, and the recorded demand is replayed for it; a longer
-	// lead does not. Empty before the first usable lead: nothing is compared yet, and the days hold only what the operator saw
-	// (observedSeconds and outageSeconds).
+	// operator's own scale-down rule). A change starts the evidence again, with the first lead after it, and the recorded demand
+	// is replayed for it; a longer lead does not. Empty before the first usable lead: nothing is compared yet, and the days hold
+	// only what the operator saw (observedSeconds and outageSeconds).
 	Basis string `json:"basis"`
 	// Days holds the current UTC day and the seven before it, oldest first.
 	// +optional
@@ -147,7 +148,7 @@ type CentralForecastHistory struct {
 type CentralForecastHistoryDay struct {
 	Date string `json:"date"`
 	// Reason is the verdict for the day, taken from the week before it: NetBenefit (the forecast was allowed), NoNetBenefit,
-	// or EvidenceCollecting (fewer than three days of that week are evidence).
+	// or EvidenceCollecting (fewer than three days of that week are evidence, or the day before was recorded for less than 90 %).
 	Reason string `json:"reason"`
 	// MeasuredSeconds is the compared time (a request rate is recorded).
 	MeasuredSeconds int64 `json:"measuredSeconds"`
@@ -184,13 +185,16 @@ type CentralForecastDay struct {
 	// +optional
 	HistorySeconds int64 `json:"historySeconds,omitempty"`
 	// ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this basis,
-	// whether it could be compared or not. A replay never replaces such a day. Absent: the day is left to the replay, or there
-	// was an outage of more than 864 seconds on it before observedFrom, and then the day is no evidence.
+	// whether it could be compared or not. A replay never replaces such a day. Absent: the day is left to the replay, also when
+	// the operator saw an outage of more than 864 seconds on it while it collected nothing for this basis. The replay takes the
+	// low rate of the outage for low demand. So such a day is no evidence, it counts only when the forecast lost on it, and the
+	// forecast stays out on the day after it.
 	// +optional
 	ObservedSeconds int64 `json:"observedSeconds,omitempty"`
 	// OutageSeconds is the time in which the operator saw a quarter of the target's pods or more out of service, also
-	// while there is no forecast or no lead yet. It is kept when the basis changes, unless both the target and the query
-	// do, and when the day starts again because a clock had been ahead. What was seen on later dates is then added to it.
+	// while there is no forecast or no lead yet, the query is invalid or forecasting is switched off. It is kept when the
+	// basis changes, whatever the target or the query becomes, and when the day starts again because a clock had been ahead.
+	// What was seen on later dates is then added to it.
 	// +optional
 	OutageSeconds int64 `json:"outageSeconds,omitempty"`
 }

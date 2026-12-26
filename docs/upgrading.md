@@ -51,15 +51,23 @@ for every revision: an older one would drop these fields, so the operator waits,
 - **What the operator saw itself is no longer replaced by a replay.** A day that it missed for some hours used to be filled
   from the metrics store. It now keeps what was seen, and does not count when more than a tenth is missing. A day that the
   operator missed whole is replayed as before.
+- **Yesterday has to be known.** The forecast stays out on the day after one that was measured for less than 90 %. After a
+  day that the operator missed whole it waits for the replay.
+- **An outage that the evidence did not see is no longer taken for low demand.** This is about a quarter of the pods or more
+  that were out of service for more than 864 seconds of a day, before the evidence started again, or while the query was
+  invalid or forecasting switched off. Whatever the settings, the target or the query are later, a replay of that day then
+  counts only against the forecast, and the forecast stays out on the day after it. An outage that the evidence has seen
+  changes nothing: that time is not compared, and the rest of the day counts.
 - **Queries with `delta` or `idelta` are no longer replayed**: next to a gap in the samples VictoriaMetrics answers them
   differently for a past time. Write the rate with `rate`, in [your store's form](configuration.md#the-request-rate-query).
   Another query starts the evidence again, too.
 - **Pods that a forecast asked for no longer go with the first decision without one.** After a peak, when the count was
   already above what the forecast asked for, a missing forecast could remove pods that it had wanted a minute before. No
   step now goes below the highest count that a decision of the last five minutes asked for within the present
-  `maxReplicas`. After that the pods go step by step, so a wrong forecast can cost more than five minutes. This holds for
-  every autoscaler, whatever its engine. The ledger and `predictive_autoscaler_decision_action` have a new action for it,
-  `hold_recent_decision`.
+  `maxReplicas`. After that the pods go step by step, so a wrong forecast can cost more than five minutes. And the five
+  minutes for which the need must stay below the count start again after a time without decisions, as with an invalid query
+  or a missing Deployment. This holds for every autoscaler, whatever its engine. The ledger and
+  `predictive_autoscaler_decision_action` have a new action, `hold_recent_decision`, for what was asked for.
 - **Decisions now start at the multiples of the decision interval**, so that a live day and a replayed one see the same
   rates. With `prediction.updateIntervalSeconds: 120` on a grid of 60 seconds these are the even minutes.
 
@@ -118,9 +126,10 @@ This concerns only autoscalers with `engine: statistical`.
   `DataUnavailable`. If you have alerts or dashboards of your own on
   `predictive_autoscaler_condition_reason{type="PredictionReady"}`, check them.
 
-**Rolling back** the forecasting service: an older version cannot go on with a journal this one has written to; it
-answers HTTP 500 and decisions stay reactive. Move `/state/journal.sqlite*` away on its volume and restart it. It then
-starts without evidence.
+**Rolling back** the forecasting service: an older version cannot go on with a journal this one has written to. It still
+answers until the first forecast it made itself has its outcome, which takes the lead and the settlement time (about
+twelve minutes with a lead of ten). After that it answers HTTP 500 and decisions are reactive. Move
+`/state/journal.sqlite*` away on its volume and restart it. It then starts without evidence.
 
 ## Central forecast, preview (CRD revision 7)
 

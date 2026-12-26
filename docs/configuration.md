@@ -106,14 +106,15 @@ forecast ends or is missing, the pods it wanted stay for another 5 minutes. Afte
 others, so a wrong forecast can cost more than these 5 minutes. The ledger's action names the check that held:
 `hold_stabilizing`, `hold_cooldown`, or `hold_recent_decision` for what was asked for. When the overestimate cap is active,
 the first and the last of them are skipped but the cooldown still applies; the first scale-down after the target could not
-serve (below) waits for all three. This state is kept in memory. A fresh Active state (an operator restart, a leadership
-change, a switch to Active, a re-created target or autoscaler) is treated as if a scale write had just happened. This is
-internal hold bookkeeping only: nothing is written and `status.lastScaleTime` does not change. Scale-down then waits **at
-least 10 minutes** (5 minutes after the assumed write, then the 5-minute continuously-lower window; longer with a slow
-reconcile period), and under the overestimate cap at least the 2-minute cooldown. This does not depend on the persisted
-status. Scale-up is not delayed. A restart also clears the forecast cache and the overestimate and ramp tracking; a switch to
-Active resets the tracking but keeps the cache, and a re-created target invalidates both. Forecast decisions may
-therefore differ after a restart.
+serve (below) waits for all three. So does the next one after a reconcile that ended before its decision (an invalid query,
+no such Deployment): it knows neither the need nor the pods, and the 5 minutes start again. This state is kept in memory. A
+fresh Active state (an operator restart, a leadership change, a switch to Active, a re-created target or autoscaler) is
+treated as if a scale write had just happened. This is internal hold bookkeeping only: nothing is written and
+`status.lastScaleTime` does not change. Scale-down then waits **at least 10 minutes** (5 minutes after the assumed write,
+then the 5-minute continuously-lower window; longer with a slow reconcile period), and under the overestimate cap at least
+the 2-minute cooldown. This does not depend on the persisted status. Scale-up is not delayed. A restart also clears the
+forecast cache and the overestimate and ramp tracking; a switch to Active resets the tracking but keeps the cache, and a
+re-created target invalidates both. Forecast decisions may therefore differ after a restart.
 
 **While the target cannot serve, nothing is scaled down.** A rate counted at the pods collapses when they lose readiness
 (a failed dependency, a crash loop), and would otherwise look like low demand. A scale-down is held in two cases:
@@ -502,27 +503,32 @@ has evidence of its own:
   the other always uses the central one. A virtual pod becomes ready the lead's startup delay after its scale-up. The
   virtual fleets write nothing.
 - Per UTC day it adds up the **shortage saved** (demand above ready capacity, in replica-seconds) and the **extra
-  replica-time**. Time without a measured rate, without a lead, with the target paused or in an outage (a quarter of its
-  pods or more lost readiness), over a restart of the operator, or more than 150 seconds between two decisions is not
-  compared. Neither is the time from the last decision of a day to midnight, because its rate is measured on the next day.
-  So a day is final with its last decision.
+  replica-time**. Time without a measured rate, without a lead, with forecasting switched off, with the target paused or in
+  an outage (a quarter of its pods or more lost readiness), over a restart of the operator, or more than 150 seconds
+  between two decisions is not compared. Neither is the time from the last decision of a day to midnight, because its rate
+  is measured on the next day. So a day is final with its last decision.
 - A complete day is **evidence** when it was measured for at least 90 % and had a forecast for at least half of that time.
   The first day of a new workload is none: there is no day before it to forecast from.
 - On a day the central forecast may be used only if at least three of the seven days before it are evidence, these days
   together satisfy `shortageCost × shortage saved > extra replica-time`, and yesterday alone did not lose more than 1 %
   of the replica-time without the forecast. A week holds one of every weekday, so a quiet weekend, for which yesterday's
   demand is the wrong forecast, does not keep the forecast out on Tuesday. A day that lost more than that keeps it out of
-  the next one, whatever the week says.
+  the next one, whatever the week says. So does a day of which nobody knows whether it lost: it was measured for less than
+  90 %, or an outage hides it ([below](#evidence-from-the-recorded-demand)).
 - `status.centralForecast` shows the days, whether it is in use and why (`EvidenceCollecting`, `NoNetBenefit`,
-  `NotReleased`, `ForecastMissing`, `RateUnavailable`, `DeadlinePassed`, `NotEvaluated` (paused, or no lead),
-  `CadenceTooSlow` (decisions more than 150 seconds apart), `NetBenefit`); the ledger has `v2.central`. While evidence is
-  collected, the message lists how much of each of the last three days was measured and which of them lacked forecasts;
-  with `NoNetBenefit` it says when it was yesterday alone that lost.
-- The days survive an operator restart, a pause of the target and a time without a lead. A restart changes no verdict: the
-  days are judged by the whole numbers in the status, which are rounded against the forecast, and the virtual pod counts
-  go on from the status too. A change of the target, the query, the forecast settings, `behavior.startup`, the decision
-  interval or any policy field starts the days again, and so does an operator version that scales down by another rule. A
-  lead that grows with a slow start and comes back does not, and neither does a change of `shortageCost`.
+  `NotReleased`, `ForecastMissing`, `RateUnavailable`, `DeadlinePassed`, `NotEvaluated` (paused, no lead, an incomplete
+  configuration, an invalid query, or forecasting is switched off), `CadenceTooSlow` (decisions more than 150 seconds
+  apart), `NetBenefit`); the ledger has `v2.central`. While evidence is collected, the message lists how much of each of
+  the last three days was measured and which of them lacked forecasts; with `NoNetBenefit` it says when it was yesterday
+  alone that lost, and with `EvidenceCollecting` when only yesterday is not known, and what it lacks.
+- The days survive an operator restart, a pause of the target, a time without a lead, an invalid query and
+  `prediction.enabled: false`. They are forgotten when `behavior.centralForecast` is removed. A restart changes no verdict:
+  the days are judged by the whole numbers in the status, which are rounded against the forecast, and the virtual pod
+  counts go on from the status too. A change of the target, the query, the forecast settings, `behavior.startup`, the
+  decision interval or any policy field starts the days again, and so does an operator version that scales down by another
+  rule. A lead that grows with a slow start and comes back does not, and neither does a change of `shortageCost`. While
+  there is no lead after a change, the status still shows the former days and report, and whoever takes the change back
+  has lost nothing.
 - No time is counted twice when the operator's clock is set back: the evidence waits until the clock is where it was. When
   that is more than an hour away, one of the two clocks is wrong, and the operator waits an hour to see which. A clock that
   still says the same then is right: the later days go, and the present one starts again. The outages that were seen on
@@ -550,11 +556,21 @@ evidence is there one decision after the first forecast arrived.
 **What the operator saw itself comes first.** The recording does not know that the target was paused, that its pods were
 out, or that the forecast lost. So a replay never replaces a day on which the operator was deciding, not even when most of
 the day is missing. It fills the days on which the operator was away all day, and the day on which the evidence began: up
-to its first decision, and from there on it is live. With the first lead, and when the settings change, the evidence starts
-again, and the replay fills all its days but one kind: a day on which the operator saw an outage of more than 864 seconds
-(1 %). Its recorded rate is what the pods that were left could serve. Such a day keeps its `outageSeconds` and is no
-evidence. Outages are written down from the first decision with `behavior.centralForecast` on, also while there is no lead.
-When the autoscaler gets another target and another query they are forgotten: they were another workload's.
+to its first decision, and from there on it is live. With an invalid query or `prediction.enabled: false` the operator is
+away in this sense. When it was away all day yesterday, the forecast stays out until that day is replayed: usually for one
+decision, longer while the forecasting service fails. When it was there for a part of yesterday and more than a tenth is
+missing, no replay fills the rest, and the forecast stays out today. So it does when yesterday was not recorded either, or
+cannot be replayed.
+
+**An outage hides a day.** With the first lead, and when the settings change, the evidence starts again, and the replay
+fills all its days. But the recording does not know that the pods were out: its rate is then what the pods that were left
+could serve. So a day on which the operator had seen an outage of more than 864 seconds (1 %) keeps its `outageSeconds`,
+and the replay of it is no evidence. What the forecast seems to have saved on it does not count. What it seems to have lost
+does, together with the days that are evidence. And nobody can say whether it really lost, so it stays out on the day after
+it, whatever the other days say. Outages are written down from the first decision with `behavior.centralForecast` on, also
+while there is no lead, with an invalid query and with `prediction.enabled: false`. A day that is missing for one of the
+last two reasons is judged in the same way. Outages stay for their week, whatever the target or the query becomes: the
+operator does not find out which of them are in the new recording, and they can only keep the forecast out.
 
 **When it asks.** After a decision was applied and published, or its write has failed, so that decision never waits for it,
 and within a [wait allowance](#waiting-for-the-forecasting-service-and-the-metrics-backend) of its own, so it uses up no
@@ -562,8 +578,9 @@ time that forecasts need. It asks at first, when a change has started the eviden
 later with a longer `prediction.settlementSeconds`) and for a new `shortageCost`. After a failure it asks again ten minutes
 later, after further failures 20, 40 and 80 minutes later, and then every two hours. It waits while a pod has been starting
 for longer than the startup budget: the lead then plans with the age of that pod, which says nothing about the past days.
-While a replay is due, the message of `EvidenceCollecting` says when it comes. The metrics store does not notice a replay:
-the service has these days [in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
+While new evidence waits for its replay, the message of `EvidenceCollecting` says when it comes. The metrics store does not
+notice a replay: the service has these days
+[in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
 
 **What it needs.**
 
@@ -598,8 +615,8 @@ example (invented numbers):
 9 judged days up to 2026-12-24: the forecast would have been allowed on 7; shortage 1204 -> 311 replica-minutes, replica-time +2.9 %; used on every judged day it would have paid from a shortageCost of 14 on
 ```
 
-- A **judged day** is a complete UTC day with at least three days of evidence in the week before it. Each day is judged on
-  those days alone, as live, so the report has no hindsight.
+- A **judged day** is a complete UTC day with at least three days of evidence in the week before it and the day before it
+  recorded for at least 90 %. Each day is judged on those days alone, as live, so the report has no hindsight.
 - The shortage is given without the forecast and with it. The forecast counts only on the days it was allowed.
 - The last part is the break-even price: from this `shortageCost` on, the forecast would have saved more than it cost,
   had it been used on every judged day. It is left out when it saved nothing.
@@ -611,20 +628,22 @@ example (invented numbers):
 
 In `status.centralForecast.days`, `replicaSeconds` is the replica-time without the forecast, and `historySeconds` the
 replayed part of `measuredSeconds`; a day the operator measured itself has none. `observedSeconds` is the time in which the
-operator was deciding for the autoscaler, compared or not. A replay does not replace a day that has it. With the first lead
-and with changed settings the days start again without it, and the replay fills them, but for those with more than 864
-seconds of outage. `outageSeconds` is the time in which the operator saw an outage. Before the first usable lead the days
-have only these two, and `basis` is empty. Beside the days, `observedFrom` is the first decision for this configuration and
-`observedUntil` how far the days reach. `virtualReplicas` and `virtualReplicasWithForecast` are the two pod counts that are
-compared, as they are now: after a restart both go on from there.
+operator was deciding for the autoscaler with forecasting switched on, compared or not. A replay does not replace a day
+that has it. With the first lead and with changed settings the days start again without it, and the replay fills them. One
+with more than 864 seconds of outage then counts only when the forecast lost on it. `outageSeconds` is the time in which
+the operator saw an outage. Before the first usable lead the days have only these two, and `basis` is empty. Beside the
+days, `observedFrom` is the first decision for this configuration and `observedUntil` how far the days reach.
+`virtualReplicas` and `virtualReplicasWithForecast` are the two pod counts that are compared, as they are now: after a
+restart both go on from there.
 
 **What a replay assumes.** It applies today's capacity, bounds, caps and startup delay to every past day. It reads
 settled samples, also those that were stored late, while a live decision reads the rate seconds after it was scraped, and
 it knows no failed or late forecast. The recorded demand is traffic that was served, so a past overload shows only what got
-through, and the low rate of an outage that the operator did not see counts as low demand: the store does not say how many
-pods were Ready. The report shows every recorded day like that, also one with an outage that the operator saw. The demand is
-selected by the query, so an earlier Deployment of the same name counts too. And a `shortageCost` chosen after reading the
-report is fitted to its days: decide first what a shortage costs you.
+through, and the low rate of an outage that the operator did not see (it was away, or the Deployment did not exist)
+counts as low demand: the store does not say how many pods were Ready. The report shows every recorded day like that, also
+one with an outage that the operator saw. The demand is selected by the query, so an earlier Deployment of the same name
+counts too. And a `shortageCost` chosen after reading the report is fitted to its days: decide first what a shortage costs
+you.
 
 ## Operator environment
 | Variable | Default | Purpose |
