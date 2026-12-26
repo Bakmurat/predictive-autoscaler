@@ -629,7 +629,8 @@ spec:
                     items:
                       description: |-
                         CentralForecastDay is one UTC day of the comparison, in replica-seconds. A complete day is evidence when it was measured
-                        for at least 90 % of its 86400 seconds and had a forecast for at least half of that time.
+                        for at least 90 % of its 86400 seconds and had a forecast for at least half of that time. Of every other one only a loss of
+                        the forecast counts.
                       properties:
                         date:
                           type: string
@@ -657,7 +658,7 @@ spec:
                           type: integer
                         observedSeconds:
                           description: |-
-                            ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this basis,
+                            ObservedSeconds is the time between two decisions of one operator process for the autoscaler with this basis,
                             whether it could be compared or not. A replay never replaces such a day. Absent: the day is left to the replay, also when
                             the operator saw an outage of more than 864 seconds on it while it collected nothing for this basis. The replay takes the
                             low rate of the outage for low demand. So such a day is no evidence, it counts only when the forecast lost on it, and the
@@ -672,6 +673,28 @@ spec:
                             What was seen on later dates is then added to it.
                           format: int64
                           type: integer
+                        recorded:
+                          description: |-
+                            Recorded is what the first complete replay of the whole day showed, on a day that the operator watched itself. It is
+                            judged instead of what the operator measured when more than 864 seconds of it are missing there, be it for an outage,
+                            a pause or an absence, and the forecast did worse in it.
+                          properties:
+                            extraReplicaSeconds:
+                              format: int64
+                              type: integer
+                            measuredSeconds:
+                              description: MeasuredSeconds is the time for which a
+                                request rate is recorded.
+                              format: int64
+                              type: integer
+                            shortageSavedSeconds:
+                              format: int64
+                              type: integer
+                          required:
+                          - extraReplicaSeconds
+                          - measuredSeconds
+                          - shortageSavedSeconds
+                          type: object
                         replicaSeconds:
                           description: ReplicaSeconds is the replica-time without
                             the forecast.
@@ -806,9 +829,10 @@ spec:
                     type: string
                   observedUntil:
                     description: |-
-                      ObservedUntil is the time up to which the days are accounted for, observed or replayed. No earlier time is added to
-                      them again, also not after a restart on a node whose clock is behind. After a restart the time since then is observed
-                      as well when it is at most 150 seconds, but not compared.
+                      ObservedUntil is the operator's last look at the target, also one that had nothing to add, or the end of the days
+                      while the operator's clock is behind that. No earlier time is compared again, also not after a restart on a node
+                      whose clock is behind. After a restart an outage counts from here on when that is at most 150 seconds ago. Nothing
+                      else is known of the time over it.
                     format: date-time
                     type: string
                   reason:

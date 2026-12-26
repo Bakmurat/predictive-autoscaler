@@ -41,8 +41,9 @@ The sections below say what changed. The steps are always the same:
 This concerns autoscalers with `behavior.centralForecast`. The last two points concern others, too: the one about removing
 pods every autoscaler, and the one about the start of decisions every one with engine `statistical`. There is no new spec
 field. Revision 9 adds `observedFrom`, `observedUntil`, `virtualReplicas` and `virtualReplicasWithForecast` to
-`status.centralForecast`, and `observedSeconds` and `outageSeconds` to its `days[]`. Apply the CRD before the operator, as
-for every revision: an older one would drop these fields, so the operator waits, unready, until revision 9 is installed.
+`status.centralForecast`, and `observedSeconds`, `outageSeconds` and `recorded` to its `days[]`. Apply the CRD before the
+operator, as for every revision: an older one would drop these fields, so the operator waits, unready, until revision 9 is
+installed.
 
 - **The evidence starts again once**, because its days are counted in another way: each second once, on its own day, and
   the last minute of a day not at all ([configuration.md](configuration.md#central-forecast-preview)). The rule for scaling
@@ -53,11 +54,15 @@ for every revision: an older one would drop these fields, so the operator waits,
   operator missed whole is replayed as before.
 - **Yesterday has to be known.** The forecast stays out on the day after one that was measured for less than 90 %. After a
   day that the operator missed whole it waits for the replay.
+- **A loss counts, however little of its day is known.** A day that was measured for less than 90 % used to say nothing.
+  What the forecast lost on it now counts in the week. And when more than 864 seconds of a day that the operator watched
+  are missing, the replay of the whole day (`recorded`) is judged instead if the forecast did worse in it. So a forecast
+  that was used until now may be out for up to a week: the message then says `NoNetBenefit`.
 - **An outage that the evidence did not see is no longer taken for low demand.** This is about a quarter of the pods or more
   that were out of service for more than 864 seconds of a day, before the evidence started again, or while the query was
   invalid or forecasting switched off. Whatever the settings, the target or the query are later, a replay of that day then
-  counts only against the forecast, and the forecast stays out on the day after it. An outage that the evidence has seen
-  changes nothing: that time is not compared, and the rest of the day counts.
+  counts only against the forecast, and the forecast stays out on the day after it. When the evidence has seen the outage, that
+  time is not compared, and the rest of the day counts, unless the forecast did worse in the recording of the whole day.
 - **Queries with `delta` or `idelta` are no longer replayed**: next to a gap in the samples VictoriaMetrics answers them
   differently for a past time. Write the rate with `rate`, in [your store's form](configuration.md#the-request-rate-query).
   Another query starts the evidence again, too.

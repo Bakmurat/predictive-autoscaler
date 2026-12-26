@@ -34,8 +34,8 @@ const (
 	// 7: spec.behavior.centralForecast and status.centralForecast (an older CRD would prune them);
 	// 8: status.centralForecast.history and days[].historySeconds (an older CRD would prune them);
 	// 9: status.centralForecast.observedFrom, observedUntil, virtualReplicas and virtualReplicasWithForecast, and
-	// days[].observedSeconds and outageSeconds (an older CRD would prune them: after a restart a replay would then
-	// replace what the operator had observed itself)
+	// days[].observedSeconds, outageSeconds and recorded (an older CRD would prune them: after a restart a replay would then
+	// replace what the operator had observed itself, and hide a loss)
 )
 
 // applyCRD is what to do about an older CRD. --force-conflicts, because Helm created the CRD as another field manager:

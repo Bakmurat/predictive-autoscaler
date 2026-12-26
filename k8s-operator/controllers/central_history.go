@@ -153,11 +153,13 @@ func (h *centralHistory) replay(basis string, p policyParams, startup time.Durat
 		}
 		held = reason
 	}
-	if d := e.entry(first.date); d != nil {
-		*d = first
-	}
 	for i := range e.days {
-		e.days[i].history = e.days[i].measured
+		d := &e.days[i]
+		whole := centralRecording{d.saved, d.extra, d.measured}
+		if d.date == first.date {
+			*d = first
+		}
+		d.history, d.recorded = d.measured, whole
 	}
 	rep := &autoscalerv1alpha1.CentralForecastHistory{From: metav1.NewTime(from), To: metav1.NewTime(now), ShortageCost: cost,
 		StartupDelaySeconds: int32(startup / time.Second)}
@@ -217,7 +219,8 @@ func historySummary(days []replayedDay, complete int, window int64) string {
 
 // takeHistory puts the replayed days of s where the operator has no record of its own. What it observed stays, whether the day
 // counts or not: the recording does not know that the forecast lost, that the pods were out or that nobody decided. So a day
-// comes from the replay when nothing of it is live, and the day the evidence began on gets the part before that.
+// comes from the replay when nothing of it is live, and the day the evidence began on gets the part before that. Beside a live
+// day that is over stands what the whole of it was in the first complete replay, for what was hidden from the operator (window).
 // Replayed time is accounted for like observed time: until moves over it, and never back. Otherwise a clock that goes back into
 // a replayed day would add to it.
 func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
@@ -243,6 +246,9 @@ func (e *centralEvidence) takeHistory(s *centralEvidence, now time.Time) {
 				}
 			case day.live() && day.history == 0 && day.date == utcDate(e.begin):
 				day.add(*replayed)
+			}
+			if i > 0 && day.live() && replayed.recorded.measured > day.recorded.measured {
+				day.recorded = replayed.recorded
 			}
 		}
 		if day != (centralDay{date: day.date}) {

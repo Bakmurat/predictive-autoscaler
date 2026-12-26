@@ -252,7 +252,7 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		return f.c.Status().Update(ctx, pa)
 	}
 	st := e.status(false, "EvidenceCollecting", "")
-	if err := update(st); err != nil || len(st.Days) != 4 || st.Days[3].OutageSeconds != 120 {
+	if err := update(st); err != nil || len(st.Days) != 4 || st.Days[2].OutageSeconds != 120 || st.Days[3].OutageSeconds != 240 {
 		t.Fatalf("after the clock stepped back: %v, %+v", err, st.Days)
 	}
 	if again := publishedEvidence(read().Status.CentralForecast, now).status(false, "EvidenceCollecting", ""); st.VirtualReplicas != 2 ||

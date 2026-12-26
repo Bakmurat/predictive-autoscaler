@@ -114,7 +114,7 @@ var (
 	}, stageLabels)
 	centralSavedGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_central_forecast_shortage_saved_replica_seconds",
-		Help: "Shortage the central forecast saved on those days, and on one that an outage hides when it lost there, in the comparison of two virtual fleets on the measured rate (negative: it caused some)",
+		Help: "Shortage the central forecast saved on those days, and on each of the others on which it lost, in the comparison of two virtual fleets on the measured rate (negative: it caused some)",
 	}, stageLabels)
 	centralExtraGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_central_forecast_extra_replica_seconds",

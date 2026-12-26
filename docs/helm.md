@@ -239,7 +239,8 @@ operator:
   and `status.prediction`; 5 = adds `spec.prediction.families`; 6 = adds `spec.behavior.scaleDown.demandMemorySeconds`;
   7 = adds `spec.behavior.centralForecast` and `status.centralForecast`; 8 = adds `status.centralForecast.history` and
   `status.centralForecast.days[].historySeconds`; 9 = adds `observedFrom`, `observedUntil`, `virtualReplicas` and
-  `virtualReplicasWithForecast` to `status.centralForecast`, and `observedSeconds` and `outageSeconds` to its `days[]`.
+  `virtualReplicasWithForecast` to `status.centralForecast`, and `observedSeconds`, `outageSeconds` and `recorded` to its
+  `days[]`.
   While the installed CRD is older than it needs, the operator starts no controller and does not campaign for
   leadership: its liveness probe passes and its readiness probe fails, with the reason in the log.
 - `helm uninstall` keeps the CRD, and with it every PredictiveAutoscaler. Delete the CRD by hand only if you want them

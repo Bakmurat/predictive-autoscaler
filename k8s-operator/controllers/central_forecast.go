@@ -9,6 +9,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -45,8 +46,9 @@ const (
 	centralMaxStep = 150 * time.Second
 	// centralMaxBack is the longest the evidence waits for a clock that went back. One that went back further had been ahead.
 	centralMaxBack = time.Hour
-	// centralMaxOutage is how many seconds of a day (1 %) may have been an outage for its recorded rate to be its demand.
-	centralMaxOutage = 864
+	// centralMaxHidden is how many seconds of a day (1 %) may be hidden: an outage for its recorded rate to be its demand, or
+	// time that the store has and the operator did not compare for the operator's own numbers to stand alone.
+	centralMaxHidden = 864
 
 	// CentralForecastUseEnv releases the central forecast for decisions. Unset (the default) the evidence is collected
 	// and published, and no decision uses it.
@@ -144,7 +146,11 @@ type centralDay struct {
 	shortage, replicaTime     float64 // of the fleet without a forecast
 	history                   float64 // the replayed part of measured
 	observed, outage          float64 // seconds in which the operator decided, and in which it saw an outage (inOutage)
+	recorded                  centralRecording
 }
+
+// centralRecording is what the replay of a whole day shows, beside what the operator measured on it itself (window).
+type centralRecording struct{ saved, extra, measured float64 }
 
 // counts says whether a completed day is evidence: it is known, and there were forecasts for at least half of that time.
 // Without them (the first day of a new workload, an outage of the forecasting service) it says nothing about the forecast.
@@ -158,7 +164,7 @@ func (d centralDay) known() bool { return d.measured >= centralMinMeasured && !d
 // stood still (idleCentral). A replay of the day takes what the pods that were left could serve for the demand, so what the
 // forecast seems to have saved on it does not count, and what it seems to have lost does (window). Its observed stays 0, which
 // tells it from a day whose outage this evidence has seen.
-func (d centralDay) spoiled() bool { return d.outage > centralMaxOutage && d.observed == 0 }
+func (d centralDay) spoiled() bool { return d.outage > centralMaxHidden && d.observed == 0 }
 
 // live says that the operator watched the day, or a part of it, itself. Nothing is counted as observed on a spoiled day, but what was
 // compared then is known.
@@ -170,6 +176,7 @@ func (d centralDay) live() bool { return d.observed > 0 || d.measured > d.histor
 func (d centralDay) whole() centralDay {
 	d.saved, d.extra, d.replicaTime = math.Floor(d.saved), math.Ceil(d.extra), math.Floor(d.replicaTime)
 	d.measured, d.forecastPresent = math.Floor(d.measured), math.Floor(d.forecastPresent)
+	d.recorded.saved, d.recorded.extra = math.Floor(d.recorded.saved), math.Ceil(d.recorded.extra)
 	return d
 }
 
@@ -181,21 +188,23 @@ func (d *centralDay) add(part centralDay) {
 	d.history += part.history
 }
 
-// centralEvidence is the running comparison for one autoscaler and one basis.
+// centralEvidence is the running comparison for one autoscaler and one basis. A restart may cost a minute of the comparison
+// and nothing else: what is not published here must not matter (TestWhatTheEvidenceRemembersIsPublished).
 type centralEvidence struct {
-	basis          string // "" before the first usable lead: nothing is compared yet, but the outages are written down
+	uid            types.UID // the autoscaler's: another object of the same name has evidence of its own
+	basis          string    // "" before the first usable lead: nothing is compared yet, but the outages are written down
 	report         *autoscalerv1alpha1.CentralForecastHistory
 	asked          time.Time     // the last request for the history
 	retry          time.Duration // how long to wait after it when it was a failure (centralHistoryRetry)
 	note           string        // why there is no replay yet, or when it comes ("" when none is due)
 	without, with  shadowFleet
 	begin          time.Time // the first decision, or the one from which the present day started again (observe)
-	last           time.Time // the previous decision, after a restart as it was published (zero: none yet)
+	last           time.Time // the previous look (zero: none yet)
 	lastHadCentral bool
-	interrupted    bool          // the previous decision took no part in the comparison, or was another process's
-	idle           bool          // the previous reconcile was not about the forecast (idleCentral)
-	outage         bool          // the target is in an outage at this decision
-	until          time.Time     // the time up to which the days hold everything: it is not accounted for again
+	interrupted    bool          // the previous look was a decision that took no part in the comparison (interruptCentral)
+	idle           bool          // the previous look decided nothing (idleCentral), or was another process's
+	outage         bool          // the target is in an outage at this look
+	until          time.Time     // the time up to which the days were compared or observed
 	behind         time.Duration // for how long the clock has been more than centralMaxBack behind until
 	days           []centralDay  // ascending dates; at most the week and the current day
 }
@@ -218,6 +227,24 @@ func (e *centralEvidence) entry(date string) *centralDay {
 	return nil
 }
 
+// day is the entry of a UTC date, made in its place when there is none: a date that is listed twice makes the API server
+// refuse the whole status. The oldest go by their number, for on a wrong clock every date may look old.
+func (e *centralEvidence) day(date string) *centralDay {
+	if d := e.entry(date); d != nil {
+		return d
+	}
+	i := 0
+	for i < len(e.days) && e.days[i].date < date {
+		i++
+	}
+	e.days = slices.Insert(e.days, i, centralDay{date: date})
+	e.days = e.days[max(0, len(e.days)-centralWindowDays-1):]
+	if d := e.entry(date); d != nil {
+		return d
+	}
+	return &centralDay{} // older than all of them
+}
+
 // onlyOutages leaves of the days from first on what the operator saw of an outage: the replay has only the rate that was served in
 // it. A date after today is from a clock that was ahead. What was seen on it was seen before now, so it goes to today.
 func (e *centralEvidence) onlyOutages(first string, now time.Time) {
@@ -235,25 +262,34 @@ func (e *centralEvidence) onlyOutages(first string, now time.Time) {
 	e.days = days
 }
 
-// observe accounts for the time since the previous decision, in which the operator was deciding. When it was not collecting, now or
-// then (idle), only an outage is written down. It returns the day that time belongs to and from when on it may be compared, or a
-// blank day and now when there is none, as after a gap.
+// observe accounts for the time since the previous look. It returns the day that this time belongs to and from when on it may
+// be compared, or a blank day and now when there is nothing to compare.
 //   - A rate says nothing about the day before the one it was measured on. The part of the time before midnight is left out,
 //     so a day is final with its last decision.
-//   - No time is accounted for twice. After a clock that went back it goes on where the days end. When that is too far
-//     ahead, one of the two clocks is wrong. A clock that says so for as long is taken for the right one: the present day
-//     and later ones go, for nobody knows since when the other one was wrong, and only their outages stay (onlyOutages).
+//   - An outage counts from the previous look on, whatever the clock says and whoever looked. It can only keep the forecast
+//     out: counted twice after a clock that went back it does no harm, and nothing hides it.
+//   - Observed is the time between two decisions of one process, and only that is compared: not a gap, and nothing before or
+//     after a look that decided nothing (idleCentral). A day without any is left to the replay.
+//   - No other time is accounted for twice. After a clock that went back it goes on where the days end (until). When that is
+//     too far ahead, one of the two clocks is wrong. A clock that says so for as long is taken for the right one: the present
+//     day and later ones go, for nobody knows since when the other one was wrong, and only their outages stay (onlyOutages).
 //     Until then nothing is compared or lost.
-//
-// Time comes in order, so no date is listed twice: the API server would refuse the whole status.
-func (e *centralEvidence) observe(now time.Time, collecting bool) (day *centralDay, from time.Time) {
-	from, e.last = e.last, now
-	collecting, e.idle = collecting && !e.idle, !collecting
-	if now.Before(from) { // what the virtual pods and the holds wait for is dated on the clock from before
+func (e *centralEvidence) observe(now time.Time, deciding bool) (day *centralDay, from time.Time) {
+	from, today, observed := e.last, utcDate(now), deciding && !e.idle
+	since := now.Sub(from)
+	seen := since <= centralMaxStep // not the first look, and not after a gap; when the clock went back from is not before now
+	e.last, e.idle = now, !deciding
+	if since < 0 { // what the virtual pods and the holds wait for is dated on the clock from before
 		e.without, e.with = newShadowFleet(now, e.without.count), newShadowFleet(now, e.with.count)
 	}
-	today, away := utcDate(now), now.Sub(from) > centralMaxStep // away also before the first decision
-	switch since := now.Sub(from); {
+	if midnight := now.Truncate(24 * time.Hour); from.Before(midnight) {
+		from = midnight
+	}
+	if seen && e.outage && from.Before(now) {
+		out := e.day(today)
+		out.outage = min(out.outage+now.Sub(from).Seconds(), 86400)
+	}
+	switch {
 	case e.until.Sub(now) <= centralMaxBack || since < 0 || since > centralMaxBack: // also when the clock has just been set
 		e.behind = 0
 	default:
@@ -262,25 +298,15 @@ func (e *centralEvidence) observe(now time.Time, collecting bool) (day *centralD
 			e.begin, e.until = now, now
 		}
 	}
-	for _, t := range []time.Time{now.Truncate(24 * time.Hour), e.until} {
-		if from.Before(t) {
-			from = t
-		}
+	if from.Before(e.until) {
+		from = e.until
 	}
-	if away || !from.Before(now) || !collecting && !e.outage {
+	if !seen || !observed || !from.Before(now) {
 		return &centralDay{}, now
 	}
-	e.until = now
-	if n := len(e.days); n == 0 || e.days[n-1].date != today {
-		e.days = append(e.days, centralDay{date: today})
-		e.days = e.days[max(0, n-centralWindowDays):] // by their number: on a wrong clock every date may look old
-	}
-	day, seconds := &e.days[len(e.days)-1], now.Sub(from).Seconds()
-	if collecting && !day.spoiled() {
-		day.observed += seconds
-	}
-	if e.outage {
-		day.outage += seconds
+	e.until, day = now, e.day(today)
+	if !day.spoiled() {
+		day.observed += now.Sub(from).Seconds()
 	}
 	return day, from
 }
@@ -312,12 +338,18 @@ func (e *centralEvidence) step(r *PredictiveAutoscalerReconciler, p policyParams
 	e.lastHadCentral, e.interrupted = central != nil, false
 }
 
-// centralWindow is what the verdict of a UTC day is formed from: the days of the week before it that count, together, and the
-// day before it alone.
+// centralWindow is what the verdict of a UTC day is formed from: the days of the week before it, together, and the day before
+// it alone. Nothing that takes time out of the comparison, be it an outage, a pause or an absence, lets the forecast in:
+//   - A loss counts, whoever saw it and however little of its day it comes from. What the forecast saved counts only on a day
+//     that is evidence.
+//   - What the operator compared itself comes first. The recording of the whole day is asked where more than centralMaxHidden
+//     of it was hidden from the operator, and it is judged instead when the forecast did worse in it. A day that was watched
+//     whole hides nothing, and the recording may be wrong about it: it is replayed with the startup delay of the next
+//     morning.
 type centralWindow struct {
 	sum, yesterday centralDay
 	measuredDays   int
-	hiddenLosses   int      // days that are no evidence for an outage (spoiled), but in the sum, because they lost
+	otherLosses    int      // days that are no evidence, but in the sum for what the forecast lost on them
 	shares         []string // how much of each of the last centralEvidenceDays days was measured, and what it lacks to count
 	noForecast     bool     // one of them lacks forecasts
 }
@@ -345,13 +377,17 @@ func (e *centralEvidence) window(now time.Time, shortageCost int32) (w centralWi
 			}
 			w.shares = append(w.shares, share)
 		}
-		lost := day.spoiled() && float64(shortageCost)*day.saved < day.extra
-		if day.counts() {
+		gain := func(saved, extra float64) float64 { return float64(shortageCost)*saved - extra }
+		if r := day.recorded; r.measured-day.measured > centralMaxHidden && gain(r.saved, r.extra) < gain(day.saved, day.extra) {
+			day.saved, day.extra = r.saved, r.extra
+		}
+		counts, lost := day.counts(), gain(day.saved, day.extra) < 0
+		if counts {
 			w.measuredDays++
 		} else if lost {
-			w.hiddenLosses++
+			w.otherLosses++
 		}
-		if day.counts() || lost {
+		if counts || lost {
 			w.sum.saved, w.sum.extra = w.sum.saved+day.saved, w.sum.extra+day.extra
 		}
 		w.yesterday = day
@@ -374,22 +410,30 @@ func (e *centralEvidence) verdict(now time.Time, shortageCost int32) (use bool, 
 		return false, "EvidenceCollecting", detail
 	}
 	detail = fmt.Sprintf("%d measured days of the last %d", have, centralWindowDays)
-	if w.hiddenLosses > 0 {
-		detail += fmt.Sprintf(" and a loss on %d with an outage", w.hiddenLosses)
+	if w.otherLosses > 0 {
+		detail += fmt.Sprintf(" and a loss on %d more", w.otherLosses)
 	}
 	detail += fmt.Sprintf(": %.0f replica-minutes of shortage saved at shortageCost %d, %.0f extra replica-minutes", sum.saved/60, shortageCost, sum.extra/60)
 	if float64(shortageCost)*sum.saved <= sum.extra {
 		return false, "NoNetBenefit", detail
 	}
-	if day.extra-float64(shortageCost)*day.saved > centralMaxDayLoss*day.replicaTime {
-		return false, "NoNetBenefit", detail + fmt.Sprintf("; together they pay, but yesterday alone did not (%.0f saved, %.0f extra), so the "+
-			"forecast stays out today", day.saved/60, day.extra/60)
-	}
 	if !day.known() { // yet: a day that was missed whole is replayed after this decision (seedCentral)
 		return false, "EvidenceCollecting", detail + "; together they pay, but nobody can say whether the forecast lost yesterday, so it stays " +
 			"out until that is known, at most today; measured: " + shares[len(shares)-1]
 	}
+	if day.extra-float64(shortageCost)*day.saved > centralMaxDayLoss*day.replicaTime {
+		return false, "NoNetBenefit", detail + fmt.Sprintf("; together they pay, but yesterday alone did not (%.0f saved, %.0f extra), so the "+
+			"forecast stays out today", day.saved/60, day.extra/60)
+	}
 	return true, "NetBenefit", detail
+}
+
+// seenUntil is what another process has to know: the last look, or where the days end while the clock is behind that.
+func (e *centralEvidence) seenUntil() time.Time {
+	if e.last.After(e.until) {
+		return e.last
+	}
+	return e.until
 }
 
 func (e *centralEvidence) status(use bool, reason, detail string) *autoscalerv1alpha1.CentralForecastStatus {
@@ -399,24 +443,30 @@ func (e *centralEvidence) status(use bool, reason, detail string) *autoscalerv1a
 	if !e.begin.IsZero() {
 		st.ObservedFrom = &metav1.Time{Time: e.begin}
 	}
-	if !e.until.IsZero() {
-		st.ObservedUntil = &metav1.Time{Time: e.until}
+	if until := e.seenUntil(); !until.IsZero() {
+		st.ObservedUntil = &metav1.Time{Time: until}
 	}
 	for _, d := range e.days {
 		d = d.whole()
-		st.Days = append(st.Days, autoscalerv1alpha1.CentralForecastDay{Date: d.date,
+		day := autoscalerv1alpha1.CentralForecastDay{Date: d.date,
 			ShortageSavedSeconds: int64(d.saved), ExtraReplicaSeconds: int64(d.extra),
 			MeasuredSeconds: int64(d.measured), ForecastSeconds: int64(d.forecastPresent),
 			ReplicaSeconds: int64(d.replicaTime), HistorySeconds: int64(d.history),
-			ObservedSeconds: int64(d.observed), OutageSeconds: int64(d.outage)})
+			ObservedSeconds: int64(d.observed), OutageSeconds: int64(d.outage)}
+		if r := d.recorded; r != (centralRecording{}) {
+			day.Recorded = &autoscalerv1alpha1.CentralForecastRecording{ShortageSavedSeconds: int64(r.saved), ExtraReplicaSeconds: int64(r.extra),
+				MeasuredSeconds: int64(r.measured)}
+		}
+		st.Days = append(st.Days, day)
 	}
 	return st
 }
 
-// publishedEvidence continues at now from what status published. ObservedUntil stands for the last decision of the process before: the
-// time since then is observed like that between any two decisions. It is not compared: which virtual pods were starting is unknown.
+// publishedEvidence continues at now from what status published. ObservedUntil is the last look of the process before: an
+// outage counts from there on. The time since then is neither compared, for which virtual pods were starting is unknown, nor
+// observed.
 func publishedEvidence(st *autoscalerv1alpha1.CentralForecastStatus, now time.Time) *centralEvidence {
-	e := &centralEvidence{basis: st.Basis, report: st.History, interrupted: true,
+	e := &centralEvidence{basis: st.Basis, report: st.History, idle: true,
 		without: newShadowFleet(now, st.VirtualReplicas), with: newShadowFleet(now, st.VirtualReplicasWithForecast)}
 	if st.ObservedFrom != nil {
 		e.begin = st.ObservedFrom.Time
@@ -425,9 +475,13 @@ func publishedEvidence(st *autoscalerv1alpha1.CentralForecastStatus, now time.Ti
 		e.until, e.last = st.ObservedUntil.Time, st.ObservedUntil.Time
 	}
 	for _, d := range st.Days {
-		e.days = append(e.days, centralDay{date: d.Date, saved: float64(d.ShortageSavedSeconds), extra: float64(d.ExtraReplicaSeconds),
+		day := centralDay{date: d.Date, saved: float64(d.ShortageSavedSeconds), extra: float64(d.ExtraReplicaSeconds),
 			measured: float64(d.MeasuredSeconds), forecastPresent: float64(d.ForecastSeconds), replicaTime: float64(d.ReplicaSeconds),
-			history: float64(d.HistorySeconds), observed: float64(d.ObservedSeconds), outage: float64(d.OutageSeconds)})
+			history: float64(d.HistorySeconds), observed: float64(d.ObservedSeconds), outage: float64(d.OutageSeconds)}
+		if r := d.Recorded; r != nil {
+			day.recorded = centralRecording{float64(r.ShortageSavedSeconds), float64(r.ExtraReplicaSeconds), float64(r.MeasuredSeconds)}
+		}
+		e.days = append(e.days, day)
 	}
 	return e
 }
@@ -499,20 +553,23 @@ func centralGap(out *v2Outcome, configured, paused bool) (reason, detail string)
 }
 
 // evidenceOf is the evidence of an autoscaler: in memory or, after a restart, as published. When there is neither, it begins
-// now, without a basis: an outage is written down from the first decision on, whatever is still missing for a comparison.
+// now, without a basis: an outage is written down from the first decision on, whatever is still missing for a comparison. The
+// evidence of another object of the same name, which was deleted and created again while nobody looked, is forgotten whole.
 func (r *PredictiveAutoscalerReconciler) evidenceOf(key string, a *autoscalerv1alpha1.PredictiveAutoscaler) *centralEvidence {
 	if r.central == nil {
 		r.central = map[string]*centralEvidence{}
 	}
-	if r.central[key] == nil {
+	e := r.central[key]
+	if e == nil || e.uid != a.UID {
 		now := r.wallClock()
 		if st := a.Status.CentralForecast; st != nil && st.ObservedFrom != nil {
-			r.central[key] = publishedEvidence(st, now)
+			e = publishedEvidence(st, now)
 		} else {
-			r.central[key] = &centralEvidence{begin: now, until: now}
+			e = &centralEvidence{begin: now, until: now}
 		}
+		e.uid, r.central[key] = a.UID, e
 	}
-	return r.central[key]
+	return e
 }
 
 // startAgain is the evidence for another basis, or for the first one, from now on: the replay is to fill the days. It keeps the
@@ -522,7 +579,7 @@ func (old *centralEvidence) startAgain(basis string, now time.Time, outage bool)
 	old.outage = outage
 	old.observe(now, true)
 	old.onlyOutages("", now)
-	e := &centralEvidence{basis: basis, begin: now, until: now, days: old.days}
+	e := &centralEvidence{uid: old.uid, basis: basis, begin: now, until: now, days: old.days}
 	// The replay for the old basis does not delay this one. Only a request that failed is not repeated sooner.
 	if old.retry > 0 && now.Sub(old.asked) < old.retry {
 		e.asked, e.retry = old.asked, old.retry
@@ -549,9 +606,9 @@ func (r *PredictiveAutoscalerReconciler) interruptCentral(key string, a *autosca
 	return &centralOutcome{Reason: reason, Detail: r.centralDetail(detail + "; the evidence so far is kept"), evidence: e}
 }
 
-// idleCentral is a reconcile that is not about the forecast: the query is invalid, or forecasting is switched off. The evidence
-// stands still, as when the operator is away, and a day that is missing whole is replayed later. But the recording does not know
-// that the pods were out, so an outage is written down all the same.
+// idleCentral is a reconcile that is not about the forecast: the query is invalid, or forecasting is switched off. Nothing is
+// observed or compared, as when the operator is away, and a day that is missing whole is replayed later. But the recording
+// does not know that the pods were out, so an outage is written down all the same.
 func (r *PredictiveAutoscalerReconciler) idleCentral(key string, a *autoscalerv1alpha1.PredictiveAutoscaler, why string, outage bool) *centralOutcome {
 	e := r.evidenceOf(key, a)
 	e.outage = outage

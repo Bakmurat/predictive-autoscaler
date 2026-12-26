@@ -24,6 +24,7 @@ from tests.test_chart import CHART, _merge, by_kind, helm
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
 PAGE = DOCS / "predictive-scaling.md"
+CONTROLLERS = ROOT / "k8s-operator" / "controllers"
 CRD = yaml.safe_load(next((CHART / "crds").glob("*.yaml")).read_text())["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
 RELEASED = {i["name"]: i for i in yaml.safe_load((ROOT / ".github" / "workflows" / "release.yml").read_text())
@@ -460,7 +461,7 @@ def test_the_upgrade_note_of_revision_9_names_the_points_that_concern_others():
 
 def test_a_watched_day_is_left_to_the_replay_by_the_first_lead_and_by_other_settings():
     text = " ".join(section(DOCS / "configuration.md", "#### Evidence from the recorded demand").split())
-    (after,) = re.findall(r"`observedSeconds` is the time in which the operator was deciding (.{330})", text)
+    (after,) = re.findall(r"`observedSeconds` is the time between two decisions of the same operator process (.{330})", text)
     assert "first lead" in after and "settings" in after and "864 seconds of outage" in after, after
 
 
@@ -483,8 +484,8 @@ def test_the_pages_say_what_becomes_of_an_outage():
     """It outlives a wrong clock, other settings, another workload and a time without decisions. When the evidence did not see it, its day
     counts only against the forecast, and the forecast is out on the next one. When it did, the rest of the day counts as ever."""
     text = " ".join(section(DOCS / "configuration.md", "### Central forecast (preview)").split())
-    (clock,) = re.findall(r"No time is counted twice when the operator's clock is set back(.*?) - \*\*", text)
-    assert "outages" in clock
+    (clock,) = re.findall(r"No time is compared twice when the operator's clock is set back(.*?) - \*\*", text)
+    assert "An outage is written down whatever the clock says." in clock and "as an outage of the present day" in clock
     ((day, kept),) = re.findall(r"\*\*An outage hides a day\.\*\* (.*?) Outages are written down from the first decision(.*?) \*\*", text)
     assert "more than 864 seconds" in day and "the replay of it is no evidence" in day and "it stays out on the day after it" in day
     assert "seems to have saved on it does not count. What it seems to have lost does" in day
@@ -495,7 +496,38 @@ def test_the_pages_say_what_becomes_of_an_outage():
     upgrade = " ".join(section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)").split())
     ((name, change),) = re.findall(r"- \*\*(An outage [^*]*)\*\* (.*?) - \*\*", upgrade)
     assert "that the evidence did not see" in name and "before the evidence started again, or while the query was invalid or forecasting switched off" in change
-    assert "counts only against the forecast" in change and "An outage that the evidence has seen changes nothing" in change
+    assert "counts only against the forecast" in change
+    assert "When the evidence has seen the outage, that time is not compared, and the rest of the day counts, unless the forecast did worse" in change
+
+
+def test_the_pages_say_what_a_loss_counts():
+    """A loss counts whoever saw it, what was saved only on a day of evidence, and the recording only for what the operator missed."""
+    code = (CONTROLLERS / "central_forecast.go").read_text(encoding="utf-8")
+    (hidden,) = re.findall(r"centralMaxHidden = (\d+)", code)
+    text = " ".join(section(DOCS / "configuration.md", "#### Evidence from the recorded demand").split())
+    (rule,) = re.findall(r"\*\*A loss counts, whoever saw it\.\*\* (.*?) \*\*", text)
+    assert "What it saved counts only on a day that is evidence." in rule and "but they do not let it in" in rule
+    assert f"When more than {hidden} seconds (1 %) of it are missing in what the operator measured, and the forecast did worse in it" in rule
+    assert "(`recorded`)" in rule
+    assert "A day that the operator watched whole is judged by what it saw" in rule
+    assert "Until the replay comes" in rule and "the operator has only what it measured" in rule
+    assert f"after an outage of more than {hidden} seconds, a forecast that only just pays may stay out for up to a week" in rule
+    guide = " ".join(section(PAGE, "## 5. Read the status").split())
+    assert f"When it has over {hidden} seconds more than `measured`, and the forecast did worse in it, it is judged instead." in guide
+    assert "recorded={.recorded}" in guide and "of the others each one on which the forecast lost" in guide
+    upgrade = " ".join(section(DOCS / "upgrading.md", "## What counts as evidence for the central forecast (CRD revision 9)").split())
+    ((name, change),) = re.findall(r"- \*\*(A loss counts, however little of its day is known)\.\*\*(.*?) - \*\*", upgrade)
+    assert f"more than {hidden} seconds" in change and "may be out for up to a week" in change
+
+
+def test_the_pages_say_that_a_restart_forgets_the_measured_starts():
+    """The fallback decides then, also about the evidence: too high a one makes the forecast look better than it is."""
+    starts = re.search(r"startupMinSamples\s+= (\d+)", (CONTROLLERS / "startup.go").read_text(encoding="utf-8")).group(1)
+    text = " ".join(section(DOCS / "configuration.md", "### Central forecast (preview)").split())
+    (rule,) = re.findall(r"\*\*The measured start times do not survive a restart\.\*\* (.*?) - No time", text)
+    assert f"`behavior.startup.fallbackDelaySeconds` until {starts} starts were measured" in rule and "keep it close to what your pods take" in rule
+    guide = " ".join(section(PAGE, "## 7. When something fails").split())
+    assert f"`fallbackDelaySeconds` applies until {starts} of them are known" in guide
 
 
 def test_going_back_to_the_other_engine_does_not_rely_on_a_helm_rollback():

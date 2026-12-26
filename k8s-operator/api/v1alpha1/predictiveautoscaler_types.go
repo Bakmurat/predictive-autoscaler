@@ -101,9 +101,10 @@ type CentralForecastStatus struct {
 	// because a clock had been ahead. The part of its day before it comes from the recorded demand.
 	// +optional
 	ObservedFrom *metav1.Time `json:"observedFrom,omitempty"`
-	// ObservedUntil is the time up to which the days are accounted for, observed or replayed. No earlier time is added to
-	// them again, also not after a restart on a node whose clock is behind. After a restart the time since then is observed
-	// as well when it is at most 150 seconds, but not compared.
+	// ObservedUntil is the operator's last look at the target, also one that had nothing to add, or the end of the days
+	// while the operator's clock is behind that. No earlier time is compared again, also not after a restart on a node
+	// whose clock is behind. After a restart an outage counts from here on when that is at most 150 seconds ago. Nothing
+	// else is known of the time over it.
 	// +optional
 	ObservedUntil *metav1.Time `json:"observedUntil,omitempty"`
 	// VirtualReplicas is the pod count that the compared policy without a forecast has reached. After a restart it goes on
@@ -165,7 +166,8 @@ type CentralForecastHistoryDay struct {
 }
 
 // CentralForecastDay is one UTC day of the comparison, in replica-seconds. A complete day is evidence when it was measured
-// for at least 90 % of its 86400 seconds and had a forecast for at least half of that time.
+// for at least 90 % of its 86400 seconds and had a forecast for at least half of that time. Of every other one only a loss of
+// the forecast counts.
 type CentralForecastDay struct {
 	Date string `json:"date"`
 	// ShortageSavedSeconds is the shortage without the forecast minus the shortage with it (negative: it did worse).
@@ -184,7 +186,7 @@ type CentralForecastDay struct {
 	// operator measured the whole day itself.
 	// +optional
 	HistorySeconds int64 `json:"historySeconds,omitempty"`
-	// ObservedSeconds is the time of the day in which the operator was deciding for the autoscaler with this basis,
+	// ObservedSeconds is the time between two decisions of one operator process for the autoscaler with this basis,
 	// whether it could be compared or not. A replay never replaces such a day. Absent: the day is left to the replay, also when
 	// the operator saw an outage of more than 864 seconds on it while it collected nothing for this basis. The replay takes the
 	// low rate of the outage for low demand. So such a day is no evidence, it counts only when the forecast lost on it, and the
@@ -197,6 +199,19 @@ type CentralForecastDay struct {
 	// What was seen on later dates is then added to it.
 	// +optional
 	OutageSeconds int64 `json:"outageSeconds,omitempty"`
+	// Recorded is what the first complete replay of the whole day showed, on a day that the operator watched itself. It is
+	// judged instead of what the operator measured when more than 864 seconds of it are missing there, be it for an outage,
+	// a pause or an absence, and the forecast did worse in it.
+	// +optional
+	Recorded *CentralForecastRecording `json:"recorded,omitempty"`
+}
+
+// CentralForecastRecording is a UTC day of the comparison as it was replayed from the metrics store's history, in replica-seconds.
+type CentralForecastRecording struct {
+	ShortageSavedSeconds int64 `json:"shortageSavedSeconds"`
+	ExtraReplicaSeconds  int64 `json:"extraReplicaSeconds"`
+	// MeasuredSeconds is the time for which a request rate is recorded.
+	MeasuredSeconds int64 `json:"measuredSeconds"`
 }
 
 // ScaleDownBehavior tunes scale-down.
