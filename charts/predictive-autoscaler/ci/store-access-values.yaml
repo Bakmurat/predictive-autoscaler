@@ -1,0 +1,16 @@
+# A metrics store that needs credentials, a tenant header and a private CA, outside the cluster: every component that
+# reads it (operator, forecaster, trainer) gets the same Secrets and headers. The chart creates none of the Secrets.
+prometheus:
+  url: https://mimir.example.com/prometheus
+  auth:
+    existingSecret: metrics-store          # keys: token, or username and password
+  caSecret: metrics-store-ca               # key: ca.crt
+  headers:
+    X-Scope-OrgID: team-a
+networkPolicy:
+  prometheus:
+    ipBlocks: ["192.0.2.20/32"]            # example address (documentation range)
+    ports: [443]
+training:
+  targets:
+    - {namespace: shop, name: web-pa, schedule: "0 */6 * * *"}

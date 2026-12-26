@@ -68,6 +68,9 @@ spec:
             {{- include "pa.pythonEnv" . | nindent 12 }}
             - name: PROMETHEUS_URL
               value: {{ required "prometheus.url is required" .Values.prometheus.url | quote }}
+            {{- with include "pa.prometheusEnv" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.operator.watchNamespaces }}
             - name: WATCH_NAMESPACES          # the operator's list, from the same value: the forecaster enforces it
               value: {{ join "," . | quote }}
@@ -138,6 +141,9 @@ spec:
             {{- if .Values.forecaster.auth.enabled }}
             - {name: tls, mountPath: /etc/predictive-autoscaler/tls, readOnly: true}
             {{- end }}
+            {{- with include "pa.prometheusMounts" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- if include "pa.labQualification" . }}
             - {name: lab-qualification, mountPath: /etc/predictive-autoscaler/lab-qualification, readOnly: true}
             {{- end }}
@@ -159,6 +165,9 @@ spec:
           secret:
             secretName: {{ include "pa.forecasterTLSSecret" . }}
             items: [{key: tls.crt, path: tls.crt}, {key: tls.key, path: tls.key}]
+        {{- end }}
+        {{- with include "pa.prometheusVolumes" . | trim }}
+        {{- . | nindent 8 }}
         {{- end }}
         {{- if include "pa.labQualification" . }}
         - name: lab-qualification

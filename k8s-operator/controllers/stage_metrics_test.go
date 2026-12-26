@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
@@ -21,6 +22,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -96,6 +98,7 @@ func stageHarness(t *testing.T, mode, rpm string) (*PredictiveAutoscalerReconcil
 
 func TestRecommendPublishesTheCalculationAndRequestsNothing(t *testing.T) {
 	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeRecommend, "3000") // 3000 req/min at 600 per replica: 5
+	setReadyPods(t, r, req, 0)
 	runRPMReconcile(t, r, req, path)
 	ns, name := req.Namespace, req.Name
 	if got := seriesOf(t, modeGauge, ns, name); len(got) != 2 || got["mode=Recommend"] != 1 || got["mode=Active"] != 0 {
@@ -303,12 +306,15 @@ func TestADeletedAutoscalerLeavesNoStageSeries(t *testing.T) {
 	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000")
 	runRPMReconcile(t, r, req, path)
 	recordPredictionWindow(req.Namespace, req.Name, &v2Response{SelectedCandidate: "statistical", ModelFamily: "statistical"}, true)
+	recordCentral(req.Namespace, req.Name, true, &centralEvidence{days: goodDays(r.now(), 600, 60000)}, r.now(), 120)
 	collectors := map[string]prometheus.Collector{"mode": modeGauge, "reason": conditionReasonGauge, "action": decisionActionGauge,
 		"calculated": calculatedReplicasGauge, "requested": requestedReplicasGauge, "applied": appliedReplicasGauge,
 		"applied at": appliedTimestampGauge, "target": targetReplicasGauge, "ready": targetReadyReplicasGauge,
 		"writes": scaleWritesTotal, "capacity": capacityPerReplicaGauge, "selected": selectedFamilyGauge, "used": usedFamilyGauge,
 		"lead": predictionLeadGauge, "issued": predictionIssuedGauge, "start": predictionWindowStartGauge,
-		"end": predictionWindowEndGauge, "valid": predictionValidUntilGauge}
+		"end": predictionWindowEndGauge, "valid": predictionValidUntilGauge, "central in use": centralInUseGauge,
+		"central days": centralDaysGauge, "central saved": centralSavedGauge, "central extra": centralExtraGauge,
+		"last decision": lastDecisionGauge}
 	for what, c := range collectors {
 		if len(seriesOf(t, c, req.Namespace, req.Name)) == 0 {
 			t.Fatalf("setup: %s has no series", what)
@@ -327,6 +333,141 @@ func TestADeletedAutoscalerLeavesNoStageSeries(t *testing.T) {
 	}
 }
 
+// exported returns the operator's metrics that have a series of the autoscaler ("": not asked), or of the target ("": not
+// asked), which carries it as the label application.
+func exported(t *testing.T, ns, autoscaler, application string) []string {
+	t.Helper()
+	families, err := metrics.Registry.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			l := map[string]string{}
+			for _, p := range m.GetLabel() {
+				l[p.GetName()] = p.GetValue()
+			}
+			if l["namespace"] == ns && ((autoscaler != "" && l["autoscaler"] == autoscaler) || (application != "" && l["application"] == application)) {
+				out = append(out, f.GetName())
+				break
+			}
+		}
+	}
+	return out
+}
+
+// Nothing of a deleted autoscaler stays on a dashboard as if it were alive, and nothing of a target it no longer has: also
+// not the series labelled with the target instead of the autoscaler, whose name is gone from the object by then.
+func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
+	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	ns, name := req.Namespace, req.Name
+	forecastServer(t).Store(6000.0)
+	source, err := os.ReadFile("metrics.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	perTarget := strings.Count(string(source), `[]string{"application"`)
+	published := func(target string) {
+		t.Helper()
+		if d := runRPMReconcile(t, r, req, path); d.Application != target || d.ForecastStatus != "used" {
+			t.Fatalf("setup: %+v", d)
+		}
+		for _, c := range []*prometheus.CounterVec{sanityRejectionsTotal, overestimateOverridesTotal} { // events of other decisions
+			c.WithLabelValues(target, ns).Inc()
+		}
+		if got := exported(t, ns, "", target); len(got) != perTarget {
+			t.Fatalf("setup: %d metrics are labelled with the target, %d of them exported for %s: %v", perTarget, len(got), target, got)
+		}
+	}
+	gone := func(what, autoscaler, target string) {
+		t.Helper()
+		if got := exported(t, ns, autoscaler, target); len(got) != 0 {
+			t.Fatalf("%s: still exported: %v", what, got)
+		}
+	}
+	var dep appsv1.Deployment
+	if err := r.Get(context.Background(), req.NamespacedName, &dep); err != nil {
+		t.Fatal(err)
+	}
+	other := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name + "-other", Namespace: ns, UID: "other"}, Spec: *dep.Spec.DeepCopy()}
+	if err := r.Create(context.Background(), other); err != nil {
+		t.Fatal(err)
+	}
+	published(name)
+	a := getPA(t, r, req)
+	a.Spec.TargetDeployment.Name = other.Name
+	if err := r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	published(other.Name)
+	gone("the former target", "", name)
+
+	// A second autoscaler of the same target (one in Recommend mode beside the Active one) publishes the target's series too.
+	beside := getPA(t, r, req)
+	beside.Name, beside.ResourceVersion, beside.UID, beside.Spec.Mode = name+"-beside", "", "beside", autoscalerv1alpha1.ModeRecommend
+	if err := r.Create(context.Background(), beside); err != nil {
+		t.Fatal(err)
+	}
+	second := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: beside.Name}}
+	reconcileOnce(t, r, second)
+	remove := func(q ctrl.Request) {
+		t.Helper()
+		if err := r.Delete(context.Background(), getPA(t, r, q)); err != nil {
+			t.Fatal(err)
+		}
+		reconcileOnce(t, r, q)
+	}
+	remove(req)
+	gone("the first autoscaler", name, "")
+	if got := exported(t, ns, "", other.Name); len(got) != perTarget {
+		t.Fatalf("the other autoscaler still has this target: %v", got)
+	}
+	remove(second)
+	gone("after both were deleted", second.Name, other.Name)
+}
+
+// The time of the last completed decision is what tells an operator that still answers its scrape but decides nothing any
+// more. Every decision sets it, also one that only holds or recommends; a reconcile that decides nothing leaves it alone.
+func TestTheLastDecisionIsStamped(t *testing.T) {
+	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	now := v2Origin
+	r.Clock = func() time.Time { return now }
+	stamped := func(what string, want time.Time) {
+		t.Helper()
+		wantOnly(t, what, seriesOf(t, lastDecisionGauge, req.Namespace, req.Name), "", float64(want.Unix()))
+	}
+	runRPMReconcile(t, r, req, path)
+	stamped("a scale-up", now)
+	first := now
+	now = now.Add(time.Minute)
+	if _, err := r.Reconcile(context.Background(), req); err != nil { // throttled: not due yet
+		t.Fatal(err)
+	}
+	stamped("no decision", first)
+	vmServer(t, "", 500)
+	if d := runRPMReconcile(t, r, req, path); d.Action != "keep_current" {
+		t.Fatalf("setup: %+v", d)
+	}
+	stamped("a hold", now)
+	now = now.Add(time.Minute)
+	setReplicas(t, r, req, 0)
+	if d := runRPMReconcile(t, r, req, path); d.Action != "paused" {
+		t.Fatalf("setup: %+v", d)
+	}
+	stamped("a paused target", now)
+	last := now
+	now = now.Add(time.Minute)
+	if err := r.Delete(context.Background(), &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: req.Name, Namespace: req.Namespace}}); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, req)
+	if c := condition(t, r, req.NamespacedName, "Ready"); c.Reason != "DeploymentNotFound" {
+		t.Fatalf("setup: %+v", c)
+	}
+	stamped("a reconcile that ended before it decided", last)
+}
+
 // The reasons are an explicit list, so the list must keep up with the code: every reason literal the operator's
 // sources pass to a condition is in it. (A reason that is missing would be exported as Other, never as free text.)
 func TestEveryReasonTheOperatorSetsIsExportedByName(t *testing.T) {
@@ -340,6 +481,8 @@ func TestEveryReasonTheOperatorSetsIsExportedByName(t *testing.T) {
 		regexp.MustCompile(`\breason = "([A-Z][A-Za-z0-9]+)"`),                            // a reason set in a variable
 		regexp.MustCompile(`(?m)^\s+return "([A-Z][A-Za-z0-9]+)"$`),                       // v2FailureReason
 		regexp.MustCompile(`const v2[A-Za-z]+ = "([A-Z][A-Za-z0-9]+)"`),                   // a reason held in a constant
+		regexp.MustCompile(`= false, "([A-Z][A-Za-z0-9]+)"`),                              // the central forecast's outcome
+		regexp.MustCompile(`return "([A-Z][A-Za-z0-9]+)", `),                              // centralGap
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {
@@ -363,12 +506,13 @@ func TestEveryReasonTheOperatorSetsIsExportedByName(t *testing.T) {
 	if len(found) < 40 {
 		t.Fatalf("the scan found only %d reasons: its patterns no longer match the sources", len(found))
 	}
-	for _, r := range []string{"NotEligible", "ForecastRejected", "RequestRefused", "DataUnavailable", v2AutoscalerLimitReached} {
+	for _, r := range []string{"NotEligible", "ForecastRejected", "RequestRefused", "DataUnavailable", v2AutoscalerLimitReached,
+		"NotReleased", "NotEvaluated"} {
 		if found[r] == "" {
 			t.Errorf("the scan no longer finds %s: a reason set this way would be missed", r)
 		}
 	}
-	for _, r := range append(append([]string{}, v2Reasons...), "Unavailable") {
+	for _, r := range append(append([]string{"Unavailable"}, v2Reasons...), v2ServiceErrors...) {
 		found[r] = "the forecast contract"
 	}
 	// The documentation is the second witness: every reason the configuration reference names for a condition is
@@ -508,16 +652,43 @@ func TestAReconcileThatEndsEarlyRemovesTheStagesOfThePreviousOne(t *testing.T) {
 	wantWrites(t, seriesOf(t, scaleWritesTotal, ns, name), map[string]float64{writeApplied: 1})
 }
 
-// The registration limit is told apart from the transient causes, and only by the service's exact code on a 503.
-func TestTheRegistrationLimitHasItsOwnReason(t *testing.T) {
+// The service's own reason for a 503 is the condition's, and only by its exact code: anything else is DataUnavailable.
+func TestTheServicesReasonForA503IsPassedOn(t *testing.T) {
 	limit := `{"detail": {"error": "AutoscalerLimitReached", "message": "the service's registration limit is reached: 8 autoscalers are already registered"}}`
+	coded := func(code string) error {
+		return &forecastServerError{status: 503, body: fmt.Sprintf(`{"detail": {"error": %q, "message": "x"}}`, code)}
+	}
+	// The allowlist is what the service really answers with a 503, no more and no less.
+	answered := map[string]bool{}
+	for _, f := range []string{filepath.Join("forecasting", "service.py"), filepath.Join("api", "statistical.py")} {
+		raw, err := os.ReadFile(filepath.Join("..", "..", "ml-engine", f))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, m := range regexp.MustCompile(`ServiceError\(503, "([A-Za-z]+)"`).FindAllStringSubmatch(string(raw), -1) {
+			answered[m[1]] = true
+		}
+	}
+	for code := range answered {
+		if got := v2FailureReason(coded(code)); got != code || oneOf(got, conditionReasons) != got {
+			t.Errorf("a 503 %s became %s", code, got)
+		}
+	}
+	for _, code := range v2ServiceErrors {
+		if !answered[code] {
+			t.Errorf("the service has no 503 %s", code)
+		}
+	}
 	for _, c := range []struct {
 		err  error
 		want string
 	}{
+		{coded("Ready"), "DataUnavailable"}, // a reason, but not one of a failed request
+		{coded("AuthUnavailable"), "DataUnavailable"},
+		{coded("SomethingNew"), "DataUnavailable"},
+		{coded(""), "DataUnavailable"},
 		{&forecastServerError{status: 503, body: limit}, "AutoscalerLimitReached"},
 		{fmt.Errorf("forecast: %w", &forecastServerError{status: 503, body: limit}), "AutoscalerLimitReached"},
-		{&forecastServerError{status: 503, body: `{"detail": {"error": "StateUnavailable", "message": "x"}}`}, "DataUnavailable"},
 		{&forecastServerError{status: 503, body: `AutoscalerLimitReached`}, "DataUnavailable"}, // not the service's body
 		{&forecastServerError{status: 503, body: `{"detail": "AutoscalerLimitReached"}`}, "DataUnavailable"},
 		{&forecastServerError{status: 503, body: ``}, "DataUnavailable"},
@@ -562,5 +733,38 @@ func TestAnAutoscalerRefusedAtTheServiceLimitSaysSoAndStaysReactive(t *testing.T
 	f.reconcile(t)
 	if c := f.cond(t, "PredictionReady"); c.Reason != "DataUnavailable" {
 		t.Fatalf("an ordinary 503 stays DataUnavailable: %+v", c)
+	}
+}
+
+// What the service says about a request it cannot answer yet reaches the user: its reason, and how far it is.
+func TestV2SaysWhyTheServiceHasNoForecastYet(t *testing.T) {
+	for _, c := range []struct{ code, message string }{
+		{"DataUnavailable", "the history is being loaded from the metrics store: 6 of 15 days so far"},
+		{"HistoryInsufficient", "no forecast family has the history it needs: the rate at 2026-11-05T12:03:00Z, one season " +
+			"before 2026-11-06T12:03:00Z, is not known"},
+		{"StateUnavailable", "the service is at capacity"},
+	} {
+		t.Run(c.code, func(t *testing.T) {
+			f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+			t.Cleanup(func() { forgetConditionMetrics(f.req.Namespace, f.req.Name) })
+			f.stub.mode.Store(v2Mode{Kind: "503 " + c.code, Message: c.message})
+			d := f.reconcile(t)
+			if d.AppliedReplicas != 5 || d.DesiredSource != "reactive" || d.V2.Accepted || d.V2.Verdict != c.code {
+				t.Fatalf("decision: %+v / %+v", d, d.V2)
+			}
+			if got := f.cond(t, "PredictionReady"); got.Status != "False" || got.Reason != c.code || !strings.Contains(got.Message, c.message) {
+				t.Fatalf("PredictionReady: %+v", got)
+			}
+			if p := f.pa(t).Status.Prediction; p.Reason != c.code {
+				t.Fatalf("status.prediction: %+v", p)
+			}
+			reasons := seriesOf(t, conditionReasonGauge, f.req.Namespace, f.req.Name)
+			if reasons["reason="+c.code+",type=PredictionReady"] != 1 {
+				t.Fatalf("the reason must be a metric label of its own: %v", reasons)
+			}
+			if ev := strings.Join(f.events(), "\n"); strings.Contains(ev, "Warning PredictionNotReady") {
+				t.Fatalf("a passing cause is not a warning: %s", ev)
+			}
+		})
 	}
 }

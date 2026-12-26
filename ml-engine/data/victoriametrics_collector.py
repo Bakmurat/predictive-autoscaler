@@ -3,16 +3,24 @@ VictoriaMetrics collector for the predictive autoscaler.
 Collects CPU and memory usage metrics from VictoriaMetrics.
 """
 
+import json
 import logging
+import urllib.parse
 from datetime import datetime, timedelta
 from typing import Dict, List
-import requests
 import pandas as pd
 import os
+
+from data.bounded_http import BodyTooLarge, TransportFailure
+from data.metrics_store import shown_url, status_problem, store_get
 
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+
+QUERY_TIMEOUT_S = 30
+MAX_RESPONSE_BYTES = 32 << 20
 
 
 def _floor_to_grid(dt, seconds):
@@ -34,9 +42,7 @@ class VictoriaMetricsCollector:
             victoria_metrics_url: URL of VictoriaMetrics instance (e.g., http://victoriametrics:8428)
         """
         self.vm_url = victoria_metrics_url or os.getenv("VICTORIA_METRICS_URL", "http://victoriametrics:8428")
-        self.session = requests.Session()
-        self.session.timeout = 30
-        logger.info(f"VictoriaMetrics collector initialized with URL: {self.vm_url}")
+        logger.info(f"VictoriaMetrics collector initialized with URL: {shown_url(self.vm_url)}")
 
     def query_range(
         self,
@@ -47,29 +53,27 @@ class VictoriaMetricsCollector:
     ) -> Dict:
         """Execute a VictoriaMetrics range query."""
         try:
-            params = {
+            params = urllib.parse.urlencode({
                 "query": query,
                 "start": int(start_time.timestamp()),
                 "end": int(end_time.timestamp()),
                 "step": step,
-            }
-            
-            response = self.session.get(
-                f"{self.vm_url}/api/v1/query_range",
-                params=params
-            )
-            response.raise_for_status()
-            result = response.json()
-            
-            if result.get("status") != "success":
-                logger.error(f"Query failed: {result}")
-                return {"status": "error", "data": {"result": []}}
-            
-            return result
+            })
+            status, body = store_get(f"{self.vm_url.rstrip('/')}/api/v1/query_range?{params}", deadline_s=QUERY_TIMEOUT_S,
+                                     max_bytes=MAX_RESPONSE_BYTES)
+            if status != 200:
+                raise TransportFailure(status_problem(status))
+            result = json.loads(body)
 
-        except requests.exceptions.RequestException as e:
+            if isinstance(result, dict) and result.get("status") == "success":
+                return result
+            logger.error("Query failed: the status is not success")
+
+        except (TransportFailure, BodyTooLarge) as e:
             logger.error(f"VictoriaMetrics query failed: {e}")
-            return {"status": "error", "data": {"result": []}}
+        except (ValueError, RecursionError):        # its text may quote the answer (data.metrics_store)
+            logger.error("VictoriaMetrics query failed: the answer is not JSON")
+        return {"status": "error", "data": {"result": []}}
 
     def get_cpu_usage(
         self,
@@ -110,7 +114,7 @@ class VictoriaMetricsCollector:
         logger.info(f"Fetching CPU usage for {namespace}/{pod_pattern}/{container} (step={step}, hours={hours})")
         result = self.query_range(query, start_time, end_time, step=step)
 
-        return self._parse_result_to_dataframe(result)
+        return self._parse_result_to_dataframe(result, start_time, end_time)
 
     def get_memory_usage(
         self,
@@ -149,7 +153,7 @@ class VictoriaMetricsCollector:
         logger.info(f"Fetching memory usage for {namespace}/{pod_pattern}/{container} (step={step}, hours={hours})")
         result = self.query_range(query, start_time, end_time, step=step)
 
-        return self._parse_result_to_dataframe(result)
+        return self._parse_result_to_dataframe(result, start_time, end_time)
 
     def get_cpu_usage_percent(
         self,
@@ -307,11 +311,10 @@ class VictoriaMetricsCollector:
         logger.info(f"Fetching Istio request rate for {destination_workload} (step={step}, hours={hours})")
         result = self.query_range(query, start_time, end_time, step=step)
         
-        df = self._parse_result_to_dataframe(result)
+        df = self._parse_result_to_dataframe(result, start_time, end_time)
         
         if not df.empty:
             logger.info(f"Collected {len(df)} request rate data points")
-            logger.info(f"Request rate range: {df['value'].min():.0f} - {df['value'].max():.0f} req/min")
         
         return df
 
@@ -345,8 +348,6 @@ class VictoriaMetricsCollector:
         # Convert to percentage of baseline
         # e.g., 5000 rpm / 10000 baseline = 50%
         df['value'] = (df['value'] / baseline_rpm) * 100
-        
-        logger.info(f"Request rate percentage range: {df['value'].min():.1f}% - {df['value'].max():.1f}%")
         
         return df
 
@@ -408,9 +409,11 @@ class VictoriaMetricsCollector:
         
         return metrics
 
-    def _parse_result_to_dataframe(self, result: Dict) -> pd.DataFrame:
-        """Parse VictoriaMetrics query result into DataFrame."""
+    def _parse_result_to_dataframe(self, result: Dict, start_time: datetime, end_time: datetime) -> pd.DataFrame:
+        """Parse VictoriaMetrics query result into DataFrame. A sample outside the queried window is left out: its time is
+        not one that was asked for, and callers show the times (data.metrics_store)."""
         data = []
+        first, last = start_time.timestamp() - 600, end_time.timestamp() + 600   # the store may round both to the step
 
         if result.get("status") != "success":
             return pd.DataFrame()
@@ -422,6 +425,8 @@ class VictoriaMetricsCollector:
 
             for timestamp, value in values:
                 try:
+                    if not first <= float(timestamp) <= last:
+                        continue
                     data.append({
                         "timestamp": pd.to_datetime(timestamp, unit="s"),
                         "value": float(value)

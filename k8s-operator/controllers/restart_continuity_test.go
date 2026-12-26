@@ -67,12 +67,12 @@ func TestRestartHoldsBothStabilizationWindows(t *testing.T) {
 	// Minute 6 of the new process: the scale-up hold has ended, the below-current timer only starts now.
 	st.lastScaleUp = time.Now().Add(-scaleDownStabilization - time.Second)
 	st.lastScaleDown = st.lastScaleUp
-	if got := r.calculateScaleDownTarget(logr.Discard(), st, 5, 1); got != 5 || st.belowCurrentSince.IsZero() {
+	if got, _ := r.calculateScaleDownTarget(logr.Discard(), st, 5, 1, 12); got != 5 || st.belowCurrentSince.IsZero() {
 		t.Fatalf("the below-current window must start after the scale-up hold: got %d, timer %v", got, st.belowCurrentSince)
 	}
 	// After the full below-current window as well, scale-down proceeds (gradually).
 	st.belowCurrentSince = time.Now().Add(-scaleDownStabilization - time.Second)
-	if got := r.calculateScaleDownTarget(logr.Discard(), st, 5, 1); got >= 5 {
+	if got, _ := r.calculateScaleDownTarget(logr.Discard(), st, 5, 1, 12); got >= 5 {
 		t.Fatalf("after both windows a scale-down is due; got %d", got)
 	}
 }
@@ -82,11 +82,11 @@ func TestRestartCooldownDoesNotDependOnThePersistedStatus(t *testing.T) {
 	// override skips the stabilization holds, so only the cooldown protects the target; it must start at the restart.
 	r, st, _ := restartAfterScaleUp(t, true)
 	st.overrideActive = true
-	if got := r.calculateScaleDownTarget(logr.Discard(), st, 5, 1); got != 5 {
+	if got, _ := r.calculateScaleDownTarget(logr.Discard(), st, 5, 1, 12); got != 5 {
 		t.Fatalf("override inside the startup cooldown scaled to %d", got)
 	}
 	st.lastScaleDown = time.Now().Add(-scaleDownCooldown - time.Second)
-	if got := r.calculateScaleDownTarget(logr.Discard(), st, 5, 1); got >= 5 {
+	if got, _ := r.calculateScaleDownTarget(logr.Discard(), st, 5, 1, 12); got >= 5 {
 		t.Fatalf("after the cooldown the override may reduce; got %d", got)
 	}
 }

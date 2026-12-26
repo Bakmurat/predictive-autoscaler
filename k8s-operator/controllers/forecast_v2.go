@@ -382,7 +382,7 @@ func (s v2Settings) canonical() map[string]interface{} {
 		"history_days": s.HistoryDays, "horizon_seconds": s.HorizonSeconds, "min_lead_seconds": s.MinLeadSeconds,
 		"update_interval_seconds": s.UpdateIntervalSeconds,
 		"settlement_seconds":      s.SettlementSeconds,
-		"outcome_grace_seconds": s.OutcomeGraceSeconds, "risk": s.riskMap(), "calibration": s.calibrationMap(),
+		"outcome_grace_seconds":   s.OutcomeGraceSeconds, "risk": s.riskMap(), "calibration": s.calibrationMap(),
 		"trust":            s.trustMap(),
 		"predictive_extra": map[string]interface{}{"max_replicas": s.ExtraMaxReplicas, "max_percent": s.ExtraMaxPercent},
 		"families":         s.Families,
@@ -1040,7 +1040,8 @@ type v2Outcome struct {
 	Cached      bool
 	published   autoscalerv1alpha1.PredictionStatus // what prepareV2 published (lead and its basis)
 	startup     *autoscalerv1alpha1.StartupStatus
-	leadProblem string // why there is no lead
+	leadProblem string          // why there is no lead
+	central     *centralOutcome // the central forecast's part (nil unless spec.behavior.centralForecast is set and evaluated)
 }
 
 func mlAPIBaseURL() string {
@@ -1084,22 +1085,9 @@ func (r *PredictiveAutoscalerReconciler) fetchV2(ctx context.Context, key string
 
 // requestV2 is one POST /v2/predict: the answer read within its size limit, decoded strictly and bound to b.
 func (r *PredictiveAutoscalerReconciler) requestV2(ctx context.Context, b v2Binding, body []byte) (*v2Response, error) {
-	resp, err := r.mlAPI().post(ctx, mlAPIBaseURL()+"/v2/predict", body)
+	raw, err := r.postV2(ctx, "/v2/predict", body, v2MaxResponseBytes)
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, v2MaxResponseBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("read the v2 answer: %w", err)
-	}
-	switch {
-	case resp.StatusCode >= 400 && resp.StatusCode < 500:
-		return nil, &forecastRefusedError{status: resp.StatusCode, body: string(raw)}
-	case resp.StatusCode != http.StatusOK:
-		return nil, &forecastServerError{status: resp.StatusCode, body: string(raw)}
-	case len(raw) > v2MaxResponseBytes:
-		return nil, fmt.Errorf("%w: the answer exceeds %d bytes", errV2Refused, v2MaxResponseBytes)
 	}
 	out, err := decodeV2Response(raw)
 	if err == nil {
@@ -1111,9 +1099,31 @@ func (r *PredictiveAutoscalerReconciler) requestV2(ctx context.Context, b v2Bind
 	return out, nil
 }
 
-// v2FailureReason is the PredictionReady reason for a failed request. The service's registration limit gets its own
-// reason: it is not a data problem and lasts while every registration is in use (until the limit is raised or a
-// registration is freed), so it must not hide among the transient DataUnavailable causes.
+// postV2 is one POST to the statistical forecasting service: the body of a 200 answer of at most limit bytes.
+func (r *PredictiveAutoscalerReconciler) postV2(ctx context.Context, path string, body []byte, limit int64) ([]byte, error) {
+	resp, err := r.mlAPI().post(ctx, mlAPIBaseURL()+path, body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return nil, fmt.Errorf("read the v2 answer: %w", err)
+	}
+	switch {
+	case resp.StatusCode >= 400 && resp.StatusCode < 500:
+		return nil, refusedBy(autoscalerv1alpha1.EngineStatistical, resp.StatusCode, string(raw))
+	case resp.StatusCode != http.StatusOK:
+		return nil, &forecastServerError{status: resp.StatusCode, body: string(raw)}
+	case int64(len(raw)) > limit:
+		return nil, fmt.Errorf("%w: the answer exceeds %d bytes", errV2Refused, limit)
+	}
+	return raw, nil
+}
+
+// v2FailureReason is the PredictionReady reason for a failed request. A 503 of the service gets the service's own
+// reason: a history that is too short, an unavailable journal or the registration limit (which lasts while every
+// registration is in use) must not hide among the transient DataUnavailable causes.
 func v2FailureReason(err error) string {
 	var refused *forecastRefusedError
 	var unavailable *forecastServerError
@@ -1122,15 +1132,20 @@ func v2FailureReason(err error) string {
 		return "ForecastRejected"
 	case stderrors.As(err, &refused) && refused.status == http.StatusUnprocessableEntity:
 		return "RequestRefused"
-	case stderrors.As(err, &unavailable) && unavailable.status == http.StatusServiceUnavailable &&
-		v2RefusalCode(unavailable.body) == v2AutoscalerLimitReached:
-		return v2AutoscalerLimitReached
+	case stderrors.As(err, &unavailable) && unavailable.status == http.StatusServiceUnavailable:
+		if code := v2RefusalCode(unavailable.body); v2In(code, v2ServiceErrors) {
+			return code
+		}
 	}
 	return "DataUnavailable"
 }
 
 // v2AutoscalerLimitReached is the service's error code for a request refused at its registration limit (503).
 const v2AutoscalerLimitReached = "AutoscalerLimitReached"
+
+// v2ServiceErrors are the error codes of the service's 503 that are condition reasons (service.py, ServiceError).
+var v2ServiceErrors = []string{"HistoryInsufficient", "DataUnavailable", "IdentityMismatch", "StateUnavailable",
+	"LeadInsufficient", v2AutoscalerLimitReached}
 
 // v2RefusalCode reads the error code of the service's refusal body, {"detail": {"error": "<code>", ...}}; "" for any
 // other body. The code is only ever compared with known constants, never shown as it is.

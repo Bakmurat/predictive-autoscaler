@@ -16,10 +16,18 @@ images:
   pullPolicy: IfNotPresent
   pullSecrets: []  # [{name: regcred}]
 
-# The Prometheus-compatible query API (Prometheus, VictoriaMetrics vmselect, Thanos Query, ...): required.
-# Example: http://prometheus-server.monitoring.svc.cluster.local:80
+# The Prometheus-compatible query API (Prometheus, VictoriaMetrics vmselect, Thanos Query, ...): required. The name and the
+# port of its Service, not of its pods. Example: http://prometheus-server.monitoring.svc.cluster.local:80
+# (kube-prometheus-stack: the Service named ...-prometheus, port 9090)
 prometheus:
   url: ""
+  # Access to a store that needs it, for every component that reads it (operator, forecaster, trainer). See docs/helm.md
+  auth:
+    # A Secret you create in the release namespace, with the key token (sent as a bearer token) OR the keys username and
+    # password (basic authentication). The chart never takes a credential as a value, and refuses one in the URL.
+    existingSecret: ""
+  caSecret: ""               # a Secret with the key ca.crt: the private CA of an https store, the only CA trusted then
+  headers: {}                # plain, non-secret request headers, e.g. {X-Scope-OrgID: team-a}; they are visible in the pods
 
 operator:
   replicas: 1                # more replicas only add standby leaders (leader election is always on)
@@ -44,6 +52,10 @@ operator:
   # scaleWrite true; each entry must be within watchNamespaces and scaleTargets when those are set. After a reviewed
   # replacement, update the uid here: the operator restarts with the new list.
   writeAllowlist: []
+  # true releases central forecasts (spec.behavior.centralForecast) for decisions, on the days their own evidence is
+  # positive. false (default): the operator collects and publishes that evidence, and no decision uses it. Preview: the
+  # method was tuned offline on public traces and is not validated for any release.
+  useCentralForecast: false
   # host:port the operator dials instead of the forecaster Service (empty: the Service). For an evaluation-owned route
   # in front of the forecaster (C2.8's scheduled forecast outages). With authentication on, the host must be listed in
   # forecaster.tls.extraDNSNames, so certificate verification stays on.
@@ -63,9 +75,10 @@ operator:
 
 forecaster:
   # legacyLstm: the TensorFlow forecasting service, its model volume and the training CronJobs (the default).
-  # statistical: the light, TensorFlow-free forecaster (forecast contract v2) with its own state volume and no trainers.
-  # A Recommend-only preview: it issues shadow forecasts and evidence, and is never eligible for predictive writes
-  # before its release gates pass. The default changes only after that evaluation.
+  # statistical: the light, TensorFlow-free forecaster (forecast contract v2) with its own state volume and no trainers
+  # (a preview). Its central forecast may raise a decision where operator.useCentralForecast and the autoscaler's
+  # behavior.centralForecast allow it (docs/predictive-scaling.md); its upper bound may not before its release gates
+  # pass. The default changes only after that evaluation.
   engine: legacyLstm
   statistical:
     resources:
@@ -162,7 +175,8 @@ networkPolicy:
     # true: the standard API allow is left out and a CiliumNetworkPolicy allows these ports to the kube-apiserver
     # entity only (needs Cilium and its CRDs; cidrs must stay empty). See docs/helm.md
     cilium: false
-  # Where Prometheus is: at least one selector or ipBlock is required when networkPolicy.enabled.
+  # Where Prometheus is: at least one selector or ipBlock is required when networkPolicy.enabled. The ports are those of
+  # its pods, which can differ from the port in prometheus.url.
   prometheus:
     namespaceSelector: {}
     podSelector: {}
@@ -173,6 +187,9 @@ networkPolicy:
 metrics:
   serviceMonitor: {enabled: false, interval: 30s}   # Prometheus Operator
   vmServiceScrape: {enabled: false, interval: 30s}  # VictoriaMetrics Operator
+  # Labels for the scrape objects above and the rule objects below. An operator loads only the objects its selectors
+  # match, and reports no other: kube-prometheus-stack, by default, those with the label release: <its release name>.
+  labels: {}
   # Alert rules on the operator's predictive_autoscaler_condition and model metrics plus the two scrape targets (the
   # rules expect the scrape objects above: job = the Service name). One kind per rule engine.
   alerts:
@@ -181,9 +198,13 @@ metrics:
     labels: {}                         # added to every alert, e.g. {team: platform}
     notReadyFor: 15m                   # Ready=False (reconcile failing)
     telemetryFor: 10m                  # TelemetryAvailable=False (the operator holds the replica count)
-    forecastFor: 2h                    # ForecastAvailable=False; expected during the training warm-up
-    conflictFor: 5m                    # ConflictDetected=True (another replica writer; the operator writes nothing)
+    forecastFor: 2h                    # ForecastAvailable=False; expected during the legacy engine's training warm-up
+    conflictFor: 5m                    # Active and ConflictDetected=True (another replica writer; nothing is written)
+    notScalingFor: 10m                 # Active and ScalingActive=False (a failed check, a target that is not allowed, ...)
+    scaleOutBlockedFor: 10m            # ScaleOutBlocked=True (unschedulable pods, a quota); longer than a node takes to join
+    atMaximumFor: 10m                  # ScalingLimited=True half of the last ten minutes (needs more than maxReplicas)
     modelStaleHours: 26                # served model's training cutoff older than this
+    decisionStaleMinutes: 10           # the operator is up, its last decision older than this (keep above updateIntervalSeconds)
     absentFor: 10m                     # a scrape target down or missing
     journalFor: 15m                    # the statistical forecaster's journal unhealthy (it retries by itself first)
 

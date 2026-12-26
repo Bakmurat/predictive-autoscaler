@@ -64,7 +64,10 @@ def test_grid_bounds_and_values_for_each_cadence(interval):
     assert g.values == tuple(ts % 7 / 2 for ts in g.timestamps)          # RPS as answered: no req/min conversion
     url, q, kw = f.calls[0]
     assert url.startswith("http://vm/api/v1/query_range?") and q["step"] == f"{interval}s"
-    assert q["query"] == SIG.query and q["deny_partial_response"] == "1"
+    # A store that cannot answer completely must fail the read: VictoriaMetrics and Thanos each read their own parameter.
+    assert q == {"query": SIG.query, "start": str(g.start), "end": str(g.end), "step": f"{interval}s",
+                 "deny_partial_response": "1", "partial_response": "false",
+                 "max_lookback": "5m"}                              # VictoriaMetrics: what was counted before a gap stays there
     assert g.query_sha256 == SIG.sha256 and g.missing_count == 0 and g.observed_fraction == 1.0
 
 

@@ -33,6 +33,9 @@ const (
 var (
 	errInvalidMetricQuery = stderrors.New("invalid metric query")
 	templateDefinition    = regexp.MustCompile(`\{\{-?\s*(define|block|template)\b`)
+	// emptyMatcher finds an equality matcher without a value (group 1). It steps over every string literal, because what
+	// looks like a matcher inside one is none.
+	emptyMatcher = regexp.MustCompile("[{,]\\s*([a-zA-Z_][a-zA-Z0-9_]*\\s*=\\s*(?:\"\"|''|``))|" + promString)
 )
 
 type compiledMetricQuery struct {
@@ -64,8 +67,28 @@ func compileMetricQuery(src *autoscalerv1alpha1.MetricSource, namespace, name st
 	if err != nil {
 		return compiledMetricQuery{}, err
 	}
+	for _, m := range emptyMatcher.FindAllStringSubmatch(q, -1) {
+		if m[1] != "" {
+			return compiledMetricQuery{}, fmt.Errorf("%w: the matcher %s selects the series without that label, not this workload's. "+
+				"In a Helm chart, Helm itself fills in {{ .Namespace }} and {{ .Name }}: write the plain names there, or "+
+				`{{ "{{ .Namespace }}" }} and {{ "{{ .Name }}" }}`, errInvalidMetricQuery, m[1])
+		}
+	}
 	sum := sha256.Sum256([]byte(q)) // the exact rendered bytes: no normalization (whitespace may sit inside literals)
 	return compiledMetricQuery{Query: q, SHA256: hex.EncodeToString(sum[:])}, nil
+}
+
+// noSeriesHint says what to check when the rate query matched nothing. rate() needs two samples inside its range, so a
+// range too short for the scrape interval looks exactly like a wrong label; so does a counter whose newest sample is too
+// old for the guard of the documented queries.
+func noSeriesHint(src *autoscalerv1alpha1.MetricSource) string {
+	hint := "the query matched nothing: its labels select no series, or the newest sample is older than the query allows " +
+		"(the store is behind, nobody scrapes, or the counter has disappeared); a range such as [1m] needs a scrape interval " +
+		"of at most a quarter of it"
+	if src == nil || src.Preset == "" || src.Preset == autoscalerv1alpha1.PresetIstio {
+		hint += "; the istio preset's range is [1m]: with a longer scrape interval use the prometheus preset with a longer range, such as [5m]"
+	}
+	return hint
 }
 
 // renderQueryTemplate renders text with only {{ .Namespace }} and {{ .Name }} substitutions. The parsed tree is

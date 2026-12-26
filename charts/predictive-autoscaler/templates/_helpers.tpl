@@ -167,6 +167,54 @@ capabilities:
 {{- end }}
 {{- end -}}
 
+{{/* What every component that reads the metrics store needs for prometheus.auth, prometheus.caSecret and
+prometheus.headers: environment, volume mounts, volumes; empty when nothing is set. The files are read for every request,
+so a changed Secret needs no restart. (.Values.prometheus.auth) may be absent: an upgrade with --reuse-values. */}}
+{{- define "pa.prometheusEnv" -}}
+{{- if (.Values.prometheus.auth).existingSecret }}
+- name: PROMETHEUS_AUTH_DIR
+  value: /var/run/secrets/predictive-autoscaler/prometheus-auth
+{{- end }}
+{{- if .Values.prometheus.caSecret }}
+- name: PROMETHEUS_CA_FILE
+  value: /etc/predictive-autoscaler/prometheus-ca/ca.crt
+{{- end }}
+{{- with .Values.prometheus.headers }}
+{{- $seen := dict }}
+{{- range $name, $_ := . }}
+{{- if hasKey $seen (lower $name) }}{{ fail "prometheus.headers names a header twice (header names ignore case)" }}{{ end }}
+{{- $_ := set $seen (lower $name) true }}
+{{- end }}
+- name: PROMETHEUS_HEADERS
+  value: {{ toJson . | quote }}
+{{- end }}
+{{- end -}}
+
+{{- define "pa.prometheusMounts" -}}
+{{- if (.Values.prometheus.auth).existingSecret }}
+- {name: prometheus-auth, mountPath: /var/run/secrets/predictive-autoscaler/prometheus-auth, readOnly: true}
+{{- end }}
+{{- if .Values.prometheus.caSecret }}
+- {name: prometheus-ca, mountPath: /etc/predictive-autoscaler/prometheus-ca, readOnly: true}
+{{- end }}
+{{- end -}}
+
+{{- define "pa.prometheusVolumes" -}}
+{{- with (.Values.prometheus.auth).existingSecret }}
+- name: prometheus-auth      # optional: one kind of the keys is there; the component reports a missing Secret or key
+  secret:
+    secretName: {{ . | quote }}
+    optional: true
+    items: [{key: token, path: token}, {key: username, path: username}, {key: password, path: password}]
+{{- end }}
+{{- with .Values.prometheus.caSecret }}
+- name: prometheus-ca        # only the CA
+  secret:
+    secretName: {{ . | quote }}
+    items: [{key: ca.crt, path: ca.crt}]
+{{- end }}
+{{- end -}}
+
 {{/* NetworkPolicy egress rules every component needs: DNS, the Kubernetes API, Prometheus (built as data, then YAML).
 With kubeAPI.cilium the API rule is left out: the CiliumNetworkPolicy in networkpolicies.yaml allows it instead. */}}
 {{- define "pa.commonEgress" -}}
@@ -216,33 +264,66 @@ carries the release and its namespace. */}}
 {{- $fc := printf "job=%q, pa_install_namespace=%q" (printf "%s-forecaster" (include "pa.fullname" .)) $ns -}}
 {{- $journal := printf "max(predictive_autoscaler_forecaster_journal_unhealthy_since_seconds{%s})" $fc -}}
 {{- $cond := printf "max by (namespace, autoscaler) (predictive_autoscaler_condition{%s, type=%%q, status=%%q})" $op -}}
+{{- $reason := printf "max by (namespace, autoscaler) (predictive_autoscaler_condition_reason{%s, type=%%q, reason=~%%q})" $op -}}
+{{- $active := printf "max by (namespace, autoscaler) (predictive_autoscaler_mode{%s, mode=\"Active\"})" $op -}}
 {{- $cutoff := printf "predictive_autoscaler_model_training_cutoff_timestamp_seconds{%s}" $op -}}
 {{- $issued := printf "predictive_autoscaler_forecast_issued_timestamp_seconds{%s}" $op -}}
 {{- $base := dict "pa_release" .Release.Name "pa_release_namespace" $ns -}}
+{{- /* A target at 0 replicas is somebody's choice and serves nothing: no rate and no forecast are normal then. */ -}}
+{{- $notPaused := printf "unless on (namespace, autoscaler) (%s == 1)" (printf $reason "ScalingActive" "TargetPaused") -}}
 {{- /* No forecast used (forecasting enabled), split by why: a reactive fallback, or a hold for a missing capacity. */ -}}
-{{- $noForecast := printf "((%s == 0) unless on (namespace, autoscaler) (max by (namespace, autoscaler) (predictive_autoscaler_forecasting_enabled{%s}) == 0))" (printf $cond "ForecastAvailable" "True") $op -}}
+{{- $noForecast := printf "((%s == 0) unless on (namespace, autoscaler) (max by (namespace, autoscaler) (predictive_autoscaler_forecasting_enabled{%s}) == 0) %s)" (printf $cond "ForecastAvailable" "True") $op $notPaused -}}
 {{- $noCapacity := printf $cond "CapacityConfigured" "False" -}}
+{{- /* Normal states of a central forecast that is not used. They excuse the reactive fallback only: without a capacity
+       nothing is scaled, whatever the forecast's reason. */ -}}
+{{- $expected := printf $reason "ForecastAvailable" "EvidenceCollecting|NoNetBenefit|NotReleased|NotEvaluated|Disabled" -}}
+{{- /* Active, and not scaling for a reason no other alert covers: a paused target is somebody's choice, a conflict and
+       an unmeasured rate (a hold, or the bounds enforced meanwhile) have their own. */ -}}
+{{- $notScaling := printf "(%s == 1) and on (namespace, autoscaler) (%s == 1) unless on (namespace, autoscaler) (%s == 1) unless on (namespace, autoscaler) ((%s == 1) and on (namespace, autoscaler) (%s == 0))" (printf $cond "ScalingActive" "False") $active (printf $reason "ScalingActive" "TargetPaused|Conflict") (printf $reason "ScalingActive" "TelemetryHold|BoundsEnforced") (printf $cond "TelemetryAvailable" "True") -}}
+{{- /* Demand around the maximum turns the condition on and off with every decision, so the share of the last ten minutes
+       counts: half (0.45 allows for one sample more or less at the edges). */ -}}
+{{- $atMaximum := printf "avg_over_time((%s)[10m:30s]) > 0.45" (printf $cond "ScalingLimited" "True") -}}
+{{- /* Not while Ready is False, which has its own alert. abs: an operator whose clock was set back waits until the time of
+       its last decision comes again. */ -}}
+{{- $staleMinutes := int ($a.decisionStaleMinutes | default 10) -}}
+{{- $notDeciding := printf "(abs(time() - max by (namespace, autoscaler) (predictive_autoscaler_last_decision_timestamp_seconds{%s})) > %d) unless on (namespace, autoscaler) (%s == 0)" $op (mul $staleMinutes 60) (printf $cond "Ready" "True") -}}
 {{- $rules := list
   (dict "alert" "PredictiveAutoscalerNotReady" "for" $a.notReadyFor "severity" "warning"
         "expr" (printf "%s == 0" (printf $cond "Ready" "True"))
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: reconcile failing"
         "description" "Ready has not been True for the alert's duration; see the autoscaler's conditions and events.")
   (dict "alert" "PredictiveAutoscalerTelemetryUnavailable" "for" $a.telemetryFor "severity" "warning"
-        "expr" (printf "%s == 0" (printf $cond "TelemetryAvailable" "True"))
+        "expr" (printf "(%s == 0) %s" (printf $cond "TelemetryAvailable" "True") $notPaused)
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: request rate unavailable, replica count held"
         "description" "The operator cannot measure the target's request rate and holds the current replica count.")
   (dict "alert" "PredictiveAutoscalerForecastUnavailable" "for" $a.forecastFor "severity" "info"
-        "expr" (printf "label_replace(%s unless on (namespace, autoscaler) (%s == 1), \"fallback\", \"reactive\", \"\", \"\") or label_replace(%s and on (namespace, autoscaler) (%s == 1), \"fallback\", \"capacity_hold\", \"\", \"\")" $noForecast $noCapacity $noForecast $noCapacity)
+        "expr" (printf "label_replace(%s unless on (namespace, autoscaler) (%s == 1) unless on (namespace, autoscaler) (%s == 1), \"fallback\", \"reactive\", \"\", \"\") or label_replace(%s and on (namespace, autoscaler) (%s == 1), \"fallback\", \"capacity_hold\", \"\", \"\")" $noForecast $noCapacity $expected $noForecast $noCapacity)
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: no forecast used"
-        "description" "{{ if eq $labels.fallback \"capacity_hold\" }}No per-replica capacity is configured (CapacityConfigured=False, reason CapacityMissing): no forecast is requested and the replica count is held, not scaled on the measured rate. Set spec.metrics.requests.capacityPerReplica.{{ else }}Decisions use the measured rate only. Expected until the first training has enough history.{{ end }} Autoscalers with spec.prediction.enabled=false never alert.")
+        "description" "{{ if eq $labels.fallback \"capacity_hold\" }}No per-replica capacity is configured (CapacityConfigured=False, reason CapacityMissing): no forecast is requested and the replica count is held, not scaled on the measured rate. Set spec.metrics.requests.capacityPerReplica.{{ else }}Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false.{{ end }}")
   (dict "alert" "PredictiveAutoscalerConflict" "for" $a.conflictFor "severity" "warning"
-        "expr" (printf "%s == 1" (printf $cond "ConflictDetected" "True"))
+        "expr" (printf "(%s == 1) and on (namespace, autoscaler) (%s == 1)" (printf $cond "ConflictDetected" "True") $active)
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: another replica writer targets the Deployment"
         "description" "The operator writes nothing while another writer (an HPA, KEDA, another autoscaler) exists.")
+  (dict "alert" "PredictiveAutoscalerNotScaling" "for" $a.notScalingFor "severity" "warning"
+        "expr" $notScaling
+        "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: Active, but the target is not scaled"
+        "description" "The autoscaler is in mode Active and ScalingActive is False, so the replica count does not follow the demand. The condition's reason says why (kubectl describe pa): CheckFailed (the operator cannot tell whether another autoscaler owns the target: permissions, API discovery), TargetNotAllowed (operator.writeAllowlist does not name the Deployment at its current UID), CapacityMissing, or a failing reconcile. A target paused at 0 replicas never alerts; a conflict and a missing request rate have their own alerts.")
+  (dict "alert" "PredictiveAutoscalerScaleOutBlocked" "for" $a.scaleOutBlockedFor "severity" "warning"
+        "expr" (printf "%s == 1" (printf $cond "ScaleOutBlocked" "True"))
+        "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: a scale-out cannot complete"
+        "description" "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), so the replica count was raised and the capacity did not follow. The condition's message names the pod or the error: free or add node capacity, or raise the quota.")
+  (dict "alert" "PredictiveAutoscalerAtMaximum" "for" $a.atMaximumFor "severity" "warning"
+        "expr" $atMaximum
+        "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: needs more than maxReplicas"
+        "description" "At least half of the time, the demand needs more replicas than spec.maxReplicas allows (ScalingLimited=True), so this autoscaler stays short of it. Raise maxReplicas if the cluster and what the workload depends on can take it, or check capacityPerReplica.")
   (dict "alert" "PredictiveAutoscalerModelStale" "for" "15m" "severity" "warning"
         "expr" (printf "max by (namespace, application) ((time() - %s > %d) and (%s > 0) and (time() - %s < 3600))" $cutoff (mul (int $a.modelStaleHours) 3600) $cutoff $issued)
         "summary" "{{ $labels.namespace }}/{{ $labels.application }}: served model is stale"
         "description" (printf "Forecasts in the last hour came from a model whose training cutoff is older than %d h; check the training CronJob." (int $a.modelStaleHours)))
+  (dict "alert" "PredictiveAutoscalerNotDeciding" "for" "2m" "severity" "critical"
+        "expr" $notDeciding
+        "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: the operator runs, but has stopped deciding"
+        "description" (printf "The operator answers its scrape, but its last decision for this autoscaler is more than %d minutes old, or in the future because its clock was changed. Nothing is scaled or recommended meanwhile, and the autoscaler's other metrics and conditions are those of that decision. Read the operator's log, check the clock of its node and restart the operator pod. An autoscaler whose spec.prediction.updateIntervalSeconds is longer than that needs a higher metrics.alerts.decisionStaleMinutes." $staleMinutes))
   (dict "alert" "PredictiveAutoscalerOperatorDown" "for" $a.absentFor "severity" "critical"
         "expr" (printf "absent(up{%s} == 1)" $op)
         "summary" "predictive-autoscaler operator not scraped"
@@ -261,7 +342,8 @@ carries the release and its namespace. */}}
 {{- range $rules }}
     - alert: {{ .alert }}
       expr: {{ .expr | quote }}
-      for: {{ .for }}
+      {{- /* The default: after helm upgrade --reuse-values, a duration that is new in this chart has no value. */}}
+      for: {{ .for | default "10m" }}
       labels: {{- merge (dict "severity" .severity) $base ($a.labels | default dict) | toYaml | nindent 8 }}
       annotations:
         summary: {{ .summary | quote }}

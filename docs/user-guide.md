@@ -41,9 +41,15 @@ Both answers divide by one number you configure: the request rate one replica se
 (`capacityPerReplica`). Without it the operator calculates nothing and holds the current count; it never assumes one.
 
 Use it for a stateless Deployment whose traffic follows a daily pattern and whose pods take long enough to start that
-scaling after the rise is too late. It is less useful for traffic without a repeating pattern, and forecasts start only
-after a successful training on enough request history (by default at least 235 usable 10-minute points, about 39 hours,
-out of a 7-day lookback; [section 7](#7-get-forecasts)). Only the request rate is used; CPU and memory are not.
+scaling after the rise is too late. It is less useful for traffic without a repeating pattern. Only the request rate is
+used; CPU and memory are not.
+
+There are two forecasting engines, and the chart installs one of them (`forecaster.engine`):
+
+- **`legacyLstm`** (the default) forecasts only after a successful training on enough request history (by default at least
+  235 usable 10-minute points, about 39 hours, out of a 7-day lookback; [section 7](#7-get-forecasts)).
+- **`statistical`** (a preview) needs no training: it looks at the same time one day earlier.
+  **[Predictive scaling, step by step](predictive-scaling.md)** takes you from nothing to an autoscaler with this engine.
 
 Every autoscaler starts in **Recommend** mode: it computes and publishes what it would do and changes nothing. You
 switch it to **Active** when you trust its recommendations.
@@ -56,6 +62,9 @@ switch it to **Active** when you trust its recommendations.
 | **Forecasting service** (`ml-api`, Python) | Serves a forecast for the next hour in six 10-minute steps for one autoscaler. It reads the autoscaler and its Deployment from the Kubernetes API, reads the history itself with the autoscaler's compiled query, and refuses when its input or model does not fit. |
 | **Trainer** (one CronJob per autoscaler) | Every six hours (your schedule) trains a model for one autoscaler from its recent request rate (up to seven days by default) and publishes it to the model volume; the service picks it up. |
 | **Your metrics store** | Any Prometheus-compatible query API (Prometheus, VictoriaMetrics, Thanos Query, ...) that holds your workload's request counter. All three parts read it. |
+
+The table describes the default engine. With `forecaster.engine: statistical` a small service without TensorFlow takes the
+place of `ml-api`, and there is no trainer.
 
 The Helm chart installs the first three; it does not install any `PredictiveAutoscaler`. Those live with the workloads
 they scale. Details: [concepts.md](concepts.md).
@@ -70,12 +79,20 @@ You need Docker, kind v0.33 or later, kubectl, Helm and Python 3, about 6 GiB of
 disk. The first image build can take several minutes.
 
 ```sh
-quickstart/kind.sh up       # install; the autoscaler starts in Recommend mode
-quickstart/kind.sh status   # conditions, replica counts, last forecast
-quickstart/kind.sh active   # let this demo's operator scale
-quickstart/kind.sh stop     # back to Recommend; the replica count stays
-quickstart/kind.sh down     # delete only this quickstart's cluster
+quickstart/kind.sh up
+quickstart/kind.sh status
+quickstart/kind.sh active
+quickstart/kind.sh stop
+quickstart/kind.sh down
 ```
+
+`up` installs everything, and the autoscaler starts in Recommend mode. `status` shows the conditions, the replica counts
+and the last forecast. `active` lets this demo's operator scale. `stop` goes back to Recommend, and the replica count
+stays. `down` deletes only this quickstart's cluster.
+
+To see pods that are ready **before** the demand arrives, use `quickstart/kind.sh up --predictive` instead (its own
+`PA_QUICKSTART_STATE` directory, about 30 minutes): two copies of one application get the same traffic, one of them may
+act on the forecast, and `quickstart/kind.sh compare` shows what each did in every traffic wave.
 
 On a fresh run the demo stays at one replica while the operator *recommends* at least two, and
 `ForecastAvailable=False` is expected: there is no history and no model yet. To see a forecast at once, use a separate
@@ -88,17 +105,18 @@ it says nothing about forecast quality. Details: [quickstart/README.md](../quick
 Requirements: Kubernetes 1.33–1.35 (tested; the chart admits any version from 1.33, later ones are untested), Helm, a default storage class (ReadWriteOnce with `flock` support), and a
 Prometheus-compatible query API holding your workload's request counter. Istio is needed only for the `istio` metric
 preset; KEDA is optional. There are no published release images yet: build them from source
-([getting-started.md](getting-started.md), step 1). Always pass an explicit kubeconfig and context, and start on a
-test cluster.
+([getting-started.md](getting-started.md), step 1), which also gives you the `<tag>` below. Always pass an explicit
+kubeconfig and context, and start on a test cluster.
 
 The values you must set:
 
 ```yaml
 images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: dev}
-  forecaster: {repository: <registry>/predictive-autoscaler-ml-api, tag: dev}
+  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
+  forecaster: {repository: <registry>/predictive-autoscaler-ml-api, tag: "<tag>"}
 prometheus:
-  url: http://prometheus-server.monitoring.svc:9090        # your query API
+  url: http://prometheus-server.monitoring.svc:80          # your query API: its Service and port
+                                                            # (kube-prometheus-stack: ...-prometheus, port 9090)
 networkPolicy:
   prometheus:                                               # where it runs (or networkPolicy.enabled: false)
     namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
@@ -112,11 +130,15 @@ helm --kubeconfig <file> --kube-context <context> install pa charts/predictive-a
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 
+These are the values of the default engine. The `statistical` engine has another image and no `training.targets`:
+[its values file](predictive-scaling.md#4-install-and-create-the-autoscaler).
+
 `training.targets[].name` is the **name of the PredictiveAutoscaler** (not of the Deployment). Install one release per
 cluster, or give several releases disjoint `operator.watchNamespaces`. Other options you may want:
 
 | Value | What it does |
 |---|---|
+| `prometheus.auth.existingSecret`, `prometheus.caSecret`, `prometheus.headers` | Access to a metrics store that needs a bearer token or basic authentication (from a Secret you create), a private CA, or a tenant header such as `X-Scope-OrgID`. All three parts get the same access. [How, with an example](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca). |
 | `operator.watchNamespaces` | Limit the operator to these namespaces (empty: all). The forecaster enforces the same list: a forecast request for another namespace is refused before any lookup (HTTP 422; in the v2 API with the reason `IdentityMismatch`). Its read permissions stay cluster-wide, so the list, not RBAC, is the forecaster's namespace boundary. |
 | `operator.forecastLedger.enabled` | Keep an append-only JSON-lines ledger of every forecast attempt and decision, for auditing; on an emptyDir unless you give `persistence.existingClaim`. |
 | `forecaster.persistence.*` | The model volume: size, storage class, access mode (`ReadWriteOnce` or `ReadWriteMany`, never `ReadWriteOncePod`), `retain` (`true` by default: the chart-created claim is kept on uninstall), or your own `existingClaim`. |
@@ -124,6 +146,7 @@ cluster, or give several releases disjoint `operator.watchNamespaces`. Other opt
 | `training.hours`, `training.epochs`, `training.activeDeadlineSeconds` | History per training (168 h), epochs, and the time limit of a training run. |
 | `networkPolicy.*` | The NetworkPolicies (on by default): DNS, Kubernetes API addresses and ports, Prometheus peers, who may scrape metrics. |
 | `metrics.serviceMonitor` / `metrics.vmServiceScrape` | Scrape objects for the Prometheus Operator or the VictoriaMetrics Operator. |
+| `metrics.labels` | Labels on these objects and on the alert rules. kube-prometheus-stack loads none of them without its label ([Scraping](#scraping)). |
 | `metrics.alerts.*` | Alert rules as a `PrometheusRule` or `VMRule`, their thresholds and extra labels ([Monitoring](#11-monitoring-metrics-the-help-dashboard-and-alerts)). |
 | `dashboards.*` | The Grafana "Help & Overview" dashboard as a ConfigMap for the Grafana sidecar. |
 
@@ -147,13 +170,18 @@ spec:
   maxReplicas: 10
   metrics:
     requests:
-      enabled: true                                   # required for forecasting
+      enabled: true                                   # the default engine forecasts only with this
       capacityPerReplica: "40"                        # requests per second ONE ready replica serves within its SLO
       source:
         preset: prometheus
-        query: 'sum(rate(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[2m]))'
+        query: >-
+          sum(rate(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[2m]))
+          and count(last_over_time(http_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[30s]))
   prediction: {enabled: true, leadTimeMinutes: 15, horizonMinutes: 60, updateIntervalSeconds: 60}
 ```
+
+This example is for the default engine. The `statistical` engine needs other fields and ignores `leadTimeMinutes`:
+[its autoscaler, field by field](predictive-scaling.md#4-install-and-create-the-autoscaler).
 
 The fields that matter:
 
@@ -161,18 +189,41 @@ The fields that matter:
 - **`minReplicas` / `maxReplicas`**: the bounds of every decision.
 - **`metrics.requests.capacityPerReplica`**: the requests per second one ready replica serves while meeting its SLO
   (for example its p99 latency target). Decimals are allowed (`"12.5"`). The number above is only an example: measure
-  yours with a load test ([how](configuration.md#measuring-capacitypereplica)). There is **no default**: without it the
+  yours with a load test ([how](configuration.md#measuring-capacityperreplica)). There is **no default**: without it the
   autoscaler reports `CapacityConfigured=False` (reason `CapacityMissing`), shows no calculated count and holds the
   current one. The older integer field `targetRPS` means the same and still works, but is deprecated; set one of the
   two, never both.
 - **`metrics.requests.source`**: where the request rate comes from. `preset: istio` (the default) reads Istio's
   `istio_requests_total` for the Deployment. `preset: prometheus` uses your `query`, which must return **exactly one
   series, in requests per second, for this Deployment**. It may use only `{{ .Namespace }}` and `{{ .Name }}` (the
-  Deployment's namespace and name); no other template features are allowed.
+  Deployment's namespace and name); no other template features are allowed. **If the autoscaler is part of a Helm chart**,
+  write the plain names, or `{{ "{{ .Namespace }}" }}` and `{{ "{{ .Name }}" }}`: Helm fills in the short form itself, with
+  nothing, and the operator refuses what is left (`namespace=""`).
+  The range in the query, `[2m]` above, should be **at least four times your scrape interval**: with fewer than two
+  samples in it the query returns nothing and the replica count is held. The second line is a guard: without a fresh
+  sample of the counter the query returns nothing either. Its time, `[30s]`, is two scrape intervals.
+  **VictoriaMetrics needs another first line**, or every rollout looks like more traffic. Both forms, and how to check
+  them: [the query, step by step](predictive-scaling.md#the-query).
+  The `istio` preset uses `[1m]`, which needs a scrape every 15 seconds or faster, and has no guard. With a scrape
+  every 60 seconds, for example, use the same counter like this:
+
+  ```yaml
+  source:
+    preset: prometheus
+    query: >-
+      sum(rate(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[5m]))
+      and count(last_over_time(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[2m]))
+  ```
 - **`prediction`**: `enabled` (false = reactive only), `leadTimeMinutes` (how far ahead the decision looks),
   `horizonMinutes`, and `updateIntervalSeconds` (the reconcile period).
 - **`behavior.scaleDown.headroomPercent`**: spare capacity a scale-down must leave (default 10; see
   [section 9](#9-scale-down-behaviour-and-headroom)).
+- **`behavior.scaleDown.demandMemorySeconds`**: how long a scale-down remembers the highest measured rate (default 0,
+  off; `600` is a reasonable start for bursty traffic).
+- **`behavior.centralForecast.shortageCost`** (preview, engine `statistical`): lets the forecast's central value raise the
+  decision on days it recently paid for itself ([configuration.md](configuration.md#central-forecast-preview)). It needs
+  `sampleIntervalSeconds` 60 or 120 and `updateIntervalSeconds` at most 120; the API server refuses anything else. Not used
+  for decisions unless the operator was installed with `operator.useCentralForecast: true`.
 
 Set these fields explicitly: defaults differ depending on whether the parent object (`prediction`, `metrics.requests`)
 is present, and `metrics.requests.enabled` defaults to `false`. The CRD accepts some fields the operator ignores
@@ -213,33 +264,49 @@ current generation, and a calculated replica count. The Deployment does not chan
 - `conflicts`: other replica writers found on the target (`group`, `kind`, `namespace`, `name`, `reason`).
 - `targetUID`: the Deployment the status describes; a replaced Deployment clears the write history.
 - `predictedReplicas`: deprecated; use `calculatedReplicas` and `forecastReplicas`.
+- `centralForecast` (preview, with `behavior.centralForecast`): the evidence for the forecast's central value, per UTC
+  day. When your metrics store already holds a few days of the workload's demand, `centralForecast.history.summary` says
+  in one sentence what the forecast would have done on them: on how many days it would have been allowed, the shortage
+  without and with it, the replica-time it would have added, and from which `shortageCost` it would have paid. It appears
+  one decision after the first forecast, also in Recommend mode, and is renewed once a day: with
+  `behavior.startup.fallbackDelaySeconds` set, about two minutes after you create the autoscaler
+  ([what it needs and what it assumes](configuration.md#evidence-from-the-recorded-demand)):
+  `kubectl -n shop get pa web-pa -o jsonpath='{.status.centralForecast.history.summary}'`
 
 ### Conditions and reasons
 
 | Condition | True means | Reasons |
 |---|---|---|
-| `Ready` | The last reconcile completed. | `ReconcileCompleted` (True). When False, the reason names the failure: `CrossNamespaceTarget` (the target is in another namespace; nothing is written), `DeploymentNotFound`, `InvalidMetricQuery` (the query breaks the template rules; nothing is written), `ScalingError` (the write to `/scale` failed). |
+| `Ready` | The last reconcile completed. | `ReconcileCompleted` (True). When False, the reason names the failure: `CrossNamespaceTarget` (the target is in another namespace; nothing is written), `DeploymentNotFound`, `InvalidMetricQuery` (the query breaks the template rules, or has a matcher without a value such as `service=""`; nothing is written), `ScalingError` (the write to `/scale` failed; it is decided again every 15 seconds). |
 | `CapacityConfigured` | A per-replica capacity is configured; the message names it in requests per second. | `CapacityPerReplica` (True); `DeprecatedTargetRPS` (True, from the deprecated `targetRPS`: move to `capacityPerReplica`); `CapacityMissing` (False: neither field is set, so nothing is calculated and the count is held); `CapacityInvalid` (False: a value the API server would reject, such as both fields at once). |
-| `TelemetryAvailable` | The request rate was measured. | `Measured`; `MetricsUnavailable` when the query failed, returned no series, several series, a partial answer or a non-finite value. The replica count is then held. |
-| `ForecastAvailable` | A forecast took part in the decision. | `Used`; `Disabled` (`spec.prediction.enabled: false`); `Unavailable` (no model yet, a refusal or an outage: see [section 7](#7-get-forecasts)); `HorizonElapsed` (every step of the cached forecast has passed); `SanityRejected` (its first step exceeded ten times the measured rate, so it was discarded); `CapacityMissing` (no forecast is requested without a per-replica capacity); with engine `statistical`, `NotTrusted` (not yet eligible: see `PredictionReady`), `Rejected` (the answer failed the operator's checks), `LeadInsufficient` and `SettingsInvalid`; and the authentication failures `Unauthorized`, `Forbidden`, `AuthUnavailable`, `AuthMisconfigured` ([section 12](#12-security)). |
+| `TelemetryAvailable` | The request rate was measured. | `Measured`; `MetricsUnavailable` when the query failed, returned no series, several series, a partial answer or a non-finite value. The replica count is then held. With no series the message also says what to check. |
+| `ForecastAvailable` | A forecast took part in the decision. | `Used`; `Disabled` (`spec.prediction.enabled: false`); `Unavailable` (no model yet, a refusal or an outage: see [section 7](#7-get-forecasts)); `HorizonElapsed` (every step of the cached forecast has passed); `SanityRejected` (its first step exceeded ten times the measured rate, so it was discarded); `CapacityMissing` (no forecast is requested without a per-replica capacity); with engine `statistical`, `NotTrusted` (not yet eligible: see `PredictionReady`; with `behavior.centralForecast` its own reason instead, for example `EvidenceCollecting` or `NoNetBenefit`), `Rejected` (the answer failed the operator's checks), `LeadInsufficient` and `SettingsInvalid`; and the authentication failures `Unauthorized`, `Forbidden`, `AuthUnavailable`, `AuthMisconfigured` ([section 12](#12-security)). |
 | `ScalingActive` | Scaling is permitted: Active mode, a target above 0 replicas, no conflict, the check succeeded, no guard abort, a capacity configured, telemetry measured. It does not mean a write happened; `Applied`, `lastScaleTime` and the `ScaledUp`/`ScaledDown` events show writes. | `Active`; `RecommendMode`; `TargetPaused` (the Deployment has 0 desired replicas: nothing is written in any mode, see [Pausing a target](#pausing-a-target)); `CapacityMissing` (holding because no per-replica capacity is configured); `TelemetryHold` (holding because the rate is unavailable); `BoundsEnforced` (nothing could be measured or calculated, and the count was outside `[minReplicas, maxReplicas]`: it is brought inside them, and the message says whether that was written); `TargetNotAllowed` (the operator's write allowlist does not name this Deployment at its current UID; nothing is written until the list does); `Conflict` (another writer); `CheckFailed` (the coexistence check failed); `GuardAborted` (a last-moment check stopped a write; it retries within seconds); or the failure reason from `Ready`. |
 | `ConflictDetected` | Another replica writer targets the Deployment. | `NoConflict` (False); `ReplicaWriter` (True: an HPA, an unpaused KEDA ScaledObject, another Active PredictiveAutoscaler or a legacy-group autoscaler); `CheckFailed` (status `Unknown`: the check could not finish, which blocks writes like a conflict). |
 | `VPAInterference` | A VerticalPodAutoscaler changes the pods' requests. | `None` (False); `VPAUpdatesPods` (True: a VPA in any mode except `Off`; scaling continues, but per-pod capacity may drift); `CheckFailed` (status `Unknown`). |
-| `PredictionReady` | Engine `statistical` only: the operator verified the last forecast as usable now (ready to activate; Recommend still makes no writes). | `Ready` (True). False with the forecasting service's reason (`HistoryInsufficient`, `CalibrationInsufficient`, `ShadowInsufficient`, `CoverageLow`, `DataUnavailable`, `IdentityMismatch`, `StateUnavailable`, `ConfigurationNotValidated` (the grid, lead, target and family set are not a configuration the trust rules were validated for: see "Validated configurations" in section 11), `LeadInsufficient`, `ReplayGateMissing`) or the operator's own: `SettingsInvalid`, `CapacityMissing`, `RequestRefused` (the service refused the request), `AutoscalerLimitReached` (the service already serves as many autoscalers as it is configured for; it lasts while every registration is in use, see [helm.md](helm.md)), `ForecastRejected` (the answer failed the operator's checks), `NotEligible`, `EvidenceInsufficient`, `EvidenceStale`, `IssuedInFuture`, `DeadlinePassed`. Collecting evidence is normal: decisions are reactive meanwhile. |
+| `PredictionReady` | Engine `statistical` only: the operator verified the last forecast as usable now (ready to activate; Recommend still makes no writes). | `Ready` (True). False with the forecasting service's reason (`HistoryInsufficient`, `CalibrationInsufficient`, `ShadowInsufficient`, `CoverageLow`, `DataUnavailable`, `IdentityMismatch`, `StateUnavailable`, `ConfigurationNotValidated` (the grid, lead, target and family set are not a configuration the trust rules were validated for: see "Validated configurations" in section 11), `LeadInsufficient`, `ReplayGateMissing`) or the operator's own: `SettingsInvalid`, `CapacityMissing`, `RequestRefused` (the service refused the request), `AutoscalerLimitReached` (the service already serves as many autoscalers as it is configured for; it lasts while every registration is in use, see [helm.md](helm.md)), `ForecastRejected` (the answer failed the operator's checks), `NotEligible`, `EvidenceInsufficient`, `EvidenceStale`, `IssuedInFuture`, `DeadlinePassed`; with `behavior.centralForecast` ([configuration.md](configuration.md#central-forecast-preview)) `NetBenefit` (True: it paid for itself on the measured days of the last week), and False with `EvidenceCollecting` (not three measured days with forecasts yet, or nobody knows whether yesterday paid; the message says what is missing), `NoNetBenefit` (it cost more than it saved, over these days or yesterday alone), `NotReleased` (it pays, but the operator was installed without `operator.useCentralForecast: true`), `NotEvaluated` (the target is paused, or there is no lead), `CadenceTooSlow` (decisions are too far apart: the message names the two settings), `ForecastMissing` or `RateUnavailable` (no usable forecast, or no measured rate, right now). Collecting evidence is normal: decisions are reactive meanwhile. |
 | `ScaleOutBlocked` | A scale-out cannot complete. | `Unschedulable` (a pod the scheduler cannot place), `QuotaExceeded` or `FailedCreate` (the ReplicaSet cannot create pods) (True); `None` (False); `PodsUnreadable` (status `Unknown`: the operator may not read the target's ReplicaSets or pods); `OwnershipUnresolved` (status `Unknown`: the Deployment's current ReplicaSet could not be identified with certainty). Only the current ReplicaSet's pods count. |
 | `ScaleDownHeadroom` | A scale-down is held to keep headroom. | `Holding` (True); `NotHolding` (headroom is not blocking a scale-down; it says nothing about how much spare capacity exists); `RecommendMode`. Informational: never affects `Ready` or `ScalingActive`. |
+| `ScaleDownReadiness` | A scale-down is held because the target cannot serve. | `TargetNotReady` (True: a quarter of the pods or more were Ready and are not now, or some pods are not Ready and the Ready ones are no more than the measured rate needs, so a low rate does not show that demand fell; look at the pods); `NotHolding`; `RecommendMode`. Informational too. |
+| `ScalingLimited` | The decision needs more replicas than `maxReplicas`; the message gives both numbers. | `TooManyReplicas` (True); `DesiredWithinRange` (False); `NotMeasured` (False: no measured rate or no capacity, so the need is not known). Set in both modes. |
 
 ### Events
 
 `kubectl describe pa <name>` shows events. They are emitted when a condition changes, not on every reconcile:
 `ScaledUp` and `ScaledDown` (each applied change); `TelemetryUnavailable` / `TelemetryRestored`;
 `ForecastUnavailable` / `ForecastRestored`; `ScalingInactive` / `ScalingActive`; `CapacityNotConfigured` (Warning) /
-`CapacityConfigured`; `ScaleOutBlocked` (Warning) / `ScaleOutUnblocked`; `PredictionReady` / `PredictionNotReady`
+`CapacityConfigured`; `ScaleOutBlocked` (Warning) / `ScaleOutUnblocked`; `ScaleDownHeld` (Warning: the target is not
+ready) / `ScaleDownHoldEnded`; `ScalingLimited` (Warning, at most once an hour); `PredictionReady` / `PredictionNotReady`
 (engine `statistical`; a warning only for `ForecastRejected`, `RequestRefused`, `SettingsInvalid` and `AutoscalerLimitReached`); `ReconcileFailed` /
-`ReconcileRecovered`; `RecommendMode`, `Disabled` and `TargetPaused` (configured states, type Normal); and for coexistence
+`ReconcileRecovered`; `RecommendMode`, `Disabled`, `TargetPaused` and the central forecast's `EvidenceCollecting`,
+`NoNetBenefit`, `NotReleased`, `NotEvaluated` and `CadenceTooSlow` (configured or normal states, type Normal); and for coexistence
 `ConflictDetected`, `ConflictResolved`, `ConflictCheckFailed`, `VPAInterference` and `VPAInterferenceCleared`.
 
 ## 7. Get forecasts
+
+This section describes the default engine, `legacyLstm`. The `statistical` engine has no training and no model:
+[predictive-scaling.md](predictive-scaling.md) explains when it forecasts and what its status says. The last two paragraphs
+below, about a slow service and a lost request rate, hold for both.
 
 **What a forecast needs.**
 1. A **training target**: the autoscaler must be listed in the chart's `training.targets`. The chart creates one
@@ -315,8 +382,10 @@ Before you switch:
 
 ```sh
 kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type merge -p '{"spec":{"mode":"Active"}}'
-kubectl --kubeconfig <file> --context <context> -n shop get pa/web-pa deploy/web   # Applied, Calculated, ready replicas
+kubectl --kubeconfig <file> --context <context> -n shop get pa/web-pa deploy/web
 ```
+
+The second command shows the applied and the calculated count and the ready replicas.
 
 `ScalingActive=True` (reason `Active`) means the operator is permitted to write; whether it writes depends on the
 decision. Writes show in `Applied`, `lastScaleTime` and the `ScaledUp`/`ScaledDown` events. The operator writes only
@@ -358,16 +427,31 @@ Scaling down is deliberately slow and bounded; scaling up is immediate.
   10 %) spare capacity at the measured rate. Example: at 798 requests per minute and 2 requests/s (120 rpm) per pod,
   seven pods would run at 95 % of capacity, so eight are kept. While the floor holds, `ScaleDownHeadroom=True`
   (`Holding`). The floor uses the measured rate only, never the forecast. `0` switches it off.
+- **Demand memory (optional):** with `behavior.scaleDown.demandMemorySeconds: 600` the floor is taken at the highest rate
+  of the last ten minutes, so a short dip between bursts removes nothing. It costs replica-time after every peak. After an
+  operator restart, or a gap in the measurements (more than 150 seconds when decisions are one minute apart), nothing is
+  scaled down until the memory spans its whole time again.
+- **A target that is not ready:** no pod is removed while a quarter of the pods or more have lost readiness, or while some
+  pods are not Ready and the Ready ones are no more than the measured rate needs. During such an outage the rate shows
+  what the pods that are left could serve, not the demand, and the recovery needs the whole fleet.
+  `ScaleDownReadiness=True` (`TargetNotReady`) shows the hold, which has no time limit. After the recovery the ordinary
+  windows below apply. Pods that never start, or one crash-looping pod in a large fleet, do not block a scale-down while
+  more pods are Ready than the rate needs.
 - **Stabilization, two windows one after the other:** first, no scale-down within 5 minutes of the last scale-up (or
   of the assumed write after a fresh start); only then does the second window start: the decision must stay below the
-  current count **continuously for 5 minutes**. So a fresh state waits at least 10 minutes.
+  current count **continuously for 5 minutes**. So a fresh state waits at least 10 minutes. And no step goes below the
+  highest count that a decision of the last 5 minutes asked for within the present `maxReplicas`: when a forecast ends or
+  is missing, the pods it wanted stay for another 5 minutes. After that they go step by step, like all others. While an
+  invalid query or a missing Deployment prevents every decision, nobody knows the need, so the second window starts again
+  after it.
 - **Cooldown:** at least 2 minutes between two scale-downs.
 - **Step size:** each step removes at most `max(ceil(10 % of current), 2)` pods.
-- **Overestimate override:** when the overestimate cap is active, both stabilization windows are skipped, but the
-  2-minute cooldown and the headroom floor still apply.
-- **After a restart, a leadership change, a switch to Active or a re-created Deployment**, the operator behaves as if
-  it had just scaled: scale-down normally waits at least 10 minutes (the two windows above), or the 2-minute cooldown
-  under an overestimate override. This state lives in memory.
+- **Overestimate override:** when the overestimate cap is active, both stabilization windows are skipped, and what the
+  last decisions asked for no longer counts, but the 2-minute cooldown and the headroom floor still apply. The first
+  scale-down after the target was not ready, or after a time without decisions, waits for all of them.
+- **After a restart, a leadership change, a switch to Active or a re-created Deployment or autoscaler**, the operator
+  behaves as if it had just scaled: scale-down normally waits at least 10 minutes (the two windows above), or the
+  2-minute cooldown under an overestimate override. This state lives in memory.
 
 The full rule with its formulas: [configuration.md, Decision rule](configuration.md#decision-rule).
 
@@ -400,6 +484,11 @@ Set `metrics.serviceMonitor.enabled` (Prometheus Operator) or `metrics.vmService
 Operator). They scrape the operator (port 8080) and the forecasting service, keep the autoscalers' own `namespace`
 label, and add `pa_install_namespace` (the namespace the chart is installed in).
 
+A Prometheus Operator loads only the objects its selectors match, and reports no other. With kube-prometheus-stack set
+`metrics.labels: {release: <its release name>}`; it applies to the scrape objects and the alert rules. Then check in
+Prometheus that `up{job="pa-predictive-autoscaler-operator-metrics"}` is 1 (for a release named `pa`)
+([helm.md](helm.md#monitoring)).
+
 ### What the operator exports
 
 Most series carry `application` (the target Deployment's name) and `namespace`:
@@ -430,8 +519,9 @@ Most series carry `application` (the target Deployment's name) and `namespace`:
 
 Two series carry `namespace` and `autoscaler` (the PredictiveAutoscaler's name) instead:
 `predictive_autoscaler_condition{type, status}` (1 for each condition's current status, 0 for the other two) and
-`predictive_autoscaler_forecasting_enabled` (1 unless `spec.prediction.enabled` is false). They disappear with the
-autoscaler. The forecasting service exports its own metrics as well.
+`predictive_autoscaler_forecasting_enabled` (1 unless `spec.prediction.enabled` is false). All series of an autoscaler
+disappear with it, and those with `application` also when it gets another target. The forecasting service exports its own
+metrics as well.
 
 The same two labels carry what a dashboard needs to follow one autoscaler through a reconcile. A value that does not
 exist has no series (nothing is shown as 0 that was not measured, decided or confirmed), and no label holds free
@@ -444,6 +534,7 @@ removes them, so an old value is never shown as current.
 | `predictive_autoscaler_mode{mode}` | 1 for the current mode (`Recommend` or `Active`), 0 for the other. |
 | `predictive_autoscaler_condition_reason{type, reason}` | One series with value 1 per condition, labelled with its current reason (for example `type="ScalingActive", reason="TargetNotAllowed"`). |
 | `predictive_autoscaler_decision_action{action}` | One series with value 1: what the last decision did (`scale_up`, `hold_stabilizing`, `recommend`, `conflict_hold`, ...), the `action` of the decision record. |
+| `predictive_autoscaler_last_decision_timestamp_seconds` | When the last decision was completed, whatever it was: a write, a hold or a recommendation. A reconcile that ends before its decision leaves it as it is, so its age is the time without a decision. |
 | `predictive_autoscaler_calculated_replicas` | Stage 1: the calculated count, in any mode. |
 | `predictive_autoscaler_requested_replicas` | Stage 2: the count the write path intended: the target of a write attempt, or the held count. A final guard may still have prevented the write (see `scale_writes_total`). Active mode only; absent when nothing was intended (Recommend, a paused target, a conflict, a target that is not allowed). |
 | `predictive_autoscaler_applied_replicas`, `predictive_autoscaler_applied_timestamp_seconds` | Stage 3: the last write the API server confirmed, and when. Absent until this operator process has written once, and removed when the Deployment or the autoscaler is replaced by another object; a switch to Recommend keeps it. |
@@ -452,11 +543,12 @@ removes them, so an old value is never shown as current.
 | `predictive_autoscaler_capacity_per_replica_rps{source}` | The configured capacity of one replica in requests per second and the field it comes from (`capacityPerReplica` or `targetRPS`). |
 | `predictive_autoscaler_prediction_selected_family{family}`, `predictive_autoscaler_prediction_used_family{family}` | Forecast contract v2: the family the service selected in the last verified forecast, trusted or not, and the family of the forecast the operator accepted into its calculation and still accepted at the final check (absent when it accepted none; accepted does not mean it added replicas or that a write happened). |
 | `predictive_autoscaler_prediction_lead_seconds`, `predictive_autoscaler_prediction_issued_timestamp_seconds`, `predictive_autoscaler_prediction_window_start_timestamp_seconds`, `predictive_autoscaler_prediction_window_end_timestamp_seconds`, `predictive_autoscaler_prediction_valid_until_timestamp_seconds` | Forecast contract v2: the last verified forecast's lead, when it was issued, the future window it covers and until when it may authorize a write. A forecast's values are about its window, not about the time it was issued: plot them against the window. |
+| `predictive_autoscaler_central_forecast_in_use`, `predictive_autoscaler_central_forecast_evidence_days`, `predictive_autoscaler_central_forecast_shortage_saved_replica_seconds`, `predictive_autoscaler_central_forecast_extra_replica_seconds` | The [central forecast](configuration.md#central-forecast-preview)'s evidence: 1 while it may raise the decision and 0 while it may not, the measured days of the last seven it is judged by (those that had forecasts), and over those days the shortage it saved and the replica-time it added in the comparison of the two virtual fleets, with what it lost on a day that an [outage](configuration.md#evidence-from-the-recorded-demand) hides. The two sums are absent until there is such a day; all four are absent without `behavior.centralForecast`. |
 
 ### Forecast quality (forecast contract v2, preview)
 
-The statistical forecasting service (forecast contract v2, `window-max-rps/v1`; in development, not in the current
-forecaster image) measures its forecasts against what actually happened. Each forecast covers a fixed future window and
+The statistical forecasting service (`forecaster.engine: statistical`; forecast contract v2, `window-max-rps/v1`)
+measures its forecasts against what actually happened. Each forecast covers a fixed future window and
 issues a point peak and, once calibrated, an upper bound for the window's peak request rate. When the window has passed
 and every sample in it has arrived, the window **matures**: its realised peak is compared with what was issued. Windows
 whose data never arrives are **unscorable** and stay in the availability count; nothing is filled in.
@@ -559,9 +651,10 @@ that also covers the time from the scale request to the pod's creation; and neve
 `spec.prediction.minLeadSeconds` when that is set (rounded up to the grid; the measured startup delay is not changed by
 it). A pod that has never been Ready and is already
 older than the budget raises it; a pod that was Ready and failed a readiness probe, an evicted pod and a terminating pod
-do not. The lead never gets shorter by itself, and a start too slow for the forecast horizon switches the forecast off
-(`LeadInsufficient`) while reactive scaling continues; changing `spec.behavior.startup` starts again from the current
-budget. The forecast covers the window from the next grid step to the lead: a longer lead widens that window, it
+do not. With `spec.behavior.centralForecast` the lead gets shorter again when the slow start is over. Without it the lead
+never gets shorter by itself; changing `spec.behavior.startup` starts again from the current budget. A start too slow for
+the forecast horizon switches the forecast off (`LeadInsufficient`) while reactive scaling continues.
+The forecast covers the window from the next grid step to the lead: a longer lead widens that window, it
 does not mean scaling exactly that long before a rise. It asks for the window starting at the current
 grid time and checks the answer itself: identity, settings, window, an upper bound backed by enough evidence, and enough
 time left in the window, checked again right before the write. Only then does the bound count:
@@ -600,15 +693,20 @@ repository's `grafana/dashboards/` holds further, more detailed research dashboa
 Enable `metrics.alerts.prometheusRule.enabled` or `metrics.alerts.vmRule.enabled` (they need the matching scrape object).
 Each rule watches only its own installation, and every alert carries `pa_release` and `pa_release_namespace`;
 `metrics.alerts.labels` adds your routing labels. Thresholds are values (`notReadyFor`, `telemetryFor`, `forecastFor`,
-`conflictFor`, `modelStaleHours`, `absentFor`).
+`conflictFor`, `notScalingFor`, `scaleOutBlockedFor`, `atMaximumFor`, `modelStaleHours`, `decisionStaleMinutes`,
+`absentFor`, `journalFor`).
 
 | Alert | Severity | Means | What to do |
 |---|---|---|---|
 | `PredictiveAutoscalerNotReady` | warning | `Ready` has not been True for 15 minutes: reconciles fail. | `kubectl describe pa`: fix the reason (`DeploymentNotFound`, `InvalidMetricQuery`, `CrossNamespaceTarget`, `ScalingError`) and read the operator log. |
-| `PredictiveAutoscalerTelemetryUnavailable` | warning | The request rate has been unmeasurable for 10 minutes; the replica count is held. | Check the metrics store and run `status.metricSource.query` yourself: it must return exactly one finite series. Fix the scrape or the query. |
-| `PredictiveAutoscalerForecastUnavailable` | info | No forecast used for 2 hours. Never fires when forecasting is switched off. Label `fallback=reactive`: decisions use the measured rate. `fallback=capacity_hold`: no per-replica capacity is configured, so no forecast is requested and the replica count is held. | `reactive`: expected until the first successful training; otherwise read the `ForecastAvailable` reason, the training CronJob's last job and log, and the forecasting service log. `capacity_hold`: set `capacityPerReplica` ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
-| `PredictiveAutoscalerConflict` | warning | Another replica writer has targeted the Deployment for 5 minutes; nothing is written. | Remove or pause the writer in `status.conflicts`, or switch this autoscaler to Recommend. |
+| `PredictiveAutoscalerTelemetryUnavailable` | warning | The request rate has been unmeasurable for 10 minutes; the replica count is held. A target paused at 0 replicas never fires it. | Check the metrics store and run `status.metricSource.query` yourself: it must return exactly one finite series. Fix the scrape or the query. |
+| `PredictiveAutoscalerForecastUnavailable` | info | No forecast used for 2 hours. Never fires when forecasting is switched off or the target is paused at 0 replicas, or while a central forecast collects evidence, does not pay or is not released. Label `fallback=reactive`: decisions use the measured rate. `fallback=capacity_hold`: no per-replica capacity is configured, so no forecast is requested and the replica count is held. | `reactive`: read the `ForecastAvailable` reason and the forecasting service log. Legacy engine: expected until the first successful training; otherwise the training CronJob's last job and log. Statistical engine: the `PredictionReady` reason ([predictive-scaling.md](predictive-scaling.md#5-read-the-status)). `capacity_hold`: set `capacityPerReplica` ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
+| `PredictiveAutoscalerConflict` | warning | Another replica writer has targeted the Deployment of an Active autoscaler for 5 minutes; nothing is written. An autoscaler in Recommend mode beside an HPA never fires it. | Remove or pause the writer in `status.conflicts`, or switch this autoscaler to Recommend. |
+| `PredictiveAutoscalerNotScaling` | warning | An Active autoscaler has had `ScalingActive=False` for 10 minutes, so its replica count does not follow the demand. A paused target never fires it; a conflict and a missing request rate have their own alerts. | Read the `ScalingActive` reason ([section 6](#6-read-its-status)): `CheckFailed` (the operator's permissions or API discovery), `TargetNotAllowed` (`operator.writeAllowlist`), `CapacityMissing`, or the reason of a failing reconcile. |
+| `PredictiveAutoscalerScaleOutBlocked` | warning | Pods of the target have been unschedulable, or could not be created, for 10 minutes (`ScaleOutBlocked`). | Read the condition's message. Add or free node capacity, or raise the quota. |
+| `PredictiveAutoscalerAtMaximum` | warning | The demand has needed more than `maxReplicas` for at least half of the time (`ScalingLimited`). It fires about 15 minutes after a lasting shortage began. | Raise `maxReplicas` if the cluster and what the workload depends on can take it, or measure `capacityPerReplica` again. |
 | `PredictiveAutoscalerModelStale` | warning | Forecasts in the last hour came from a model whose training data ends more than 26 hours ago. | Check the training CronJob (schedule, failed jobs, logs, `activeDeadlineSeconds`); train by hand ([section 7](#7-get-forecasts)). |
+| `PredictiveAutoscalerNotDeciding` | critical | The operator runs, but completed its last decision for this autoscaler more than 10 minutes ago (or, by a clock that was changed since, in the future). Nothing is scaled or recommended meanwhile, and all other metrics and conditions show the state of that time. | Read the operator's log, check the clock of its node, and restart the operator pod. If `updateIntervalSeconds` is above 600, raise `metrics.alerts.decisionStaleMinutes` instead. |
 | `PredictiveAutoscalerOperatorDown` | critical | No operator scrape target has been up for 10 minutes. | Check the operator pod, its events and log. An unready operator after an upgrade usually means an old CRD ([section 13](#13-upgrading-and-the-api-group-migration)). Also check the scrape object and NetworkPolicy `metricsFrom`. |
 | `PredictiveAutoscalerForecasterDown` | warning | No forecasting-service scrape target has been up for 10 minutes. | Check the forecasting service pod, its log and the model volume. Decisions are reactive meanwhile. |
 | `PredictiveAutoscalerForecastJournalUnhealthy` | warning | Engine `statistical` only: the forecasting service's journal has been unwritable or untrustworthy for 15 minutes, although the service retries by itself. It answers 503 and is not ready. | Read the reason on the forecasting service's `/ready` (or its log). A full quota or state volume: enlarge it, or wait for retention to free expired windows; a corrupt journal: move the file away and the service starts an empty one ([helm.md](helm.md#statistical-forecaster-profile-preview)). Decisions are reactive meanwhile. |
@@ -629,6 +727,9 @@ Reference: [helm.md, Monitoring](helm.md#monitoring).
   s and, when they changed, exits so that the kubelet restarts its container with the new files, and the operator
   reloads the CA. Expect a delay of the Secret sync plus up to a minute, and a short restart, not an instant reload;
   meanwhile the operator uses a recent cached forecast or the reactive rule.
+- **Your metrics store:** credentials come only from a Secret you create (`prometheus.auth.existingSecret`), never from
+  a value or the URL. They are read again for every request, so a rotated Secret needs no restart. They are never
+  written to a log, a status or an event, and never sent to an address a redirect names.
 - **NetworkPolicies** (on by default, need an enforcing CNI): only the operator may call the forecasting service, the
   trainer accepts no connections, and all three may reach only DNS, the Kubernetes API and your metrics store.
   **With `networkPolicy.kubeAPI.cidrs` empty (the default) the "Kubernetes API" rule allows any destination on the
@@ -644,11 +745,16 @@ Details: [helm.md](helm.md) (What it installs; Authentication).
 
 ## 13. Upgrading and the API-group migration
 
-**Chart upgrades.** Helm never upgrades a CRD. Before `helm upgrade` to a release with a newer CRD, apply it:
+**Chart upgrades.** Follow [the steps of every upgrade](upgrading.md#every-upgrade). They begin with images under a new
+tag: with the old one no pod is replaced. Helm never upgrades a CRD. Before `helm upgrade` to a release with a newer CRD,
+apply it:
 
 ```sh
 kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts \
   -f charts/predictive-autoscaler/crds/
+# from a release, without a checkout:
+helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z | \
+  kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f -
 ```
 
 The operator checks the CRD's revision label at start. If the CRD is older than it needs, it starts no controller:
@@ -691,18 +797,29 @@ With Argo CD the CRD (and, with `retain: true`, the model claim) are also protec
 
 ## 15. Troubleshooting
 
+The rows about models and trainings are for the default engine. For the `statistical` engine start with
+[its status](predictive-scaling.md#5-read-the-status) and
+[what it does when something fails](predictive-scaling.md#7-when-something-fails).
+
 | Symptom | Likely cause | Fix |
 |---|---|---|
 | The operator pod stays unready; its log says `Waiting for the Kubernetes API before starting` (or the trainer and the forecasting service cannot connect to it) | The API server's address changed (a rebuilt or readdressed control plane) and `networkPolicy.kubeAPI.cidrs` still allows only the old one. Nothing is scaled meanwhile. | Compare the list with `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes` and upgrade the release with the current addresses. On Cilium use `networkPolicy.kubeAPI.cilium: true`, which follows the API server ([helm.md](helm.md)). |
 | `Ready=False`, `CrossNamespaceTarget` | `targetDeployment.namespace` differs from the autoscaler's namespace. | Create the autoscaler in the Deployment's namespace. |
 | `Ready=False`, `DeploymentNotFound` | Wrong Deployment name, or it does not exist yet. | Fix `targetDeployment.name`. |
-| `Ready=False`, `InvalidMetricQuery` | The query uses template features other than `{{ .Namespace }}` / `{{ .Name }}`, or is too long. | Rewrite the query ([configuration.md](configuration.md)). |
-| `TelemetryAvailable=False`, `MetricsUnavailable`; replicas do not change | The query returns no series, several series or an error; or the metrics store is down. | Run `status.metricSource.query` against your metrics store; aggregate to one series; check label names (`namespace` vs `exported_namespace`) and that a Service name differs from the Deployment name. |
-| Calculated is empty, `CapacityConfigured=False` (`CapacityMissing`) | Neither `capacityPerReplica` nor `targetRPS` is set. The operator calculates nothing and holds the current count; it no longer assumes a capacity. | Measure the capacity ([how](configuration.md#measuring-capacitypereplica)) and set `metrics.requests.capacityPerReplica`. |
+| `TelemetryAvailable=False`, "the metrics store refused access (HTTP 401 ...)" or 403 | The store needs credentials or a tenant header, or does not accept the ones it got. | Set `prometheus.auth.existingSecret`, and `prometheus.headers` for a store with tenants ([helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca)). After a change of the Secret, wait a minute or two: the pods need no restart. |
+| `TelemetryAvailable=False`, "metrics store client not usable: ..." | The Secret with the credentials or the CA is missing or not usable. Nothing was sent. The message names the key. | Correct the Secret. |
+| `TelemetryAvailable=False`, "certificate signed by unknown authority" | The store's certificate comes from a private CA. | Set `prometheus.caSecret`. |
+| `Ready=False`, `InvalidMetricQuery` | The query uses template features other than `{{ .Namespace }}` / `{{ .Name }}`, is too long, or has a matcher without a value (`namespace=""`): Helm filled in the placeholders of an autoscaler that is part of a chart. | Rewrite the query ([configuration.md](configuration.md)). In a chart, write the plain names or escape the placeholders ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
+| `TelemetryAvailable=False`, "the metrics backend did not answer within 5s" (or `context deadline exceeded`, `i/o timeout`) | The operator cannot reach the store, even if your own query from elsewhere works. The port in `prometheus.url` is not the port of its Service, or `networkPolicy.prometheus` does not allow the store's pods and **their** port. Or the store is too slow. | `kubectl -n <namespace> get svc <name> -o jsonpath='{.spec.selector} {.spec.ports}'` shows the pods' labels, the Service's port and the pods' port (`targetPort`). Correct the values and upgrade the release. |
+| `TelemetryAvailable=False`, `MetricsUnavailable`; replicas do not change | The query returns no series, several series or an error; or the metrics store is down. | Run `status.metricSource.query` against your metrics store; aggregate to one series; check label names (`namespace` vs `exported_namespace`) and that a Service name differs from the Deployment name. No series at all can also mean that one of the query's two times is too short for your scrape interval, that the store is behind, or that the counter has disappeared: [run the parts one by one](predictive-scaling.md#the-query). |
+| Calculated is empty, `CapacityConfigured=False` (`CapacityMissing`) | Neither `capacityPerReplica` nor `targetRPS` is set. The operator calculates nothing and holds the current count; it no longer assumes a capacity. | Measure the capacity ([how](configuration.md#measuring-capacityperreplica)) and set `metrics.requests.capacityPerReplica`. |
 | `CapacityConfigured=True`, `DeprecatedTargetRPS` | The capacity comes from the deprecated `targetRPS`. | Replace `targetRPS: N` with `capacityPerReplica: "N"` in one change (setting both is rejected). |
 | Calculated is always `minReplicas` | `capacityPerReplica` far too high, or the query counts another workload's traffic or is in the wrong unit (it must be per second). | Check `predictive_autoscaler_current_rpm` against what you expect (requests per minute = 60 × per second). |
 | `ForecastAvailable=False`, `Unavailable` on a new autoscaler | No model yet: not enough history or no training. | Expected. List it in `training.targets`; wait until the history passes the trainer's preflight (by default at least 235 usable 10-minute points); train ([section 7](#7-get-forecasts)). |
+| `ForecastAvailable=False`, `Unavailable`; the message says that the forecasting service runs the other engine | The chart's `forecaster.engine` and the autoscaler's `prediction.engine` differ. The two engines are separate services. | Make them the same: both `statistical`, or both `legacyLstm` (also the meaning of an absent `prediction.engine`). |
 | `ForecastAvailable=False`, `Unavailable` after it worked | The query, the autoscaler or the Deployment changed (model refused), or the forecasting service is down. | Retrain after a change; check the forecasting service pod and log. |
+| `PredictionReady=False`, `DataUnavailable`, "the history is being loaded from the metrics store: 6 of 15 days so far" | Engine `statistical`: the forecasting service reads the history for the first time, or again after its restart or a changed query. | Expected for a few minutes; decisions are reactive meanwhile. If the number does not grow, the message says why. Usually the query is too expensive for the store: use a recording rule ([configuration.md](configuration.md#what-the-statistical-service-reads-from-the-metrics-store)). |
+| `PredictionReady=False`, `HistoryInsufficient` | Engine `statistical`: the rate of one day earlier is missing. The metrics are younger than a day, or have a gap of more than five minutes there. The message names the time. | Wait until a whole day is recorded, or until the gap has passed; decisions are reactive meanwhile. If it comes back every day, look for the gap in your metrics store. If there is none, the store had no data when the service read that day: the service reads it again after an hour, or at once when you restart it. |
 | Training job fails or publishes nothing | Too little history, the deadline (`training.activeDeadlineSeconds`) or memory reached, or the model volume lacks `flock` support. | Read the job's log; raise the limits; use a storage class with `flock`. |
 | `ForecastAvailable=False`, `Unauthorized` / `Forbidden` | The caller is not the operator's service account, or the audience differs. | Use the chart's defaults; do not change `forecaster.auth.audience` on one side only. |
 | `ForecastAvailable=False`, `AuthUnavailable` | The service cannot reach TokenReview (Kubernetes API egress blocked or slow). | Check `networkPolicy.kubeAPI` and the forecasting service's role. |
@@ -719,7 +836,9 @@ With Argo CD the CRD (and, with `retain: true`, the model claim) are also protec
 | `ScalingActive=False`, `BoundsEnforced` | Nothing could be measured or calculated, and the replica count was outside `[minReplicas, maxReplicas]`: it was raised to `minReplicas`, or is being lowered to `maxReplicas` through the scale-down holds. | Fix the telemetry or the capacity; the message says whether a write happened. |
 | `ScalingActive=False`, `TargetPaused`; the Deployment stays at 0 | The Deployment has 0 desired replicas, so the operator leaves it alone. | Set a positive replica count to resume ([Pausing a target](#pausing-a-target)). |
 | Replicas flip back and forth | Another writer (GitOps `replicas`, a CI job, `kubectl scale`) that the operator cannot detect. | Remove `replicas` from the managed manifest or ignore the field in GitOps. |
-| No scale-down although traffic dropped | Stabilization, cooldown, the headroom floor (`ScaleDownHeadroom=True`), or a forecast that still asks for more pods. | Wait for the windows; compare `forecastReplicas`; see [section 9](#9-scale-down-behaviour-and-headroom). |
+| No scale-down although traffic dropped | Stabilization, cooldown, the headroom floor (`ScaleDownHeadroom=True`), a target that is not ready (`ScaleDownReadiness=True`), or a forecast that still asks for more pods. | Wait for the windows; look at the pods that are not Ready; compare `forecastReplicas`; see [section 9](#9-scale-down-behaviour-and-headroom). |
+| Replicas stay at `maxReplicas`, `ScalingLimited=True` | The decision needs more replicas than `maxReplicas`. | Raise `maxReplicas` if the cluster and the workload's dependencies allow it, or check that `capacityPerReplica` is not too low. |
+| `Ready=False`, `ScalingError` | The API server refused the write to `/scale` or did not answer. The operator decides again every 15 seconds. | Read the condition message and check the operator's permission to update `deployments/scale`. |
 | Operator pod unready after an upgrade | The CRD is older than the operator needs (revision gate). | Apply the new CRD ([section 13](#13-upgrading-and-the-api-group-migration)). |
 | `VPAInterference=True` | A VPA changes the pods' requests. | Use VPA mode `Off`, or measure `capacityPerReplica` again with it. |
 | Dashboard panels are empty | No scrape object, NetworkPolicy blocks the scraper, or the wrong data source. | Enable `metrics.serviceMonitor`/`vmServiceScrape`, set `networkPolicy.metricsFrom`, pick the data source variable. |
@@ -727,10 +846,11 @@ With Argo CD the CRD (and, with `retain: true`, the model claim) are also protec
 ## 16. Limitations
 
 The most important ones: during a metrics outage the replica count is held, so load changes are not followed; only
-known scalers are detected; only one request-rate series per workload is used (no CPU or memory); one model per
-autoscaler, a single forecasting replica on a ReadWriteOnce volume; the operator's scale-down timers and forecast cache
-live in memory; some CRD fields are accepted but ignored; the forecasting image is heavy; and there are no published
-releases yet. The full, ordered list: [limitations.md](limitations.md).
+known scalers are detected; only one request-rate series per workload is used (no CPU or memory); cloud request signing
+for the metrics store is not supported; the statistical engine knows a daily pattern only; the default engine needs one model per
+autoscaler and a heavy image; there is a single forecasting replica on a ReadWriteOnce volume; the operator's scale-down
+timers and forecast cache live in memory; some CRD fields are accepted but ignored; and there are no published releases
+yet. The full, ordered list: [limitations.md](limitations.md).
 
 ## 17. Glossary
 
@@ -742,12 +862,13 @@ releases yet. The full, ordered list: [limitations.md](limitations.md).
 | **Reconcile** | One evaluation of an autoscaler, every `updateIntervalSeconds`. |
 | **Reactive rule** | `ceil(measured rate / capacity per replica)`: the decision without a forecast. |
 | **Calculated replicas** | The decision: the higher of reactive and forecast, within `[minReplicas, maxReplicas]`. |
-| **Lead window** | The next `leadTimeMinutes`; the operator sizes for the highest forecast inside it. |
+| **Lead window** | The time a decision looks ahead; the operator sizes for the highest forecast inside it. With the default engine it is `leadTimeMinutes`. With the `statistical` engine the operator chooses it from the time a pod takes to start, and it is at least `minLeadSeconds`. |
 | **Horizon** | How far ahead the forecast reaches (`horizonMinutes`, six 10-minute steps for one hour). |
 | **capacityPerReplica** | Requests per second one ready replica serves within its SLO, measured with a load test. The reactive rule, the forecast rule and the headroom floor all use it; there is no default. Internally the operator works in requests per minute (RPM). |
 | **targetRPS** | The deprecated integer form of `capacityPerReplica`. |
 | **Telemetry hold** | Keeping the current replica count because the request rate cannot be measured. |
 | **Headroom floor** | The lowest count a scale-down may reach while keeping `headroomPercent` spare capacity. |
+| **Readiness hold** | Keeping the replica count while the target cannot serve, because the measured rate then does not show the demand. |
 | **Stabilization / cooldown** | The waits before and between scale-downs. |
 | **Overestimate cap / override** | Limits a forecast that has stayed well above the measured need. |
 | **Sanity rejection** | Discarding a forecast whose first step exceeds ten times the measured rate. |

@@ -97,14 +97,14 @@ def _one_thread_environment():
                     os.environ[name] = value
 
 
-def _child(conn, ref: str, payload: Dict, memory_bytes: int) -> None:
-    """Fit process entry: limits first, then the allowlisted recipe; one message back, then exit."""
+def _child(source, conn, ref: str, memory_bytes: int) -> None:
+    """Fit process entry: limits first, then the payload and the allowlisted recipe; one message back, then exit."""
     for name in _THREAD_ENV:
         os.environ[name] = "1"
     try:
         resource.setrlimit(resource.RLIMIT_AS, (memory_bytes, memory_bytes))
         module, func = ref.split(":")
-        data = getattr(importlib.import_module(module), func)(payload)
+        data = getattr(importlib.import_module(module), func)(source.recv())
         if not isinstance(data, bytes):
             raise TypeError("a fit returns artifact bytes")
         ru = resource.getrusage(resource.RUSAGE_SELF)
@@ -220,42 +220,48 @@ class FitWorker:
         return FitResult(t.signal_key, t.recipe, "failed", "resource", f"the worker was closed {stage}", **extra)
 
     def _run(self, t: Ticket) -> FitResult:
+        # The payload goes through a pipe of its own once the process runs under its deadline. As an argument it would be
+        # written inside start(), under the lock, to a pipe whose reading end start() keeps open: a process that died
+        # before it had read more than a pipe holds would block the worker, and every autoscaler with it, for good.
+        source, payload = self._ctx.Pipe(duplex=False)
         recv, send = self._ctx.Pipe(duplex=False)
-        p = self._ctx.Process(target=_child, args=(send, self.fits[t.recipe], t.payload, self.memory_bytes),
-                              daemon=True)
+        p = self._ctx.Process(target=_child, args=(source, send, self.fits[t.recipe], self.memory_bytes), daemon=True)
         with self._cv:                                 # start only while open, and visible to close() at once
             if self._closed:
-                send.close()
-                recv.close()
+                for end in (source, payload, recv, send):
+                    end.close()
                 return self._closed_result(t, "before the fit started")
             started = self.clock()
             deadline = time.monotonic() + self.deadline_s
             with _one_thread_environment():   # the child inherits it before importing anything (a main module
                 p.start()                     # that loads NumPy would otherwise start inherited BLAS threads)
             self._running[t.signal_key] = p
+        source.close()                                 # the process holds the only reading end: when it ends, a send fails
         send.close()
         expired = threading.Event()
 
         def expire():
             expired.set()
-            p.kill()                                   # ends a pending recv (EOF) and a pending join alike
+            p.kill()                                   # ends a pending send, a pending recv (EOF) and a pending join alike
 
         timer = threading.Timer(max(0.0, deadline - time.monotonic()), expire)
         timer.daemon = True
         timer.start()
         msg = None
         try:
-            if recv.poll(max(0.0, deadline - time.monotonic())):
-                try:
+            try:
+                payload.send(t.payload)
+                if recv.poll(max(0.0, deadline - time.monotonic())):
                     msg = recv.recv()
-                except (EOFError, OSError):
-                    msg = None
+            except (EOFError, OSError):
+                msg = None                             # it ended, by itself or by the timer: its exit code says the rest
             p.join(max(0.0, deadline - time.monotonic()))
             if p.is_alive():                           # the result is not enough: the process must also be gone
                 expire()
         finally:
             p.join()                                   # reaped (after a kill this returns promptly)
             timer.cancel()
+            payload.close()
             recv.close()
             with self._cv:
                 self._running.pop(t.signal_key, None)

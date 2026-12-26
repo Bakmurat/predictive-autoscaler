@@ -71,7 +71,9 @@ if [ "$run_go" = 1 ]; then
   else
     ( cd k8s-operator && "$GO" vet ./... ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
     status_line "go vet" "$rc" | tee -a "$LOG"; [ "$rc" -eq 0 ] || overall=1
-    ( cd k8s-operator && "$GO" test -race -count=1 ./... ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+    # With the race detector the controllers package takes four to seven minutes, on a busy machine more than ten, and Go
+    # ends a package after ten. The limit only bounds a hung test: no test is skipped to fit it.
+    ( cd k8s-operator && "$GO" test -race -count=1 -timeout 25m ./... ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
     status_line "go test -race" "$rc" | tee -a "$LOG"; [ "$rc" -eq 0 ] || overall=1
     # The C2.8 evaluation fixture (its own module, standard library only).
     # check-build-context.sh compiles exactly the files the image's Dockerfile copies (no docker needed).

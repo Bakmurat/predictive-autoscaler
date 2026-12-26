@@ -5,9 +5,51 @@ a single-node VictoriaMetrics store implementing the Prometheus query API. No Is
 required. API authentication, TLS and the chart's NetworkPolicies stay enabled. kind v0.33+ provides policy enforcement.
 
 Install Docker, kind v0.33+, kubectl, Helm and Python 3. Allocate at least 6 GiB memory and 15 GiB free Docker disk.
-The TensorFlow image is large: the first source build/download may take several minutes; there is no ten-minute
-guarantee. The script builds local images from this checkout. To reuse known local images, explicitly set both
+The TensorFlow image (not used with `--predictive`) is large: the first source build/download may take several minutes;
+there is no ten-minute guarantee. The script builds local images from this checkout. To reuse known local images, explicitly set both
 `OPERATOR_IMAGE` and `FORECASTER_IMAGE` to `repository:tag` references.
+
+There are three ways to run it, each on its own cluster:
+
+| Command | What it shows | Time |
+|---|---|---|
+| `quickstart/kind.sh up --predictive` | **pods that are added before the demand**, beside the same application without a forecast | about 30 minutes |
+| `quickstart/kind.sh up` | a plain install, recommendations, then reactive scaling | about 5 minutes |
+| `quickstart/kind.sh up --synthetic-history` | the older engine that trains a model | up to 35 minutes |
+
+## Pods before the demand
+
+```sh
+export PA_QUICKSTART_STATE="$HOME/.local/state/pa-predictive"
+quickstart/kind.sh up --predictive
+quickstart/kind.sh active
+quickstart/kind.sh compare
+quickstart/kind.sh stop
+quickstart/kind.sh down
+```
+
+`up` takes about five minutes, and both autoscalers start in Recommend mode. `active` lets both scale their application.
+`compare` shows what each of them did in every traffic wave so far: repeat it later.
+
+This run uses the light statistical engine: no TensorFlow, no training. Two copies of one small web application get the
+same requests at the same moments. One pod serves about 40 requests a second and no more, a new pod needs 45 seconds before
+it is ready, and twice an hour the demand jumps from 15 to 140 requests a second for eight minutes. The two autoscalers
+are the same except for one block, `behavior.centralForecast`:
+
+- `web-reactive` scales on the measured request rate. It notices the jump when it has happened, and until the new pods
+  are ready requests wait or fail.
+- `web-forecast` may also act on yesterday's demand at the same time, so its pods start about four minutes earlier.
+
+A new cluster has no past, so the script first writes nine days of **generated** history with the same demand. The
+operator then replays those days with and without the forecast and uses the forecast only because it paid; `up` waits
+until that is decided and prints the result: on how many days it would have been allowed, and what it would have saved. The first wave comes about 14 minutes after the installation. `compare`
+counts failed and slow requests as the client saw them, the pods that were ready when the wave began, and the pod time
+each copy used. `compare --check` waits for the next complete wave and fails unless the forecast's pods were there
+first.
+
+The demand is made to repeat every day, which is what a daily forecast needs. This proves that the parts work together
+on such a demand. It does not say how much a forecast would help your service; for that, let the operator replay your
+own history in Recommend mode ([predictive scaling, step by step](../docs/predictive-scaling.md)).
 
 ## Fresh install
 
@@ -27,9 +69,12 @@ points with the default model, subject to sequence and gap checks) and a complet
 the reactive recommendation works.
 
 ```sh
-quickstart/kind.sh active  # explicitly allow this demo's operator to write /scale
-quickstart/kind.sh stop    # return to Recommend, retaining the current replica count
+quickstart/kind.sh active
+quickstart/kind.sh stop
 ```
+
+`active` explicitly allows this demo's operator to write `/scale`. `stop` returns to Recommend and retains the current
+replica count.
 
 `active` waits for the applied count to match the calculation and for all demo replicas to become Ready. This fresh
 path demonstrates reactive scaling. It does not pretend a forecast already exists.
@@ -70,7 +115,8 @@ quickstart/kind.sh down
 This deliberately deletes **only the recorded local cluster**, including its metrics and model volume. The script
 checks its saved Docker node identity; other clusters and images are kept. State and diagnostic logs remain private
 in the state directory. Choose a new state directory for a new run. Existing state is never overwritten or adopted.
-An installation failure leaves its cluster for inspection; inspect `last-check.log`, pod events and trainer logs.
+An installation failure leaves its cluster for inspection. The script prints the pods, the autoscalers and the last
+lines of the operator's and the forecasting service's logs; look also at `last-check.log` and the pod events.
 No automatic broad Docker prune or cleanup runs. If kind fails before any node can be recorded, inspect the printed
 unique name with `kind get clusters` and Docker before manually removing that failed run.
 

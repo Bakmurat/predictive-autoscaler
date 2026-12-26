@@ -50,8 +50,9 @@ func v2LeadDecisionInterval(reconcileInterval time.Duration, dt int64) int64 {
 	return v2DecisionInterval(reconcileInterval, dt) + v2ScheduleSlackSeconds
 }
 
-// v2ScheduleOf is the grid origin of a decision started at now, and the decision period, for an autoscaler on the v2
-// path with valid settings (ok false otherwise: the ordinary throttle applies).
+// v2ScheduleOf is the grid origin a decision period containing now starts at, and the period's length C, for an autoscaler
+// on the v2 path with valid settings (ok false otherwise: the ordinary throttle applies). The periods start at the multiples
+// of C, whatever minute the operator started in: the recorded demand is replayed at the same times (centralHistory.replay).
 func v2ScheduleOf(a *autoscalerv1alpha1.PredictiveAutoscaler, reconcileInterval time.Duration, now time.Time) (origin, c int64, ok bool) {
 	if !v2Selected(a) {
 		return 0, 0, false
@@ -60,8 +61,8 @@ func v2ScheduleOf(a *autoscalerv1alpha1.PredictiveAutoscaler, reconcileInterval 
 	if err != nil {
 		return 0, 0, false
 	}
-	dt := s.SampleIntervalSeconds
-	return now.Unix() / dt * dt, v2DecisionInterval(reconcileInterval, dt), true
+	c = v2DecisionInterval(reconcileInterval, s.SampleIntervalSeconds)
+	return now.Unix() / c * c, c, true
 }
 
 // v2Wait is the requeue delay to the next decision: v2ScheduleOffset after the grid origin next, net of now.
@@ -95,7 +96,10 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 			"minimum": cfg.Minimum, "allowance": cfg.Allowance, "decision_interval": c})
 		// The lead basis is the only reset of the frozen lead: a change of the settings fingerprint, of
 		// spec.behavior.startup or of the decision interval starts a new one, chosen from the current budget. Nothing
-		// else shortens the lead (no decay, no rollout, no operator restart: the value is kept in status).
+		// else shortens the lead (no decay, no rollout, no operator restart: the value is kept in status). It is frozen for
+		// the upper bound, whose calibration starts again with every other lead. The central forecast has its own
+		// evidence, whose basis leaves the lead out (centralBasis): there the lead always follows the current budget, or
+		// one slow start would make every later forecast look further ahead, and cost more, for good.
 		frozen := int64(0)
 		if prev := a.Status.Prediction; prev != nil && prev.LeadBasis == want.LeadBasis {
 			frozen = int64(prev.FrozenLeadSeconds)
@@ -109,7 +113,7 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 			// The larger of what startup, decision interval and allowance need and the configured minimum lead, on the
 			// grid. The startup budget d is published as measured or configured: the minimum never alters it.
 			lead := v2AutomaticLead(d, c, cfg.Allowance, s.SampleIntervalSeconds, s.MinLeadSeconds)
-			if frozen > lead {
+			if frozen > lead && a.Spec.CentralForecast() == nil {
 				lead = frozen // never shorten automatically within one basis
 			}
 			if lead > s.HorizonSeconds {
@@ -192,7 +196,8 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 	out.Verdict = out.Response.verdict(s, r.now())
 }
 
-// forecastStatus is the decision record's forecast status (and the ForecastAvailable reason) for the v2 path.
+// forecastStatus is the decision record's forecast status for the v2 path, and the ForecastAvailable reason where the
+// central forecast does not give its own.
 func (out *v2Outcome) forecastStatus() string {
 	switch {
 	case out.SettingsErr != nil:
@@ -242,6 +247,12 @@ func (out *v2Outcome) readiness(capacityOK bool, mode string) (bool, string, str
 		return false, v2FailureReason(out.Err), out.Err.Error()
 	case out.Response == nil:
 		return false, "DataUnavailable", "no forecast"
+	case out.central != nil && !out.central.Use:
+		return false, out.central.Reason, out.central.Detail
+	case out.central != nil && mode != autoscalerv1alpha1.ModeActive:
+		return true, out.central.Reason, "ready to activate: " + out.central.Detail + "; Recommend mode still makes no writes"
+	case out.central != nil:
+		return true, out.central.Reason, "the central forecast may raise the decision: " + out.central.Detail
 	case !out.Verdict.Eligible:
 		return false, out.Verdict.Reason, out.Verdict.Detail
 	case mode != autoscalerv1alpha1.ModeActive:
@@ -268,6 +279,9 @@ func (out *v2Outcome) predictionStatus(pol *v2Policy, capacityOK bool, mode stri
 		}
 	}
 	st.Eligible = out.Verdict.Eligible && capacityOK
+	if out.central != nil {
+		st.Eligible = out.central.Use && capacityOK
+	}
 	if pol != nil {
 		st.PredictiveReplicas, st.CappedReplicas, st.CapBinding = &pol.Uncapped, &pol.Capped, pol.Binding
 	}
@@ -314,6 +328,18 @@ type v2DecisionDetail struct {
 	StartupDelaySeconds *int32   `json:"startup_delay_seconds"`
 	StartupMethod       string   `json:"startup_method"`
 	SettingsSHA256      string   `json:"settings_sha256,omitempty"`
+	// Central is set when spec.behavior.centralForecast took the bound's place in this decision's predictive term.
+	Central *centralDetail `json:"central,omitempty"`
+}
+
+// centralDetail is the central forecast's part of a ledger line: in use or why not, and the two virtual fleets.
+type centralDetail struct {
+	Use                  bool   `json:"use"`
+	Reason               string `json:"reason"`
+	VirtualReplicas      int32  `json:"virtual_replicas_without"`
+	VirtualReplicasWith  int32  `json:"virtual_replicas_with"`
+	VirtualReadyReplicas int32  `json:"virtual_ready_without"`
+	VirtualReadyWith     int32  `json:"virtual_ready_with"`
 }
 
 func (out *v2Outcome) ledger(pol *v2Policy, capacityRPM float64, capacityOK bool, mode string) *v2DecisionDetail {
@@ -335,6 +361,11 @@ func (out *v2Outcome) ledger(pol *v2Policy, capacityRPM float64, capacityOK bool
 		ts, reason, base := resp.TrustState, resp.Reason, resp.BaseWindowMaxRPS
 		d.IssuanceID, d.DecisionOrigin, d.ValidUntil, d.TrustState, d.ServiceReason = &id, &origin, &until, &ts, &reason
 		d.ServiceEligible, d.BaseWindowMaxRPS, d.UpperWindowMaxRPS = resp.PredictiveEligible, &base, resp.UpperWindowMaxRPS
+	}
+	if c := out.central; c != nil {
+		without, with := &c.evidence.without, &c.evidence.with
+		d.Central = &centralDetail{Use: c.Use, Reason: c.Reason, VirtualReplicas: without.count, VirtualReplicasWith: with.count,
+			VirtualReadyReplicas: without.ready, VirtualReadyWith: with.ready}
 	}
 	if pol != nil {
 		d.Accepted = true

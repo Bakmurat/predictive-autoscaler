@@ -302,13 +302,14 @@ type PredictionStatus struct {
 	Lead *PredictionLead `json:"lead,omitempty"`
 	// LeadBasis fingerprints what the lead was frozen for: the forecast settings (SettingsSHA256),
 	// spec.behavior.startup (fallbackDelaySeconds, minimumDelaySeconds, actuationAllowanceSeconds) and the decision
-	// interval (spec.prediction.updateIntervalSeconds on the sample grid). The lead never shrinks automatically while
-	// it is unchanged.
+	// interval (spec.prediction.updateIntervalSeconds on the sample grid). Without spec.behavior.centralForecast the lead
+	// never shrinks automatically while it is unchanged.
 	// +optional
 	LeadBasis string `json:"leadBasis,omitempty"`
 	// FrozenLeadSeconds is the longest lead selected for LeadBasis. A later selection never goes below it, also after
 	// a period without a lead, a rollout or an operator restart. A shorter lead needs a new LeadBasis, that is a
-	// change of one of the fields it fingerprints; there is no other reset.
+	// change of one of the fields it fingerprints; there is no other reset. With spec.behavior.centralForecast nothing is
+	// frozen: the lead follows the startup budget, also when a slow start is over, and this is the last one.
 	// +optional
 	FrozenLeadSeconds int32 `json:"frozenLeadSeconds,omitempty"`
 	// Startup is the startup-delay measurement.

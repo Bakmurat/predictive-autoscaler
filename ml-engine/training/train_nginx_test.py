@@ -16,6 +16,7 @@ from datetime import datetime
 sys.path.append(str(Path(__file__).parent.parent))
 
 from training.train_lstm_from_vm import train_requests_only
+from data.metrics_store import shown_url
 from config import VICTORIA_METRICS_CONFIG
 from api.identity import KubeReader, LookupFailed, ProvenanceRefused, resolve_autoscaler
 from api.registry import artifact_paths, model_key
@@ -105,7 +106,7 @@ def main():
 
     # Configuration
     vm_url = os.environ.get("PROMETHEUS_URL") or VICTORIA_METRICS_CONFIG["url"]
-    logger.info(f"Metrics endpoint: {vm_url}")
+    logger.info(f"Metrics endpoint: {shown_url(vm_url)}")
 
     # Metric contract (B4c): the model is trained for one PredictiveAutoscaler, on exactly its compiled query, and
     # carries that provenance; the forecasting service serves nothing else. TRAINING_TARGET=<namespace>/<autoscaler>.

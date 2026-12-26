@@ -38,6 +38,16 @@ func init() {
 // so both can run side by side during the API-group migration without one blocking the other (docs/upgrading.md).
 const leaderElectionID = "predictive-autoscaler.autoscaling.devkuban.com"
 
+// An operator that cannot renew its Lease within the renew deadline ends itself, and the next process starts with an empty
+// memory: it holds every scale-down until it has seen enough again. The usual 10 s are less than an API server is away
+// during an upgrade or a slow moment of etcd. The price: after a crash (a normal stop releases the Lease) the next process
+// waits up to a minute, about one decision.
+var (
+	leaderLeaseDuration = 60 * time.Second
+	leaderRenewDeadline = 40 * time.Second
+	leaderRetryPeriod   = 5 * time.Second
+)
+
 func main() {
 	var metricsAddr string
 	var enableLeaderElection bool
@@ -74,6 +84,9 @@ func main() {
 		LeaderElection:          enableLeaderElection,
 		LeaderElectionID:        leaderElectionID,
 		LeaderElectionNamespace: leaderElectionNamespace,
+		LeaseDuration:           &leaderLeaseDuration,
+		RenewDeadline:           &leaderRenewDeadline,
+		RetryPeriod:             &leaderRetryPeriod,
 		// The manager exits right after it stops, so releasing the Lease on shutdown is safe and hands over at once.
 		LeaderElectionReleaseOnCancel: true,
 	}
@@ -98,6 +111,12 @@ func main() {
 	if writeAllowlist != nil {
 		setupLog.Info("Replica writes are limited to the write allowlist", "deployments", writeAllowlist.Len())
 	}
+	centralUse, err := controllers.CentralForecastUseFromEnv()
+	if err != nil {
+		setupLog.Error(err, "unable to read the central forecast release")
+		os.Exit(1)
+	}
+	setupLog.Info("Central forecasts", "usedInDecisions", centralUse)
 	restConfig := ctrl.GetConfigOrDie()
 
 	// The CRD revision gate runs BEFORE the manager exists: ctrl.NewManager already binds the probe and metrics ports
@@ -131,20 +150,23 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err = (&controllers.PredictiveAutoscalerReconciler{
-		Client:         mgr.GetClient(),
-		Scheme:         mgr.GetScheme(),
-		Log:            ctrl.Log.WithName("controllers").WithName("PredictiveAutoscaler"),
-		Recorder:       mgr.GetEventRecorder("predictive-autoscaler"),
-		APIReader:      mgr.GetAPIReader(),
-		Discovery:      controllers.RESTDiscovery{Client: discoveryClient.RESTClient()},
-		WriteAllowlist: writeAllowlist,
-	}).SetupWithManager(mgr); err != nil {
+	reconciler := &controllers.PredictiveAutoscalerReconciler{
+		Client:    mgr.GetClient(),
+		Scheme:    mgr.GetScheme(),
+		Log:       ctrl.Log.WithName("controllers").WithName("PredictiveAutoscaler"),
+		Recorder:  mgr.GetEventRecorder("predictive-autoscaler"),
+		APIReader: mgr.GetAPIReader(),
+		Discovery: controllers.RESTDiscovery{Client: discoveryClient.RESTClient()},
+
+		CentralForecastUse: centralUse,
+		WriteAllowlist:     writeAllowlist,
+	}
+	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PredictiveAutoscaler")
 		os.Exit(1)
 	}
 
-	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
+	if err := mgr.AddHealthzCheck("healthz", reconciler.Alive); err != nil {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}

@@ -1,0 +1,68 @@
+# The same application, demand and settings twice. They differ in ONE block: behavior.centralForecast. Without it the
+# forecast is made but never used, so web-reactive scales on the measured rate alone.
+apiVersion: autoscaling.devkuban.com/v1alpha1
+kind: PredictiveAutoscaler
+metadata: {name: web-forecast, namespace: demo}
+spec:
+  mode: Recommend
+  targetDeployment: {name: web-forecast, namespace: demo}
+  minReplicas: 1
+  maxReplicas: 8
+  metrics:
+    requests:
+      enabled: true
+      capacityPerReplica: "25"      # one pod serves 40 requests a second at most (app.py); this leaves it room
+      source:
+        preset: prometheus
+        # The form for VictoriaMetrics (docs/configuration.md, "The request-rate query"), with one minute instead of two:
+        # this demo reads its pods every 5 seconds, so a pod that was there all the time covers at least 55 of the 60.
+        query: >-
+          sum(rate(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m])
+          * clamp_max(lifetime(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m]) / 55, 1))
+          and count(last_over_time(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[30s]))
+  prediction:
+    enabled: true
+    engine: statistical
+    families: [seasonalNaive]       # yesterday at this time
+    sampleIntervalSeconds: 60       # the forecast's grid; with the update interval below: one decision a minute
+    updateIntervalSeconds: 60
+    horizonMinutes: 60
+    minLeadSeconds: 240             # look at least four minutes ahead
+    # The most the forecast may add above the measured need. The default (2 pods, 50 %) is the careful choice; this
+    # demand jumps from one pod to six, so it would hide most of the effect.
+    predictiveExtra: {maxReplicas: 6, maxPercent: 600}
+  behavior:
+    startup: {fallbackDelaySeconds: 60}      # how long a new pod needs until it is Ready, until enough starts are measured
+    scaleDown: {headroomPercent: 10}
+    centralForecast: {shortageCost: 120}     # one missing pod for a minute costs as much as one idle pod for two hours
+---
+apiVersion: autoscaling.devkuban.com/v1alpha1
+kind: PredictiveAutoscaler
+metadata: {name: web-reactive, namespace: demo}
+spec:
+  mode: Recommend
+  targetDeployment: {name: web-reactive, namespace: demo}
+  minReplicas: 1
+  maxReplicas: 8
+  metrics:
+    requests:
+      enabled: true
+      capacityPerReplica: "25"
+      source:
+        preset: prometheus
+        query: >-
+          sum(rate(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m])
+          * clamp_max(lifetime(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[1m]) / 55, 1))
+          and count(last_over_time(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}"}[30s]))
+  prediction:
+    enabled: true
+    engine: statistical
+    families: [seasonalNaive]
+    sampleIntervalSeconds: 60
+    updateIntervalSeconds: 60
+    horizonMinutes: 60
+    minLeadSeconds: 240
+    predictiveExtra: {maxReplicas: 6, maxPercent: 600}
+  behavior:
+    startup: {fallbackDelaySeconds: 60}
+    scaleDown: {headroomPercent: 10}

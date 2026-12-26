@@ -1,9 +1,40 @@
+{{- $stat := include "pa.statistical" . -}}
 predictive-autoscaler {{ .Chart.AppVersion }} is installed in namespace {{ .Release.Namespace }}.
 
 New autoscalers run in Recommend mode: they publish recommendations and change nothing until you set
+{{- if $stat }}
+spec.mode: Active on each one.
+
+Forecasts come from the statistical engine. There is no training: the forecasting service loads the autoscaler's request
+history from your metrics store once, and then asks only for what is new. An autoscaler uses a forecast only with all of
+these:
+  spec.prediction.engine: statistical
+  spec.prediction.sampleIntervalSeconds: 60 and spec.prediction.updateIntervalSeconds: 60 (the defaults are too slow)
+  spec.behavior.startup.fallbackDelaySeconds      how long a new pod takes until it is Ready
+  spec.behavior.centralForecast.shortageCost      how many idle replica-minutes one replica-minute of shortage is worth
+  spec.metrics.requests.capacityPerReplica        requests per second one replica serves
+and only on days for which the measured days of the last week, at least three, say that it pays (condition
+PredictionReady). With four complete UTC days of history in the store that can be within minutes, otherwise once four
+such days have passed. Until then, and on every other day, the reactive rule applies.
+{{- if .Values.operator.useCentralForecast }}
+
+operator.useCentralForecast is true: on those days the forecast may raise the decision.
+{{- else }}
+
+operator.useCentralForecast is false (the default): that evidence is collected and published, and NO decision uses a
+forecast; PredictionReady shows NotReleased once one would pay. Upgrade with operator.useCentralForecast: true to allow
+it; the evidence is kept.
+{{- end }}
+
+From nothing to predictive scaling, step by step, with a complete example:
+  in your checkout: docs/predictive-scaling.md
+  on GitHub (main branch, once this version is merged):
+  https://github.com/Bakmurat/predictive-autoscaler/blob/main/docs/predictive-scaling.md
+{{- else }}
 spec.mode: Active on each one. Forecasts need a successful training per autoscaler (training.targets): by default
 it trains on up to 7 days of request history and needs at least 235 usable 10-minute points (about 39 hours); until
 then the reactive rule applies.
+{{- end }}
 
 User Guide (every feature, end to end):
   in your checkout: docs/user-guide.md
@@ -19,6 +50,11 @@ Grafana dashboard "Predictive Autoscaler — Help & Overview ({{ .Release.Namesp
 ConfigMap {{ include "pa.fullname" . }}-dashboards; the Grafana dashboard sidecar must watch this namespace (or all
 namespaces). Its first panel is the Help / User Guide.
 {{- end }}
+{{- if and (or .Values.metrics.serviceMonitor.enabled .Values.metrics.alerts.prometheusRule.enabled) (not .Values.metrics.labels) }}
+
+Prometheus Operator: it loads only the ServiceMonitors and PrometheusRules that its selectors match, and reports no
+other. kube-prometheus-stack by default needs metrics.labels: {release: <its release name>}.
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 
 NetworkPolicies are on: they only work with a CNI that enforces them.
@@ -26,10 +62,18 @@ NetworkPolicies are on: they only work with a CNI that enforces them.
 {{- if .Release.IsUpgrade }}
 
 Upgrade: Helm never upgrades the CRD in crds/. If this version ships a newer CRD, apply it first (to the cluster
-this release is in):
+this release is in), from a checkout or from the released chart:
   kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
+  helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version {{ .Chart.Version }} | kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f -
 The operator logs the CRD revision it found and the one it requires, and waits until the installed revision is at
 least the required one.
+Pods are replaced only when their settings, images.*.tag or images.*.digest changed: an image that was built again
+under the same tag is not used. Look at their age: kubectl -n {{ .Release.Namespace }} get pods
+{{- end }}
+{{- if and (.Values.prometheus.auth).existingSecret (hasPrefix "http://" .Values.prometheus.url) }}
+
+WARNING: prometheus.url is http: the credentials in Secret {{ .Values.prometheus.auth.existingSecret }} are sent unencrypted. Use https
+for a store outside this cluster.
 {{- end }}
 {{- if and (eq .Values.forecaster.tls.source "selfSigned") .Values.forecaster.auth.enabled }}
 
@@ -38,6 +82,16 @@ NOT renewed automatically, and changing selfSigned.validityDays does not renew a
 Check the real expiry (notAfter) of the certificate in that Secret's tls.crt; before it, delete the Secret and run
 helm upgrade. For production prefer forecaster.tls.source=certManager (automatic renewal).
 {{- end }}
+{{- if $stat }}
+{{- with .Values.forecaster.statistical.persistence }}
+{{- if and (not .existingClaim) (not .retain) }}
+
+WARNING: forecaster.statistical.persistence.retain is false: deleting this release (or its Argo CD Application)
+DELETES the forecast journal, and the trust of every upper bound starts again. Turning retain off on a running release
+also makes a later delete remove it.
+{{- end }}
+{{- end }}
+{{- else }}
 {{- if and (not .Values.forecaster.persistence.existingClaim) (not .Values.forecaster.persistence.retain) }}
 
 WARNING: forecaster.persistence.retain is false: deleting this release (or its Argo CD Application) DELETES the model
@@ -46,4 +100,5 @@ volume and every trained model. Turning retain off on a running release also mak
 {{- if not .Values.training.targets }}
 
 No training targets are configured (training.targets): no model will be trained.
+{{- end }}
 {{- end }}

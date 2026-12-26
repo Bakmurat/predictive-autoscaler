@@ -43,7 +43,8 @@ sync and the workload flaps between their answers.
   rather than `False`.
 - **Recommend mode** (the default) reports conflicts in the same conditions and writes nothing anyway. A
   PredictiveAutoscaler in Recommend mode can therefore run next to an existing HPA or KEDA object, so you can compare the
-  two before a hand-over.
+  two before a hand-over. The alert `PredictiveAutoscalerConflict` fires only for an autoscaler in `Active` mode. The
+  hand-over, step by step: [Coming from an HPA or KEDA](predictive-scaling.md#8-coming-from-an-hpa-or-keda).
 - **Last-moment guard:** immediately before a write, the operator re-reads the PredictiveAutoscaler and the Deployment
   (uncached). It aborts the write if the PredictiveAutoscaler was deleted, re-created, edited (a new generation) or
   switched out of `Active`, or if the Deployment was replaced. The abort is recorded as `action: guard_abort` and shown as
@@ -70,7 +71,9 @@ sync and the workload flaps between their answers.
   namespace), so only one pod of an installation reconciles at a time, even during a rolling update. Installations
   whose watched namespaces overlap coordinate only if they share the Lease namespace
   (`--leader-election-namespace`); separate default namespaces do not coordinate them. Outside a cluster, pass
-  `--leader-election-namespace`, or `--leader-elect=false` for a single local run.
+  `--leader-election-namespace`, or `--leader-elect=false` for a single local run. An API server that is away for up to
+  40 s, for example during an upgrade, does not restart the operator. After a crash the next pod waits until the Lease of
+  the old one runs out, at most a minute; after a normal stop it starts at once.
 
 ## Planned
 - Watching HPAs and ScaledObjects, so that a new conflict is reported at once.
@@ -101,12 +104,15 @@ Never leave both active. The example in `examples/nginx-test/nginx-test-keda-fal
 `myapptwo` example is a KEDA-only workload (no PredictiveAutoscaler) and is therefore active.
 
 ## Checklist before creating a PredictiveAutoscaler
+In this order, the commands show an HPA on the Deployment (KEDA creates one too), KEDA's objects with their `paused`
+annotation, a VPA (it changes requests and recreates pods), and another PredictiveAutoscaler:
+
 ```bash
 NS=shop; DEPLOY=web-frontend
-kubectl -n $NS get hpa -o wide | grep -w "$DEPLOY"                    # any HPA on it (KEDA creates one too)
-kubectl -n $NS get scaledobjects.keda.sh -o yaml | grep -B2 -A8 "name: $DEPLOY"   # KEDA objects and their paused annotation
-kubectl -n $NS get vpa -o wide 2>/dev/null | grep -w "$DEPLOY"         # VPA (requests/recreation)
-kubectl get pa -A | grep -w "$DEPLOY"                                 # another PredictiveAutoscaler
+kubectl -n $NS get hpa -o wide | grep -w "$DEPLOY"
+kubectl -n $NS get scaledobjects.keda.sh -o yaml | grep -B2 -A8 "name: $DEPLOY"
+kubectl -n $NS get vpa -o wide 2>/dev/null | grep -w "$DEPLOY"
+kubectl get pa -A | grep -w "$DEPLOY"
 ```
 After creating it, `kubectl -n $NS describe pa <name>` shows the operator's own view: the `ConflictDetected` and
 `VPAInterference` conditions and their events.
