@@ -150,7 +150,7 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 | `HistoryInsufficient` | The request rate of one day earlier is not known yet. |
 | `EvidenceCollecting` | There are fewer than three days to judge the forecast by. The message says what is missing. |
 | `NoNetBenefit` | On the last days the forecast would have cost more than it saved, or it has cost too much today. It stays out. |
-| `NetBenefit` (True) | The forecast is in use today. |
+| `NetBenefit` (True) | The forecast is in use. |
 
 [More reasons, and what to do](predictive-scaling.md#5-read-the-status).
 

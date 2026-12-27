@@ -333,8 +333,8 @@ minute without a forecast, the reactive rule decides. A forecast adds at most th
 from the Kubernetes API (HTTP 422). It answers 503 while the history is being loaded, and when the Kubernetes API, your
 metrics store or its own volume fails. Or it does not answer at all. The result is the same each time: this decision is
 reactive, `ForecastAvailable` is False, and `PredictionReady` names the reason. A forecast counts only for the minute it
-was asked for, so the operator does not go on with an old one. Pods that a forecast has added leave with the usual waits
-([section 9](#9-scale-down-behaviour-and-headroom)). Failed authentication shows as `Unauthorized`, `Forbidden`,
+was asked for, so the operator does not go on with an old one. Pods that the last one has added leave with the usual waits,
+down to the headroom ([section 9](#9-scale-down-behaviour-and-headroom)). Failed authentication shows as `Unauthorized`, `Forbidden`,
 `AuthUnavailable` or `AuthMisconfigured` ([section 12](#12-security)).
 
 **A slow or silent forecasting service is waited for only within an allowance.** One forecast request waits at most
@@ -406,8 +406,8 @@ Scaling down is deliberately slow and bounded; scaling up is immediate.
 - **Headroom floor:** a scale-down never goes below the count that leaves `behavior.scaleDown.headroomPercent` (default
   10 %) spare capacity at the measured rate. Example: at 798 requests per minute and 2 requests/s (120 rpm) per pod,
   seven pods would run at 95 % of capacity, so eight are kept. While the floor holds, `ScaleDownHeadroom=True`
-  (`Holding`). The floor uses the measured rate only, never the forecast. A decision that uses no forecast keeps no pod for
-  it that only a forecast has added. `0` switches it off.
+  (`Holding`). The floor uses the measured rate only, never the forecast. With `behavior.centralForecast` it keeps no pod
+  that only a forecast has added, once the evidence is against the forecast. `0` switches it off.
 - **Demand memory:** the floor is taken at the highest rate of the last ten minutes, so a short dip between bursts removes
   nothing. It costs replica-time after every peak. `behavior.scaleDown.demandMemorySeconds` changes the time, and `0` takes the
   present rate. After an

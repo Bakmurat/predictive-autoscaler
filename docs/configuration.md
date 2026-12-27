@@ -113,11 +113,14 @@ restart floor bypasses it; a forecast-derived count above the floor still bounds
 
 The headroom adds no pod, it only keeps those that are there. When the demand needs 10.2 pods, 11 run, and that is right:
 the headroom would hold a twelfth, but nothing asks for one. A forecast that asks for 12 once would leave the twelfth there
-until the demand falls, be it for days. So with `behavior.centralForecast`, **a decision that uses no forecast holds no more
-pods for the headroom than the autoscaler would have now without forecasts**: the virtual fleet
-[beside your Deployment](#central-forecast-preview), `virtual_replicas_without` in the ledger. What the highest rate of the
-demand memory needs stays all the same. The operator goes by that fleet only when it has seen the rates of the whole demand
-memory, so not in the ten minutes after a start, a gap or an outage.
+until the demand falls, be it for days. So, on an operator that may use forecasts, **the headroom keeps no pod that only a
+forecast has added while the evidence keeps the forecast out**. It holds no more pods then than the autoscaler would have
+now without forecasts: the virtual fleet [beside your Deployment](#central-forecast-preview), `virtual_replicas_without` in
+the ledger. What the highest rate of the demand memory needs stays all the same. So does every pod that may be there for
+another reason: because somebody else has set the count, because the demand has asked for it in an outage or while
+forecasting was off, or because it was there when the operator started. This rule removes a pod again once the Deployment has
+had no more pods than that fleet. After a change of the settings the fleet begins with the pods that the Deployment has then,
+and a forecast's are among them.
 
 Scale-down then needs
 desired below current **continuously for 5 minutes** and no scale-up in the last 5 minutes (stabilization), at least 2
@@ -562,11 +565,14 @@ coverage trust does not apply to the central value. It has evidence of its own:
   shortageCost × saved` in this comparison, by more than 5 % of yesterday's replica-time without a forecast, it is out:
   `NoNetBenefit`, and the message has the numbers. The virtual fleet with the forecast goes on, so the forecast is in use
   again on the same day when that fleet has saved enough. So on one day a wrong forecast costs about 5 % more than it saves,
-  and the minutes until its last pods have left. The verdict of the next day is formed as above.
-- **The pods of a forecast leave with it.** While a decision uses no forecast, because the day is not allowed, the limit is
-  reached or none has come, the scale-down headroom holds no more pods than the virtual fleet without a forecast has
-  ([decision rule](#decision-rule)). They leave after the usual waits, within minutes. The virtual fleet with the forecast
-  uses every forecast that comes, so in the evidence they stay as long as the headroom says, and count against the forecast.
+  and the minutes until its last pods have left. It can be more on a day on which the forecast is out for some hours and
+  then in use again: what the virtual fleet saves in those hours, your Deployment does not. The verdict of the next day is
+  formed as above.
+- **The pods of a forecast leave with it.** While the evidence keeps the forecast out, because the day is not allowed or the
+  limit is reached, the scale-down headroom keeps no pod that only a forecast has added ([decision rule](#decision-rule)).
+  They leave after the usual waits, within minutes. A forecast that is only missing takes none along: that says nothing
+  against the last one. The virtual fleet with the forecast uses every forecast that comes, so in the evidence they always
+  stay as long as the headroom says, and count against the forecast.
 - `status.centralForecast` shows [the days](#the-evidence-in-the-status), whether the forecast is in use and why. Beside
   the three reasons above there are `NotReleased`, `ForecastMissing`, `RateUnavailable`, `DeadlinePassed`, `NotEvaluated`
   (the target is paused, not there or in another namespace, there is no lead, the configuration is incomplete, the query
@@ -672,10 +678,11 @@ message names the clock, and after a failed request why it failed and when the n
 - **A Deployment that is at 0 replicas for more than a tenth of every day never becomes known**, whatever your store has for
   that time: nobody served the demand then. So its forecast is never used.
 - **A replay takes every forecast as if it had come in time.** When some do not come, the forecast saves less than the
-  replay says. What the operator watched itself keeps it out after a day that lost because of that.
+  replay says. What the operator watched itself keeps it out after a day that lost because of that, and on the same day once
+  the limit is reached.
 - **An operator that restarts often**, every ten minutes to every hour, sees less of what the forecast saves than there is
   when it watches the forecast itself, for it does not know which virtual pods were starting. That can keep a good forecast
-  out on the next day.
+  out on the next day, or on the same one.
 - **What the operator watched itself is forgotten** with other settings, and can be when its clock shows another date for
   two decisions in a row. A forecast that only this kept out is in again then.
 - **While the clocks of the whole cluster and of the metrics store are wrong together, the store records the demand at wrong

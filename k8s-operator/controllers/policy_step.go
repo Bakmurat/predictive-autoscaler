@@ -46,9 +46,9 @@ type policyDecision struct {
 // counterpart here: a virtual fleet has no pods that lose readiness, so the readiness hold (readinessFloor) is not modelled.
 // The evidence leaves the time of such an outage out instead (centralEvidence.look).
 //
-// without is for a decision without a forecast on a target that uses one at other times: the count of the same policy that
-// never uses one (scaleDownFloor; nil: none is known). Only the central forecast has a virtual fleet that knows it
-// (shadowPair), so policy_sim.py, which compares forecasts of the bound, has no such count.
+// without is for a decision in which the pods of a forecast are to leave: the count of the same policy that never uses one
+// (scaleDownFloor; nil: they are not to). Only the central forecast has a virtual fleet that knows it (shadowPair), so
+// policy_sim.py, which compares forecasts of the bound, has no such count.
 func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyParams, current int32, rpm, upperRPS *float64, without *int32) policyDecision {
 	d := policyDecision{}
 	measured := rpm != nil

@@ -67,7 +67,8 @@ func (m *demandMemory) peak(now time.Time) (rpm float64, complete bool) {
 //
 // The headroom adds no pod, it only keeps those that are there, for as long as the demand does not fall. So a pod that a
 // forecast has added would stay for days after its forecast. without is the count that the same policy has now without any
-// forecast, for a decision that uses none (nil: it does, or that count is not known): the headroom holds no more than that.
+// forecast, for when the pods of a forecast are to leave (nil: they are not, or there are none): the headroom holds no more
+// than that.
 //
 // Shared by Reconcile and the replay harness. The caller has remembered the measured rate of this decision already.
 func scaleDownFloor(m *demandMemory, now time.Time, rpm, perPodRPM float64, headroomPercent, current, maxReplicas int32, without *int32) int32 {

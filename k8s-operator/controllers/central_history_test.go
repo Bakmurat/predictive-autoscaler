@@ -74,9 +74,9 @@ func disturbed(h *centralHistory, seed int64) (*centralHistory, []bool) {
 
 // replayLive is what an operator compares live that decides on the points of a recording from its first midnight on, with minReplicas virtual
 // pods and without a forecast on the first day: every day of it, and the outages that it saw. These are the points at which half of the pods are out
-// (nil: none). seen is called after each decision (nil: never). With target the fleet with the forecast is the target: it gets only the forecasts
-// that are used, and gives the pods of a forecast back without one.
-func replayLive(h *centralHistory, period int64, out []bool, target bool, seen func(i int, e *centralEvidence)) ([]centralDay, timeSpans) {
+// (nil: none). seen is called after each decision (nil: never). With leave the fleet with the forecast stands for the target, and these are the points at
+// which the evidence allows it none.
+func replayLive(h *centralHistory, period int64, out, leave []bool, seen func(i int, e *centralEvidence)) ([]centralDay, timeSpans) {
 	c := *h
 	c.Base = slices.Clone(h.Base)
 	clear(c.Base[:((h.Start+86399)/86400*86400+86400-h.Start)/h.Interval])
@@ -86,9 +86,9 @@ func replayLive(h *centralHistory, period int64, out []bool, target bool, seen f
 		ts := l.at(i)
 		if e == nil && ts%86400 == 0 {
 			e = l.fleets(historyPolicy.Min)
-			e.fleets.asTarget = target
 		}
 		if e != nil && ts%period == 0 {
+			e.fleets.leave = leave != nil && leave[i]
 			if l.decision(e, i, out != nil && out[i]); seen != nil {
 				seen(i, e)
 			}
@@ -118,10 +118,10 @@ func TestReplayEqualsLiveComparison(t *testing.T) {
 			}
 			h, out = between(h, replayAt(begin).Unix(), replayAt(9*1440+begin+599).Unix()), out[begin:]
 			spent := make([]centralRecord, len(h.RPS)) // since midnight, as the first operator sees it at a decision
-			left, outages := replayLive(h, period, out, false, func(i int, e *centralEvidence) {
+			left, outages := replayLive(h, period, out, nil, func(i int, e *centralEvidence) {
 				spent[i] = recordOf(e.live, utcDate(time.Unix(h.Start+int64(i)*h.Interval, 0)))
 			})
-			all, _ := replayLive(h, period, nil, false, nil)
+			all, _ := replayLive(h, period, nil, nil, nil)
 			var want []centralDay
 			for _, d := range all {
 				a, b := recordOf(left, d.date), d.centralRecord
@@ -137,7 +137,7 @@ func TestReplayEqualsLiveComparison(t *testing.T) {
 				t.Errorf("seed %d, every %d s: replayed\n%+v\nlive, from %s on\n%+v", seed, period, days, first, want)
 			}
 
-			past, used, reasons := &centralEvidence{days: want}, *h, map[string]string{}
+			past, used, leave, reasons := &centralEvidence{days: want}, *h, make([]bool, len(h.RPS)), map[string]string{}
 			used.Base = slices.Clone(h.Base)
 			for i := range h.Base {
 				at := time.Unix(h.Start+int64(i)*h.Interval, 0)
@@ -147,14 +147,14 @@ func TestReplayEqualsLiveComparison(t *testing.T) {
 				yesterday := recordOf(want, utcDate(at.AddDate(0, 0, -1)))
 				tooMuch := 20*(math.Ceil(spent[i].extra)-cost*math.Floor(spent[i].saved)) > yesterday.replicaTime
 				if reasons[utcDate(at)] != "NetBenefit" || tooMuch {
-					used.Base[i] = nil
+					used.Base[i], leave[i] = nil, true
 				}
 				if reasons[utcDate(at)] == "NetBenefit" && tooMuch {
 					seen["decisions without a forecast that has cost too much"]++
 				}
 			}
 			var shown []autoscalerv1alpha1.CentralForecastHistoryDay
-			gated, _ := replayLive(&used, period, out, true, nil)
+			gated, _ := replayLive(&used, period, out, leave, nil)
 			for _, d := range gated {
 				seen[reasons[d.date]]++
 				round := func(v float64) int64 { return int64(math.Round(v)) }
@@ -229,7 +229,7 @@ func TestReplayOfTheServicesAnswer(t *testing.T) {
 		t.Fatalf("only %d forecasts to compare", defined)
 	}
 	days, report := h.replay(historyRun(120, nil), 60)
-	live, _ := replayLive(h, 120, nil, false, nil)
+	live, _ := replayLive(h, 120, nil, nil, nil)
 	if len(days) != 7 || len(live) != 7 {
 		t.Fatalf("days: replayed %+v, live %+v", days, live)
 	}

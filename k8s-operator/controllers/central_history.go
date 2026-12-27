@@ -95,7 +95,7 @@ func decodeCentralHistory(raw []byte, b v2Binding, recipe string) (*centralHisto
 
 // centralRun is one way to replay a recording: with this policy, and without a rate in the outages. For the evidence each forecast is used
 // (allowed is nil). In the report the fleet with the forecast stands for the target: allowed says whether the decision at a point of the recording
-// may use its forecast, and without one the pods that a forecast has added leave.
+// may use its forecast, and when it may not, the pods that a forecast has added leave.
 type centralRun struct {
 	p       policyParams
 	startup time.Duration
@@ -114,7 +114,7 @@ func (h *centralHistory) run(c centralRun) (days []centralDay, today []centralRe
 	first := now.Unix()
 	second := first + 86400
 	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
-	fleets := shadowPair{without: newShadowFleet(now, c.p.Min), with: newShadowFleet(now, c.p.Min), asTarget: c.allowed != nil}
+	fleets := shadowPair{without: newShadowFleet(now, c.p.Min), with: newShadowFleet(now, c.p.Min)}
 	today = make([]centralRecord, len(h.RPS))
 	for i := range h.RPS {
 		t := h.Start + int64(i)*h.Interval
@@ -146,7 +146,8 @@ func (h *centralHistory) run(c centralRun) (days []centralDay, today []centralRe
 			days[len(days)-1].add(fleets.pass(last, now, rpm, c.p))
 		}
 		today[i] = recordOf(days, utcDate(now))
-		if (c.allowed == nil || c.allowed(i, now)) && t >= second { // asked for the first day, too: the report has its verdict
+		fleets.leave = c.allowed != nil && !c.allowed(i, now) // asked for the first day, too: the report has its verdict
+		if !fleets.leave && t >= second {
 			forecast = h.Base[i]
 		}
 		fleets.decide(r, c.p, c.startup, rpm, forecast)
@@ -168,7 +169,6 @@ func (c centralRecord) worse(all centralRecord) centralRecord {
 // the fleets that it shrinks are short when the pods are back, which looks like something that the forecast saved. So the days are
 // replayed without and with the rates of the outages, and of each day the smaller saving and the larger cost of the two count.
 func (h *centralHistory) replay(c centralRun, cost int32) ([]centralDay, *autoscalerv1alpha1.CentralForecastHistory) {
-	c.allowed = nil
 	days, today := h.run(c) // the operator's own comparison has no rate in an outage either
 	if len(c.outages) > 0 {
 		left, all := days, c

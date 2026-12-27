@@ -83,6 +83,8 @@ type scaleState struct {
 	windowDue          bool      // True after the target could not serve, or may not have: the next scale-down waits the window, override or not
 	demand             demandMemory
 	asked              []askedCount // what the decisions of the last scaleDownStabilization asked for
+	left               int32        // the count after the last decision
+	forecasts          bool         // every pod that the target has more than the policy without forecasts is one that a forecast has added (tell)
 	// The state belongs to one mode and one target object: it is reset when either changes, so hypothetical
 	// (Recommend-mode) history never carries into Active mode and a re-created target starts clean. Its
 	// signal-dependent part also belongs to one compiled query (signal = its hash) and restarts when that changes.
@@ -113,6 +115,19 @@ func (s *scaleState) ask(now time.Time, n int32) {
 	s.asked = append(slices.DeleteFunc(s.asked, func(a askedCount) bool {
 		return a.at.After(now) || now.Sub(a.at) >= scaleDownStabilization
 	}), askedCount{now, n})
+}
+
+// tell notes whose the pods are that the target has more than the policy without forecasts (without; nil: it does not decide now). They are a forecast's
+// once the target had no more than that: from then on both decide on the same rates, and nothing but a forecast tells them apart. That ends when somebody
+// else sets the count, and when the target needs more pods in a decision that the other one does not make. When in doubt they are not a forecast's,
+// and the headroom keeps them.
+func (s *scaleState) tell(current, desired int32, without *int32) {
+	switch {
+	case without != nil && current <= *without:
+		s.forecasts = true
+	case current != s.left, without == nil && desired > current:
+		s.forecasts = false
+	}
 }
 
 // wrote starts the timers of a write from one count to another at now: after it was applied, and also when its outcome is not
@@ -944,6 +959,13 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	state.ask(r.now(), desiredReplicas)
+	var without *int32
+	if central != nil {
+		without = central.without
+	}
+	if state.tell(currentReplicas, desiredReplicas, without); central == nil || !central.leave || !state.forecasts {
+		without = nil // the headroom keeps what it keeps for any other pod
+	}
 
 	// --- APPLY SCALING ---
 	// Recommend mode: the decision is complete and recorded, nothing is written and no scale history is advanced.
@@ -996,10 +1018,6 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		headroomPct = autoscaler.Spec.ScaleDownHeadroomPercent()
 		floor := int32(0)
 		if needMeasured { // an unmeasured rate or a missing capacity gives no floor and records none
-			var without *int32
-			if central != nil {
-				without = central.without
-			}
 			floor = scaleDownFloor(&state.demand, r.now(), currentRPM, capacityRPM, headroomPct, currentReplicas,
 				autoscaler.Spec.MaxReplicas, without)
 			dec.ScaleDownHeadroomFloor = &floor
@@ -1059,6 +1077,9 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 		r.recordDecision(dec, action, currentReplicas)
 		stabilized = currentReplicas
+	}
+	if state.left = currentReplicas; applied > 0 {
+		state.left = applied
 	}
 
 	// Update status

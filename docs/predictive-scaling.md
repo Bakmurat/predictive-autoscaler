@@ -345,7 +345,7 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 
 | Reason of `PredictionReady` | Means | What to do |
 |---|---|---|
-| `NetBenefit` | **The forecast is in use today.** In Recommend mode it raises only the recommendation. | Nothing. |
+| `NetBenefit` | **The forecast is in use.** In Recommend mode it raises only the recommendation. | Nothing. |
 | `EvidenceCollecting` | Fewer than three of the last seven complete UTC days count, or yesterday is not known. A day is known when it was measured for at least 90 %, and it counts when it also had a forecast for at least half of the day. | Wait. The message lists what the last three days lack, or says why your recorded days cannot be replayed. After a change of the settings it passes within minutes, and so it does when the message says that there is no evidence yet although there was some: the operator ended while it asked for the recording, or its clock went back. Then compare the clocks of your nodes. If hours are missing every day, the query answers nothing at those times: run its parts for such an hour (section 3). A Deployment that is at 0 replicas for more than a tenth of every day stays here for good. |
 | `NoNetBenefit` | The forecast would have cost more than it saved, over the last week, or yesterday alone lost more than 1 % of the pod time, or today it has cost too much so far (5 % of a day's pod time). | Nothing has to be done: the reactive rule scales. Look at the days below. |
 | `NotReleased` | It would pay, but the operator may not use it. | Set `operator.useCentralForecast: true` and upgrade the release. The evidence stays. |
@@ -472,8 +472,8 @@ kubectl --kubeconfig <file> --context <context> -n shop describe pa web-pa
 With the next decision, within a minute, `ScalingActive=True` says that the operator may write. The events `ScaledUp`
 and `ScaledDown` show each change. Pods are added at once. They are removed slowly, and not in the first ten minutes
 after the switch. After a fall the operator keeps 10 % spare capacity (`ScaleDownHeadroom=True`), so the count can stay
-a little above `Calculated`. It does not do that for pods that only a forecast has asked for: they leave when the forecast
-is out. The evidence collected in Recommend mode stays valid.
+a little above `Calculated`. It does not do that for pods that only a forecast has added: they leave when the evidence keeps
+the forecast out. The evidence collected in Recommend mode stays valid.
 
 **Switch the alerts on** before you rely on it. With the Prometheus Operator, add this to `my-values.yaml` and upgrade
 the release. The `networkPolicy` block is the one from section 4 with `metricsFrom` added: put it in the place of the
@@ -639,7 +639,8 @@ latency and CPU, and measure the capacity again.
   kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type merge -p '{"spec":{"prediction":{"enabled":false}}}'
   ```
 
-  For every autoscaler at once, set `operator.useCentralForecast: false` and upgrade the release.
+  For every autoscaler at once, set `operator.useCentralForecast: false` and upgrade the release. Pods that a forecast has
+  added before can stay until the demand falls.
 - **Go back to the HPA or KEDA.** Set `mode: Recommend` first. Then apply the saved HPA, or remove the pause from the
   ScaledObject.
 - **Uninstall** as described in the [user guide](user-guide.md#14-uninstalling-safely). The CRD, your autoscalers and

@@ -127,8 +127,8 @@ spec:
                           where capacity is the per-replica capacity (spec.metrics.requests.capacityPerReplica or targetRPS), so the
                           smallest count it scales down to is ceil(rate / (capacity x (1 - headroom/100))). It prevents
                           oscillation at a replica boundary (a scale-down that the next small rise undoes). Scale-up is unaffected.
-                          With spec.behavior.centralForecast, a decision that uses no forecast keeps no more replicas for it than the policy
-                          without forecasts has then: what a forecast has added leaves again.
+                          With spec.behavior.centralForecast, it keeps no replica that only a forecast has added while the evidence keeps the
+                          forecast out.
                           0 disables it. Default 10.
                         format: int32
                         maximum: 99
