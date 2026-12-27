@@ -472,7 +472,8 @@ kubectl --kubeconfig <file> --context <context> -n shop describe pa web-pa
 With the next decision, within a minute, `ScalingActive=True` says that the operator may write. The events `ScaledUp`
 and `ScaledDown` show each change. Pods are added at once. They are removed slowly, and not in the first ten minutes
 after the switch. After a fall the operator keeps 10 % spare capacity (`ScaleDownHeadroom=True`), so the count can stay
-a little above `Calculated`. The evidence collected in Recommend mode stays valid.
+a little above `Calculated`. It does not do that for pods that only a forecast has asked for: they leave when the forecast
+is out. The evidence collected in Recommend mode stays valid.
 
 **Switch the alerts on** before you rely on it. With the Prometheus Operator, add this to `my-values.yaml` and upgrade
 the release. The `networkPolicy` block is the one from section 4 with `metricsFrom` added: put it in the place of the

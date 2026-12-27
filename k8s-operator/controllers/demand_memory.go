@@ -61,26 +61,29 @@ func (m *demandMemory) peak(now time.Time) (rpm float64, complete bool) {
 }
 
 // scaleDownFloor is the smallest count a scale-down may reach at the measured rate: the headroom floor, taken at the
-// remembered peak when the demand memory is on (with headroom 0, the plain need at that peak). While the memory does not
+// remembered peak when the demand memory is on, and never below the plain need at that peak. While the memory does not
 // span its window yet, a higher recent rate cannot be ruled out: the floor is the current count. Never above
-// maxReplicas, so a lowered maximum still takes effect. Shared by Reconcile and the replay harness. The caller has
-// remembered the measured rate of this decision already.
-func scaleDownFloor(m *demandMemory, now time.Time, rpm, perPodRPM float64, headroomPercent, current, maxReplicas int32) int32 {
-	if m.window <= 0 {
-		return headroomFloor(rpm, perPodRPM, headroomPercent, maxReplicas)
-	}
-	peak, complete := m.peak(now)
-	floor := current
-	if complete {
-		if headroomPercent > 0 {
-			return headroomFloor(peak, perPodRPM, headroomPercent, maxReplicas)
+// maxReplicas, so a lowered maximum still takes effect.
+//
+// The headroom adds no pod, it only keeps those that are there, for as long as the demand does not fall. So a pod that a
+// forecast has added would stay for days after its forecast. without is the count that the same policy has now without any
+// forecast, for a decision that uses none (nil: it does, or that count is not known): the headroom holds no more than that.
+//
+// Shared by Reconcile and the replay harness. The caller has remembered the measured rate of this decision already.
+func scaleDownFloor(m *demandMemory, now time.Time, rpm, perPodRPM float64, headroomPercent, current, maxReplicas int32, without *int32) int32 {
+	peak, need := rpm, int32(0)
+	if m.window > 0 {
+		var complete bool
+		if peak, complete = m.peak(now); !complete {
+			return min(current, maxReplicas)
 		}
-		floor = boundedReplicas(math.Ceil(peak / perPodRPM))
+		need = min(boundedReplicas(math.Ceil(peak/perPodRPM)), maxReplicas)
 	}
-	if floor > maxReplicas {
-		floor = maxReplicas
+	floor := headroomFloor(peak, perPodRPM, headroomPercent, maxReplicas)
+	if without != nil {
+		floor = min(floor, *without)
 	}
-	return floor
+	return max(floor, need)
 }
 
 // headroomRate names the rate the scale-down floor was taken at, for the ScaleDownHeadroom condition.

@@ -996,8 +996,12 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		headroomPct = autoscaler.Spec.ScaleDownHeadroomPercent()
 		floor := int32(0)
 		if needMeasured { // an unmeasured rate or a missing capacity gives no floor and records none
+			var without *int32
+			if central != nil {
+				without = central.without
+			}
 			floor = scaleDownFloor(&state.demand, r.now(), currentRPM, capacityRPM, headroomPct, currentReplicas,
-				autoscaler.Spec.MaxReplicas)
+				autoscaler.Spec.MaxReplicas, without)
 			dec.ScaleDownHeadroomFloor = &floor
 			if peak, _ := state.demand.peak(r.now()); state.demand.window > 0 {
 				dec.ScaleDownDemandPeakRPM = &peak

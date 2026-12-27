@@ -144,14 +144,15 @@ type CentralForecastStatus struct {
 	// +optional
 	VirtualReplicasWithForecast int32 `json:"virtualReplicasWithForecast,omitempty"`
 	// History is the report of the last replay: what the forecast would have done on the recorded days, used only on those that the
-	// verdict allows. Absent until the first replay, and while the operator asks for the recording.
+	// verdict allows, and there only while it has not cost too much. Absent until the first replay, and while the operator asks for
+	// the recording.
 	// +optional
 	History *CentralForecastHistory `json:"history,omitempty"`
 }
 
 // CentralForecastHistory replays the recorded demand of the last spec.prediction.historyDays days, from the first UTC midnight in them
 // on, as if the operator had run then: per UTC day, the policy without a forecast beside the policy that uses the central forecast
-// only on the days the evidence before them allows.
+// only on the days the evidence before them allows, and on these not while it has cost too much since midnight.
 // The replay applies today's capacity, bounds and startup delay to every day, to settled samples of the served traffic
 // the query selects, and knows no failed or late forecast. A shortageCost chosen after reading it is fitted to its days.
 type CentralForecastHistory struct {
@@ -184,7 +185,7 @@ type CentralForecastHistoryDay struct {
 	Reason string `json:"reason"`
 	// MeasuredSeconds is the compared time: a request rate is recorded, and the operator saw no outage.
 	MeasuredSeconds int64 `json:"measuredSeconds"`
-	// ForecastUsedSeconds is the part of it in which the forecast was allowed and there was one.
+	// ForecastUsedSeconds is the part of it in which there was a forecast and it was used.
 	ForecastUsedSeconds int64 `json:"forecastUsedSeconds"`
 	// ShortageSeconds is the shortage without a forecast, in replica-seconds.
 	ShortageSeconds int64 `json:"shortageSeconds"`
@@ -227,6 +228,8 @@ type ScaleDownBehavior struct {
 	// where capacity is the per-replica capacity (spec.metrics.requests.capacityPerReplica or targetRPS), so the
 	// smallest count it scales down to is ceil(rate / (capacity x (1 - headroom/100))). It prevents
 	// oscillation at a replica boundary (a scale-down that the next small rise undoes). Scale-up is unaffected.
+	// With spec.behavior.centralForecast, a decision that uses no forecast keeps no more replicas for it than the policy
+	// without forecasts has then: what a forecast has added leaves again.
 	// 0 disables it. Default 10.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=99

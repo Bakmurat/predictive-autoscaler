@@ -109,7 +109,17 @@ seconds when decisions are one minute apart, 750 when they are five), because th
 inside a shorter gap is not remembered.
 The floor uses the measured rate only, never the forecast. It is applied after the forecast adjustments (the
 sanity check and the overestimate cap) and before the scale-down holds, so neither the overestimate override nor the
-restart floor bypasses it; a forecast-derived count above the floor still bounds the scale-down. Scale-down then needs
+restart floor bypasses it; a forecast-derived count above the floor still bounds the scale-down.
+
+The headroom adds no pod, it only keeps those that are there. When the demand needs 10.2 pods, 11 run, and that is right:
+the headroom would hold a twelfth, but nothing asks for one. A forecast that asks for 12 once would leave the twelfth there
+until the demand falls, be it for days. So with `behavior.centralForecast`, **a decision that uses no forecast holds no more
+pods for the headroom than the autoscaler would have now without forecasts**: the virtual fleet
+[beside your Deployment](#central-forecast-preview), `virtual_replicas_without` in the ledger. What the highest rate of the
+demand memory needs stays all the same. The operator goes by that fleet only when it has seen the rates of the whole demand
+memory, so not in the ten minutes after a start, a gap or an outage.
+
+Scale-down then needs
 desired below current **continuously for 5 minutes** and no scale-up in the last 5 minutes (stabilization), at least 2
 minutes since the previous scale-down (cooldown), and then removes at most `max(ceil(10 % × current), 2)` pods per step,
 never below the highest count that a decision of the last 5 minutes asked for within the present `maxReplicas`. So when a
@@ -552,7 +562,11 @@ coverage trust does not apply to the central value. It has evidence of its own:
   shortageCost × saved` in this comparison, by more than 5 % of yesterday's replica-time without a forecast, it is out:
   `NoNetBenefit`, and the message has the numbers. The virtual fleet with the forecast goes on, so the forecast is in use
   again on the same day when that fleet has saved enough. So on one day a wrong forecast costs about 5 % more than it saves,
-  and the pods that it has asked for last, which leave as slowly as all others. The verdict of the next day is formed as above.
+  and the minutes until its last pods have left. The verdict of the next day is formed as above.
+- **The pods of a forecast leave with it.** While a decision uses no forecast, because the day is not allowed, the limit is
+  reached or none has come, the scale-down headroom holds no more pods than the virtual fleet without a forecast has
+  ([decision rule](#decision-rule)). They leave after the usual waits, within minutes. The virtual fleet with the forecast
+  uses every forecast that comes, so in the evidence they stay as long as the headroom says, and count against the forecast.
 - `status.centralForecast` shows [the days](#the-evidence-in-the-status), whether the forecast is in use and why. Beside
   the three reasons above there are `NotReleased`, `ForecastMissing`, `RateUnavailable`, `DeadlinePassed`, `NotEvaluated`
   (the target is paused, not there or in another namespace, there is no lead, the configuration is incomplete, the query
@@ -772,7 +786,8 @@ example (invented numbers):
 
 - A **judged day** is a known UTC day with at least three days of evidence in the week before it and a known day right
   before it. Each day is judged on those days alone, as live, so the report has no hindsight.
-- The shortage is given without the forecast and with it. The forecast counts only on the days it was allowed.
+- The shortage is given without the forecast and with it. The forecast counts only on the days it was allowed, and there
+  not while it had cost too much since midnight. While it is not used, the pods that it has added leave, as live.
 - The last part is the break-even price: from this `shortageCost` on, the forecast would have saved more than it cost,
   had it been used on every judged day. It is left out when it saved nothing.
 - `too little to judge: ...` says how many of the days are known and what a judged day needs.
@@ -781,8 +796,8 @@ example (invented numbers):
   and `...WithForecastSeconds`.
 - `from` is the first recorded rate and `to` the end of the replay; `shortageCost` and `startupDelaySeconds` are what it
   was judged with.
-- The report's days are the ones of the evidence and those before them. But in the report the forecast is used only on the
-  days on which it was allowed, and in `status.centralForecast.days` always. The verdict takes the latter.
+- The report's days are the ones of the evidence and those before them. But in the report the forecast is used only when it
+  is allowed, and in `status.centralForecast.days` always. The verdict takes the latter.
 
 **What a replay assumes.** It applies today's capacity, bounds, caps and startup delay to every past day. It reads
 settled samples, also those that were stored late, while a live decision reads the rate seconds after it was scraped, and

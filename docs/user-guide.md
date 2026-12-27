@@ -406,7 +406,8 @@ Scaling down is deliberately slow and bounded; scaling up is immediate.
 - **Headroom floor:** a scale-down never goes below the count that leaves `behavior.scaleDown.headroomPercent` (default
   10 %) spare capacity at the measured rate. Example: at 798 requests per minute and 2 requests/s (120 rpm) per pod,
   seven pods would run at 95 % of capacity, so eight are kept. While the floor holds, `ScaleDownHeadroom=True`
-  (`Holding`). The floor uses the measured rate only, never the forecast. `0` switches it off.
+  (`Holding`). The floor uses the measured rate only, never the forecast. A decision that uses no forecast keeps no pod for
+  it that only a forecast has added. `0` switches it off.
 - **Demand memory:** the floor is taken at the highest rate of the last ten minutes, so a short dip between bursts removes
   nothing. It costs replica-time after every peak. `behavior.scaleDown.demandMemorySeconds` changes the time, and `0` takes the
   present rate. After an

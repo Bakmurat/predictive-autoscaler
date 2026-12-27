@@ -426,6 +426,7 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 		"centralEvidence.decided": "the time over a restart is not compared",
 		"centralRecord.shortage":  "it is the report's",
 		"shadowPair.hadForecast":  "the time over a restart is not compared",
+		"shadowPair.asTarget":     "it is the report's: live the target itself is there",
 		"shadowPair.measured":     "nobody knows which pods of the two were starting, as after a long time without a rate",
 		"shadowFleet.ready":       "all pods are, but for those that the fleet with the forecast has more: they start anew",
 		"shadowFleet.starting":    "the same",

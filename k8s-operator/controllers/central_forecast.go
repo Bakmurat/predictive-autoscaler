@@ -32,6 +32,10 @@ import (
 // never mixed. The live one cannot let a forecast in: it only keeps it out, on the day after one that it saw and that lost,
 // and today while the forecast has cost much more than it saved since midnight (overspent).
 //
+// While a decision uses no forecast, the target gives back what a forecast has added: the scale-down headroom keeps no more pods
+// than the virtual fleet without a forecast has then (centralOutcome.without). The fleet of the evidence uses every forecast, so this
+// changes nothing in the evidence.
+//
 // This bounds the harm of a bad forecast, within a day and from one day to the next; it does not prove a forecast right.
 // Shortage is a capacity proxy (demand above ready capacity), not latency.
 
@@ -151,12 +155,23 @@ func (f *shadowFleet) scale(now time.Time, target int32, startup time.Duration) 
 	f.count = target
 }
 
+// known is the count of a fleet that has just decided on a rate. It is nil until its demand memory spans its window: a target may remember a higher
+// rate that this fleet has not seen, because the operator did not decide then or the target was in an outage.
+func (f *shadowFleet) known(now time.Time) *int32 {
+	if _, complete := f.state.demand.peak(now); f.state.demand.window > 0 && !complete {
+		return nil
+	}
+	count := f.count
+	return &count
+}
+
 // shadowPair are the two virtual targets that are compared: the policy without a forecast and the one with it. There is a pair in every replay,
 // and the live one beside the real target: what the rule asks for without a forecast is in the ledger at the moment of each decision.
 type shadowPair struct {
 	without, with shadowFleet
 	hadForecast   bool      // at the previous decision
 	measured      time.Time // the last decision with a rate (zero: none that these pods are from)
+	asTarget      bool      // the one with the forecast stands for the target, which gives the pods of a forecast back without one (scaleDownFloor)
 }
 
 // resume goes on after a time without a rate, for nobody knows what the two would have done in it, and live after a restart or a clock that
@@ -196,8 +211,12 @@ func (s *shadowPair) decide(r *PredictiveAutoscalerReconciler, p policyParams, s
 	if rpm != nil {
 		s.measured = now
 	}
-	s.without.scale(now, r.policyStep(&s.without.state, p, s.without.count, rpm, nil).Applied, startup)
-	s.with.scale(now, r.policyStep(&s.with.state, p, s.with.count, rpm, forecast).Applied, startup)
+	s.without.scale(now, r.policyStep(&s.without.state, p, s.without.count, rpm, nil, nil).Applied, startup)
+	var without *int32
+	if s.asTarget && rpm != nil && forecast == nil {
+		without = s.without.known(now)
+	}
+	s.with.scale(now, r.policyStep(&s.with.state, p, s.with.count, rpm, forecast, without).Applied, startup)
 	s.hadForecast = forecast != nil
 }
 
@@ -623,6 +642,7 @@ type centralOutcome struct {
 	Use            bool
 	Reason, Detail string
 	BaseRPS        *float64         // the usable central forecast of this decision
+	without        *int32           // without one: how many pods the policy has that never uses any (nil: not known; scaleDownFloor)
 	evidence       *centralEvidence // never nil
 	policy         *policyParams    // what the recorded demand is to be replayed with
 	shortageCost   int32            // the price that the evidence was judged at
@@ -812,6 +832,8 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	c.Detail = r.centralDetail(c.Detail)
 	if c.Use {
 		c.BaseRPS = base
+	} else if rpm != nil && !e.outage { // in an outage that fleet only holds, whatever the demand is
+		c.without = e.fleets.without.known(now)
 	}
 	c.asking = refusal == "" && e.replayDue(now, out, cost)
 	return c

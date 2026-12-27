@@ -56,7 +56,8 @@ type decisionRecord struct {
 	AppliedReplicas    int32    `json:"applied_replicas"`
 	Action             string   `json:"action"` // scale_up|scale_down|hold_stabilizing|hold_cooldown|hold_recent_decision|hold_headroom|hold_not_ready|at_target|keep_current|scale_error|recommend|conflict_hold|target_not_allowed|guard_abort|paused
 	// ScaleDownHeadroomFloor is the smallest count that keeps spec.behavior.scaleDown.headroomPercent of spare capacity at
-	// the measured rate (Active scale-down decisions only; absent otherwise).
+	// the measured rate (Active scale-down decisions only; absent otherwise). In a decision without the central forecast it is no
+	// more than the policy without forecasts has (v2.central.virtual_replicas_without), or what that peak needs.
 	ScaleDownHeadroomFloor *int32 `json:"scale_down_headroom_floor,omitempty"`
 	// ScaleDownDemandPeakRPM is the highest rate in the demand memory the floor was taken at (only with
 	// spec.behavior.scaleDown.demandMemorySeconds above 0).

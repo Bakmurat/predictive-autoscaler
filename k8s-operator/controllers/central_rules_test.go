@@ -150,7 +150,7 @@ func (f *ruledFleets) anew(now time.Time, startup int64) (more bool) {
 func (f *ruledFleets) decide(r *PredictiveAutoscalerReconciler, p policyParams, startup int64, rpm, forecast *float64) {
 	now := r.now().Unix()
 	for i, forecast := range []*float64{nil, forecast} {
-		n := int(r.policyStep(&f.state[i], p, int32(len(f.pods[i])), rpm, forecast).Applied)
+		n := int(r.policyStep(&f.state[i], p, int32(len(f.pods[i])), rpm, forecast, nil).Applied)
 		for len(f.pods[i]) < n {
 			f.pods[i] = append(f.pods[i], now+startup)
 		}

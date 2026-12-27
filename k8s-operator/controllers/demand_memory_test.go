@@ -118,22 +118,34 @@ func TestScaleDownFloor(t *testing.T) {
 		}
 		return &demandMemory{samples: []demandSample{{now, peak}}, since: since, window: 600 * time.Second}
 	}
+	n := int32Ptr
 	for name, tc := range map[string]struct {
 		m                      *demandMemory
 		headroom, current, max int32
+		without                *int32 // the count of the policy without forecasts, in a decision that uses none
 		want                   int32
 	}{
-		"off: the headroom floor at the current rate": {&demandMemory{}, 10, 9, 12, 2},
-		"off, no headroom: no floor":                  {&demandMemory{}, 0, 9, 12, 0},
-		"peak with headroom":                          {mem(2700, true), 10, 9, 12, 5},
-		"peak above a boundary with headroom":         {mem(2701, true), 10, 9, 12, 6},
-		"peak without headroom":                       {mem(2701, true), 0, 9, 12, 5},
-		"peak capped at the maximum":                  {mem(60000, true), 10, 9, 7, 7},
-		"peak without headroom capped":                {mem(60000, true), 0, 9, 7, 7},
-		"incomplete: the current count":               {mem(600, false), 10, 9, 12, 9},
-		"incomplete: a lowered maximum still applies": {mem(600, false), 10, 9, 7, 7},
+		"off: the headroom floor at the current rate": {&demandMemory{}, 10, 9, 12, nil, 2},
+		"off, no headroom: no floor":                  {&demandMemory{}, 0, 9, 12, nil, 0},
+		"peak with headroom":                          {mem(2700, true), 10, 9, 12, nil, 5},
+		"peak above a boundary with headroom":         {mem(2701, true), 10, 9, 12, nil, 6},
+		"peak without headroom":                       {mem(2701, true), 0, 9, 12, nil, 5},
+		"peak capped at the maximum":                  {mem(60000, true), 10, 9, 7, nil, 7},
+		"peak without headroom capped":                {mem(60000, true), 0, 9, 7, nil, 7},
+		"incomplete: the current count":               {mem(600, false), 10, 9, 12, nil, 9},
+		"incomplete: a lowered maximum still applies": {mem(600, false), 10, 9, 7, nil, 7},
+
+		"without forecasts there are fewer than the headroom asks for": {mem(2701, true), 10, 9, 12, n(5), 5},
+		"there are as many": {mem(2701, true), 10, 9, 12, n(6), 6},
+		"there are more":    {mem(2701, true), 10, 9, 12, n(8), 6},
+		"there are fewer than the peak of the last minutes needs":          {mem(2701, true), 10, 9, 12, n(4), 5},
+		"no headroom: the peak alone counts":                               {mem(2701, true), 0, 9, 12, n(4), 5},
+		"above the maximum":                                                {mem(60000, true), 10, 9, 7, n(20), 7},
+		"incomplete: what the others have does not matter":                 {mem(600, false), 10, 9, 12, n(2), 9},
+		"off: fewer than the headroom at the current rate asks for":        {&demandMemory{}, 40, 9, 12, n(2), 2},
+		"off: the need at the current rate is the decision's, not a floor": {&demandMemory{}, 10, 9, 12, n(1), 1},
 	} {
-		if got := scaleDownFloor(tc.m, now, 1000, 600, tc.headroom, tc.current, tc.max); got != tc.want {
+		if got := scaleDownFloor(tc.m, now, 1000, 600, tc.headroom, tc.current, tc.max, tc.without); got != tc.want {
 			t.Errorf("%s: floor %d, want %d", name, got, tc.want)
 		}
 	}

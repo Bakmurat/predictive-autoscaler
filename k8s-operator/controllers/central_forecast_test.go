@@ -561,7 +561,8 @@ func TestAGapWithoutARateSavesNothing(t *testing.T) {
 			h.RPS, h.Base = append(h.RPS, rps), append(h.Base, f64(50))
 		}
 		saved := 0.0
-		for _, d := range h.run(centralRun{p: pairPolicy, startup: 90 * time.Second, period: 60, allowed: func(time.Time) bool { return true }}) {
+		days, _ := h.run(centralRun{p: pairPolicy, startup: 90 * time.Second, period: 60})
+		for _, d := range days {
 			saved += d.saved
 		}
 		check("in a replay", false, saved)

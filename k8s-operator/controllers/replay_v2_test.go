@@ -24,7 +24,8 @@ import (
 // Input JSON: {"min":1,"max":12,"capacity_rpm":600,"headroom_percent":10,"max_extra_replicas":2,"max_extra_percent":50,
 //              "steps":[{"t":"RFC3339","rpm":3000,"upper_rps":42.5}, ...]}
 // rpm null = the rate could not be measured (hold); upper_rps null = no eligible forecast (reactive only).
-// Optional: demand_memory_seconds, and with it decision_interval_seconds, the time between two decisions (default 60).
+// Optional: demand_memory_seconds, and with it decision_interval_seconds, the time between two decisions (default 60). In a
+// step, without: with the central forecast, in a decision that does not use it, the virtual_replicas_without of the ledger.
 // When every step's t is RFC3339 the scale-down holds (post-upscale stabilization, below-current window, cooldown) run
 // exactly on those step times (the reconciler's injected clock, which Reconcile's holds read too); otherwise t is a
 // label and the steps are instantaneous. ml-engine/forecasting/policy_sim.py replays the same policy in the
@@ -36,6 +37,7 @@ type replayV2Step struct {
 	T        string   `json:"t"`
 	RPM      *float64 `json:"rpm"`
 	UpperRPS *float64 `json:"upper_rps"`
+	Without  *int32   `json:"without,omitempty"`
 }
 
 type replayV2Input struct {
@@ -83,7 +85,7 @@ func replayV2(in replayV2Input, current int32) []replayV2Decision {
 		if timed {
 			clock = times[i]
 		}
-		p := r.policyStep(state, policy, current, s.RPM, s.UpperRPS)
+		p := r.policyStep(state, policy, current, s.RPM, s.UpperRPS, s.Without)
 		d := replayV2Decision{T: s.T, Current: current, Reactive: p.Reactive, Predictive: p.Predictive, CapBinding: p.CapBinding,
 			Desired: p.Desired, Applied: p.Applied}
 		out = append(out, d)
@@ -189,44 +191,59 @@ func timedReplayMatchesReconcile(t *testing.T, memory int32) {
 }
 
 // Eight pods from a peak, and for minutes a forecast has asked for seven. On the very decision that may remove a pod the forecast
-// is gone: seven stay until five minutes after its last use, in the replay and in Reconcile. Then the headroom keeps six. The
-// ledger names the check that held each time: in minutes 13 and 14 the cooldown is over, and only what was asked for holds.
+// is gone: seven stay until five minutes after its last use, in the replay and in Reconcile. The demand needs five, and with six the
+// headroom is kept. So six stay when six ran before the forecast, for the policy without one would keep them, too. When five ran, the
+// sixth goes with the forecast. The ledger names the check that held each time: in minutes 13 and 14 the cooldown is over, and only
+// what was asked for holds.
 func TestPodsThatOnlyAForecastAskedForStayFiveMinutes(t *testing.T) {
-	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
-	withEvidence(t, f)
-	scaleTo(t, f, 8)
-	actions := []string{}
-	in := replayV2Input{Min: 1, Max: 12, CapacityRPM: 600, HeadroomPercent: 10, MaxExtraReplicas: 2, MaxExtraPercent: 50, DecisionInterval: 60}
-	applied := []int32{}
-	for m := 2; m <= 17; m++ {
-		s := replayV2Step{T: v2Origin.Add(time.Duration(10+60*m) * time.Second).Format(time.RFC3339), RPM: f64(3000), UpperRPS: f64(80)}
-		if m >= 11 {
-			f.stub.set("status:503", 0)
-			s.UpperRPS = nil
+	for before, end := range map[int32]struct {
+		count  int32
+		action string
+	}{6: {6, "hold_headroom"}, 5: {5, "at_target"}} {
+		f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+		scaleTo(t, f, before)
+		withEvidence(t, f)
+		scaleTo(t, f, 8)
+		actions := []string{}
+		in := replayV2Input{Min: 1, Max: 12, CapacityRPM: 600, HeadroomPercent: 10, MaxExtraReplicas: 2, MaxExtraPercent: 50, DecisionInterval: 60}
+		applied := []int32{}
+		for m := 2; m <= 17; m++ {
+			s := replayV2Step{T: v2Origin.Add(time.Duration(10+60*m) * time.Second).Format(time.RFC3339), RPM: f64(3000), UpperRPS: f64(80)}
+			if m >= 11 {
+				f.stub.set("status:503", 0)
+				s.UpperRPS = nil
+			}
+			_, d := f.decide(t, m)
+			if want := map[bool]int32{true: 5, false: 7}[m >= 11]; d.DesiredReplicas != want {
+				t.Fatalf("setup: minute %d: %d are asked for, want %d", m, d.DesiredReplicas, want)
+			}
+			if d.V2.Central.VirtualReplicas != before {
+				t.Fatalf("setup: minute %d: without a forecast there are %d, want %d", m, d.V2.Central.VirtualReplicas, before)
+			}
+			if !d.V2.Central.Use {
+				s.Without = &d.V2.Central.VirtualReplicas
+			}
+			in.Steps = append(in.Steps, s)
+			applied, actions = append(applied, d.AppliedReplicas), append(actions, d.Action)
+			wantOnly(t, fmt.Sprintf("minute %d", m), seriesOf(t, decisionActionGauge, f.req.Namespace, f.req.Name), "action="+d.Action, 1)
 		}
-		in.Steps = append(in.Steps, s)
-		_, d := f.decide(t, m)
-		if want := map[bool]int32{true: 5, false: 7}[m >= 11]; d.DesiredReplicas != want {
-			t.Fatalf("setup: minute %d: %d are asked for, want %d", m, d.DesiredReplicas, want)
+		if want := append([]int32{8, 8, 8, 8, 8, 8, 8, 8, 8, 7, 7, 7, 7}, end.count, end.count, end.count); !reflect.DeepEqual(applied, want) {
+			t.Fatalf("%d before, minutes 2 to 17: %v, want %v", before, applied, want)
 		}
-		applied, actions = append(applied, d.AppliedReplicas), append(actions, d.Action)
-		wantOnly(t, fmt.Sprintf("minute %d", m), seriesOf(t, decisionActionGauge, f.req.Namespace, f.req.Name), "action="+d.Action, 1)
-	}
-	if want := []int32{8, 8, 8, 8, 8, 8, 8, 8, 8, 7, 7, 7, 7, 6, 6, 6}; !reflect.DeepEqual(applied, want) {
-		t.Fatalf("minutes 2 to 17: %v, want %v", applied, want)
-	}
-	want := append(slices.Repeat([]string{"hold_stabilizing"}, 9), "scale_down", "hold_cooldown", "hold_recent_decision", "hold_recent_decision",
-		"scale_down", "hold_headroom", "hold_headroom")
-	if !reflect.DeepEqual(actions, want) {
-		t.Fatalf("minutes 2 to 17: %v, want %v", actions, want)
-	}
-	setReadyPods(t, f.r, f.req, 4)
-	if _, d := f.decide(t, 18); d.Action != "hold_not_ready" {
-		t.Fatalf("with two pods out: %+v", d)
-	}
-	for i, d := range replayV2(in, 8) { // a fresh state waits as after the scale-up of minute 1, one minute later
-		if m := i + 2; (m >= 12 && m < 15 && d.Applied != 7) || (m >= 15 && d.Applied != 6) || (m < 12 && d.Applied != 8) {
-			t.Fatalf("the replay at minute %d: %+v", m, d)
+		want := append(slices.Repeat([]string{"hold_stabilizing"}, 9), "scale_down", "hold_cooldown", "hold_recent_decision", "hold_recent_decision",
+			"scale_down", end.action, end.action)
+		if !reflect.DeepEqual(actions, want) {
+			t.Fatalf("%d before, minutes 2 to 17: %v, want %v", before, actions, want)
+		}
+		if setReadyPods(t, f.r, f.req, 4); before == 6 {
+			if _, d := f.decide(t, 18); d.Action != "hold_not_ready" {
+				t.Fatalf("with two pods out: %+v", d)
+			}
+		}
+		for i, d := range replayV2(in, 8) { // a fresh state waits as after the scale-up of minute 1, one minute later
+			if m := i + 2; (m >= 12 && m < 15 && d.Applied != 7) || (m >= 15 && d.Applied != end.count) || (m < 12 && d.Applied != 8) {
+				t.Fatalf("%d before, the replay at minute %d: %+v", before, m, d)
+			}
 		}
 	}
 }

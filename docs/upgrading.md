@@ -50,6 +50,13 @@ The steps are always the same:
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
 
+## The pods of a forecast leave with it (the CRD stays the same)
+
+This is about `operator.useCentralForecast: true`. While a decision uses no forecast, the scale-down headroom keeps no more pods
+than the autoscaler would have without forecasts. Until now it kept a pod that a forecast had added for as long as the demand did
+not fall, also for days on which the forecast was out. The report in the status, `status.centralForecast.history`, shows from the
+next replay on what the operator does with both this rule and the limit of a day. There is nothing to set, and the evidence stays.
+
 ## A forecast that costs too much today is out today (the CRD stays the same)
 
 This is about `operator.useCentralForecast: true`. While a forecast has cost more than it saved since midnight UTC, by more than

@@ -28,7 +28,7 @@ production-ready. Known limits, most important first:
    off by default). It is yesterday's traffic at the same time: Monday is predicted from Sunday and Saturday from
    Friday. With quiet weekends it adds nothing on Monday, and on Saturday it can add pods nobody needs. Holidays, trends
    and single events are not known. The reactive rule applies on all these days. `prediction.predictiveExtra` limits the
-   pods a wrong forecast asks for, and the scale-down waits hold them for some time after it. While it has cost 5 % of a
+   pods a wrong forecast asks for, and the scale-down waits hold them for some minutes after it. While it has cost 5 % of a
    day's pod time more than it saved since midnight UTC it is out, and after a day on which it lost more than 1 % it stays
    out for a day. The check compares calculated pod counts, not latency, and
    the method was tuned offline on public traces; it is not validated for any release. How to use it:
