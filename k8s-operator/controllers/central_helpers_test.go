@@ -235,7 +235,7 @@ func (l *liveSteps) step(e *centralEvidence, i int, pods podCount) {
 	if l.h.RPS[i] != nil {
 		rpm = f64(*l.h.RPS[i] * 60)
 	}
-	e.step(l.r, historyPolicy, historyStartup, pods, rpm, l.h.Base[i])
+	e.step(l.r, l.r.now(), historyPolicy, historyStartup, pods, rpm, l.h.Base[i])
 	if n := len(e.live); n > 0 {
 		days := l.days[e]
 		if k := len(days); k > 0 && days[k-1].date == e.live[n-1].date {
@@ -409,9 +409,24 @@ func (f *v2Fixture) point(t *testing.T, deployment string, source *autoscalerv1a
 	})
 }
 
+// operatorProcess is what one process is and remembers.
+type operatorProcess struct {
+	id      string
+	central map[string]*centralEvidence
+	startup map[string]*startupTracker
+	scale   map[string]*scaleState
+}
+
+// goOn lets another process go on, and says which one it was before.
+func (f *v2Fixture) goOn(p operatorProcess) (before operatorProcess) {
+	before = operatorProcess{f.r.process, f.r.central, f.r.startupTrackers, f.r.scaleStates}
+	f.r.process, f.r.central, f.r.startupTrackers, f.r.scaleStates = p.id, p.central, p.startup, p.scale
+	return before
+}
+
 // restart is another operator process: it knows only what is in the status.
-func (f *v2Fixture) restart() {
-	f.r.central, f.r.startupTrackers, f.r.scaleStates = nil, nil, map[string]*scaleState{}
+func (f *v2Fixture) restart() (before operatorProcess) {
+	return f.goOn(operatorProcess{scale: map[string]*scaleState{}})
 }
 
 // minute runs the reconcile of minute m, whatever Deployment it is about and also when it ends before a decision.
@@ -439,7 +454,7 @@ type evidenceRun struct {
 func newEvidenceRun(now time.Time, cost int32) *evidenceRun {
 	v := &evidenceRun{p: policyParams{Min: 1, Max: 40, CapacityRPM: 600, MaxExtraReplicas: 2, MaxExtraPercent: 50}, current: 2, now: now,
 		a: &autoscalerv1alpha1.PredictiveAutoscaler{}, target: "web", query: "up"}
-	v.r = &PredictiveAutoscalerReconciler{Clock: func() time.Time { return v.now }, CentralForecastUse: true}
+	v.r = &PredictiveAutoscalerReconciler{Clock: func() time.Time { return v.now }, CentralForecastUse: true, process: "of the run"}
 	v.a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{CentralForecast: &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: cost}}
 	return v
 }
@@ -450,7 +465,6 @@ func (v *evidenceRun) evidence() *centralEvidence { return v.r.central["shop/web
 func (v *evidenceRun) publish(c *centralOutcome) *centralOutcome {
 	if !v.refused {
 		v.a.Status.CentralForecast = c.status()
-		c.published(v.a.Status.CentralForecast)
 	}
 	return c
 }
@@ -514,10 +528,10 @@ func (v *evidenceRun) verdict() string {
 }
 
 // withMonotonic is what time.Now returns when the wall clock says wall and the process has run for up (UTC drops this). The two part ways when the
-// wall clock is corrected. Bits 30 to 62 of a time's first word are its seconds then.
+// wall clock is corrected. Bits 30 to 62 of a time's first word are its seconds then, and the ones below them its nanoseconds.
 func withMonotonic(wall time.Time, up time.Duration) time.Time {
 	t := processStart.Add(up)
-	*(*uint64)(unsafe.Pointer(&t)) += uint64(wall.Unix()-t.Unix()) << 30
+	*(*uint64)(unsafe.Pointer(&t)) += uint64(wall.Unix()-t.Unix())<<30 + uint64(wall.Nanosecond()-t.Nanosecond())
 	return t
 }
 

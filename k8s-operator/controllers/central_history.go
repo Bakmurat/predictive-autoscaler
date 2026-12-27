@@ -407,15 +407,14 @@ func nextHistoryTry(asked time.Time, retry time.Duration) string {
 
 // replayDue says whether the recorded demand is asked for after this decision: for new evidence, once every UTC day (from 00:05 on with the default
 // settlement: a recorded day is complete then) and for a new shortageCost, when there is a forecast.
-func (r *PredictiveAutoscalerReconciler) replayDue(e *centralEvidence, out *v2Outcome, cost int32) bool {
-	now := r.now()
+func (e *centralEvidence) replayDue(now time.Time, out *v2Outcome, cost int32) bool {
 	fresh := false
 	if e.report != nil && e.report.ShortageCost == cost {
 		to := utcDate(e.report.To.Time)
 		fresh = to == utcDate(now) || to == utcDate(now.Add(-time.Duration(out.Settings.SettlementSeconds)*time.Second-centralHistoryMargin))
 	}
-	if fresh || out.Response == nil || now.Sub(e.asked) < max(e.retry, centralHistoryRetry) {
-		return false
+	if fresh || out.Response == nil || now.Unix() < out.Response.DecisionOrigin || now.Sub(e.asked) < max(e.retry, centralHistoryRetry) {
+		return false // not before the origin either: the clock went back since this decision began, and the recording would end after it
 	}
 	if p := out.startup.PendingSeconds; p != nil && *p >= out.Binding.Lead.StartupDelaySeconds {
 		// The startup budget is the age of one slow start. It is no measure for the past days.
@@ -461,7 +460,7 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 	}
 	out.central.asking = false
 	a.Status.CentralForecast = out.central.status()
-	if refused := r.writeStatus(context.WithoutCancel(ctx), a, out.central); err == nil {
+	if refused := r.writeStatus(context.WithoutCancel(ctx), a); err == nil {
 		return refused
 	}
 	return nil // the next decision publishes the old days, and that has time

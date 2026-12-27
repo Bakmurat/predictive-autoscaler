@@ -23,6 +23,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
+	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -169,6 +170,7 @@ type PredictiveAutoscalerReconciler struct {
 	// their evidence only.
 	CentralForecastUse bool
 	central            map[string]*centralEvidence
+	process            string // processID
 
 	busy atomic.Pointer[time.Time] // since when the running reconcile has been running (nil: none is)
 }
@@ -219,12 +221,20 @@ func (r *PredictiveAutoscalerReconciler) stored(ctx context.Context, key client.
 	return a, err
 }
 
-// identityGuard re-reads, uncached, the autoscaler and its target immediately before a write: the write is refused
-// when the autoscaler was deleted or changed (UID, generation, mode no longer Active), when the published evidence for the
-// central forecast is not the one that this decision goes on from (knowsEvidence), or when the target was replaced.
+// identityGuard re-reads, uncached, the target and the autoscaler immediately before a write: the write is refused when the
+// target was replaced, when the autoscaler was deleted or changed (UID, generation, mode no longer Active), or when the
+// published evidence for the central forecast is not the one that this decision has read. The autoscaler comes last: it
+// holds the right to write, and the write itself notices whatever happens to the target (its Scale's resourceVersion).
 func (r *PredictiveAutoscalerReconciler) identityGuard(ctx context.Context, pa *autoscalerv1alpha1.PredictiveAutoscaler, dep *appsv1.Deployment) string {
 	ctx, cancel := context.WithTimeout(ctx, identityGuardTimeout)
 	defer cancel()
+	var target appsv1.Deployment
+	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &target); err != nil {
+		return "target re-read failed: " + err.Error()
+	}
+	if target.UID != dep.UID {
+		return "the target Deployment was replaced during the reconcile"
+	}
 	var fresh autoscalerv1alpha1.PredictiveAutoscaler
 	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}, &fresh); err != nil {
 		return "autoscaler re-read failed: " + err.Error()
@@ -232,15 +242,8 @@ func (r *PredictiveAutoscalerReconciler) identityGuard(ctx context.Context, pa *
 	if fresh.UID != pa.UID || fresh.Generation != pa.Generation || fresh.Spec.EffectiveMode() != autoscalerv1alpha1.ModeActive {
 		return "the autoscaler changed during the reconcile"
 	}
-	if key := client.ObjectKeyFromObject(pa).String(); r.central[key] != nil && !r.knowsEvidence(key, &fresh) {
+	if pa.Spec.CentralForecast() != nil && !apiequality.Semantic.DeepEqual(fresh.Status.CentralForecast, pa.Status.CentralForecast) {
 		return "the evidence in the status changed during the reconcile"
-	}
-	var target appsv1.Deployment
-	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &target); err != nil {
-		return "target re-read failed: " + err.Error()
-	}
-	if target.UID != dep.UID {
-		return "the target Deployment was replaced during the reconcile"
 	}
 	return ""
 }
@@ -516,7 +519,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		ObservedGeneration: autoscaler.Generation, TargetUID: string(deployment.UID), Contract: metricContract}
 	if old := autoscaler.Status.MetricSource; old == nil || *old != *wantSource {
 		autoscaler.Status.MetricSource = wantSource
-		if err := r.writeStatus(ctx, &autoscaler, nil); err != nil {
+		if err := r.writeStatus(ctx, &autoscaler); err != nil {
 			log.Error(err, "Failed to publish the compiled metric query; not forecasting before it is published")
 			delete(r.lastReconcileMap, key)
 			return ctrl.Result{}, err
@@ -868,21 +871,30 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			return true, err
 		}
 		if guard = r.identityGuard(wctx, &autoscaler, deployment); guard != "" {
+			retrySoon = true
 			attempt(writeGuardAbort, to)
 			log.Info("Not scaling: the autoscaler or its target changed during the reconcile", "guard", guard)
 			r.recordDecision(dec, "guard_abort", currentReplicas)
 			return false, nil
 		}
-		// A decision that used a v2 forecast is written only while that forecast's window is still actionable, checked
-		// on the clock now, after the slow reads: an expired forecast never authorizes a write, and none does after the
-		// clock went back. The next reconcile, in seconds, decides anew.
+		// A decision that used a v2 forecast is written only while that forecast would still be let in, checked on the clock
+		// now, after the slow reads (lapsed): an expired one never authorizes a write, nor does one for a time that has not
+		// come. The next reconcile, in seconds, decides anew. Nothing that is published says then that it was used; the
+		// ledger keeps how the decision was formed.
 		lapsed := ""
 		if v2pol != nil {
 			lapsed = v2out.lapsed(r.now())
 		}
 		if lapsed != "" {
 			guard, retrySoon = lapsed, true
-			v2out.Verdict = v2Verdict{Reason: "DeadlinePassed", Detail: guard}
+			v2out.Verdict, v2pol = v2Verdict{Reason: "DeadlinePassed", Detail: guard}, nil
+			recordV2Metrics(autoscaler.Namespace, autoscaler.Name, v2out, v2pol, reactiveReplicas)
+			predictedRpmGauge.DeleteLabelValues(appName, appNS)
+			predictedReplicasGauge.WithLabelValues(appName, appNS).Set(0)
+			if needMeasured {
+				predictionErrorPercentGauge.WithLabelValues(appName, appNS).Set(100) // as without a forecast
+			}
+			dec.ForecastStatus = "not_eligible"
 			dec.V2.Accepted, dec.V2.Verdict, dec.V2.VerdictDetail = false, "DeadlinePassed", guard
 			if c := v2out.central; c != nil {
 				c.Use, c.Reason, c.Detail = false, "DeadlinePassed", guard
@@ -1839,15 +1851,11 @@ var errWriteNotAllowed = stderrors.New("write not allowed")
 // there is one worker for all autoscalers.
 var scaleWriteTimeout = 10 * time.Second
 
-// writeStatus publishes the status, within scaleWriteTimeout. The evidence in it (nil: as it was read) notes that, when the API server says that it has taken it.
-func (r *PredictiveAutoscalerReconciler) writeStatus(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, central *centralOutcome) error {
+// writeStatus publishes the status, within scaleWriteTimeout.
+func (r *PredictiveAutoscalerReconciler) writeStatus(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler) error {
 	ctx, cancel := context.WithTimeout(ctx, scaleWriteTimeout)
 	defer cancel()
-	err := r.Status().Update(ctx, a)
-	if err == nil {
-		central.published(a.Status.CentralForecast)
-	}
-	return err
+	return r.Status().Update(ctx, a)
 }
 
 // freshScale reads the Deployment's /scale subresource and accepts it only for the same object (UID) at the replica
@@ -2116,7 +2124,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		recordConditionMetrics(autoscaler.Namespace, autoscaler.Name, autoscaler.Spec.EffectiveMode(), predictionEnabled(autoscaler), st.Conditions)
 		return nil
 	}
-	if err := r.writeStatus(ctx, autoscaler, in.central); err != nil {
+	if err := r.writeStatus(ctx, autoscaler); err != nil {
 		return err
 	}
 	recordConditionMetrics(autoscaler.Namespace, autoscaler.Name, autoscaler.Spec.EffectiveMode(), predictionEnabled(autoscaler), st.Conditions) // the persisted conditions only
@@ -2290,7 +2298,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 		set("ForecastAvailable", ready, why, detail)
 	}
 	if !statusEqual(before, &autoscaler.Status) {
-		if err := r.writeStatus(ctx, autoscaler, central); err != nil {
+		if err := r.writeStatus(ctx, autoscaler); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.transitionEvents(autoscaler, before.Conditions, autoscaler.Status.Conditions)

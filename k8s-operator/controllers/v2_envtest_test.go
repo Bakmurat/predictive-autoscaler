@@ -234,9 +234,14 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		now = now.Add(time.Minute)
 		reconcileOnce(t, f.r, f.req)
 	}
-	if st := read().Status.CentralForecast; st == nil || st.Reason != "NotEvaluated" || st.Basis != "" || len(st.Days) != 0 || !st.LastLook.Time.Equal(now) ||
-		!equality.Semantic.DeepEqual(publishedEvidence(st, now).status(false, st.Reason, st.Message), st) {
+	st := read().Status.CentralForecast
+	if st == nil || st.Reason != "NotEvaluated" || st.Basis != "" || len(st.Days) != 0 || !st.LastLook.Time.Equal(now) || st.PublishedBy != f.r.process ||
+		!f.r.knowsEvidence(f.req.String(), read()) {
 		t.Fatalf("status.centralForecast without a lead: %+v", st)
+	}
+	restarted := publishedEvidence(st, now)
+	if restarted.process = st.PublishedBy; !equality.Semantic.DeepEqual(restarted.status(false, st.Reason, st.Message), st) {
+		t.Fatalf("status.centralForecast without a lead, after a restart: %+v", st)
 	}
 
 	now = time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
@@ -245,7 +250,7 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	e.know(now.Add(-time.Hour), goodDays(now, 1, 1))
 	step := func(minutes int, pods podCount) {
 		now = now.Add(time.Duration(minutes) * time.Minute)
-		e.step(r, policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, pods, f64(1200), f64(20))
+		e.step(r, r.now(), policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, pods, f64(1200), f64(20))
 	}
 	for _, minutes := range []int{0, 1, -3, 1, 1, 1, 1, 1, 1, 1} { // so little back does not take the replay along
 		step(minutes, podCount{ready: 2, current: 2})
@@ -284,7 +289,7 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		h.RPS[i] = f64(10)
 	}
 	e.take(h, 60, 120)
-	st := accepted("the longest lists")
+	st = accepted("the longest lists")
 	if len(st.Days) != centralWindowDays || len(st.Live) != 2 || len(st.Outages) != centralMaxOutages {
 		t.Fatalf("setup: %d days, %d live, %d outages", len(st.Days), len(st.Live), len(st.Outages))
 	}

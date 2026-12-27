@@ -658,7 +658,7 @@ func centralParityCases() []centralParityCase {
 			}
 			k.CentralRPS = append(k.CentralRPS, central)
 			now = start.Add(time.Duration(i) * time.Minute)
-			e.step(r, k.Policy, time.Duration(startup)*time.Second, podCount{ready: 1, current: 1}, &rpm, central)
+			e.step(r, r.now(), k.Policy, time.Duration(startup)*time.Second, podCount{ready: 1, current: 1}, &rpm, central)
 		}
 		for _, d := range e.live {
 			k.Saved, k.Extra = append(k.Saved, round3(d.saved)), append(k.Extra, round3(d.extra))
@@ -1246,17 +1246,17 @@ func TestALongerLeadKeepsTheEvidence(t *testing.T) {
 // between that and the decision. The write is refused, and nothing that is published still says that the central forecast is in use. A clock that only goes on
 // does not matter.
 func TestACentralForecastThatLapsesBeforeTheWriteIsNotInUse(t *testing.T) {
-	const expired, back = "expired before the write (valid until ", "the operator's clock went back before the write"
+	const expired, back = "expired before the write (the forecast's window can no longer be acted on: it was valid until ", "the operator's clock went back before the write"
 	for _, tc := range []struct {
-		decided, written int // the forecast comes at 130 s and is valid until 165 s
+		decided, written float64 // seconds; the forecast comes at 130 s and is valid until 165 s
 		why              string
-	}{{130, 130, ""}, {130, 164, ""}, {130, 165, expired}, {130, 170, expired}, {130, 129, back}, {130, 0, back}, {130, -7200, back},
-		{150, 150, ""}, {150, 164, ""}, {150, 165, expired}, {150, 149, back}, {150, 131, back}} {
+	}{{130, 130, ""}, {130, 164.999, ""}, {130, 165, expired}, {130, 170, expired}, {130, 129, back}, {130, 0, back}, {130, -7200, back},
+		{150, 150, ""}, {150, 164, ""}, {150, 165, expired}, {150, 149, back}, {150, 131, back}, {130.8, 130.8, ""}, {130.8, 130.799, back}, {130.8, 130.1, back}} {
 		f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
 		withEvidence(t, f)
 		scaleTo(t, f, 1)
 		vm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			f.at(tc.decided)
+			f.now = v2Origin.Add(time.Duration(tc.decided * float64(time.Second)))
 			fmt.Fprint(w, rateBody(t, "3000"))
 		}))
 		t.Cleanup(vm.Close)
@@ -1265,7 +1265,7 @@ func TestACentralForecastThatLapsesBeforeTheWriteIsNotInUse(t *testing.T) {
 		wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj, out client.Object,
 			opts ...client.SubResourceGetOption) error {
 			if sub == "scale" {
-				f.at(tc.written)
+				f.now = v2Origin.Add(time.Duration(tc.written * float64(time.Second)))
 			}
 			return c.SubResource(sub).Get(ctx, obj, out, opts...)
 		}})
@@ -1277,12 +1277,14 @@ func TestACentralForecastThatLapsesBeforeTheWriteIsNotInUse(t *testing.T) {
 			}
 			continue
 		}
-		if d.Action != "guard_abort" || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" || d.V2.Central.Use || d.V2.Central.Reason != "DeadlinePassed" {
+		if d.Action != "guard_abort" || d.ForecastStatus != "not_eligible" || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" || d.V2.Central.Use ||
+			d.V2.Central.Reason != "DeadlinePassed" {
 			t.Errorf("%+v: %+v, central %+v", tc, d, d.V2.Central)
 		}
-		if st := f.wantCentral(t, "after the refused write", "DeadlinePassed", int64(tc.decided-10)); !strings.Contains(st.Message, tc.why) {
+		if st := f.wantCentral(t, "after the refused write", "DeadlinePassed", int64(tc.decided)-10); !strings.Contains(st.Message, tc.why) {
 			t.Errorf("%+v: message %q", tc, st.Message)
 		}
+		f.wantNoForecast(t, fmt.Sprintf("%+v", tc))
 		if c := f.cond(t, "PredictionReady"); c.Status != "False" || c.Reason != "DeadlinePassed" || f.pa(t).Status.Prediction.Eligible {
 			t.Errorf("%+v: PredictionReady %+v, eligible %v", tc, c, f.pa(t).Status.Prediction.Eligible)
 		}

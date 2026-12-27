@@ -457,7 +457,7 @@ func TestAClockThatGoesBackTakesTheReplay(t *testing.T) {
 }
 
 // The API server refuses the status of some looks in a row, whatever they were about. What the operator found at them is in the next status all the same, as
-// if all of them had been published.
+// if all of them had been published. It is so from the first status on that was taken: there is nothing before it that the operator goes on from.
 func TestAStatusThatWasRefusedLosesNothing(t *testing.T) {
 	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	run := func(from, until int) (looks int, last *autoscalerv1alpha1.CentralForecastStatus) {
@@ -477,7 +477,7 @@ func TestAStatusThatWasRefusedLosesNothing(t *testing.T) {
 	if len(want.Outages) != 2 || len(want.Live) != 1 || want.Live[0].MeasuredSeconds != 60 {
 		t.Fatalf("setup: %+v", want)
 	}
-	for from := range looks - 1 {
+	for from := 1; from < looks-1; from++ {
 		for until := from + 1; until < looks; until++ {
 			if _, got := run(from, until); !reflect.DeepEqual(got, want) {
 				t.Errorf("the status of the looks %d to %d was refused: %+v, want %+v", from, until-1, got, want)

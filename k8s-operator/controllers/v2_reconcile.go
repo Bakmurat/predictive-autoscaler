@@ -150,7 +150,7 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 		!leadEqual(prev.Lead, want.Lead) {
 		next := want.DeepCopy()
 		a.Status.Prediction = next
-		if err := r.writeStatus(ctx, a, nil); err != nil {
+		if err := r.writeStatus(ctx, a); err != nil {
 			return nil, err
 		}
 	}
@@ -196,15 +196,19 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 	out.Verdict = out.Response.verdict(s, out.judged)
 }
 
-// lapsed says why a decision that used the forecast may not be written at now any more ("": it may). The forecast's window ends before the next grid origin, so no
-// hour and no day ends sooner, and with a central forecast its evidence holds as long. But all this is so only for a clock that goes on: when it went back, the
-// decision was made for a time that has not come.
+// lapsed says why a decision that used the forecast may not be written at now any more ("": it may). When the clock shows less than it did for the verdict, by
+// however little, the decision was made for a time that has not come. Otherwise the forecast must be let in once more: the bound by its verdict, a central one by
+// its window and its evidence.
 func (out *v2Outcome) lapsed(now time.Time) string {
-	switch {
-	case wallClock(now).Before(wallClock(out.judged)):
+	if now.Round(0).Before(out.judged.Round(0)) { // without their monotonic readings, which go on whatever becomes of the clock
 		return "the operator's clock went back before the write"
-	case !out.Response.actionable(now):
-		return "the forecast expired before the write (valid until " + v2FormatTS(out.Response.ValidUntil) + ")"
+	}
+	v := out.Response.verdict(out.Settings, now)
+	if out.central != nil {
+		v.Eligible, v.Detail = out.central.stands(out, now)
+	}
+	if !v.Eligible {
+		return "the forecast expired before the write (" + v.Detail + ")"
 	}
 	return ""
 }

@@ -48,8 +48,10 @@ sync and the workload flaps between their answers.
 - **Last-moment guard:** immediately before a write, the operator re-reads the PredictiveAutoscaler and the Deployment
   (uncached). It aborts the write if the PredictiveAutoscaler was deleted, re-created, edited (a new generation) or
   switched out of `Active`, if another operator process has decided for it meanwhile (noticed with
-  `behavior.centralForecast`), or if the Deployment was replaced. The abort is recorded as `action: guard_abort` and shown
-  as `ScalingActive=False` with reason `GuardAborted`.
+  `behavior.centralForecast`), or if the Deployment was replaced. The abort is recorded in the decision ledger as
+  `action: guard_abort`, and a fresh reconcile follows within about 5 s. The status shows it as `ScalingActive=False` with
+  reason `GuardAborted`, but not when the PredictiveAutoscaler itself has changed: then the API server refuses this
+  status, too.
 - **Same namespace only:** `targetDeployment.namespace` must equal the PredictiveAutoscaler's namespace. Otherwise the
   status shows `Ready=False` with reason `CrossNamespaceTarget`, and nothing is written.
 - **Limits:**
