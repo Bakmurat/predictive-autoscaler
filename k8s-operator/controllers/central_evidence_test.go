@@ -456,34 +456,31 @@ func TestAClockThatGoesBackTakesTheReplay(t *testing.T) {
 	}
 }
 
-// The API server refuses the status of some looks in a row, whatever they were about, or takes them and its answers are lost. What the operator found at them is
-// in the next status all the same, as if nothing had happened.
+// The API server refuses the status of some looks in a row, whatever they were about. What the operator found at them is in the next status all the same, as
+// if all of them had been published.
 func TestAStatusThatWasRefusedLosesNothing(t *testing.T) {
 	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-	run := func(from, until int, refused bool) (looks int, last *autoscalerv1alpha1.CentralForecastStatus) {
+	run := func(from, until int) (looks int, last *autoscalerv1alpha1.CentralForecastStatus) {
 		v := newEvidenceRun(noon, 120)
 		decide := func(outage bool) func() { return func() { v.decide(f64(1200), f64(50), outage) } }
 		for i, look := range []func(){decide(false), func() { v.evidence().know(noon, goodDays(noon, 600, 60000)); decide(false)() }, decide(true), decide(false),
 			func() { v.query += "_again"; decide(true)() }, decide(false), func() { v.idle(true) }, func() { v.idle(false) },
 			func() { v.p.Max++; decide(false)() }, decide(true), decide(false), decide(false)} {
-			fails := i >= from && i < until
-			v.refused, v.unanswered = fails && refused, fails && !refused
+			v.refused = i >= from && i < until
 			look()
 			v.now = v.now.Add(time.Minute)
 			looks = i + 1
 		}
 		return looks, v.a.Status.CentralForecast
 	}
-	looks, want := run(0, 0, true)
+	looks, want := run(0, 0)
 	if len(want.Outages) != 2 || len(want.Live) != 1 || want.Live[0].MeasuredSeconds != 60 {
 		t.Fatalf("setup: %+v", want)
 	}
 	for from := range looks - 1 {
 		for until := from + 1; until < looks; until++ {
-			for _, refused := range []bool{true, false} {
-				if _, got := run(from, until, refused); !reflect.DeepEqual(got, want) {
-					t.Errorf("the status of the looks %d to %d, refused %v: %+v, want %+v", from, until-1, refused, got, want)
-				}
+			if _, got := run(from, until); !reflect.DeepEqual(got, want) {
+				t.Errorf("the status of the looks %d to %d was refused: %+v, want %+v", from, until-1, got, want)
 			}
 		}
 	}

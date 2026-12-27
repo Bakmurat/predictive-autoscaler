@@ -140,8 +140,8 @@ type PredictiveAutoscalerReconciler struct {
 	scaleStates      map[string]*scaleState
 	// Recorder emits Kubernetes events on condition transitions and scaling actions (nil-safe).
 	Recorder events.EventRecorder
-	// APIReader reads straight from the API server (no cache) for the coexistence check and the write guard;
-	// nil falls back to the client (tests).
+	// APIReader reads straight from the API server (no cache): the autoscaler before a decision with a central forecast
+	// (stored), the coexistence check and the write guard. nil falls back to the client (tests).
 	APIReader client.Reader
 	// Discovery is an uncached discovery client: optional APIs (KEDA, VPA) count as absent only when a fresh discovery
 	// shows they are not served. nil (tests) treats them as served.
@@ -400,7 +400,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	if v2Scheduled {
 		if last, seen := r.v2LastOrigin[key]; seen && v2Origin >= last && v2Origin < last+v2C {
 			if _, throttled := r.lastReconcileMap[key]; throttled {
-				return ctrl.Result{RequeueAfter: v2Wait(r.now(), last+v2C)}, nil
+				return ctrl.Result{RequeueAfter: v2Wait(r.now(), last+v2C, v2C)}, nil
 			}
 		}
 		if r.v2LastOrigin == nil {
@@ -874,10 +874,14 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			return false, nil
 		}
 		// A decision that used a v2 forecast is written only while that forecast's window is still actionable, checked
-		// on the clock now, after the slow reads: an expired forecast never authorizes a write. The next reconcile, in
-		// seconds, decides again without it (or with the next window).
-		if v2pol != nil && !v2out.Response.actionable(r.now()) {
-			guard, retrySoon = "the forecast expired before the write (valid until "+v2FormatTS(v2out.Response.ValidUntil)+")", true
+		// on the clock now, after the slow reads: an expired forecast never authorizes a write, and none does after the
+		// clock went back. The next reconcile, in seconds, decides anew.
+		lapsed := ""
+		if v2pol != nil {
+			lapsed = v2out.lapsed(r.now())
+		}
+		if lapsed != "" {
+			guard, retrySoon = lapsed, true
 			v2out.Verdict = v2Verdict{Reason: "DeadlinePassed", Detail: guard}
 			dec.V2.Accepted, dec.V2.Verdict, dec.V2.VerdictDetail = false, "DeadlinePassed", guard
 			if c := v2out.central; c != nil {
@@ -885,7 +889,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 				dec.V2.Central.Use, dec.V2.Central.Reason = false, "DeadlinePassed"
 			}
 			attempt(writeGuardAbort, to)
-			log.Info("Not scaling: the forecast expired before the write", "guard", guard)
+			log.Info("Not scaling: the forecast does not stand any more", "guard", guard)
 			r.recordDecision(dec, "guard_abort", currentReplicas)
 			return false, nil
 		}
@@ -1075,7 +1079,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	if v2Scheduled {
 		// The next decision: one decision interval after this decision's origin, net of the time this one took.
-		return ctrl.Result{RequeueAfter: v2Wait(r.now(), v2Origin+v2C)}, nil
+		return ctrl.Result{RequeueAfter: v2Wait(r.now(), v2Origin+v2C, v2C)}, nil
 	}
 	return ctrl.Result{RequeueAfter: reconcileInterval}, nil
 }
@@ -1835,11 +1839,10 @@ var errWriteNotAllowed = stderrors.New("write not allowed")
 // there is one worker for all autoscalers.
 var scaleWriteTimeout = 10 * time.Second
 
-// writeStatus publishes the status, within scaleWriteTimeout. The evidence in it (nil: as it was read) notes that, also when only the answer is lost.
+// writeStatus publishes the status, within scaleWriteTimeout. The evidence in it (nil: as it was read) notes that, when the API server says that it has taken it.
 func (r *PredictiveAutoscalerReconciler) writeStatus(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, central *centralOutcome) error {
 	ctx, cancel := context.WithTimeout(ctx, scaleWriteTimeout)
 	defer cancel()
-	central.sends(a.Status.CentralForecast)
 	err := r.Status().Update(ctx, a)
 	if err == nil {
 		central.published(a.Status.CentralForecast)

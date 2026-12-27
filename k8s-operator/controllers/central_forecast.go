@@ -290,8 +290,7 @@ type centralEvidence struct {
 	note    string                                     // why there is no replay, or when it comes ("" when none is due)
 	fleets  shadowPair                                 // the live ones
 	last    time.Time                                  // the previous look (zero: none yet)
-	stored  *autoscalerv1alpha1.CentralForecastStatus  // the published status, as this process has read or written it last (knowsEvidence)
-	sent    *autoscalerv1alpha1.CentralForecastStatus  // the last one that it has sent, whatever became of that
+	stored  *autoscalerv1alpha1.CentralForecastStatus  // the published status that this goes on from: read last, or taken by the API server since (knowsEvidence)
 	clock   time.Time                                  // the time of this process's previous look, with its monotonic reading (zero: none yet)
 	served  int32                                      // the pods that would be Ready at it if none had gone: the most that were at one, but no more than the count
 	outage  bool                                       // the target was in an outage at it
@@ -625,17 +624,10 @@ func (c *centralOutcome) status() *autoscalerv1alpha1.CentralForecastStatus {
 	return st
 }
 
-// sends notes the status that this process is about to publish, and published the one that the API server has taken. Copies, for a status update decodes the
-// server's answer into the object.
-func (c *centralOutcome) sends(st *autoscalerv1alpha1.CentralForecastStatus) {
-	if c != nil {
-		c.evidence.sent = st.DeepCopy()
-	}
-}
-
+// published notes the status that the API server has taken from this process.
 func (c *centralOutcome) published(st *autoscalerv1alpha1.CentralForecastStatus) {
 	if c != nil {
-		c.evidence.stored = st.DeepCopy()
+		c.evidence.stored = st.DeepCopy() // a copy: a status update decodes the server's answer into the object
 	}
 }
 
@@ -685,11 +677,12 @@ func centralGap(out *v2Outcome, configured, paused bool) (reason, detail string)
 	return "", ""
 }
 
-// knowsEvidence says whether what this process has in memory goes on from the published status: that is the one that it has read or written last, or has sent
-// since, when only the answer to that was lost. Otherwise the process has just begun, or another one has published since.
+// knowsEvidence says whether what this process has in memory goes on from the published status: that is the one that it has read last, or that the API server has
+// taken from it since. Otherwise the process has just begun, another one has published since, or an answer was lost. A status that this process has only sent is not
+// its own, not even when the published one says the same: that can be another process's, which has asked for the recording and knows more by now.
 func (r *PredictiveAutoscalerReconciler) knowsEvidence(key string, a *autoscalerv1alpha1.PredictiveAutoscaler) bool {
-	e, st := r.central[key], a.Status.CentralForecast
-	return e != nil && e.uid == a.UID && (apiequality.Semantic.DeepEqual(e.stored, st) || e.sent != nil && apiequality.Semantic.DeepEqual(e.sent, st))
+	e := r.central[key]
+	return e != nil && e.uid == a.UID && apiequality.Semantic.DeepEqual(e.stored, a.Status.CentralForecast)
 }
 
 // evidenceOf is the evidence of an autoscaler: in memory or, when that does not go on from the status, as published. When there is neither, it begins
@@ -774,7 +767,8 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	c := &centralOutcome{evidence: e, policy: &p}
 	base, why := usableCentral(out, now)
 	e.step(r, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, pods, rpm, base)
-	c.Use, c.Reason, c.Detail = e.verdict(now, cost)
+	out.judged = e.last // the time of the look, which is not before the end of the replay
+	c.Use, c.Reason, c.Detail = e.verdict(out.judged, cost)
 	switch {
 	case !c.Use:
 	case !r.CentralForecastUse:

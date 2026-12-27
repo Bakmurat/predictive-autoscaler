@@ -65,12 +65,11 @@ func v2ScheduleOf(a *autoscalerv1alpha1.PredictiveAutoscaler, reconcileInterval 
 	return now.Unix() / c * c, c, true
 }
 
-// v2Wait is the requeue delay to the next decision: v2ScheduleOffset after the grid origin next, net of now.
-func v2Wait(now time.Time, next int64) time.Duration {
-	if d := time.Unix(next, 0).Add(v2ScheduleOffset).Sub(now); d > v2MinWait {
-		return d
-	}
-	return v2MinWait
+// v2Wait is the requeue delay to the next decision: v2ScheduleOffset after the grid origin next, net of now. It is never longer than from one
+// origin, c seconds before that, to the next decision: only a clock that went back meanwhile says so.
+func v2Wait(now time.Time, next, c int64) time.Duration {
+	d := time.Unix(next, 0).Add(v2ScheduleOffset).Sub(now)
+	return min(max(d, v2MinWait), time.Duration(c)*time.Second+v2ScheduleOffset)
 }
 
 // prepareV2 resolves what a v2 request needs and publishes status.prediction.{engine, settingsSHA256, lead, leadBasis,
@@ -193,7 +192,21 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 		return
 	}
 	// The verdict uses the clock after the request, not the reconcile's start: the request takes time.
-	out.Verdict = out.Response.verdict(s, r.now())
+	out.judged = r.now()
+	out.Verdict = out.Response.verdict(s, out.judged)
+}
+
+// lapsed says why a decision that used the forecast may not be written at now any more ("": it may). The forecast's window ends before the next grid origin, so no
+// hour and no day ends sooner, and with a central forecast its evidence holds as long. But all this is so only for a clock that goes on: when it went back, the
+// decision was made for a time that has not come.
+func (out *v2Outcome) lapsed(now time.Time) string {
+	switch {
+	case wallClock(now).Before(wallClock(out.judged)):
+		return "the operator's clock went back before the write"
+	case !out.Response.actionable(now):
+		return "the forecast expired before the write (valid until " + v2FormatTS(out.Response.ValidUntil) + ")"
+	}
+	return ""
 }
 
 // forecastStatus is the decision record's forecast status for the v2 path, and the ForecastAvailable reason where the

@@ -1038,6 +1038,7 @@ type v2Outcome struct {
 	Err         error // transport, refusal or verification failure (Response is nil)
 	Verdict     v2Verdict
 	Cached      bool
+	judged      time.Time                           // the clock by which the forecast was let in (lapsed)
 	published   autoscalerv1alpha1.PredictionStatus // what prepareV2 published (lead and its basis)
 	startup     *autoscalerv1alpha1.StartupStatus
 	leadProblem string          // why there is no lead

@@ -698,36 +698,45 @@ func testGauge(t *testing.T, g *prometheus.GaugeVec, labels ...string) float64 {
 }
 
 // Codex #26 repro: the forecast's deadline is 12:04:45; the decision is made at 12:04:44, but the scale read finishes
-// at 12:04:46. The write must not happen on the expired forecast: abort, retry soon, decide again without it.
+// at 12:04:46. The write must not happen on the expired forecast: abort, retry soon, decide again without it. So it is when
+// the clock goes back meanwhile.
 func TestV2AnExpiredForecastNeverAuthorizesTheWrite(t *testing.T) {
-	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000") // R = 5, an eligible bound of 1000 rps gives 7
-	f.stub.set("eligible", 1000)
-	f.at(284)
-	wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj client.Object, out client.Object, opts ...client.SubResourceGetOption) error {
-		if sub == "scale" {
-			f.at(286) // the slow read
+	for after, why := range map[int]string{286: "forecast expired", 283: "clock went back"} {
+		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000") // R = 5, an eligible bound of 1000 rps gives 7
+		up := time.Duration(0)
+		f.r.Clock = func() time.Time { // like a real one: its monotonic reading goes on, whatever becomes of the clock
+			up += time.Millisecond
+			return withMonotonic(f.now, up)
 		}
-		return c.SubResource(sub).Get(ctx, obj, out, opts...)
-	}})
-	res := reconcileOnce(t, f.r, f.req)
-	d := lastDecision(t, f.path)
-	var dep appsv1.Deployment
-	if err := f.r.Get(context.Background(), f.req.NamespacedName, &dep); err != nil {
-		t.Fatal(err)
-	}
-	if d.Action != "guard_abort" || *dep.Spec.Replicas != 1 || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" ||
-		res.RequeueAfter != staleDecisionRetry {
-		t.Fatalf("an expired forecast was written: %+v / %+v, replicas %d, requeue %v", d, d.V2, *dep.Spec.Replicas, res.RequeueAfter)
-	}
-	if c := f.cond(t, "ScalingActive"); c.Reason != "GuardAborted" || !strings.Contains(c.Message, "forecast expired") {
-		t.Fatalf("ScalingActive: %+v", c)
-	}
-	if p := f.pa(t).Status.Prediction; p.Eligible {
-		t.Fatalf("status.prediction still eligible: %+v", p)
-	}
-	f.at(287) // the retry: past the deadline, the decision is reactive and is written
-	if d := f.reconcile(t); d.AppliedReplicas != 5 || d.V2.Accepted {
-		t.Fatalf("retry: %+v", d)
+		f.stub.set("eligible", 1000)
+		f.at(284)
+		wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj client.Object, out client.Object, opts ...client.SubResourceGetOption) error {
+			if sub == "scale" {
+				f.at(after) // the slow read
+			}
+			return c.SubResource(sub).Get(ctx, obj, out, opts...)
+		}})
+		res := reconcileOnce(t, f.r, f.req)
+		d := lastDecision(t, f.path)
+		var dep appsv1.Deployment
+		if err := f.r.Get(context.Background(), f.req.NamespacedName, &dep); err != nil {
+			t.Fatal(err)
+		}
+		if d.Action != "guard_abort" || *dep.Spec.Replicas != 1 || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" ||
+			res.RequeueAfter != staleDecisionRetry {
+			t.Fatalf("%s, and it was written: %+v / %+v, replicas %d, requeue %v", why, d, d.V2, *dep.Spec.Replicas, res.RequeueAfter)
+		}
+		if c := f.cond(t, "ScalingActive"); c.Reason != "GuardAborted" || !strings.Contains(c.Message, why) {
+			t.Fatalf("ScalingActive, want %q: %+v", why, c)
+		}
+		if p := f.pa(t).Status.Prediction; p.Eligible {
+			t.Fatalf("%s, status.prediction still eligible: %+v", why, p)
+		}
+		after = 287
+		f.at(287) // the retry: past the deadline, the decision is reactive and is written
+		if d := f.reconcile(t); d.AppliedReplicas != 5 || d.V2.Accepted {
+			t.Fatalf("%s, retry: %+v", why, d)
+		}
 	}
 }
 
@@ -799,6 +808,17 @@ func TestV2SchedulingIsAnchoredToTheDecisionOrigin(t *testing.T) {
 	}
 }
 
+// The next decision comes one second after the next grid origin. When this one took longer than that it comes at once (a wait of 0 would mean never), and when the
+// clock went back meanwhile, no later than after a decision at its origin.
+func TestV2TheNextDecisionIsNeverFarAwayAndAlwaysComes(t *testing.T) {
+	for at, want := range map[time.Duration]time.Duration{0: 61 * time.Second, time.Second: time.Minute, 60950 * time.Millisecond: v2MinWait, 61 * time.Second: v2MinWait,
+		time.Hour: v2MinWait, 59500 * time.Millisecond: 1500 * time.Millisecond, -time.Second: 61 * time.Second, -3 * time.Hour: 61 * time.Second} {
+		if got := v2Wait(v2Origin.Add(at), v2Origin.Unix()+60, 60); got != want {
+			t.Errorf("%s after the origin: %s, want %s", at, got, want)
+		}
+	}
+}
+
 // A decision every 120 s on the 60 s grid can start in an odd minute only when it is the first of a process. The next ones are
 // at the multiples of 120 s: a replay of the recorded demand takes the same minutes.
 func TestV2DecisionsFallOnTheMultiplesOfTheInterval(t *testing.T) {
@@ -810,6 +830,7 @@ func TestV2DecisionsFallOnTheMultiplesOfTheInterval(t *testing.T) {
 		wait    int // until the next decision
 	}{
 		{70, true, 51}, {100, false, 21}, {121, true, 120}, {181, false, 60}, {241, true, 120}, {365, true, 116}, {425, false, 56}, {481, true, 120},
+		{600, true, 121}, // a decision at its origin does not bring the next one forward
 	} {
 		requests := f.stub.requests.Load()
 		f.at(c.at)

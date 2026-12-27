@@ -466,8 +466,8 @@ has the evidence, a calibrated **upper bound** `U` of that peak, in requests per
    `/scale` write guards apply unchanged; Recommend mode writes nothing in any state.
 5. **Rechecks the window immediately before the write**, on its clock, after the fresh scale read and the identity
    check: a decision that used a forecast whose window is no longer actionable is not written (`guard_abort`, verdict
-   `DeadlinePassed`), and the next reconcile, seconds later, decides again without it. The verdict in step 3 also uses
-   the time after the request, not the reconcile's start.
+   `DeadlinePassed`), nor is one after which the clock went back, and the next reconcile, seconds later, decides anew.
+   The verdict in step 3 also uses the time after the request, not the reconcile's start.
 
 The decision ledger records `forecast_contract: window-max-rps/v1` and a `v2` block per decision: `issuance_id`,
 `decision_origin`, `valid_until`, `cached`, the service's `trust_state`, `service_reason` and `service_eligible`, the

@@ -8,6 +8,8 @@ import (
 	"maps"
 	"math"
 	"math/rand"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"reflect"
 	"regexp"
@@ -1240,30 +1242,50 @@ func TestALongerLeadKeepsTheEvidence(t *testing.T) {
 	}
 }
 
-// The forecast's window ends while the fresh Scale is read. The write is refused, and nothing that is published still
-// says that the central forecast is in use.
-func TestACentralForecastThatExpiresBeforeTheWriteIsNotInUse(t *testing.T) {
-	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
-	withEvidence(t, f)
-	scaleTo(t, f, 1)
-	f.at(130)
-	wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj, out client.Object,
-		opts ...client.SubResourceGetOption) error {
-		if sub == "scale" {
-			f.at(170) // valid until 165 s
+// The forecast's window ends while the fresh Scale is read, or the clock goes back, be it only to a time after the forecast came, for a slow rate query can lie
+// between that and the decision. The write is refused, and nothing that is published still says that the central forecast is in use. A clock that only goes on
+// does not matter.
+func TestACentralForecastThatLapsesBeforeTheWriteIsNotInUse(t *testing.T) {
+	const expired, back = "expired before the write (valid until ", "the operator's clock went back before the write"
+	for _, tc := range []struct {
+		decided, written int // the forecast comes at 130 s and is valid until 165 s
+		why              string
+	}{{130, 130, ""}, {130, 164, ""}, {130, 165, expired}, {130, 170, expired}, {130, 129, back}, {130, 0, back}, {130, -7200, back},
+		{150, 150, ""}, {150, 164, ""}, {150, 165, expired}, {150, 149, back}, {150, 131, back}} {
+		f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
+		withEvidence(t, f)
+		scaleTo(t, f, 1)
+		vm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			f.at(tc.decided)
+			fmt.Fprint(w, rateBody(t, "3000"))
+		}))
+		t.Cleanup(vm.Close)
+		t.Setenv("VICTORIAMETRICS_URL", vm.URL)
+		f.at(130)
+		wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj, out client.Object,
+			opts ...client.SubResourceGetOption) error {
+			if sub == "scale" {
+				f.at(tc.written)
+			}
+			return c.SubResource(sub).Get(ctx, obj, out, opts...)
+		}})
+		reconcileOnce(t, f.r, f.req)
+		d := lastDecision(t, f.path)
+		if tc.why == "" {
+			if d.Action != "scale_up" || !d.V2.Accepted || !d.V2.Central.Use {
+				t.Errorf("%+v: %+v, central %+v", tc, d, d.V2.Central)
+			}
+			continue
 		}
-		return c.SubResource(sub).Get(ctx, obj, out, opts...)
-	}})
-	reconcileOnce(t, f.r, f.req)
-	d := lastDecision(t, f.path)
-	if d.Action != "guard_abort" || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" || d.V2.Central.Use || d.V2.Central.Reason != "DeadlinePassed" {
-		t.Fatalf("decision %+v, central %+v", d, d.V2.Central)
-	}
-	if st := f.wantCentral(t, "after the refused write", "DeadlinePassed", 120); !strings.Contains(st.Message, "expired before the write") {
-		t.Fatalf("message %q", st.Message)
-	}
-	if c := f.cond(t, "PredictionReady"); c.Status != "False" || c.Reason != "DeadlinePassed" || f.pa(t).Status.Prediction.Eligible {
-		t.Fatalf("PredictionReady %+v, eligible %v", c, f.pa(t).Status.Prediction.Eligible)
+		if d.Action != "guard_abort" || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" || d.V2.Central.Use || d.V2.Central.Reason != "DeadlinePassed" {
+			t.Errorf("%+v: %+v, central %+v", tc, d, d.V2.Central)
+		}
+		if st := f.wantCentral(t, "after the refused write", "DeadlinePassed", int64(tc.decided-10)); !strings.Contains(st.Message, tc.why) {
+			t.Errorf("%+v: message %q", tc, st.Message)
+		}
+		if c := f.cond(t, "PredictionReady"); c.Status != "False" || c.Reason != "DeadlinePassed" || f.pa(t).Status.Prediction.Eligible {
+			t.Errorf("%+v: PredictionReady %+v, eligible %v", tc, c, f.pa(t).Status.Prediction.Eligible)
+		}
 	}
 }
 

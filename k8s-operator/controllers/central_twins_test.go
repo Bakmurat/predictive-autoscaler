@@ -413,7 +413,6 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 		"centralEvidence.retry":   "so it may after a failure",
 		"centralEvidence.note":    "the next decision says what is due then",
 		"centralEvidence.stored":  "it is what the status says",
-		"centralEvidence.sent":    "so it is, or the status was refused",
 		"centralEvidence.clock":   "after a restart the pods start anew as they do on a clock that was set",
 		"centralEvidence.decided": "the time over a restart is not compared",
 		"centralRecord.shortage":  "it is the report's",

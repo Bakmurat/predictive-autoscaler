@@ -10,6 +10,7 @@ import (
 	"os"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -269,6 +270,7 @@ func historyBinding(t *testing.T) v2Binding {
 // bursts every day, so yesterday foresees them.
 type recording struct {
 	asked  atomic.Int32
+	busy   sync.WaitGroup                           // the requests that it is at: an operator that ends does not wait for them
 	before func()                                   // runs when a request arrives
 	fail   func(http.ResponseWriter, *http.Request) // answers instead (nil: the history)
 	edit   func(q v2Request, h *centralHistory)     // changes the history before it is sent
@@ -295,6 +297,8 @@ func recordingHarness(t *testing.T, mode string, edit func(*autoscalerv1alpha1.P
 // serve answers like the service: for the live object's settings and lead, up to the newest settled point.
 func (r *recording) serve(t *testing.T, live func() *autoscalerv1alpha1.PredictiveAutoscaler) http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
+		r.busy.Add(1)
+		defer r.busy.Done()
 		r.asked.Add(1)
 		if r.before != nil {
 			r.before()
@@ -429,7 +433,6 @@ type evidenceRun struct {
 	current       int32     // the target's count, at least 2
 	podsNow       *podCount // the target's pods, when they are neither all Ready nor half of them
 	refused       bool      // the API server takes no status
-	unanswered    bool      // it takes it, and its answer is lost
 	now           time.Time
 }
 
@@ -445,12 +448,9 @@ func (v *evidenceRun) evidence() *centralEvidence { return v.r.central["shop/web
 
 // publish writes the status, as writeStatus does.
 func (v *evidenceRun) publish(c *centralOutcome) *centralOutcome {
-	st := c.status()
-	if c.sends(st); !v.refused {
-		v.a.Status.CentralForecast = st
-	}
-	if !v.refused && !v.unanswered {
-		c.published(st)
+	if !v.refused {
+		v.a.Status.CentralForecast = c.status()
+		c.published(v.a.Status.CentralForecast)
 	}
 	return c
 }
