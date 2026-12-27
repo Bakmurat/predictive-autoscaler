@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"fmt"
 	"maps"
 	"math/rand"
 	"reflect"
@@ -233,7 +234,7 @@ func TestTheVerdictAfterALossThatTheOperatorSaw(t *testing.T) {
 		"a second less":                        {pays, 1, centralRecord{extra: 60000, measured: 77759}, 120, benefit, ""},
 		"there was hardly a forecast":          {pays, 1, centralRecord{extra: 5001, forecast: 1}, 120, loss, own},
 		"it was the day before yesterday":      {pays, 2, centralRecord{extra: 60000}, 120, benefit, ""},
-		"it is today":                          {pays, 0, centralRecord{extra: 60000}, 120, benefit, ""},
+		"it is today":                          {pays, 0, centralRecord{extra: 5001}, 120, benefit, ""},
 		"it was on a clock that was ahead":     {pays, -1, centralRecord{extra: 60000}, 120, benefit, ""},
 		"it saved a lot, but not in a replay":  {loses, 1, centralRecord{saved: 1e6}, 120, loss, "0 replica-minutes of shortage saved"},
 		"it saved a lot, two days of evidence": {pays[1:], 1, centralRecord{saved: 1e6}, 120, collecting, "2 of the last 7"},
@@ -262,8 +263,115 @@ func TestTheVerdictAfterALossThatTheOperatorSaw(t *testing.T) {
 	}
 }
 
-// Every night a replay says that the forecast pays. But on the second day the forecasts that come are too high, and all day long the operator sees a
-// pod too many. So the forecast is out on the third day, from its first decision to its last one, also for another process, and on the fourth it is
+// Since midnight the forecast may have cost 5 % of yesterday's replica-time more than it saved, 8,640 replica-seconds here, at the present price and in
+// the numbers that are published. Above that it is out, however little of the day the operator has seen, until it has saved enough. It lets no
+// forecast in, and no other day matters. Until the replay of the night comes, yesterday is the last day that the replay before it has shown.
+func TestTheVerdictWhenTheForecastCostsTooMuchToday(t *testing.T) {
+	const benefit, loss, collecting = "NetBenefit", "NoNetBenefit", "EvidenceCollecting"
+	const own = "but on 2026-12-25 it has cost too much so far in the operator's own comparison"
+	now := time.Date(2026, 12, 25, 0, 40, 0, 0, time.UTC)
+	pays, loses, smaller := goodDays(now, 600, 60000), goodDays(now, 0, 60000), goodDays(now, 600, 60000)
+	smaller[2].replicaTime = 100000
+	for name, tc := range map[string]struct {
+		replay []centralDay
+		before time.Duration // the replay ended so long before now
+		ago    int           // days before now
+		seen   centralRecord
+		price  int32
+		reason string
+		text   string
+	}{
+		"as much as it may cost":              {pays, 0, 0, centralRecord{extra: 8640}, 120, benefit, ""},
+		"more":                                {pays, 0, 0, centralRecord{extra: 8641}, 120, loss, own + " (0 saved, 144 extra; the limit is 5 % of the 2880 replica-minutes of 2026-12-24), so it stays out until it has saved enough or the day is over"},
+		"it has made the shortage worse":      {pays, 0, 0, centralRecord{saved: -73}, 120, loss, own},
+		"it has saved enough":                 {pays, 0, 0, centralRecord{saved: 72, extra: 17280}, 120, benefit, ""},
+		"nearly enough":                       {pays, 0, 0, centralRecord{saved: 72, extra: 17281}, 120, loss, own},
+		"the same at a higher price":          {pays, 0, 0, centralRecord{saved: 72, extra: 17281}, 121, benefit, ""},
+		"in whole numbers not enough":         {pays, 0, 0, centralRecord{saved: 72.9, extra: 17280.1}, 120, loss, own},
+		"hardly a minute was seen":            {pays, 0, 0, centralRecord{extra: 8641, measured: 1}, 120, loss, own},
+		"without a forecast now":              {pays, 0, 0, centralRecord{extra: 8641, forecast: 1}, 120, loss, own},
+		"yesterday was smaller":               {smaller, 0, 0, centralRecord{extra: 5001}, 120, loss, "5 % of the 1667 replica-minutes"},
+		"and it is no more than it may":       {smaller, 0, 0, centralRecord{extra: 5000}, 120, benefit, ""},
+		"the replay of the night is not here": {smaller, time.Hour, 0, centralRecord{extra: 5001}, 120, loss, "5 % of the 1667 replica-minutes of 2026-12-23"},
+		"nor has it cost too much":            {smaller, time.Hour, 0, centralRecord{extra: 5000}, 120, benefit, ""},
+		"it was the day before yesterday":     {pays, 0, 2, centralRecord{extra: 60000}, 120, benefit, ""},
+		"it was on a clock that was ahead":    {pays, 0, -1, centralRecord{extra: 60000}, 120, benefit, ""},
+		"it was yesterday":                    {pays, 0, 1, centralRecord{extra: 60000}, 120, loss, "but on 2026-12-24 it lost in the operator's own comparison"},
+		"it saves a lot, but not in a replay": {loses, 0, 0, centralRecord{saved: 1e6}, 120, loss, "0 replica-minutes of shortage saved"},
+		"two days of evidence":                {pays[1:], 0, 0, centralRecord{extra: 60000}, 120, collecting, "2 of the last 7"},
+		"no replay":                           {nil, 0, 0, centralRecord{extra: 60000}, 120, collecting, "there is no evidence yet"},
+	} {
+		if tc.seen.measured == 0 {
+			tc.seen.measured = 2400
+		}
+		if tc.ago == 1 {
+			tc.seen.measured = 86340
+		}
+		if tc.seen.forecast == 0 {
+			tc.seen.forecast = tc.seen.measured
+		}
+		tc.seen.replicaTime = 2 * tc.seen.measured
+		e := &centralEvidence{last: now, live: []centralDay{{utcDate(now.AddDate(0, 0, -tc.ago)), tc.seen}}}
+		if tc.replay != nil {
+			days := tc.replay
+			if tc.before > 0 { // the same days one day earlier: 2026-12-23 is the last one
+				days = goodDays(now.Add(-tc.before), 600, 60000)
+				for i := range days {
+					days[i].centralRecord = tc.replay[i].centralRecord
+				}
+			}
+			e.know(now.Add(-tc.before), days)
+		}
+		for when, e := range map[string]*centralEvidence{"": e, ", after a restart": publishedEvidence(e.status(false, "", ""), now)} {
+			use, reason, detail := e.verdict(now, tc.price)
+			if use != (tc.reason == benefit) || reason != tc.reason || !strings.Contains(detail, tc.text) || use && strings.Contains(detail, own) {
+				t.Errorf("%s%s: %v %s (%s), want %s and %q", name, when, use, reason, detail, tc.reason, tc.text)
+			}
+		}
+	}
+}
+
+// The forecast is right until noon. Then it is too high, and the fleet that uses it has the one pod too many that the cap allows. Yesterday took 172,800
+// replica-seconds without the forecast, so it may cost 8,640 of them: 144 minutes of this pod. In the evening comes a rise. The pod that the virtual fleet
+// still has saves two minutes of shortage then, which pays for the day, and the forecast is in use again, until it has cost as much once more. A restart
+// takes a minute away from the comparison and changes nothing else.
+func TestAForecastThatCostsTooMuchTodayIsOutUntilItHasSavedEnough(t *testing.T) {
+	first := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	for every, want := range map[int]string{
+		1440: "in from minute 1, out from minute 865, in from minute 1202, out from minute 1213",
+		205:  "in from minute 1, out from minute 866, in from minute 1202, out from minute 1214", // at 14:17 and 17:42, too
+	} {
+		v, turns, used := newEvidenceRun(first, 120), []string{}, "out"
+		v.every(time.Minute, first.AddDate(0, 0, 1), func() {
+			minute, rpm, forecast := int(v.now.Sub(first)/time.Minute), 1200.0, 20.0
+			if minute >= 720 {
+				forecast = 80
+			}
+			if minute >= 1200 && minute < 1230 {
+				rpm = 2400
+			}
+			if minute%every == 37 {
+				v.restart()
+			}
+			c, now := v.decide(&rpm, &forecast, false), "out"
+			if e := v.evidence(); e.report == nil {
+				e.know(v.now, goodDays(v.now, 600, 60000))
+			}
+			if c.Use {
+				now = "in"
+			}
+			if now != used {
+				used, turns = now, append(turns, fmt.Sprintf("%s from minute %d", now, minute))
+			}
+		})
+		if got := strings.Join(turns, ", "); got != want {
+			t.Errorf("a restart every %d minutes: %s, want %s", every, got, want)
+		}
+	}
+}
+
+// Every night a replay says that the forecast pays. But on the second day the forecasts that come are too high for a hundred minutes, and the operator sees a
+// pod too many: 3.5 % of the day's pod time, less than would take the forecast out at once. So the forecast is out on the third day, from its first decision to its last one, also for another process, and on the fourth it is
 // in use again. When the operator missed more than a tenth of the second day nothing follows from the rest. And with other settings what it saw is
 // forgotten.
 func TestALossThatTheOperatorSawCostsTheNextDay(t *testing.T) {
@@ -287,7 +395,7 @@ func TestALossThatTheOperatorSawCostsTheNextDay(t *testing.T) {
 			switch {
 			case day == 1 && minute >= 600 && minute < 600+tc.away:
 				return
-			case day == 1:
+			case day == 1 && minute >= 1300 && minute < 1400:
 				forecast = tc.forecast
 			case day == 2 && minute == 0:
 				v.restart()

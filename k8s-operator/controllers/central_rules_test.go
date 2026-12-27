@@ -417,6 +417,12 @@ func (s *ruledEvidence) ownLoss(at int64, price float64) bool {
 	return yesterday.known() && yesterday.lostMuch(price)
 }
 
+// overspent is rule 6: since midnight the forecast has cost more than it saved in the operator's own comparison, by more than a twentieth of the
+// replica-time without it on the day before the verdict's.
+func (s *ruledEvidence) overspent(at int64, price float64) bool {
+	return s.replayed > 0 && 20*s.live[at/ruledDaySeconds].whole().lost(price) > s.days[s.replayed/ruledDaySeconds-1].replicaTime
+}
+
 // verdict is rule 4: what the last replay says at a time, and at a price.
 func (s *ruledEvidence) verdict(at int64, price float64) string {
 	day := s.replayed / ruledDaySeconds // the verdict is about this one
@@ -476,7 +482,7 @@ func (s *ruledEvidence) turns(at int64) []int32 {
 		}
 	}
 	return ruledTurns(tried, func(price int32) string {
-		return fmt.Sprint(s.verdict(at, float64(price)), s.ownLoss(at, float64(price)))
+		return fmt.Sprint(s.verdict(at, float64(price)), s.ownLoss(at, float64(price)), s.overspent(at, float64(price)))
 	})
 }
 
@@ -767,8 +773,14 @@ func (s *ruledEvidence) differs(e *centralEvidence, at int64, price int32) (what
 	what = fmt.Sprintf("the verdict at %s and a price of %d (%s)", time.Unix(at, 0).UTC().Format(time.DateTime), price, detail)
 	replay := s.verdict(at, float64(price))
 	reasons := []string{replay}
-	if s.ownLoss(at, float64(price)) { // when the replay keeps the forecast out as well, its reason is as good
+	own, today := s.ownLoss(at, float64(price)), s.overspent(at, float64(price))
+	if own {
 		s.seen["the operator's own comparison keeps the forecast out, the replay says "+replay]++
+	}
+	if today {
+		s.seen["the forecast has cost too much today, the replay says "+replay]++
+	}
+	if own || today { // when the replay keeps the forecast out as well, its reason is as good
 		if reasons = []string{"NoNetBenefit"}; replay == "EvidenceCollecting" {
 			reasons = append(reasons, replay)
 		}
@@ -1168,7 +1180,9 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 		"a clock that goes back behind a replay, seen by the same process true", "a clock that is set, and the replay stays",
 		"the operator's own comparison keeps the forecast out, the replay says NetBenefit",
 		"the operator's own comparison keeps the forecast out, the replay says NoNetBenefit",
-		"the operator's own comparison keeps the forecast out, the replay says EvidenceCollecting", "a replay", "a late replay", "a failed replay",
+		"the operator's own comparison keeps the forecast out, the replay says EvidenceCollecting", "the forecast has cost too much today, the replay says NetBenefit",
+		"the forecast has cost too much today, the replay says NoNetBenefit", "the forecast has cost too much today, the replay says EvidenceCollecting",
+		"a replay", "a late replay", "a failed replay",
 		"a day that the store has lost", "a day that the store has got", "a day that is another one in the next replay", "late", "unforeseen",
 		"no forecast", "a wrong forecast", "no rate", "an invalid query", "a pause", "a restart", "an absence of minutes", "an absence of hours",
 		"an absence of a day or more", "two decisions too far apart", "two decisions with midnight between them", "an outage without a decision",

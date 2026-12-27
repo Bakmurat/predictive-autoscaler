@@ -797,6 +797,8 @@ def as_the_guide_says(lines, live, price, today):
     percent, above = told(rf"Yesterday alone did not lose more than {number} % of its `pods`: `extra` - `shortageCost` x `saved` is not (above) that\.")
     seen, saw = told(r"The same holds for yesterday as the operator saw it itself\. .*? with `live` in the place of `days`\. "
                      rf"It counts when `measured` of yesterday is {number} (or more) there\.")
+    over, so_much = told(r"Today has not cost too much so far, as the operator sees it itself \(today's line of `live`\): `extra` - `shortageCost` x `saved` "
+                         rf"is not (above) {number} % of yesterday's `pods` in `days`\.")
 
     def rows(printed_lines):
         found = [DAY_LINE.fullmatch(line).groups() for line in printed_lines]
@@ -812,12 +814,13 @@ def as_the_guide_says(lines, live, price, today):
     last, itself = week.get(yesterday, [0] * 5), own.get(yesterday, [0] * 5)
     if sum(much(m, whole) and most(f, share) for _, _, m, f, _ in week.values()) < enough or not reached(last[2], known):
         return "EvidenceCollecting", sums
-    stays_out = lost_alone(last) or saw(itself[2], seen) and lost_alone(itself)
+    so_far = own.get(today, [0] * 5)
+    stays_out = lost_alone(last) or saw(itself[2], seen) and lost_alone(itself) or over(100 * (so_far[1] - price * so_far[0]), so_much * last[4])
     return "NetBenefit" if pays(price * sums[0], sums[1]) and not stays_out else "NoNetBenefit", sums
 
 
-def the_rule(status, price, today, live=True):
-    """The verdict of a UTC day: from the seven days before it, and from what the operator saw itself on the last of them."""
+def the_rule(status, price, today, live=True, so_far=True):
+    """The verdict of a UTC day: from the seven days before it, from what the operator saw itself on the last of them, and from what today has cost."""
     ago = {n: [d for d in status[n] if d["date"] == str(today - timedelta(days=1))] for n in ("days", "live")}
     loss = {d["date"]: d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"] for d in status["days"]}
     known = {d["date"] for d in status["days"] if d["measuredSeconds"] >= 0.9 * 86400}
@@ -827,25 +830,29 @@ def the_rule(status, price, today, live=True):
     if sum(v for d, v in loss.items() if d in evidence or v > 0) >= 0:
         return "NoNetBenefit"
     alone = ago["days"] + [d for d in ago["live"] if live and d["measuredSeconds"] >= 0.9 * 86400]
-    return "NoNetBenefit" if any(100 * (d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"]) > d["replicaSeconds"] for d in alone) \
-        else "NetBenefit"
+    if any(100 * (d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"]) > d["replicaSeconds"] for d in alone):
+        return "NoNetBenefit"
+    cost = sum(d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"] for d in status["live"] if d["date"] == str(today) and so_far)
+    return "NoNetBenefit" if 20 * cost > ago["days"][0]["replicaSeconds"] else "NetBenefit"
 
 
 def some_status(rng, price, today):
     """Up to seven days of a replay, and what the operator compared itself yesterday and today: known or not, on the edge of every bound."""
-    def some_day(ago):
+    def some_day(ago, yesterday=0):
         measured = rng.choice([86340, 86340, 86340, 86340, 77760, 77759, 40000])
         forecast = min(measured, rng.choice([measured, measured, measured, 43200, 43199, 0]))
         saved, pods = rng.choice([-300, -20, 0, 0, 20, 300, 5000]), 500 * rng.randrange(400, 900)
         gain = rng.choice([-pods, -pods // 100 - 1, -pods // 100, -1, 0, 1, 1000, pods // 100, pods, pods])
+        if ago == 0:
+            gain = rng.choice([-pods, -yesterday // 20 - 1, -yesterday // 20, -yesterday // 20, 0, pods])
         return dict(zip(NUMBERS, [saved, price * saved - gain, measured, forecast, pods]), date=str(today - timedelta(days=ago)))
-    return {"days": [some_day(ago) for ago in sorted(rng.sample(range(1, 8), rng.choice([4, 6, 7, 7])), reverse=True)],
-            "live": [some_day(ago) for ago in rng.choice([[], [0], [1, 0], [1, 0], [1, 0]])]}
+    days = [some_day(ago) for ago in sorted(rng.sample(range(1, 8), rng.choice([4, 6, 7, 7])), reverse=True)]
+    return {"days": days, "live": [some_day(ago, days[-1]["replicaSeconds"]) for ago in rng.choice([[], [0], [1, 0], [1, 0], [1, 0]])]}
 
 
 def test_the_sum_in_the_guide_is_the_operators_rule():
     rng, today, seen = random.Random(1), day(2026, 12, 26), Counter()
-    for _ in range(4000):
+    for _ in range(8000):
         price = rng.choice([1, 15, 120])
         status = some_status(rng, price, today)
         lines, live, want = printed(status, "days"), printed(status, "live"), the_rule(status, price, today)
@@ -855,7 +862,8 @@ def test_the_sum_in_the_guide_is_the_operators_rule():
         seen["negative"] += saved < 0
         seen["a division misleads"] += saved < 0 and extra < 0 and (price > extra / saved) != (price * saved > extra)
         seen["what the operator saw decides"] += want != the_rule(status, price, today, live=False)
-    assert len(seen) == 6 and min(seen.values()) > 50, seen
+        seen["what today has cost decides"] += want != the_rule(status, price, today, so_far=False)
+    assert len(seen) == 7 and min(seen.values()) > 50, seen
 
 
 def test_the_example_in_the_guide_adds_up_as_the_page_says():
@@ -920,6 +928,7 @@ def test_the_reference_gives_the_verdict_with_the_operators_numbers():
     assert constant("centralVerdictHolds") == 25 * 3600 and "no longer than until 01:00" in text
     assert f"When it saw yesterday for at least 90 %, and the forecast lost more than {percent} there, the forecast stays out today" in text
     assert "It can only keep a forecast out, never let one in." in text and CENTRAL["live"]["maxItems"] == 2
+    assert f"in this comparison, by more than {constant('centralMaxDayCostPercent')} % of yesterday's replica-time without a forecast, it is out: `NoNetBenefit`" in text
     status = said(DOCS / "configuration.md", "#### The evidence in the status")
     assert CENTRAL["outages"]["maxItems"] == constant("centralMaxOutages") == 50
     assert constant("centralWindowDays") + 2 == 9

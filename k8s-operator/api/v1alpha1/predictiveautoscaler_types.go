@@ -70,7 +70,8 @@ type CentralForecastBehavior struct {
 	// week before it are evidence (measured for 90 %, with a forecast for half of the day), when shortageCost x (shortage
 	// saved) exceeds the replica-time it added, over these days and every other one on which it lost, and when yesterday was
 	// measured for 90 % and alone did not lose more than 1 % of the replica-time, nor in the operator's own comparison of that
-	// day. 120 means that being one replica short for a minute is as bad as keeping one spare replica for two hours.
+	// day. And it is out while it has cost more than it saved since midnight UTC, by more than 5 % of yesterday's replica-time.
+	// 120 means that being one replica short for a minute is as bad as keeping one spare replica for two hours.
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100000
 	ShortageCost int32 `json:"shortageCost"`
@@ -102,7 +103,8 @@ type CentralForecastStatus struct {
 	// Live are the present UTC day and the one before it as the operator compared them itself, decision by decision, with the
 	// forecasts that came. What it missed is missing here, and after a longer interruption older dates stay until it compares
 	// again. They let no forecast in. But after a day that the operator saw for at least 90 %, and on which the forecast lost more
-	// than 1 % of the replica-time, the forecast stays out for a day.
+	// than 1 % of the replica-time, the forecast stays out for a day, and today it is out while it has lost more than 5 % of
+	// yesterday's.
 	// +optional
 	// +listType=map
 	// +listMapKey=date

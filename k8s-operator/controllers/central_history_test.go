@@ -913,7 +913,8 @@ func TestTheListOfOutagesIsFull(t *testing.T) {
 }
 
 // A service that invents a splendid past gets its forecast in, and it can invent another one every night. But the operator also sees what the forecasts
-// do that really come. After the first whole day on which they lost the forecast stays out, so a forged past buys less than two days.
+// do that really come. On each day they are out as soon as their two pods have cost 5 % of the invented yesterday, and after the first whole day on which
+// they lost they stay out. So a forged past buys less than two days, and of these only some hours when it is not as large as the policy allows.
 func TestAForgedHistoryBuysLessThanTwoDays(t *testing.T) {
 	forged := func(now time.Time) *centralHistory {
 		h := &centralHistory{Start: now.Unix() - 120 - 9*86400, Interval: 60}
@@ -929,7 +930,7 @@ func TestAForgedHistoryBuysLessThanTwoDays(t *testing.T) {
 		}
 		return h
 	}
-	for begin, out := range map[int]int{0: 1440, 143: 1440, 144: 2880, 720: 2880, 1439: 2880} { // the minutes of the first decision, and of a midnight
+	for begin, days := range map[int]int{0: 1, 143: 1, 144: 2, 720: 2, 1439: 2} { // the minute of the first decision, and on how many days the forecast gets in
 		l := newLiveSteps(nil)
 		l.now = replayAt(begin)
 		e, reason, detail := l.fleets(1), "", ""
@@ -939,7 +940,12 @@ func TestAForgedHistoryBuysLessThanTwoDays(t *testing.T) {
 			}
 			e.step(l.r, l.r.now(), historyPolicy, historyStartup, podCount{ready: 1, current: 1}, f64(6000), f64(1e9))
 			var use bool
-			if use, reason, detail = e.verdict(l.now, 60); use != (minute < out) {
+			day, most := minute/1440, recordOf(e.days, utcDate(l.now.AddDate(0, 0, -1))).replicaTime/20
+			if most == 0 { // for some minutes after midnight, until the next replay
+				most = recordOf(e.days, utcDate(l.now.AddDate(0, 0, -2))).replicaTime / 20
+			}
+			want := day < days && float64(2*60*(minute-max(begin, day*1440))) <= most
+			if use, reason, detail = e.verdict(l.now, 60); use != want {
 				t.Fatalf("the first decision is in minute %d: in minute %d allowed %v (%s)", begin, minute, use, detail)
 			}
 		}

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"reflect"
@@ -265,8 +266,8 @@ func TestAnOutageCanOnlyKeepTheForecastOut(t *testing.T) {
 	}
 }
 
-// Section 5 of docs/predictive-scaling.md prints the days with one command, yesterday as the operator saw it itself with the same one for "live", and
-// says in words how to add them up. Whoever does that when the replay of today is there finds what the operator decides, whatever happened to these
+// Section 5 of docs/predictive-scaling.md prints the days with one command, yesterday and today as the operator saw them itself with the same one for
+// "live", and says in words how to add them up. Whoever does that when the replay of today is there finds what the operator decides, whatever happened to these
 // days, and at every price: nothing else of the status is needed.
 func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 	calculates(t)
@@ -298,10 +299,10 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 		return lines
 	}
 	seen := map[string]int{}
-	sum := func(days, live [][]string, yesterday string, price float64) string {
+	sum := func(days, live [][]string, yesterday, today string, price float64) string {
 		n := func(m []string, i int) float64 { v, _ := strconv.ParseFloat(m[i], 64); return v }
 		tooMuch := func(m []string) bool { return n(m, 3)-price*n(m, 2) > n(m, 6)/100 }
-		saved, extra, evidence, known, much, itself := 0.0, 0.0, 0, false, false, false
+		saved, extra, evidence, known, much, itself, soFar, pods := 0.0, 0.0, 0, false, false, false, 0.0, 0.0
 		for _, m := range days {
 			counts, lost := n(m, 4) >= 77760 && n(m, 5) >= 43200, n(m, 3) > price*n(m, 2)
 			if counts {
@@ -314,11 +315,14 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 				seen["a loss on a day that does not count otherwise"]++
 			}
 			if m[1] == yesterday {
-				known, much = n(m, 4) >= 77760, tooMuch(m)
+				known, much, pods = n(m, 4) >= 77760, tooMuch(m), n(m, 6)
 			}
 		}
 		for _, m := range live {
 			itself = itself || m[1] == yesterday && n(m, 4) >= 77760 && tooMuch(m)
+			if m[1] == today {
+				soFar = n(m, 3) - price*n(m, 2)
+			}
 		}
 		switch {
 		case evidence < 3 || !known:
@@ -327,6 +331,9 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 			return "NoNetBenefit"
 		case itself:
 			seen["only what the operator saw itself keeps the forecast out"]++
+			return "NoNetBenefit"
+		case 100*soFar > 5*pods:
+			seen["only what today has cost keeps the forecast out"]++
 			return "NoNetBenefit"
 		}
 		return "NetBenefit"
@@ -339,14 +346,15 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 			if v.minute(i); w.away[i] || i%120 != 30 || !v.replayedToday() {
 				continue
 			}
-			yesterday, own := utcDate(v.now.AddDate(0, 0, -1)), *v.evidence()
+			yesterday, today, own, much := utcDate(v.now.AddDate(0, 0, -1)), utcDate(v.now), *v.evidence(), *v.evidence()
 			own.live = []centralDay{{yesterday, centralRecord{extra: 4321, measured: 77760, forecast: 77760, replicaTime: 432000}}} // just more than 1 %
-			for _, e := range []*centralEvidence{v.evidence(), &own} {
+			much.live = []centralDay{{today, centralRecord{extra: math.Floor(recordOf(much.days, yesterday).replicaTime/20) + float64(i/120%2), measured: 3600}}}
+			for _, e := range []*centralEvidence{v.evidence(), &own, &much} {
 				st := e.status(false, "", "")
 				days, live := print(st, "days"), print(st, "live")
 				for _, price := range ruledPrices(v.now, ruledReplayed(e)) {
 					_, want, _ := e.verdict(v.now, price)
-					if got := sum(days, live, yesterday, float64(price)); got != want {
+					if got := sum(days, live, yesterday, today, float64(price)); got != want {
 						t.Fatalf("seed %d at %s, price %d: by the guide %s, the operator says %s: %+v, live %+v", seed, v.now, price, got, want, e.days, e.live)
 					}
 					seen[want]++
@@ -355,7 +363,8 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 		}
 	}
 	ruledHappened(t, worlds, seen, map[string]int{"NetBenefit": 1000, "NoNetBenefit": 1000, "EvidenceCollecting": 100,
-		"a loss on a day that does not count otherwise": 1000, "only what the operator saw itself keeps the forecast out": 1000})
+		"a loss on a day that does not count otherwise": 1000, "only what the operator saw itself keeps the forecast out": 1000,
+		"only what today has cost keeps the forecast out": 1000})
 }
 
 // What the operator keeps under an autoscaler's name has to know whose it is, for another object may have that name by now. A map that is

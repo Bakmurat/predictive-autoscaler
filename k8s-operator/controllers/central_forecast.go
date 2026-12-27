@@ -29,10 +29,11 @@ import (
 // the recording leaves none until the next replay, and so it is when the clock went back.) What the recording does not know the
 // operator adds: the times in which it saw the target in an outage (look).
 // The operator compares two such fleets live as well, with the forecasts that it really got (step). The two comparisons are
-// never mixed. The live one cannot let a forecast in: it only keeps it out on the day after one that it saw and that lost.
+// never mixed. The live one cannot let a forecast in: it only keeps it out, on the day after one that it saw and that lost,
+// and today while the forecast has cost much more than it saved since midnight (overspent).
 //
-// This bounds the harm of a bad forecast (a day after its costs exceed its savings it is out); it does not prove a
-// forecast right. Shortage is a capacity proxy (demand above ready capacity), not latency.
+// This bounds the harm of a bad forecast, within a day and from one day to the next; it does not prove a forecast right.
+// Shortage is a capacity proxy (demand above ready capacity), not latency.
 
 const (
 	// centralWindowDays are judged together: one of each weekday, so that a quiet weekend, for which a daily forecast is
@@ -43,6 +44,9 @@ const (
 	// centralMaxDayLoss is the share of the replica-time without the forecast that yesterday alone may have lost. Above it
 	// the forecast stays out for a day whatever the week says: a forecast that turns bad is not carried by its good days.
 	centralMaxDayLoss = 0.01
+	// centralMaxDayCostPercent of yesterday's replica-time without the forecast is what the forecast may have cost today beyond what it saved. Above it
+	// the forecast is out: the cap limits what it adds at a time, and this what that adds up to.
+	centralMaxDayCostPercent = 5
 	// centralMinMeasured is the measured time a completed day needs to be known.
 	centralMinMeasured = 0.9 * 86400
 	// centralMinForecast is the part of it with a forecast that a known day needs to be evidence. It is no share of the measured time:
@@ -233,6 +237,12 @@ func (c centralRecord) whole() centralRecord {
 // lost says whether the forecast lost too much on a day: it cost more than it saved, by a share of the replica-time without it.
 func (c centralRecord) lost(shortageCost int32) bool {
 	return -c.gain(shortageCost) > centralMaxDayLoss*c.replicaTime
+}
+
+// overspent says whether the forecast has cost too much on the day so far, beyond what it saved: more than a share of the replica-time that the day
+// before took without it. All of these are whole numbers.
+func (c centralRecord) overspent(shortageCost int32, replicaTime float64) bool {
+	return -100*c.gain(shortageCost) > centralMaxDayCostPercent*replicaTime
 }
 
 // centralDay is one UTC day of a comparison.
@@ -483,7 +493,8 @@ func (e *centralEvidence) outageTime(at time.Time) (sum time.Duration) {
 // verdict says whether the central forecast may be used now. It is the one of the last replay, for the UTC day in which its recording ends, at
 // the present price. It holds from that end on (look) until the next replay, but no longer than an hour into the next day. And it does not hold when
 // the operator itself saw the forecast lose yesterday, with the forecasts that it really got, on the rates as they were then: the recording may look
-// better.
+// better. Nor while the operator sees that the forecast has cost too much today (overspent). The virtual fleet with the forecast goes on then, so the
+// forecast is in use again when it has saved enough.
 func (e *centralEvidence) verdict(now time.Time, shortageCost int32) (use bool, reason, detail string) {
 	if e.report == nil {
 		return false, "EvidenceCollecting", "there is no evidence yet"
@@ -493,11 +504,18 @@ func (e *centralEvidence) verdict(now time.Time, shortageCost int32) (use bool, 
 		return false, "EvidenceCollecting", fmt.Sprintf("the last replay of the recorded demand is of %s, and its verdict held until %s; the next one "+
 			"comes with a forecast", to.Format("2006-01-02 15:04 UTC"), ends.Format("2006-01-02 15:04 UTC"))
 	}
-	use, reason, detail = e.judge(to, shortageCost)
-	yesterday := utcDate(now.UTC().AddDate(0, 0, -1))
-	if day := recordOf(e.live, yesterday).whole(); use && day.known() && day.lost(shortageCost) {
+	if use, reason, detail = e.judge(to, shortageCost); !use {
+		return false, reason, detail
+	}
+	yesterday, judged := utcDate(now.UTC().AddDate(0, 0, -1)), utcDate(to.AddDate(0, 0, -1))
+	if day := recordOf(e.live, yesterday).whole(); day.known() && day.lost(shortageCost) {
 		return false, "NoNetBenefit", detail + fmt.Sprintf("; but on %s it lost in the operator's own comparison, with the forecasts that came "+
 			"(%.0f saved, %.0f extra), so it stays out on %s", yesterday, replicaMinutes(day.saved), replicaMinutes(day.extra), utcDate(now))
+	}
+	if day, most := recordOf(e.live, utcDate(now)).whole(), recordOf(e.days, judged).replicaTime; day.overspent(shortageCost, most) {
+		return false, "NoNetBenefit", detail + fmt.Sprintf("; but on %s it has cost too much so far in the operator's own comparison (%.0f saved, "+
+			"%.0f extra; the limit is %d %% of the %.0f replica-minutes of %s), so it stays out until it has saved enough or the day is over",
+			utcDate(now), replicaMinutes(day.saved), replicaMinutes(day.extra), centralMaxDayCostPercent, replicaMinutes(most), judged)
 	}
 	return use, reason, detail
 }

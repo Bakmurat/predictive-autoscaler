@@ -301,6 +301,7 @@ def test_the_whole_period_gives_exactly_one_right_and_takes_it_back(cluster):
     for count in (11, 12):                                                            # `stop` restores the count
         assert c.admin.call("PATCH", path, {"spec": {"replicas": count}}, "application/merge-patch+json")[0] == 200
     assert c.operator.call("PUT", f"{path}/scale", dict(old, spec={"replicas": 4}))[0] == 409
+    c.until(20, lambda: A.serving(c.get(path), 12))                                   # `activate` wants the twelve pods Ready again
     c.run("activate")
     c.until(20, lambda: c.get(f"{APPS}/{NS}/deployments/{N}")["spec"]["replicas"] == 4)          # a real request
     target = c.get(f"{APPS}/{NS}/deployments/{N}")

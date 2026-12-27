@@ -548,6 +548,11 @@ coverage trust does not apply to the central value. It has evidence of its own:
   and the forecast lost more than 1 % there, the forecast stays out today, whatever the replay says. This happens when
   forecasts fail to come just when they would help, or when your store changed its data afterwards. It can only keep a
   forecast out, never let one in.
+- **There is a limit for one day.** While the forecast has cost more than it saved since midnight UTC, `extra −
+  shortageCost × saved` in this comparison, by more than 5 % of yesterday's replica-time without a forecast, it is out:
+  `NoNetBenefit`, and the message has the numbers. The virtual fleet with the forecast goes on, so the forecast is in use
+  again on the same day when that fleet has saved enough. So on one day a wrong forecast costs about 5 % more than it saves,
+  and the pods that it has asked for last, which leave as slowly as all others. The verdict of the next day is formed as above.
 - `status.centralForecast` shows [the days](#the-evidence-in-the-status), whether the forecast is in use and why. Beside
   the three reasons above there are `NotReleased`, `ForecastMissing`, `RateUnavailable`, `DeadlinePassed`, `NotEvaluated`
   (the target is paused, not there or in another namespace, there is no lead, the configuration is incomplete, the query
@@ -744,7 +749,7 @@ centralForecast:
   still speak of the days before.
 - **`live[]`** is the present day and the one before it, as the operator compared them itself. What it missed is missing
   there, and after a longer interruption older dates stay until it compares again. It lets no forecast in; it only keeps
-  one out on the day after a day that lost.
+  one out on the day after a day that lost, and today while it has cost too much.
 - **`outages[]`** are the times in which it saw the target in an outage, at most 50. Of more, the oldest is dropped when it
   ended more than nine days ago. Otherwise the two oldest become one, with the time between them, so the first entry can be
   much longer than any outage was. `inOutage: true` means that the last one goes on.

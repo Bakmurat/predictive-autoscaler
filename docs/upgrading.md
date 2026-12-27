@@ -50,6 +50,13 @@ The steps are always the same:
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
 
+## A forecast that costs too much today is out today (the CRD stays the same)
+
+This is about `operator.useCentralForecast: true`. While a forecast has cost more than it saved since midnight UTC, by more than
+5 % of yesterday's replica-time, no decision uses it: `NoNetBenefit`, with the numbers in the message. It is in use again when it
+has saved enough, and otherwise from the next day on that its evidence allows. Until now nothing ended a bad day before midnight.
+There is nothing to set, and the evidence stays.
+
 ## A scale-down remembers ten minutes (the CRD stays the same)
 
 `behavior.scaleDown.demandMemorySeconds` is 600 where an autoscaler does not name it, with either engine; it was 0. A scale-down

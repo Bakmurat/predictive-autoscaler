@@ -1110,7 +1110,7 @@ func TestNoPodIsWrittenByAVerdictThatHasEnded(t *testing.T) {
 					}
 				}
 				if name == "midnight" {
-					f.evidence(t).live = []centralDay{{"2026-11-06", centralRecord{extra: 86400, measured: 86340, forecast: 86340, replicaTime: 5 * 86400}}}
+					f.evidence(t).live = []centralDay{{"2026-11-06", centralRecord{extra: 8640, measured: 86340, forecast: 86340, replicaTime: 5 * 86400}}} // 2 %
 				}
 				setReplicas(t, f.r, f.req, 5)
 				f.stub.after = func() { f.now = f.now.Add(-back) }
