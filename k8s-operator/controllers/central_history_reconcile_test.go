@@ -19,6 +19,8 @@ import (
 	"testing"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -138,9 +140,17 @@ func TestAFreshInstallUsesTheForecastFromTheRecordedDemand(t *testing.T) {
 	}
 	f.restart()
 	again := f.minute(t, 3) // nobody compared the minute over the restart
-	again.LastLook = st.LastLook
+	if again.PublishedBy == st.PublishedBy || again.PublishedBy == "" {
+		t.Fatalf("the status names no process, or the former one: %q, %q", st.PublishedBy, again.PublishedBy)
+	}
+	again.LastLook, again.PublishedBy = st.LastLook, st.PublishedBy
 	if !reflect.DeepEqual(again, st) || rec.asked.Load() != 1 {
 		t.Fatalf("after a restart: asked %d times, %+v, was %+v", rec.asked.Load(), again, st)
+	}
+	f.restart()
+	setReplicas(t, f.r, f.req, 5)
+	if _, d := f.decide(t, 4); d.Action != "scale_up" || d.AppliedReplicas != 7 {
+		t.Fatalf("the first decision after another restart: %s, %d pods", d.Action, d.AppliedReplicas)
 	}
 }
 
@@ -464,6 +474,7 @@ func TestAnOperatorThatEndsWhileItAsksLeavesNoVerdict(t *testing.T) {
 				}
 				f.at(10 + 60*due)
 				_, _ = f.r.Reconcile(ctx, f.req)
+				rec.busy.Wait()
 				st := f.pa(t).Status.CentralForecast
 				if rec.asked.Load() != 2 || len(st.Days) != 0 || st.History != nil || !st.LastLook.Time.Equal(f.now) {
 					t.Fatalf("%s: asked %d times, it leaves %+v", name, rec.asked.Load(), st)
@@ -535,7 +546,8 @@ func (f *v2Fixture) behind(t *testing.T) *apiView {
 func TestTheEvidenceGoesOnFromWhatIsPublished(t *testing.T) {
 	const due = shopMidnight + 5
 	for name, reason := range map[string]string{"a new process": "NoNetBenefit", "another process in between": "NoNetBenefit",
-		"another process in the same second": "NoNetBenefit", "a new process, after one that ended while it asked": "EvidenceCollecting"} {
+		"another process in the same second": "NoNetBenefit", "another process of a version that names nobody": "NoNetBenefit",
+		"a new process, after one that ended while it asked": "EvidenceCollecting"} {
 		f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
 		rec.edit = func(_ v2Request, h *centralHistory) { shopRecorded(h, "2026-11-06", alwaysTooHigh) }
 		view := f.behind(t)
@@ -548,24 +560,26 @@ func TestTheEvidenceGoesOnFromWhatIsPublished(t *testing.T) {
 			f.shopWants(t, name+", its own look", due, "NetBenefit")
 			rec.fail = nil
 		}
-		if mine := f.r.central; goesOn {
-			f.restart()
+		if goesOn {
+			mine := f.restart()
 			f.minute(t, due)
-			f.r.central = mine
+			f.goOn(mine)
 		} else {
 			f.minute(t, due)
 			f.restart()
 			view.cached = before
 		}
+		a := &autoscalerv1alpha1.PredictiveAutoscaler{}
+		if err := f.r.reader().Get(context.Background(), f.req.NamespacedName, a); err != nil {
+			t.Fatal(err)
+		}
 		if reason == "EvidenceCollecting" {
-			a := &autoscalerv1alpha1.PredictiveAutoscaler{}
-			if err := f.r.reader().Get(context.Background(), f.req.NamespacedName, a); err != nil {
-				t.Fatal(err)
-			}
 			a.Status.CentralForecast.Days, a.Status.CentralForecast.History = nil, nil
-			if err := f.r.Status().Update(context.Background(), a); err != nil {
-				t.Fatal(err)
-			}
+		} else if strings.HasSuffix(name, "names nobody") {
+			a.Status.CentralForecast.PublishedBy = ""
+		}
+		if err := f.r.Status().Update(context.Background(), a); err != nil {
+			t.Fatal(err)
 		}
 		rec.fail = unavailable
 		asked := rec.asked.Load()
@@ -575,27 +589,32 @@ func TestTheEvidenceGoesOnFromWhatIsPublished(t *testing.T) {
 	}
 }
 
-// A process reads the autoscaler and stands still. Meanwhile another one looks, replays and publishes. The first one goes on and decides by what it remembers. But the
-// last check before the write reads the autoscaler once more, and stops it, also when both look in the same second. The next decision goes by what is published.
+// A process reads the autoscaler and stands still. Meanwhile another one looks, replays and publishes. The first one goes on and decides by what it remembers, or by what it
+// has read when it has just begun. But the last check before the write reads the autoscaler once more, and stops it, also when both look in the same second, and when
+// the other one has published before, too. The next decision comes within seconds and goes by what is published.
 func TestNoPodIsWrittenByWhatAnotherProcessHasReplaced(t *testing.T) {
 	const due = shopMidnight + 5
-	for later := range 2 {
+	for i := range 4 {
+		later, begins := i%2, i > 1
 		f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
 		rec.edit = func(_ v2Request, h *centralHistory) { shopRecorded(h, "2026-11-06", alwaysTooHigh) }
 		view := f.behind(t)
 		f.minute(t, 0)
 		f.shopWants(t, "setup", 1, "NetBenefit")
 		f.minute(t, due-1)
-		own, mine, states := f.pa(t), f.r.central, f.r.scaleStates
-		f.restart()
+		read, stands := f.pa(t), operatorProcess{scale: map[string]*scaleState{}}
+		if !begins {
+			stands = f.restart()
+		}
 		f.minute(t, due)
 		setReplicas(t, f.r, f.req, 5)
-		f.r.central, f.r.scaleStates, view.cached, view.read, rec.fail = mine, states, own, own, unavailable
+		f.goOn(stands)
+		view.cached, view.read, rec.fail = read, read, unavailable
 		f.minute(t, due+later)
 		if d := lastDecision(t, f.path); d.DesiredReplicas != 7 || d.Action != "guard_abort" || *targetOf(t, f).Spec.Replicas != 5 {
-			t.Errorf("%d minutes later: %d are wanted, %s, %d are asked for", later, d.DesiredReplicas, d.Action, *targetOf(t, f).Spec.Replicas)
+			t.Errorf("%d minutes later, it has just begun %v: %d are wanted, %s, %d are asked for", later, begins, d.DesiredReplicas, d.Action, *targetOf(t, f).Spec.Replicas)
 		}
-		f.shopWants(t, fmt.Sprintf("%d minutes later, the next decision", later), due+2, "NoNetBenefit")
+		f.shopWants(t, fmt.Sprintf("%d minutes later, it has just begun %v, the next decision", later, begins), due+2, "NoNetBenefit")
 	}
 
 	// So it is when somebody removes the evidence from the status meanwhile, also at the first decision of a process.
@@ -615,10 +634,207 @@ func TestNoPodIsWrittenByWhatAnotherProcessHasReplaced(t *testing.T) {
 	if d := lastDecision(t, f.path); d.DesiredReplicas != 7 || d.Action != "guard_abort" || *targetOf(t, f).Spec.Replicas != 5 {
 		t.Errorf("removed meanwhile: %d are wanted, %s, %d are asked for", d.DesiredReplicas, d.Action, *targetOf(t, f).Spec.Replicas)
 	}
+
+	// And when another one publishes while that last check reads the target, for the autoscaler is read after it: a replay that says the opposite, or the first
+	// status of all, for a decision that goes by the rate alone.
+	for _, first := range []bool{false, true} {
+		f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+		rec.edit = func(_ v2Request, h *centralHistory) { shopRecorded(h, "2026-11-06", alwaysTooHigh) }
+		pods, want := int32(5), int32(7)
+		if first {
+			pods, want = 2, 5
+		} else {
+			f.minute(t, 0)
+			f.shopWants(t, "setup", 1, "NetBenefit")
+			f.minute(t, due-1)
+		}
+		setReplicas(t, f.r, f.req, pods)
+		other := &PredictiveAutoscalerReconciler{Client: f.r.Client, Scheme: f.r.Scheme, Log: f.r.Log, Clock: f.r.Clock, WriteAllowlist: &WriteAllowlist{}} // it may write no pods
+		checks := false
+		f.r.APIReader = interceptor.NewClient(f.r.Client.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
+			obj client.Object, opts ...client.GetOption) error {
+			if _, target := obj.(*appsv1.Deployment); target && checks && other.central == nil {
+				reconcileOnce(t, other, f.req)
+			}
+			return c.Get(ctx, key, obj, opts...)
+		}})
+		wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj, out client.Object,
+			opts ...client.SubResourceGetOption) error {
+			checks = checks || sub == "scale"
+			return c.SubResource(sub).Get(ctx, obj, out, opts...)
+		}})
+		f.at(10 + 60*due)
+		delete(f.r.lastReconcileMap, f.req.String())
+		res := reconcileOnce(t, f.r, f.req)
+		if d := lastDecision(t, f.path); other.central == nil || d.DesiredReplicas != want || d.Action != "guard_abort" || *targetOf(t, f).Spec.Replicas != pods ||
+			res.RequeueAfter != staleDecisionRetry {
+			t.Errorf("published during the last check (%v), the first status %v: %d are wanted, %s, %d are asked for, again after %s", other.central != nil, first,
+				d.DesiredReplicas, d.Action, *targetOf(t, f).Spec.Replicas, res.RequeueAfter)
+		}
+		f.shopWants(t, fmt.Sprintf("published during the last check, the first status %v, the next decision", first), due+1, "NoNetBenefit")
+	}
 }
 
-// The API server takes a status, and its answer is lost, or it makes something else of it than what was sent, by an admission webhook for example. The process goes on
-// from what is published then, and loses nothing: the live comparison counts all the time, and a request that failed is not repeated sooner.
+// Without a status nobody knows anything. A process has seen an outage, and its requests for the recording failed, so that the next one is due hours later. Then another
+// process sees the autoscaler without spec.behavior.centralForecast and removes the evidence. When it is set again, nothing of what the first one remembers comes back.
+func TestRemovedEvidenceDoesNotComeBack(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+	rec.fail = unavailable
+	setReplicas(t, f.r, f.req, 5)
+	f.minute(t, 0)
+	setReplicas(t, f.r, f.req, 0)
+	f.minute(t, 1)
+	setReplicas(t, f.r, f.req, 5)
+	for _, m := range []int{2, 12, 34, 76, 158} {
+		f.minute(t, m)
+	}
+	pa := f.pa(t)
+	if st := pa.Status.CentralForecast; len(st.Outages) != 1 || st.History != nil || rec.asked.Load() != 5 {
+		t.Fatalf("setup: asked %d times, %+v", rec.asked.Load(), st)
+	}
+	set := func(behavior *autoscalerv1alpha1.CentralForecastBehavior) {
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			a.Spec.Behavior.CentralForecast = behavior
+			a.Generation++
+		})
+	}
+	first := f.restart()
+	set(nil)
+	if st := f.minute(t, 160); st != nil {
+		t.Fatalf("setup: %+v", st)
+	}
+	set(pa.Spec.Behavior.CentralForecast)
+	f.goOn(first)
+	rec.fail = nil
+	if st := f.minute(t, 161); len(st.Outages) != 0 || st.History == nil || rec.asked.Load() != 6 {
+		t.Fatalf("asked %d times, %+v", rec.asked.Load(), st)
+	}
+}
+
+// Two processes believe that they lead, and look in the same second, when the replay of the day is due. Both have read the same status, so both take the days out of it
+// with the same words. The API server takes the one of the first; the service answers that the forecast does not pay, but somebody changes the object right then, so that
+// is not published. The status of the second one is refused. What is published says the same as this one, but for the process that it names: the verdict that the
+// second one remembers does not come back, nor does it after a restart.
+func TestWhatAnotherProcessHasPublishedIsNotTakenForItsOwn(t *testing.T) {
+	const due = shopMidnight + 5
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+	rec.edit = func(_ v2Request, h *centralHistory) { shopRecorded(h, "2026-11-06", alwaysTooHigh) }
+	view := f.behind(t)
+	f.minute(t, 0)
+	f.shopWants(t, "setup", 1, "NetBenefit")
+	f.minute(t, due-1)
+	read, sent := f.pa(t), []*autoscalerv1alpha1.CentralForecastStatus{}
+	wrapClient(f.r, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object,
+		opts ...client.SubResourceUpdateOption) error {
+		if a, ok := obj.(*autoscalerv1alpha1.PredictiveAutoscaler); ok {
+			sent = append(sent, a.Status.CentralForecast.DeepCopy())
+		}
+		return c.SubResource(sub).Update(ctx, obj, opts...)
+	}})
+	rec.before = func() {
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Labels = map[string]string{"changed": "meanwhile"} })
+	}
+	f.restart()
+	f.minute(t, due)
+	published := f.pa(t)
+	if len(sent) != 2 || published.Status.CentralForecast.History != nil || sent[1].Reason != "NetBenefit" || sent[1].History == nil {
+		t.Fatalf("setup, the first one: %d sent, %+v", len(sent), published.Status.CentralForecast)
+	}
+	rec.before, rec.fail, sent = nil, unavailable, nil
+	f.restart()
+	view.cached, view.read = read, read
+	f.minute(t, due)
+	if len(sent) != 1 || sent[0].PublishedBy == published.Status.CentralForecast.PublishedBy || f.pa(t).ResourceVersion != published.ResourceVersion {
+		t.Fatalf("setup, the second one: %d sent, %+v, published %+v", len(sent), sent, published.Status.CentralForecast)
+	}
+	if sent[0].PublishedBy = published.Status.CentralForecast.PublishedBy; !equality.Semantic.DeepEqual(sent[0], published.Status.CentralForecast) {
+		t.Fatalf("setup, the second one says something else: %+v, want %+v", sent[0], published.Status.CentralForecast)
+	}
+	f.shopWants(t, "the second one, afterwards", due+1, "EvidenceCollecting")
+	f.restart()
+	f.shopWants(t, "a third one", due+2, "EvidenceCollecting")
+}
+
+// While the service answers one process, another one begins, reads the autoscaler without the days, and asks, too. It is told that the forecast does not pay, but somebody
+// changes the object right then, so that is not published. The first one gets no answer. What is published then is of the same second and has no days either, like the
+// status that the first one has published. But it gives another reason: the first one goes on from it, and the verdict that it remembers does not come back, nor does it
+// after a restart.
+func TestAProcessNoticesAnotherOneThatAskedMeanwhile(t *testing.T) {
+	const due = shopMidnight + 5
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+	rec.edit = func(_ v2Request, h *centralHistory) { shopRecorded(h, "2026-11-06", alwaysTooHigh) }
+	f.minute(t, 0)
+	f.shopWants(t, "setup", 1, "NetBenefit")
+	f.minute(t, due-1)
+	other := &PredictiveAutoscalerReconciler{Client: f.r.Client, Scheme: f.r.Scheme, Log: f.r.Log, Clock: f.r.Clock, CentralForecastUse: true}
+	rec.before = func() {
+		if other.central != nil { // it is the one that asks
+			f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Labels = map[string]string{"changed": "meanwhile"} })
+			return
+		}
+		if _, err := other.Reconcile(context.Background(), f.req); err != nil {
+			t.Error(err)
+		}
+		rec.fail = unavailable
+	}
+	asked := rec.asked.Load()
+	st := f.minute(t, due)
+	report := other.central[f.req.String()].report
+	if rec.asked.Load() != asked+2 || st.History != nil || st.Reason != "EvidenceCollecting" || !st.LastLook.Time.Equal(f.evidence(t).last) ||
+		f.evidence(t).report == nil || report == nil || utcDate(report.To.Time) != "2026-11-07" {
+		t.Fatalf("setup: asked %d times, published %+v, the first one %+v, the other one %+v", rec.asked.Load()-asked, st, f.evidence(t), report)
+	}
+	rec.before = nil
+	f.shopWants(t, "the first one, afterwards", due+1, "EvidenceCollecting")
+	f.restart()
+	f.shopWants(t, "a third one", due+2, "EvidenceCollecting")
+}
+
+// Two processes begin with an autoscaler that has no evidence yet, the second one while the first one waits for the recording. So both publish the same words in the
+// same second, and both are answered: the first one that the forecast pays, and the second one, which has asked after it, that it does not. Somebody changes the
+// object right then, so neither answer is published. The last status is the one of the second process, though it says nothing new. So the first one forgets its
+// answer, and what it decides next is not decided by it, nor is it after a restart.
+func TestOfTwoProcessesThatBeginTogetherTheLastOneToAskCounts(t *testing.T) {
+	const due = shopMidnight + 5
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+	setReplicas(t, f.r, f.req, 5) // as many as the rate needs now
+	other := &PredictiveAutoscalerReconciler{Client: f.r.Client, Scheme: f.r.Scheme, Log: f.r.Log, Clock: f.r.Clock, CentralForecastUse: true}
+	var first *autoscalerv1alpha1.CentralForecastStatus
+	rec.before = func() {
+		if first != nil { // the second one asks
+			f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Labels = map[string]string{"changed": "meanwhile"} })
+			return
+		}
+		first = f.pa(t).Status.CentralForecast
+		if _, err := other.Reconcile(context.Background(), f.req); err != nil {
+			t.Error(err)
+		}
+	}
+	answers := 0
+	rec.edit = func(_ v2Request, h *centralHistory) {
+		if answers++; answers == 1 { // the second one is answered first
+			shopRecorded(h, "2026-11-06", alwaysTooHigh)
+		}
+	}
+	st := f.minute(t, due)
+	mine, others := f.evidence(t), other.central[f.req.String()]
+	if use, _, _ := mine.verdict(f.now, 120); !use || others.report == nil || st.History != nil || rec.asked.Load() != 2 {
+		t.Fatalf("setup: asked %d times, the first one %+v, the second one %+v, published %+v", rec.asked.Load(), mine.report, others.report, st)
+	}
+	if use, reason, _ := others.verdict(f.now, 120); use || reason != "NoNetBenefit" || st.PublishedBy != other.process || first.PublishedBy != f.r.process {
+		t.Fatalf("setup: the second one says %s; first published %+v, then %+v", reason, first, st)
+	}
+	if first.PublishedBy = st.PublishedBy; !equality.Semantic.DeepEqual(first, st) {
+		t.Fatalf("setup: the two say different things: %+v, %+v", first, st)
+	}
+	rec.before, rec.edit, rec.fail = nil, nil, unavailable
+	f.shopWants(t, "the first one, afterwards", due+1, "EvidenceCollecting")
+	f.restart()
+	f.shopWants(t, "a third one", due+2, "EvidenceCollecting")
+}
+
+// The API server can make something else of a status than what was sent, by an admission webhook for example, and its answer can be lost. The process goes on from what is
+// published then, and loses nothing: the live comparison counts all the time, and a request that failed is not repeated sooner.
 func TestTheEvidenceGoesOnFromTheAnswer(t *testing.T) {
 	want := map[bool][]autoscalerv1alpha1.CentralForecastDay{}
 	for i, answer := range []string{"as sent", "another message", "lost", "as sent", "another message", "lost"} {
@@ -796,6 +1012,168 @@ func TestEveryStatusWriteHasAnEnd(t *testing.T) {
 			(res.RequeueAfter == staleDecisionRetry) != (i == 3) {
 			t.Errorf("%s: %d writes, %+v, %v", what, writes, res, err)
 		}
+	}
+}
+
+// The clock is ahead over midnight, and the replay of the next day lets the forecast in. It is put right while a decision reads the target's scale. Then the pods that
+// this decision wants are not written, and it is decided again within seconds: by a clock that went back by more than three minutes, or to before the end of that
+// replay, without the forecast. A decision that writes nothing is followed by the next one after the usual wait at most, however far the clock went back.
+func TestNoPodIsWrittenAfterTheClockWentBack(t *testing.T) {
+	const now = shopMidnight + 6
+	for by, then := range map[int]string{1: "NetBenefit", 2: "NetBenefit", 4: "EvidenceCollecting", 10: "EvidenceCollecting", 180: "EvidenceCollecting"} {
+		for _, writes := range []bool{true, false} {
+			f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+			f.minute(t, 0)
+			f.shopWants(t, "setup", 1, "NetBenefit")
+			f.minute(t, now-1)
+			if st := f.pa(t).Status.CentralForecast; st.History == nil || utcDate(st.History.To.Time) != "2026-11-07" {
+				t.Fatalf("setup: %+v", st)
+			}
+			rec.fail = unavailable
+			pods := int32(7)
+			if writes {
+				pods = 5
+			}
+			setReplicas(t, f.r, f.req, pods)
+			right := func() { f.at(10 + 60*(now-by)) }
+			wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj, out client.Object,
+				opts ...client.SubResourceGetOption) error {
+				if sub == "scale" {
+					right()
+				}
+				return c.SubResource(sub).Get(ctx, obj, out, opts...)
+			}, SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				err := c.SubResource(sub).Update(ctx, obj, opts...)
+				if !writes {
+					right()
+				}
+				return err
+			}})
+			f.at(10 + 60*now)
+			delete(f.r.lastReconcileMap, f.req.String())
+			res, err := f.r.Reconcile(context.Background(), f.req)
+			d, st := lastDecision(t, f.path), f.pa(t).Status.CentralForecast
+			if err != nil || d.DesiredReplicas != 7 || *targetOf(t, f).Spec.Replicas != pods || st.InUse == writes || (d.Action == "guard_abort") != writes ||
+				(res.RequeueAfter == staleDecisionRetry) != writes || res.RequeueAfter > time.Minute+v2ScheduleOffset {
+				t.Errorf("back by %d minutes, it writes %v: %v, again after %s, %s, %d pods, %+v", by, writes, err, res.RequeueAfter, d.Action, *targetOf(t, f).Spec.Replicas, st)
+			}
+			right = func() {}
+			f.at(15 + 60*(now-by))
+			delete(f.r.lastReconcileMap, f.req.String())
+			reconcileOnce(t, f.r, f.req)
+			if then == "NetBenefit" {
+				pods = 7
+			}
+			if st := f.pa(t).Status.CentralForecast; st.Reason != then || *targetOf(t, f).Spec.Replicas != pods {
+				t.Errorf("back by %d minutes, it writes %v, the next decision: %d pods, %+v", by, writes, *targetOf(t, f).Spec.Replicas, st)
+			}
+		}
+	}
+}
+
+// Right after an hour or a day has begun a decision asks for its forecast. Then the clock goes back by a second and a half, so it is the hour or the day before
+// again when the decision looks, and its verdict still holds. The scale read takes a second more, and then it holds no longer. No pod is written by it: the forecast
+// is for a time that had not come when the decision was made. So it is at one o'clock without a replay of the new day, and at midnight after a day on which the operator
+// itself saw the forecast lose.
+func TestNoPodIsWrittenByAVerdictThatHasEnded(t *testing.T) {
+	for name, at := range map[string]int{"one o'clock": 780, "midnight": 720} {
+		for _, back := range []time.Duration{0, 1500 * time.Millisecond} {
+			for _, slow := range []time.Duration{0, 1200 * time.Millisecond} {
+				f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+				f.minute(t, 0)
+				f.shopWants(t, name, 1, "NetBenefit")
+				rec.fail = unavailable // no replay of the new day
+				for _, m := range []int{719, 720, 725, 735, 755, 779} {
+					if m < at {
+						f.shopWants(t, name, m, "NetBenefit")
+					}
+				}
+				if name == "midnight" {
+					f.evidence(t).live = []centralDay{{"2026-11-06", centralRecord{extra: 86400, measured: 86340, forecast: 86340, replicaTime: 5 * 86400}}}
+				}
+				setReplicas(t, f.r, f.req, 5)
+				f.stub.after = func() { f.now = f.now.Add(-back) }
+				wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj, out client.Object,
+					opts ...client.SubResourceGetOption) error {
+					if sub == "scale" {
+						f.now = f.now.Add(slow)
+					}
+					return c.SubResource(sub).Get(ctx, obj, out, opts...)
+				}})
+				f.at(1 + 60*at)
+				delete(f.r.lastReconcileMap, f.req.String())
+				reconcileOnce(t, f.r, f.req)
+				d, st := lastDecision(t, f.path), f.pa(t).Status.CentralForecast
+				want := map[bool]string{true: "ForecastMissing", false: map[string]string{"midnight": "NoNetBenefit", "one o'clock": "EvidenceCollecting"}[name]}[back > 0]
+				if d.DesiredReplicas != 5 || *targetOf(t, f).Spec.Replicas != 5 || st.Reason != want {
+					t.Errorf("%s, back by %s, slow by %s: %s, %d wanted, %d pods, %+v", name, back, slow, d.Action, d.DesiredReplicas, *targetOf(t, f).Spec.Replicas, st)
+				}
+			}
+		}
+	}
+}
+
+// The clock is six minutes ahead, over midnight, and is put right while a decision waits for its forecast. The origin of that decision is a time of the next day then.
+// The last replay is forgotten, but the recording is not asked for up to that time: the replay would end in the future and take the present day for complete. The next
+// decision asks.
+func TestNoRecordingIsAskedForThatEndsInTheFuture(t *testing.T) {
+	f, rec := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+	ahead := time.Duration(0)
+	f.r.Clock = func() time.Time { return withMonotonic(f.now, f.now.Sub(v2Origin)-ahead+100*time.Hour) }
+	f.minute(t, 0)
+	f.shopWants(t, "setup", 1, "NetBenefit")
+	ahead = 6 * time.Minute
+	f.shopWants(t, "setup, ahead", shopMidnight+1, "NetBenefit")
+	f.stub.after = func() { f.now, ahead = f.now.Add(-ahead), 0 }
+	st := f.minute(t, shopMidnight+2)
+	if f.stub.after = nil; st.Reason != "EvidenceCollecting" || st.History != nil || rec.asked.Load() != 1 || utcDate(f.now) != "2026-11-06" {
+		t.Fatalf("at %s: asked %d times, %+v", f.now, rec.asked.Load(), st)
+	}
+	if st = f.minute(t, shopMidnight-3); rec.asked.Load() != 2 || st.History == nil || st.History.To.After(f.now) || len(st.Days) != 7 || st.Days[6].Date != "2026-11-05" {
+		t.Fatalf("the next decision: asked %d times, %+v", rec.asked.Load(), st)
+	}
+}
+
+// The look, the check of the forecast and the verdict of one decision are of one time. Here the clock goes on by seventeen seconds at one of its readings, over the end
+// of the forecast's window and of the verdict: a decision has looked before it and may use the forecast, or after it and may not.
+func TestADecisionLooksAndJudgesAtOneTime(t *testing.T) {
+	seen := map[string]bool{}
+	for reading := range 8 {
+		f, rec := recordingHarness(t, autoscalerv1alpha1.ModeRecommend, fewDays)
+		f.minute(t, 0)
+		f.shopWants(t, "setup", 1, "NetBenefit")
+		rec.fail = unavailable
+		for _, m := range []int{720, 725, 735, 755, 778} {
+			f.shopWants(t, "setup", m, "NetBenefit")
+		}
+		before := v2Origin.Add(779*time.Minute + 44*time.Second)
+		f.now = before
+		readings := -1
+		vm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			readings = 0
+			fmt.Fprint(w, rateBody(t, "3000"))
+		}))
+		t.Cleanup(vm.Close)
+		t.Setenv("VICTORIAMETRICS_URL", vm.URL)
+		clock := f.r.Clock
+		f.r.Clock = func() time.Time {
+			if readings >= 0 {
+				if readings++; readings == reading+1 {
+					f.now = before.Add(17 * time.Second)
+				}
+			}
+			return clock()
+		}
+		delete(f.r.lastReconcileMap, f.req.String())
+		reconcileOnce(t, f.r, f.req)
+		st := f.pa(t).Status.CentralForecast
+		want := map[bool]string{true: "NetBenefit", false: "EvidenceCollecting"}[st.LastLook.Time.Equal(before)]
+		if seen[want] = true; st.Reason != want || st.InUse != (want == "NetBenefit") {
+			t.Errorf("the clock goes on at reading %d: a look at %s, %+v", reading, st.LastLook.UTC().Format(time.TimeOnly), st)
+		}
+	}
+	if len(seen) != 2 {
+		t.Errorf("setup: %v", seen)
 	}
 }
 
@@ -1505,7 +1883,7 @@ func TestAnOutageIsWrittenDownWithoutTheForecast(t *testing.T) {
 				at, want.ServedReplicas = m+tc.ahead, 7
 			}
 			st := f.minute(t, at)
-			want.InUse, want.Reason, want.Message, want.LastLook, want.Outages = false, "NotEvaluated", st.Message, st.LastLook, st.Outages
+			want.InUse, want.Reason, want.Message, want.LastLook, want.Outages, want.PublishedBy = false, "NotEvaluated", st.Message, st.LastLook, st.Outages, f.r.process
 			if !reflect.DeepEqual(st, want) || strings.HasSuffix(st.Message, "; the evidence so far is kept") == tc.first || !st.LastLook.Time.Equal(f.now) ||
 				!sameSpans(st.Outages, outage(at)) { // nothing else goes on
 				t.Fatalf("%+v, minute %d: %+v, want %+v", tc, m, st, want)
@@ -1573,7 +1951,7 @@ func TestEveryWayToAnotherWorkloadEndsTheSame(t *testing.T) {
 					f.shopPrice(t, 20)
 				}
 				st := f.shopWants(t, fmt.Sprintf("%s, a lead %v", name, lead), on.minute, on.reason)
-				if want[on.minute] == nil {
+				if st.PublishedBy = ""; want[on.minute] == nil {
 					want[on.minute] = st
 				}
 				if day := dayOf(st.Days, "2026-11-06"); !reflect.DeepEqual(st, want[on.minute]) || !sameSpans(st.Outages, firstLook(21)) ||

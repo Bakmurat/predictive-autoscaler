@@ -65,12 +65,11 @@ func v2ScheduleOf(a *autoscalerv1alpha1.PredictiveAutoscaler, reconcileInterval 
 	return now.Unix() / c * c, c, true
 }
 
-// v2Wait is the requeue delay to the next decision: v2ScheduleOffset after the grid origin next, net of now.
-func v2Wait(now time.Time, next int64) time.Duration {
-	if d := time.Unix(next, 0).Add(v2ScheduleOffset).Sub(now); d > v2MinWait {
-		return d
-	}
-	return v2MinWait
+// v2Wait is the requeue delay to the next decision: v2ScheduleOffset after the grid origin next, net of now. It is never longer than from one
+// origin, c seconds before that, to the next decision: only a clock that went back meanwhile says so.
+func v2Wait(now time.Time, next, c int64) time.Duration {
+	d := time.Unix(next, 0).Add(v2ScheduleOffset).Sub(now)
+	return min(max(d, v2MinWait), time.Duration(c)*time.Second+v2ScheduleOffset)
 }
 
 // prepareV2 resolves what a v2 request needs and publishes status.prediction.{engine, settingsSHA256, lead, leadBasis,
@@ -151,7 +150,7 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 		!leadEqual(prev.Lead, want.Lead) {
 		next := want.DeepCopy()
 		a.Status.Prediction = next
-		if err := r.writeStatus(ctx, a, nil); err != nil {
+		if err := r.writeStatus(ctx, a); err != nil {
 			return nil, err
 		}
 	}
@@ -193,7 +192,25 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 		return
 	}
 	// The verdict uses the clock after the request, not the reconcile's start: the request takes time.
-	out.Verdict = out.Response.verdict(s, r.now())
+	out.judged = r.now()
+	out.Verdict = out.Response.verdict(s, out.judged)
+}
+
+// lapsed says why a decision that used the forecast may not be written at now any more ("": it may). When the clock shows less than it did for the verdict, by
+// however little, the decision was made for a time that has not come. Otherwise the forecast must be let in once more: the bound by its verdict, a central one by
+// its window and its evidence.
+func (out *v2Outcome) lapsed(now time.Time) string {
+	if now.Round(0).Before(out.judged.Round(0)) { // without their monotonic readings, which go on whatever becomes of the clock
+		return "the operator's clock went back before the write"
+	}
+	v := out.Response.verdict(out.Settings, now)
+	if out.central != nil {
+		v.Eligible, v.Detail = out.central.stands(out, now)
+	}
+	if !v.Eligible {
+		return "the forecast expired before the write (" + v.Detail + ")"
+	}
+	return ""
 }
 
 // forecastStatus is the decision record's forecast status for the v2 path, and the ForecastAvailable reason where the

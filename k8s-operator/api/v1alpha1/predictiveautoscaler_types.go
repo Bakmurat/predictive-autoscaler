@@ -110,6 +110,10 @@ type CentralForecastStatus struct {
 	// LastLook is when the operator last looked at the target, by its own clock. After a restart it goes on from here.
 	// +optional
 	LastLook *metav1.Time `json:"lastLook,omitempty"`
+	// PublishedBy is the operator process that has written this last: an id that each process makes for itself when it starts. What a
+	// process remembers beyond this status counts only while this is its own id. Otherwise it goes on from the status.
+	// +optional
+	PublishedBy string `json:"publishedBy,omitempty"`
 	// Outages are the times in which the operator saw the target in an outage: from the look before a quarter of its pods or more
 	// had stopped serving or were gone, to the look that found fewer than that missing. A target at 0 replicas is in one, and one
 	// whose Deployment is gone. They are written down also while there is no lead yet, the query is invalid or forecasting is switched

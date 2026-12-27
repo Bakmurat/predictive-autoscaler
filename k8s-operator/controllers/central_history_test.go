@@ -180,7 +180,7 @@ func TestLiveAndReplayDecideInTheSameMinutes(t *testing.T) {
 		for i := minute; i < len(h.RPS); i = int(l.now.Unix()-historyT0) / 60 {
 			l.decision(live, i, false)
 			origin, c, _ := v2ScheduleOf(a, 120*time.Second, l.now) // the next decision as Reconcile plans it
-			l.now = l.now.Add(v2Wait(l.now, origin+c))
+			l.now = l.now.Add(v2Wait(l.now, origin+c, c))
 		}
 		for _, d := range replayed[1:] { // on the first day there is no forecast
 			if own := recordOf(l.days[live], d.date); d.saved <= 0 || own.saved != d.saved || own.extra != d.extra || math.Abs(own.measured-d.measured) > 1 {
@@ -937,7 +937,7 @@ func TestAForgedHistoryBuysLessThanTwoDays(t *testing.T) {
 			if l.now = replayAt(minute); e.report == nil || minute%1440 == 5 {
 				e.take(forged(l.now), 60, 60)
 			}
-			e.step(l.r, historyPolicy, historyStartup, podCount{ready: 1, current: 1}, f64(6000), f64(1e9))
+			e.step(l.r, l.r.now(), historyPolicy, historyStartup, podCount{ready: 1, current: 1}, f64(6000), f64(1e9))
 			var use bool
 			if use, reason, detail = e.verdict(l.now, 60); use != (minute < out) {
 				t.Fatalf("the first decision is in minute %d: in minute %d allowed %v (%s)", begin, minute, use, detail)

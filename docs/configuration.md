@@ -451,7 +451,7 @@ has the evidence, a calibrated **upper bound** `U` of that peak, in requests per
    without an answer in time, or when it is not sent, the decision of that origin is reactive.
 3. **Decides eligibility independently** of the service's flag: trust state `Trusted` and reason `Ready`, an upper bound,
    at least `calibration.minWindows` calibration and `trust.minProspectiveWindows` prospective windows, a recent evidence
-   cutoff, an issue time not ahead of its clock, and the remaining window.
+   cutoff, an issue time and an origin not ahead of its clock, and the remaining window.
 4. **Forms the decision** with the shared capacity `c` (`capacityPerReplica`):
 
    ```
@@ -464,17 +464,19 @@ has the evidence, a calibrated **upper bound** `U` of that peak, in requests per
    measured rate the count is held, as on the v1 path. Confidence damping, the overestimate cap and the divergence check
    do not run on v2. The headroom floor, the scale-down stabilization, the restart holds, the coexistence check and the
    `/scale` write guards apply unchanged; Recommend mode writes nothing in any state.
-5. **Rechecks the window immediately before the write**, on its clock, after the fresh scale read and the identity
-   check: a decision that used a forecast whose window is no longer actionable is not written (`guard_abort`, verdict
-   `DeadlinePassed`), and the next reconcile, seconds later, decides again without it. The verdict in step 3 also uses
-   the time after the request, not the reconcile's start.
+5. **Checks the forecast once more immediately before the write**, on its clock, after the fresh scale read and the
+   identity check: a decision that used a forecast is not written (`guard_abort`, verdict `DeadlinePassed`) when its window
+   is no longer actionable, when its evidence has become too old, or when the clock shows an earlier time than it did for
+   the decision, by however little. The next reconcile, seconds later, decides anew. The verdict in step 3 also uses the
+   time after the request, not the reconcile's start.
 
 The decision ledger records `forecast_contract: window-max-rps/v1` and a `v2` block per decision: `issuance_id`,
 `decision_origin`, `valid_until`, `cached`, the service's `trust_state`, `service_reason` and `service_eligible`, the
 operator's `accepted` and `verdict`, `base_window_max_rps`, `upper_window_max_rps`, `capacity_rpm_per_replica`,
 `predictive_replicas_uncapped`, `predictive_extra_allowance`, `predictive_replicas` and `predictive_cap_binding`,
 `request` (`answered`, `cached`, `timeout`, `not_sent`, `failed` or `none`: what became of this decision's request), the
-lead and the startup budget. The capped value is a budget, not the quantile: both are kept. Metrics:
+lead and the startup budget. The capped value is a budget, not the quantile: both are kept. When step 5 has stopped the
+write, `accepted` is false, and the line still says how the decision was formed. Metrics:
 `predictive_autoscaler_predictive_extra_replicas`, `predictive_autoscaler_predictive_capped` and
 `predictive_autoscaler_prediction_gate{phase}`; `predictive_autoscaler_predicted_rpm` shows `U` (in requests per
 minute) when a v2 forecast was used.
@@ -483,9 +485,8 @@ minute) when a v2 forecast was used.
 interval, starting one second after its origin, however long the one before took. Only an operator process's first
 decision for an autoscaler can start in the middle of an interval. With `C` = 120 on the 60-second grid that may be an
 odd minute; all later decisions are in even ones. A reconcile triggered in between (a status update, a watch event)
-decides nothing and keeps that start. Only a write that failed, or that was stopped because the count had changed or the
-forecast had expired, is decided again sooner, and so is a decision after which the replayed evidence could not be
-published.
+decides nothing and keeps that start. Only a write that failed, or that was stopped (`guard_abort`), is decided again
+sooner, and so is a decision after which the replayed evidence could not be published.
 When the operator's clock is set back, the next reconcile decides at once: it does not wait until the old time is
 reached again.
 
@@ -739,8 +740,9 @@ centralForecast:
 - `lastLook` is the operator's last look at the target, whatever it decided then. `servedReplicas` is how many pods would be
   Ready then if none had gone (the most that were, but no more than the count then or since): so pods that are gone are
   found. `virtualReplicas` and `virtualReplicasWithForecast` are the counts of the two fleets beside your Deployment. After
-  a restart the operator goes on from these. `basis` is a fingerprint of the settings that the days are about, and empty
-  before the first usable lead.
+  a restart the operator goes on from these. `publishedBy` is an id that each operator process makes for itself. What a
+  process remembers beyond the status counts only while the last status is its own. `basis` is a fingerprint of the settings
+  that the days are about, and empty before the first usable lead.
 
 [Adding the days up](predictive-scaling.md#5-read-the-status) takes one command.
 

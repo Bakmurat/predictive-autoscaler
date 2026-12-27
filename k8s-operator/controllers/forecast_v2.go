@@ -966,14 +966,19 @@ func (r *v2Response) verdict(s v2Settings, now time.Time) v2Verdict {
 	if r.EvidenceCutoff == nil || nowMs-*r.EvidenceCutoff*1000 > maxAge*1000 {
 		return v2Verdict{Reason: "EvidenceStale", Detail: fmt.Sprintf("no qualifying outcome within %d s", maxAge)}
 	}
-	if r.IssuedAtMs > nowMs+v2IssueClockSkew.Milliseconds() {
+	if r.ahead(now) {
 		return v2Verdict{Reason: "IssuedInFuture", Detail: "the issuance is ahead of the operator's clock"}
 	}
-	w := v2Window{r.DecisionOrigin, r.SampleIntervalSeconds, r.LeadSeconds}
-	if !w.actionableAt(nowMs, r.StartupDelaySeconds, r.ActuationAllowanceSeconds) {
+	if !r.actionable(now) {
 		return v2Verdict{Reason: "DeadlinePassed", Detail: "valid until " + v2FormatTS(r.ValidUntil)}
 	}
 	return v2Verdict{Eligible: true, Reason: "Ready"}
+}
+
+// ahead reports whether the answer was issued at a time that has not come yet by the operator's clock. The service's clock may be a little ahead. But the
+// origin of the decision is from the operator's own: when that has not come yet, somebody has set the clock back since.
+func (r *v2Response) ahead(now time.Time) bool {
+	return r.IssuedAtMs > now.UnixMilli()+v2IssueClockSkew.Milliseconds() || r.DecisionOrigin*1000 > now.UnixMilli()
 }
 
 // actionable reports whether the answer's own window can still be acted on at now (never extended or slid).
@@ -1038,6 +1043,7 @@ type v2Outcome struct {
 	Err         error // transport, refusal or verification failure (Response is nil)
 	Verdict     v2Verdict
 	Cached      bool
+	judged      time.Time                           // the clock by which the forecast was let in (lapsed)
 	published   autoscalerv1alpha1.PredictionStatus // what prepareV2 published (lead and its basis)
 	startup     *autoscalerv1alpha1.StartupStatus
 	leadProblem string          // why there is no lead

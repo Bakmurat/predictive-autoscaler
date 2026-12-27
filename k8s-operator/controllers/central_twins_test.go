@@ -412,8 +412,7 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 		"centralEvidence.asked":   "a restart may ask for the recorded demand once more",
 		"centralEvidence.retry":   "so it may after a failure",
 		"centralEvidence.note":    "the next decision says what is due then",
-		"centralEvidence.stored":  "it is what the status says",
-		"centralEvidence.sent":    "so it is, or the status was refused",
+		"centralEvidence.process": "another process is another one: the status names the one that has published it",
 		"centralEvidence.clock":   "after a restart the pods start anew as they do on a clock that was set",
 		"centralEvidence.decided": "the time over a restart is not compared",
 		"centralRecord.shortage":  "it is the report's",
@@ -438,7 +437,7 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 
 	now := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	at := func(minutes int) time.Time { return now.Add(time.Duration(minutes) * time.Minute) }
-	e := &centralEvidence{basis: "b", report: &autoscalerv1alpha1.CentralForecastHistory{From: metav1.NewTime(at(-9 * 1440)), To: metav1.NewTime(at(-700)),
+	e := &centralEvidence{process: "p", basis: "b", report: &autoscalerv1alpha1.CentralForecastHistory{From: metav1.NewTime(at(-9 * 1440)), To: metav1.NewTime(at(-700)),
 		ShortageCost: 7, StartupDelaySeconds: 90, Summary: "s"}, last: at(1), served: 5, outage: true,
 		fleets:  shadowPair{without: newShadowFleet(now, 3), with: newShadowFleet(now, 4)},
 		outages: timeSpans{{at(-200), at(-190)}, {at(-20), at(1)}},
@@ -460,7 +459,9 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 	if err := errors.Join(err, json.Unmarshal(text, &stored)); err != nil {
 		t.Fatal(err)
 	}
-	if again, _ := json.Marshal(publishedEvidence(&stored, at(2)).status(true, "NetBenefit", "why")); !bytes.Equal(again, text) {
+	restarted := publishedEvidence(&stored, at(2))
+	restarted.process = e.process // its own name is all that is new
+	if again, _ := json.Marshal(restarted.status(true, "NetBenefit", "why")); !bytes.Equal(again, text) {
 		t.Errorf("%s, after a restart\n%s", text, again)
 	}
 }

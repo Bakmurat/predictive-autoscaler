@@ -8,9 +8,9 @@ import (
 	"strings"
 	"time"
 
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/uuid"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -290,8 +290,7 @@ type centralEvidence struct {
 	note    string                                     // why there is no replay, or when it comes ("" when none is due)
 	fleets  shadowPair                                 // the live ones
 	last    time.Time                                  // the previous look (zero: none yet)
-	stored  *autoscalerv1alpha1.CentralForecastStatus  // the published status, as this process has read or written it last (knowsEvidence)
-	sent    *autoscalerv1alpha1.CentralForecastStatus  // the last one that it has sent, whatever became of that
+	process string                                     // the one that remembers this (processID)
 	clock   time.Time                                  // the time of this process's previous look, with its monotonic reading (zero: none yet)
 	served  int32                                      // the pods that would be Ready at it if none had gone: the most that were at one, but no more than the count
 	outage  bool                                       // the target was in an outage at it
@@ -388,8 +387,8 @@ func (e *centralEvidence) look(clock time.Time, pods podCount, decides bool) (no
 // demand, so both virtual fleets hold, as the real one does. A rate says nothing about the day before the one it was measured on, so the part of
 // the time before midnight is left out, and a day is final with its last decision.
 // What the operator misses is missing here: no replay fills it in.
-func (e *centralEvidence) step(r *PredictiveAutoscalerReconciler, p policyParams, startup time.Duration, pods podCount, rpm, central *float64) {
-	now, from := e.look(r.now(), pods, true)
+func (e *centralEvidence) step(r *PredictiveAutoscalerReconciler, clock time.Time, p policyParams, startup time.Duration, pods podCount, rpm, central *float64) {
+	now, from := e.look(clock, pods, true)
 	if e.report != nil { // as in the replay: while a pod does not start, the lead plans with its age, which says nothing about the others
 		startup = time.Duration(e.report.StartupDelaySeconds) * time.Second
 	}
@@ -545,7 +544,7 @@ func (e *centralEvidence) judge(at time.Time, shortageCost int32) (use bool, rea
 }
 
 func (e *centralEvidence) status(use bool, reason, detail string) *autoscalerv1alpha1.CentralForecastStatus {
-	st := &autoscalerv1alpha1.CentralForecastStatus{Basis: e.basis, InUse: use, Reason: reason, Message: detail,
+	st := &autoscalerv1alpha1.CentralForecastStatus{Basis: e.basis, InUse: use, Reason: reason, Message: detail, PublishedBy: e.process,
 		VirtualReplicas: e.fleets.without.count, VirtualReplicasWithForecast: e.fleets.with.count,
 		History: e.report.DeepCopy()} // a copy: a status update decodes the server's answer into the object
 	if !e.last.IsZero() {
@@ -608,7 +607,18 @@ type centralOutcome struct {
 	BaseRPS        *float64         // the usable central forecast of this decision
 	evidence       *centralEvidence // never nil
 	policy         *policyParams    // what the recorded demand is to be replayed with
+	shortageCost   int32            // the price that the evidence was judged at
 	asking         bool             // it is asked for as soon as this decision is published (seedCentral)
+}
+
+// stands says whether a forecast that this decision has used may still be used at now, and why not: its window can have ended since, and the verdict of the
+// evidence with an hour or a day.
+func (c *centralOutcome) stands(out *v2Outcome, now time.Time) (bool, string) {
+	if base, why := usableCentral(out, now); base == nil {
+		return false, why
+	}
+	use, _, why := c.evidence.verdict(now, c.shortageCost)
+	return use, why
 }
 
 // status is what status.centralForecast publishes of it (nil without spec.behavior.centralForecast). While the recorded demand is asked for, there
@@ -623,20 +633,6 @@ func (c *centralOutcome) status() *autoscalerv1alpha1.CentralForecastStatus {
 		st.Days, st.History = nil, nil
 	}
 	return st
-}
-
-// sends notes the status that this process is about to publish, and published the one that the API server has taken. Copies, for a status update decodes the
-// server's answer into the object.
-func (c *centralOutcome) sends(st *autoscalerv1alpha1.CentralForecastStatus) {
-	if c != nil {
-		c.evidence.sent = st.DeepCopy()
-	}
-}
-
-func (c *centralOutcome) published(st *autoscalerv1alpha1.CentralForecastStatus) {
-	if c != nil {
-		c.evidence.stored = st.DeepCopy()
-	}
 }
 
 // readiness is the PredictionReady condition with spec.behavior.centralForecast, when nothing else stands in the way of a forecast.
@@ -657,10 +653,10 @@ func usableCentral(out *v2Outcome, now time.Time) (*float64, string) {
 	switch {
 	case resp == nil:
 		return nil, "no verified answer from the forecasting service"
-	case resp.IssuedAtMs > now.UnixMilli()+v2IssueClockSkew.Milliseconds():
+	case resp.ahead(now):
 		return nil, "the issuance is ahead of the operator's clock"
 	case !resp.actionable(now):
-		return nil, "the forecast's window can no longer be acted on"
+		return nil, "the forecast's window can no longer be acted on: it was valid until " + v2FormatTS(resp.ValidUntil)
 	}
 	base := resp.BaseWindowMaxRPS
 	return &base, ""
@@ -685,11 +681,20 @@ func centralGap(out *v2Outcome, configured, paused bool) (reason, detail string)
 	return "", ""
 }
 
-// knowsEvidence says whether what this process has in memory goes on from the published status: that is the one that it has read or written last, or has sent
-// since, when only the answer to that was lost. Otherwise the process has just begun, or another one has published since.
+// processID names this process and no other one, nor this one after a restart.
+func (r *PredictiveAutoscalerReconciler) processID() string {
+	if r.process == "" {
+		r.process = string(uuid.NewUUID())
+	}
+	return r.process
+}
+
+// knowsEvidence says whether what this process has in memory goes on from the published status: whether that is its own. A process publishes before it asks for the
+// recording, and a status is only taken when it is based on the last one. So while the last one is its own, no other process has asked since this one has read or
+// published it, and nobody knows a newer replay. When there is none, nobody has published yet, or somebody has removed it: then nothing is known.
 func (r *PredictiveAutoscalerReconciler) knowsEvidence(key string, a *autoscalerv1alpha1.PredictiveAutoscaler) bool {
 	e, st := r.central[key], a.Status.CentralForecast
-	return e != nil && e.uid == a.UID && (apiequality.Semantic.DeepEqual(e.stored, st) || e.sent != nil && apiequality.Semantic.DeepEqual(e.sent, st))
+	return e != nil && e.uid == a.UID && st != nil && st.PublishedBy == e.process
 }
 
 // evidenceOf is the evidence of an autoscaler: in memory or, when that does not go on from the status, as published. When there is neither, it begins
@@ -705,17 +710,15 @@ func (r *PredictiveAutoscalerReconciler) evidenceOf(key string, a *autoscalerv1a
 		if st != nil && st.LastLook != nil {
 			e = publishedEvidence(st, wallClock(r.now()))
 		}
-		e.uid, r.central[key] = a.UID, e
+		e.uid, e.process, r.central[key] = a.UID, r.processID(), e
 	}
-	e := r.central[key]
-	e.stored = st.DeepCopy()
-	return e
+	return r.central[key]
 }
 
 // startAgain is the evidence for another basis, or for the first one: the replay is to fill the days. The outages stay, also those of
 // another target or query. Nobody compares which recording they are in: they can only keep the forecast out (replay).
 func (old *centralEvidence) startAgain(basis string, now time.Time) *centralEvidence {
-	e := &centralEvidence{uid: old.uid, basis: basis, last: old.last, stored: old.stored, served: old.served, outage: old.outage, outages: old.outages}
+	e := &centralEvidence{uid: old.uid, process: old.process, basis: basis, last: old.last, served: old.served, outage: old.outage, outages: old.outages}
 	// The replay for the old basis does not delay this one. Only a request that failed is not repeated sooner.
 	if old.retry > 0 && now.Sub(old.asked) < old.retry {
 		e.asked, e.retry = old.asked, old.retry
@@ -751,7 +754,8 @@ func (r *PredictiveAutoscalerReconciler) skipCentral(key string, a *autoscalerv1
 // runCentral is a decision that has a lead (centralGap). It says whether the central forecast may be used in it.
 func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome,
 	targetUID string, p policyParams, pods podCount, rpm *float64) *centralOutcome {
-	now := r.now()
+	now := r.now() // one reading for all of it, and what the last check before a write compares the clock with
+	out.judged = now
 	basis := centralBasis(out, targetUID, a.Status.MetricSource.SHA256, p)
 	e := r.evidenceOf(key, a)
 	if e.basis != basis {
@@ -771,9 +775,9 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	default:
 		e.note = "the recorded demand is replayed with the next forecast"
 	}
-	c := &centralOutcome{evidence: e, policy: &p}
+	c := &centralOutcome{evidence: e, policy: &p, shortageCost: cost}
 	base, why := usableCentral(out, now)
-	e.step(r, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, pods, rpm, base)
+	e.step(r, now, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, pods, rpm, base)
 	c.Use, c.Reason, c.Detail = e.verdict(now, cost)
 	switch {
 	case !c.Use:
@@ -791,6 +795,6 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	if c.Use {
 		c.BaseRPS = base
 	}
-	c.asking = refusal == "" && r.replayDue(e, out, cost)
+	c.asking = refusal == "" && e.replayDue(now, out, cost)
 	return c
 }

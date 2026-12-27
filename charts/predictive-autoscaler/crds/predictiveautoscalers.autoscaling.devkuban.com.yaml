@@ -869,6 +869,11 @@ spec:
                     maxItems: 50
                     type: array
                     x-kubernetes-list-type: atomic
+                  publishedBy:
+                    description: |-
+                      PublishedBy is the operator process that has written this last: an id that each process makes for itself when it starts. What a
+                      process remembers beyond this status counts only while this is its own id. Otherwise it goes on from the status.
+                    type: string
                   reason:
                     description: |-
                       Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
