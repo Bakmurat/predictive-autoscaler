@@ -29,11 +29,38 @@ def test_the_scored_day_has_every_challenge_override():
     assert max(base) <= F.MAX_DEMAND_U
 
 
+def test_the_recurring_day_repeats_its_rises_and_adds_one_nobody_can_know():
+    days = {seed: S.recurring_minutes(seed) for seed in range(501, 541)}
+    surprises = set()
+    for seed, u in days.items():
+        assert len(u) == S.MINUTES and u == S.recurring_minutes(seed)
+        assert max(u) <= 9 and min(u) == pytest.approx(2)                           # never above the ordinary peak
+        for start, minutes, level in S.RECURRING_RISES:
+            first = next(k for k in range(start - 3, start + 4) if u[k] > 5)
+            assert u[first - 1] <= 3 and len(set(u[first:start + minutes])) == 1    # a step up, then one level
+            assert 0.92 * level <= u[first] <= 1.08 * level and u[start + minutes] != u[first]
+        high = [k for k in range(9 * 60, 12 * 60) if u[k] > 5]
+        assert len(high) == 15 and high[-1] - high[0] == 14 and all(u[k] == 6 for k in high)
+        surprises.add(high[0])
+    assert len(surprises) > 20 and min(surprises) >= 570 and max(surprises) <= 675
+    # What the demonstration is about: the highest demand of the ten minutes to come, read from yesterday, shows every
+    # recurring rise at least two minutes ahead, whatever the two days' drifts; the surprise is not in it.
+    for seed in range(502, 541):
+        today, yesterday = days[seed], days[seed - 1]
+        for start, _, level in S.RECURRING_RISES:
+            first = next(k for k in range(start - 3, start + 4) if today[k] > 5)
+            for t in (first - 3, first - 2, first - 1):
+                assert max(yesterday[t + 1:t + 11]) >= 0.92 * level
+
+
 def test_programs_are_deterministic_per_seed_and_bounded():
     a, b = S.program("scored", 201), S.program("scored", 201)
     assert a == b and S.program("scored", 202) != a
     base = S.minute_means(S.scored_points())
     assert all(abs(x / y - 1) <= F.PERTURBATION + 1e-12 for x, y in zip(a, base))
+    c = S.program("recurring", 501)
+    assert c == S.program("recurring", 501) and c != S.program("recurring", 502)
+    assert all(abs(x / y - 1) <= F.PERTURBATION + 1e-12 for x, y in zip(c, S.recurring_minutes(501)))
     with pytest.raises(ValueError):
         S.program("compressed", 1)
 

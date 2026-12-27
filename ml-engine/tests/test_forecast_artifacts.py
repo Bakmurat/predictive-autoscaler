@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sys
+import time
 import zipfile
 
 import numpy as np
@@ -158,6 +159,19 @@ def test_promotion_is_atomic_and_never_goes_back(tmp_path, series, blob, fit):
     with pytest.raises(A.ArtifactRefused) as e:
         store.load(BINDING, KS, input_end=fit.cutoff)
     assert e.value.reason == "digest"
+
+
+def test_a_promotion_removes_the_file_before_it_and_tidy_what_nobody_renews(tmp_path, series, blob, fit):
+    store, gone = A.ArtifactStore(str(tmp_path)), dataclasses.replace(BINDING, autoscaler_uid="gone")
+    store.promote(BINDING, A.encode_e1(S.fit_e1(series, series.end - 6 * 3600, KS), BINDING), KS)
+    (sha, _), (other, _) = store.promote(BINDING, blob, KS), store.promote(gone, A.encode_e1(fit, gone), KS)
+    live, dead = {f"{sha}.zip", f"{BINDING.key()}.json"}, {f"{other}.zip", f"{gone.key()}.json"}
+    assert set(os.listdir(tmp_path)) == live | dead and store.tidy() == 0
+    (tmp_path / ".half.json.tmp").write_bytes(b"{")                                        # a process that ended in the middle of a write
+    for name in dead | {".half.json.tmp"}:
+        os.utime(tmp_path / name, (0, time.time() - 2 * A.MAX_FIT_AGE_SECONDS - 60))
+    assert store.tidy() == 3 and set(os.listdir(tmp_path)) == live
+    assert store.load(BINDING, KS, input_end=fit.cutoff) == fit and store.current(gone) is None
 
 
 # --- the fit worker -----------------------------------------------------------------------------------------------

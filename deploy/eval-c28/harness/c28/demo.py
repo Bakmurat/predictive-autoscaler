@@ -15,8 +15,9 @@ A real stage of the tools with no experiment-only field and no dummy value. It r
     image by digest, the script load/c28-demo.js and its configuration from a ConfigMap) on the support node, feeding
     both targets the same
     FINITE schedule from ONE immutable schedule origin: program.days whole UTC days (28 for a demonstration), day d
-    being the ordinary diurnal program of the predeclared seed program.seed + d. The schedule never repeats and never
-    wraps: after its last day the generator sends nothing.
+    being the program.kind day ("ordinary", or "recurring": sudden rises at about the same times every day and one at an
+    unpredictable time) of the predeclared seed program.seed + d. The schedule never repeats and never wraps: after its
+    last day the generator sends nothing.
 
 What the stage consumes is render.STAGE_FIELDS["demonstration"]; it never reads c0_rps, hpa_cpu_target_percent or
 keda.* (render.EXPERIMENT_ONLY): its per-replica capacity is its own reviewed field, labelled provisional and naming
@@ -80,6 +81,7 @@ GENERATOR_SCRIPT = "c28-demo.js"
 GENERATOR_CONFIG = "config.json"
 GENERATOR_CONFIG_SCHEMA = "c28-demo-generator/v2"
 DEMONSTRATION_DAYS = 28                           # the finite schedule of a demonstration: 28 predeclared days
+PROGRAMS = ("ordinary", "recurring")              # program.kind of a demonstration (schedule.program)
 CONSTANT_PEAK = "constant-peak"                   # program.kind of a smoke schedule held at the peak (smoke only)
 MAX_DAYS = 28                                     # program.days is 1..28 (fewer than 28 only renders as a smoke)
 GENERATOR_USER = 12345                            # the k6 image's user
@@ -237,11 +239,12 @@ def block_problems(p: Dict) -> List[str]:
     if origin_ms(d["schedule_origin_utc"]) is None:
         out.append("demonstration.schedule_origin_utc must be a UTC midnight (YYYY-MM-DDT00:00:00Z), recorded once")
     if not _int(d["peak_multiple"], PEAK_MULTIPLE, PEAK_MULTIPLE):
-        out.append(f"demonstration.peak_multiple must be {PEAK_MULTIPLE}, the ordinary program's peak in units of c")
+        out.append(f"demonstration.peak_multiple must be {PEAK_MULTIPLE}, the ordinary program's peak in units of c "
+                   "(no program goes above it)")
     prog = d["program"]
     if _keys(prog, ("kind", "seed", "days"), "demonstration.program", out):
-        if prog["kind"] != "ordinary":
-            out.append("demonstration.program.kind must be ordinary")
+        if prog["kind"] not in PROGRAMS:
+            out.append(f"demonstration.program.kind must be one of {', '.join(PROGRAMS)}")
         days_ok = _int(prog["days"], 1, MAX_DAYS)
         if not days_ok:
             out.append(f"demonstration.program.days must be an integer in 1..{MAX_DAYS}: the schedule's whole UTC days "
@@ -385,7 +388,7 @@ def _table(kind: str, base_seed: int, days: int, c: float) -> Tuple[Tuple[int, .
 
 def day_table(p: Dict) -> List[List[int]]:
     """The whole schedule: for every day, the intended arrivals of each of its 1,440 minutes, for EACH target
-    (identical demand). Day d is the ordinary program of seed program.seed + d in units of c, times the per-replica
+    (identical demand). Day d is the program.kind day of seed program.seed + d in units of c, times the per-replica
     capacity, per minute: the same conversion as schedule.k6_plan (max(0, round(u * c * 60))). Python is the only
     source of these numbers: the generator script reads the table and never draws a random number."""
     prog = p["demonstration"]["program"]

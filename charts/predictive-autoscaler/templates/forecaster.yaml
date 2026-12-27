@@ -120,7 +120,8 @@ spec:
             httpGet: {path: /health, port: http{{ if .Values.forecaster.auth.enabled }}, scheme: HTTPS{{ end }}}
             periodSeconds: 10
             timeoutSeconds: 10
-            failureThreshold: 30
+            {{- /* An hour for the engine statistical: after a crash it reads its whole journal before it answers. */}}
+            failureThreshold: {{ ternary 360 30 (eq $stat "true") }}
           livenessProbe:
             httpGet: {path: /health, port: http{{ if .Values.forecaster.auth.enabled }}, scheme: HTTPS{{ end }}}
             periodSeconds: 60

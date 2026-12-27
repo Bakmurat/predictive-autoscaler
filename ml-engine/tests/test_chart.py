@@ -1180,6 +1180,7 @@ def test_the_statistical_profile_runs_the_light_image_with_its_own_state(render)
         ROOT / "ml-engine" / "Dockerfile.statistical").read_text()
     assert c["resources"] == {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}}
     assert dep["spec"]["strategy"] == {"type": "Recreate"} and dep["spec"]["replicas"] == 1
+    assert c["startupProbe"]["periodSeconds"] * c["startupProbe"]["failureThreshold"] == 3600       # after a crash it reads its journal first
     env = {e["name"]: e.get("value") for e in c["env"]}
     assert env["FORECAST_STATE_DIR"] == "/state" and env["FORECAST_STATE_QUOTA_BYTES"] == str(1536 << 20)
     assert env["FORECAST_MAX_AUTOSCALERS"] == "8" and env["FORECAST_AUTOSCALER_IDLE_SECONDS"] == "86400"

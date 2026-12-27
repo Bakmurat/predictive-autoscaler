@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -335,7 +336,8 @@ func TestARecreatedAutoscalerStartsWithAFreshScaleState(t *testing.T) {
 			f.reconcile(t) // scales up to 10
 			f.at(310)
 			f.reconcile(t)
-			f.r.writeRetryAt = map[string]time.Time{key: f.now.Add(failedWriteRetry)}
+			f.r.writeRetryAt, f.r.limitedEventAt = map[string]time.Time{key: f.now.Add(failedWriteRetry)}, map[string]time.Time{key: f.now}
+			f.r.predictionCache, f.r.central = map[string]*cachedPrediction{key: {}}, map[string]*centralEvidence{key: {}}
 			a = f.pa(t)
 			if err := f.r.Delete(context.Background(), a); err != nil {
 				t.Fatal(err)
@@ -344,8 +346,10 @@ func TestARecreatedAutoscalerStartsWithAFreshScaleState(t *testing.T) {
 				if _, err := f.r.Reconcile(context.Background(), f.req); err != nil {
 					t.Fatal(err)
 				}
-				if len(f.r.scaleStates) != 0 || len(f.r.writeRetryAt) != 0 {
-					t.Fatalf("kept for a deleted autoscaler: %v %v", f.r.scaleStates, f.r.writeRetryAt)
+				for i, v := 0, reflect.ValueOf(f.r).Elem(); i < v.NumField(); i++ {
+					if m := v.Field(i); m.Kind() == reflect.Map && m.Type().Key().Kind() == reflect.String && m.MapIndex(reflect.ValueOf(key)).IsValid() {
+						t.Errorf("%s keeps something for a deleted autoscaler", v.Type().Field(i).Name)
+					}
 				}
 			}
 			delete(f.r.writeRetryAt, key)

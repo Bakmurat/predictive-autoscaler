@@ -2,6 +2,8 @@
 
 import json
 import os
+import random
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -184,6 +186,119 @@ def test_open_issuances_are_in_window_end_order(store):
     assert [i.key.decision_origin for i in store.open_issuances(EK, "m", T0 + 3000)] == [T0 + DT, T0 + 2 * DT]
 
 
+@pytest.mark.parametrize("seed", range(6))
+def test_what_a_request_asks_for_is_what_the_whole_journal_says(tmp_path, seed):
+    """Issuances of several epochs, late ones and ones that end at the same time, outcomes in any order and some never, retention, and a
+    store that is opened again, with the note of the one before and without: the answers from what the store remembers are those of a
+    look at everything."""
+    rng = random.Random(seed)
+    path, epochs = tmp_path / "j.sqlite", [c * 64 for c in "abc"]
+    s = open_store(path, retention_seconds=7200, observation_retention_seconds=7200)
+    now, answers = T0, {"open": 0, "after": 0, "newest": 0}
+    for step in range(700):
+        now += rng.choice((0, 60, 60, 60, 600))
+        s.clock.set(now * 1000)
+        ek = rng.choice(epochs)
+        if rng.random() < 0.7:
+            origin = now - rng.choice((0, 0, 0, 60, 1800))
+            k = key(origin, lead=rng.choice((600, 600, 1200)), ek=ek)
+            if s.get_issuance(k) is None and k.window_end >= s._horizon():
+                s.commit_issuance(k, bundle(origin), models=rng.choice((TWO, TWO[:1], TWO[1:])))
+        everything = s.issuances(ek)
+        done = {(o.issuance_id, o.model) for o in s.outcomes_after(ek, 0)}
+        for model in TWO:
+            until = now - rng.choice((0, 60, 900))
+            want = sorted((i for i in everything if model in i.models and i.key.window_end <= until and (i.issuance_id, model) not in done),
+                          key=lambda i: (i.key.window_end, i.seq))
+            got = s.open_issuances(ek, model, until)
+            assert got == want, (step, model)
+            answers["open"] += len(got)
+            for i in got:
+                if rng.random() < 0.6:
+                    s.commit_outcome(i.issuance_id, model, "scored", {"y": 1.0})
+        after = rng.choice((0, max((i.seq for i in everything), default=0) - rng.randrange(4)))
+        assert s.issuances_after(ek, after) == [i for i in everything if i.seq > after]
+        assert s.latest_issuance(ek) == max(everything, key=lambda i: (i.key.decision_origin, i.seq), default=None)
+        if rng.random() < 0.05:
+            for e in epochs:
+                state, last, _ = s.recover(e, count_fold, initial)
+                s.write_checkpoint(e, state, last)
+            answers["after"] += s.compact(now)["issuances"]
+        if rng.random() < 0.05:
+            s.close()
+            if rng.random() < 0.5:
+                os.unlink(f"{path}.closed")
+            s = open_store(path, clock=ManualClock(now * 1000), retention_seconds=7200, observation_retention_seconds=7200)
+            answers["newest"] += 1
+    assert answers["open"] > 300 and answers["after"] > 100 and answers["newest"] > 5, answers
+    s.verify()
+    s.close()
+
+
+def test_the_newest_issuance_is_another_one_when_it_was_retired(tmp_path):
+    """The one with the newest origin can end first, when its lead is shorter. Retention takes it away first then."""
+    s = open_store(tmp_path / "j.sqlite", clock=ManualClock((T0 + 3000) * 1000), retention_seconds=86400, observation_retention_seconds=86400)
+    longer, newest = (s.commit_issuance(k, bundle(k.decision_origin), models=MODELS)[0] for k in (key(T0, lead=1200), key(T0 + 60, lead=600)))
+    assert s.latest_issuance(EK) == newest
+    for i in (newest, longer):
+        s.commit_outcome(i.issuance_id, "m", "scored", {"y": 1.0})
+    checkpoint_all(s)
+    assert s.compact(T0 + 86400 + 1000)["issuances"] == 1 and s.latest_issuance(EK) == longer
+    assert s.compact(T0 + 86400 + 2000)["issuances"] == 1 and s.latest_issuance(EK) is None
+    assert s.compact(T0 + 86400 + 3000)["issuances"] == 0 and not s._newest and not s._settled        # and of an epoch that is gone nothing stays
+
+
+def test_what_a_request_asks_for_costs_the_same_after_a_week(store, monkeypatch):
+    """The instructions of SQLite for what a request reads every minute, with 100 issuances of its epoch in the journal and with 1500, beside
+    another epoch that writes as often. (After a week there are 10,000. Each request read all of them, twice.)"""
+    monkeypatch.setattr(store_module, "FEW_ISSUANCES", 50)
+    other, cost = "f" * 64, {}
+    for n in range(1500):
+        now = T0 + 60 * n
+        store.clock.set(now * 1000)
+        seen = store.issuances_after(EK, 0)[-1].seq if n in (100, 1499) else 0
+        for ek in (EK, other):
+            store.commit_issuance(key(now, lead=600, ek=ek), bundle(now), models=TWO[:1])
+        steps = []
+        store._db.set_progress_handler(lambda: steps.append(1), 1)
+        for model in TWO:                                   # the second one is never used with the default settings
+            for i in store.open_issuances(EK, model, now):
+                store.commit_outcome(i.issuance_id, model, "scored", {"y": 1.0})
+        assert store.latest_issuance(EK).key.decision_origin == now
+        if seen:
+            assert len(store.issuances_after(EK, seen)) == 1
+            cost[n] = len(steps)
+        store._db.set_progress_handler(None, 1)
+    assert cost[1499] < 1.2 * cost[100], cost
+    store.close()
+    again, steps = open_store(store.path, clock=store.clock), []               # and the first request after a proper end costs no more
+    again._db.set_progress_handler(lambda: steps.append(1), 1)
+    assert not again.open_issuances(EK, TWO[0], now) and not again.open_issuances(EK, TWO[1], now)
+    assert again.latest_issuance(EK).key.decision_origin == now and len(steps) < cost[100], (len(steps), cost)
+    again.close()
+
+
+def test_a_compaction_costs_what_it_removes(tmp_path):
+    """The instructions of SQLite for one compaction that retires ten issuances and ten observations, in a journal that keeps 100 of each and
+    in one that keeps 1500."""
+    cost = {}
+    for kept in (100, 1500):
+        s = open_store(tmp_path / f"{kept}.sqlite", clock=ManualClock((T0 + 60 * 2000) * 1000), retention_seconds=60 * kept, observation_retention_seconds=60 * kept)
+        for n in range(kept + 10):
+            i = s.commit_issuance(key(T0 + 60 * n, lead=600), bundle(T0 + 60 * n), models=MODELS)[0]
+            s.commit_outcome(i.issuance_id, "m", "scored", {"y": 1.0})
+        for series in ("", "b"):
+            s.record_observations(series, [(T0 + 600 + 60 * n, 1.0, 100) for n in range(kept + 10)], SRC)
+        checkpoint_all(s)
+        steps = []
+        s._db.set_progress_handler(lambda: steps.append(1), 1)
+        assert s.compact(T0 + 600 + 60 * (kept + 10)) == {"issuances": 10, "outcomes": 10, "observations": 20, "kept": 0}
+        s._db.set_progress_handler(None, 1)
+        cost[kept] = len(steps)
+        s.close()
+    assert cost[1500] < 4 * cost[100], cost                  # the list of the epochs reads the index: a few steps for each issuance
+
+
 # --- observations -----------------------------------------------------------------------------------------------
 
 def test_the_first_receipt_is_kept_and_corrections_are_audit_only(store):
@@ -239,6 +354,23 @@ def test_only_the_latest_checkpoints_are_kept(store):
         store.write_checkpoint(EK, {"k": k}, 0)
     rows = store._db.execute("SELECT count(*) FROM checkpoints").fetchone()[0]
     assert rows == 3 and store.latest_checkpoint(EK).state == {"k": 5}
+
+
+def test_the_checkpoints_of_an_epoch_that_is_gone_go_when_its_observations_go(tmp_path):
+    clock, day, other = ManualClock((T0 + 1200) * 1000), 86400, "f" * 64
+    s = open_store(tmp_path / "j.sqlite", clock=clock, retention_seconds=day, observation_retention_seconds=4 * day)
+    for ek in (EK, other):
+        i, _ = s.commit_issuance(key(ek=ek), bundle(), models=MODELS)
+        s.commit_outcome(i.issuance_id, "m", "scored", {"y": 1.0})
+        s.write_checkpoint(ek, {"n": 1}, s.outcomes_after(ek, 0)[-1].seq)
+    for days in range(1, 8):
+        now = T0 + days * day
+        clock.set(now * 1000)
+        s.commit_issuance(key(now), bundle(now), models=MODELS)                  # the first one goes on, with the checkpoint that it has
+        s.compact(now)
+        assert s.latest_checkpoint(EK) is not None and (s.latest_checkpoint(other) is None) == (days > 4), days
+    assert [i for i in s.issuances(other)] == [] and s.retention_summary(other)["issued"] == 1      # what is known of it: how many there were
+    s.close()
 
 
 def test_a_tampered_checkpoint_is_corrupt(store, tmp_path):
@@ -400,6 +532,48 @@ def test_damaged_pages_are_detected(tmp_path):
     with pytest.raises(StoreUnavailable):
         s = open_store(p)
         s.verify()
+
+
+@pytest.mark.parametrize("end, looks", [("closed", False), ("crashed", True), ("closed, opened and crashed", True),
+                                        ("closed after a failure", True), ("closed, and changed by somebody", True),
+                                        ("closed, and half a note", True)])
+def test_a_start_reads_the_whole_journal_unless_it_was_closed_well(tmp_path, end, looks):
+    (tmp_path / "state").mkdir()
+    p = tmp_path / "state" / "j.sqlite"
+    s = open_store(p)
+    for k in range(40):
+        s.commit_issuance(key(T0 + k * DT), {"pad": "y" * 3000, "k": k}, models=MODELS)
+    s._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    if end == "closed after a failure":
+        s._fail("simulated I/O failure")
+    if end != "crashed":
+        s.close()
+    if end == "closed, opened and crashed":
+        s = open_store(p)
+    if end == "closed, and half a note":
+        note = p.with_name("j.sqlite.closed")
+        note.write_text(note.read_text()[:-20])
+    if end.endswith("crashed"):
+        shutil.copytree(tmp_path / "state", tmp_path / "left")         # what a process leaves that ends here
+        s.close()
+        p = tmp_path / "left" / "j.sqlite"
+    then, data = p.stat(), bytearray(p.read_bytes())
+    for off in range(len(data) // 8192 * 4096, len(data), 4096):       # only a look at every page finds it: these hold issuances
+        data[off + 8:off + 64] = b"\xff" * 56
+    p.write_bytes(bytes(data))
+    if end != "closed, and changed by somebody":
+        os.utime(p, ns=(then.st_atime_ns, then.st_mtime_ns))
+    if looks:
+        with pytest.raises(StoreCorrupt, match="quick_check"):
+            open_store(p)
+        return
+    s = open_store(p)
+    with pytest.raises(StoreUnavailable):                              # found by the first who reads it
+        s.issuances()
+    assert not s.healthy
+    s.close()
+    with pytest.raises(StoreCorrupt, match="quick_check"):             # and it was not closed well this time
+        open_store(p)
 
 
 def test_a_tampered_bundle_is_corrupt_and_disables_the_store(store, tmp_path):

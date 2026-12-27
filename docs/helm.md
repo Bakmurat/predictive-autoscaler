@@ -364,7 +364,10 @@ without TensorFlow, Keras, CUDA, pandas or scikit-learn, and started as `python 
   holds the fit artifacts, and a journal that fills the volume fails); with an `existingClaim` the chart cannot see
   the capacity, so keep the quota at or below 80 % of that claim's capacity yourself. A write that would exceed the
   quota first lets retention free what it may (expired windows and samples); nothing still in retention is deleted to
-  make room.
+  make room. After an ordinary restart the service answers at once. After a crash it reads the whole journal first: about
+  five minutes for 64 autoscalers and a volume with 3000 reads a second. The startup probe gives it an hour; the
+  autoscalers are reactive meanwhile. What is kept of an autoscaler that you delete goes by itself, the last of it after 28
+  days.
 - **Journal failures and recovery:** when the journal cannot be written or trusted (the quota or the volume is full,
   an I/O error, a record that fails its checksum), nothing is issued: `/v2/predict` answers 503 `StateUnavailable`,
   `/ready` answers 503 with the reason, and the autoscalers are reactive meanwhile. The service then recovers in place,
