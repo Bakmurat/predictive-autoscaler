@@ -44,6 +44,7 @@ precommit-selftest:
 
 # The operator's write path against a real Kubernetes API server: setup-envtest (pinned) downloads kube-apiserver and
 # etcd for ENVTEST_K8S_VERSION into ENVTEST_BIN_DIR (checksums verified), then the TestEnvtest* tests run with them.
+# Two of them run the commands of the guides, with helm or jq from the PATH, and are skipped without it.
 ENVTEST_K8S_VERSION ?= 1.35.0
 SETUP_ENVTEST_VERSION ?= v0.0.0-20260305142021-f9589b9f2b9d
 ENVTEST_BIN_DIR ?= $(HOME)/.local/share/kubebuilder-envtest

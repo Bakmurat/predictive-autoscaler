@@ -59,6 +59,7 @@ func TestCheckCRDRevision(t *testing.T) {
 
 // The message is a command to copy. Where Helm installed the CRD, kubectl apply without --force-conflicts stops on a conflict
 // with the field manager "helm" and leaves the old revision; somebody who installed the released chart has no charts/ folder.
+// Whoever reads it is about to apply the CRD, and some revisions have something to do before that.
 func TestTheGateNamesACommandThatWorks(t *testing.T) {
 	for name, labels := range map[string]map[string]string{"older": {CRDRevisionLabel: "1"}, "without a label": nil} {
 		err := CheckCRDRevision(context.Background(), fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(crdObj(labels)).Build(), 2)
@@ -73,6 +74,9 @@ func TestTheGateNamesACommandThatWorks(t *testing.T) {
 		}
 		if strings.Count(err.Error(), "kubectl apply") != strings.Count(err.Error(), "--force-conflicts") {
 			t.Errorf("%s: a command without --force-conflicts: %v", name, err)
+		}
+		if before, _, _ := strings.Cut(err.Error(), "kubectl apply"); !strings.Contains(before, "docs/upgrading.md") {
+			t.Errorf("%s: the command comes before the page that says what to do first: %v", name, err)
 		}
 	}
 }

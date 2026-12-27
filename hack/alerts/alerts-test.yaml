@@ -127,7 +127,7 @@ tests:
           - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web, fallback: reactive}
             exp_annotations:
               summary: "shop/web: no forecast used"
-              description: "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
+              description: "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Expected on a workload's first day: the forecast is the demand of the day before. Later something is missing: the forecasting service, its history, the startup time (spec.behavior.startup.fallbackDelaySeconds) or the engine (this release does not run legacyLstm). A forecast that is collecting evidence, does not pay, is not trusted or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
           - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: cart, fallback: capacity_hold}
             exp_annotations:
               summary: "shop/cart: no forecast used"
@@ -137,7 +137,7 @@ tests:
 
   - name: a central forecast that is not used for a normal reason never alerts; a missing one does
     # Every silent autoscaler has ForecastAvailable=False all the time; off has no forecasting_enabled series, so its
-    # reason alone keeps it silent. late: its evidence was being collected until minute 30, then the forecasts stopped;
+    # reason alone keeps it silent. plain sets no behavior.centralForecast: nobody asked for its forecast. late: its evidence was being collected until minute 30, then the forecasts stopped;
     # the two hours start there.
     interval: 1m
     input_series:
@@ -164,6 +164,12 @@ tests:
       - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="paused", type="ForecastAvailable", reason="NotEvaluated"}'
         values: '1x200'
       - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="paused"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="plain", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="plain", type="ForecastAvailable", reason="NotTrusted"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="plain"}'
         values: '1x200'
       - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="off", type="ForecastAvailable", status="True"}'
         values: '0x200'
@@ -192,7 +198,7 @@ tests:
           - exp_labels: &slow {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: slow, fallback: reactive}
             exp_annotations: &slow_text
               summary: "shop/slow: no forecast used"
-              description: &why "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
+              description: &why "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Expected on a workload's first day: the forecast is the demand of the day before. Later something is missing: the forecasting service, its history, the startup time (spec.behavior.startup.fallbackDelaySeconds) or the engine (this release does not run legacyLstm). A forecast that is collecting evidence, does not pay, is not trusted or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
       - {eval_time: 149m, alertname: PredictiveAutoscalerForecastUnavailable, exp_alerts: []}
       - eval_time: 153m
         alertname: PredictiveAutoscalerForecastUnavailable

@@ -805,9 +805,9 @@ func TestTheEvidenceSurvivesATimeWithoutTheForecast(t *testing.T) {
 			"NotEvaluated", "the configuration is incomplete", "SettingsInvalid"},
 		"with an invalid query":            {spec(withoutForecast["the metric query is invalid"]), "NotEvaluated", "the metric query is invalid", "NotEvaluated"},
 		"switched off":                     {spec(withoutForecast["forecasting is switched off"]), "NotEvaluated", "forecasting is switched off", ""},
-		"on the default grid":              {cadence(0, 60), "CadenceTooSlow", slow, "CadenceTooSlow"},
+		"on a grid of 300 s":               {cadence(300, 60), "CadenceTooSlow", slow, "CadenceTooSlow"},
 		"on a grid of 180 s":               {cadence(180, 60), "CadenceTooSlow", slow, "CadenceTooSlow"},
-		"with the default update interval": {cadence(60, 300), "CadenceTooSlow", slow, "CadenceTooSlow"},
+		"with an update interval of 300 s": {cadence(60, 300), "CadenceTooSlow", slow, "CadenceTooSlow"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
@@ -845,7 +845,7 @@ func TestTheEvidenceSurvivesATimeWithoutTheForecast(t *testing.T) {
 	}
 	// The cadence is named from the first decision on, also when there is no evidence yet.
 	f := centralHarness(t, autoscalerv1alpha1.ModeRecommend, "3000", 120)
-	setCadence(t, f, 0, 60)
+	setCadence(t, f, 300, 60)
 	f.reconcile(t)
 	if st := f.pa(t).Status.CentralForecast; st == nil || st.InUse || st.Reason != "CadenceTooSlow" || len(st.Days) != 0 || len(st.Live) != 0 {
 		t.Fatalf("from the first decision on: %+v", st)
@@ -1297,7 +1297,7 @@ var centralReasons = map[string]func(*testing.T, *v2Fixture){
 	"NoNetBenefit":       func(t *testing.T, f *v2Fixture) { f.evidence(t).know(f.now, goodDays(f.now, 0, 60000)) },
 	"NotReleased":        func(t *testing.T, f *v2Fixture) { f.evidence(t).know(f.now, goodDays(f.now, 600, 60000)) },
 	"NotEvaluated":       func(t *testing.T, f *v2Fixture) { scaleTo(t, f, 0) },
-	"CadenceTooSlow":     func(t *testing.T, f *v2Fixture) { setCadence(t, f, 0, 60) },
+	"CadenceTooSlow":     func(t *testing.T, f *v2Fixture) { setCadence(t, f, 300, 60) },
 }
 
 // An operator installed without permission to use central forecasts says so whatever the evidence is, not only after three

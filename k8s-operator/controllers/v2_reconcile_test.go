@@ -35,7 +35,7 @@ import (
 // The forecast v2 path through Reconcile, against a stub statistical forecasting service that answers like the real
 // one: it reads the autoscaler (settings, published lead) and echoes a coherent window for the requested origin.
 
-// v2Origin is a grid origin on the default 300 s cadence; the test clock starts 10 s into it.
+// v2Origin is a grid origin on a 300 s cadence; the test clock starts 10 s into it.
 var v2Origin = time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 
 // v2Mode is what the stub service answers.
@@ -191,6 +191,14 @@ type v2Fixture struct {
 
 func (f *v2Fixture) at(sec int) { f.now = v2Origin.Add(time.Duration(sec) * time.Second) }
 
+// fiveMinuteSettings is engine statistical with both families on a 300 s grid and no minimum lead: a window of three steps,
+// long enough for a test to move its clock within one.
+func fiveMinuteSettings() autoscalerv1alpha1.ForecastV2Settings {
+	grid, none := int32(300), int32(0)
+	return autoscalerv1alpha1.ForecastV2Settings{Engine: autoscalerv1alpha1.EngineStatistical, SampleIntervalSeconds: &grid,
+		MinLeadSeconds: &none, Families: []string{"seasonalNaive", "statistical"}}
+}
+
 // v2Harness: Active or Recommend, 1 replica, capacity 10 rps (600 rpm) per replica, the rate `rpm`, engine statistical
 // on the 300 s grid, a configured startup budget of 120 s (lead L = 900 s, valid until origin + 285 s), clock at
 // origin + 10 s.
@@ -203,7 +211,7 @@ func v2Harness(t *testing.T, mode, rpm string) *v2Fixture {
 	a := getPA(t, r, req)
 	capacity := resource.MustParse("10")
 	a.Spec.Metrics.Requests = &autoscalerv1alpha1.RequestsMetric{Enabled: true, CapacityPerReplica: &capacity}
-	a.Spec.Prediction.Engine = autoscalerv1alpha1.EngineStatistical
+	a.Spec.Prediction.ForecastV2Settings = fiveMinuteSettings()
 	fallback := int32(120)
 	a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{Startup: &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: &fallback}}
 	if err := r.Update(context.Background(), a); err != nil {
@@ -340,40 +348,32 @@ func TestV2ForecastAvailableSaysWhatWentWrong(t *testing.T) {
 	}
 }
 
-// The same on the legacy path, for both ways to select it. A 404 there means that the chart installed the statistical
-// service, which has no /predict.
+// The same on the legacy path. A 404 there means that the chart installed the statistical service, which has no /predict.
 func TestLegacyForecastAvailableSaysWhatWentWrong(t *testing.T) {
-	for _, engine := range []string{"", autoscalerv1alpha1.EngineLegacyLSTM} {
-		for code, want := range map[int][]string{
-			422: {"status 422", "no compatible model"},
-			503: {"status 503", "no compatible model"},
-			404: {"runs engine statistical", "this autoscaler needs legacyLstm", "spec.prediction.engine: statistical", "no compatible model"},
-		} {
-			r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
-			a := getPA(t, r, req)
-			a.Spec.Prediction.Engine = engine
-			if err := r.Update(context.Background(), a); err != nil {
-				t.Fatal(err)
+	for code, want := range map[int][]string{
+		422: {"status 422", "no compatible model"},
+		503: {"status 503", "no compatible model"},
+		404: {"runs engine statistical", "this autoscaler needs legacyLstm", "spec.prediction.engine: statistical", "no compatible model"},
+	} {
+		r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+		ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"detail":"no compatible model"}`))
+		}))
+		t.Cleanup(ml.Close)
+		t.Setenv("ML_API_URL", ml.URL)
+		d := runRPMReconcile(t, r, req, path)
+		c := condition(t, r, req.NamespacedName, "ForecastAvailable")
+		if d.ForecastStatus != "unavailable" || d.AppliedReplicas != 5 || c.Reason != "Unavailable" {
+			t.Fatalf("%d: %+v, ForecastAvailable %+v", code, d, c)
+		}
+		for _, w := range append(want, "forecast status: unavailable: ") {
+			if !strings.Contains(c.Message, w) {
+				t.Errorf("%d: %q does not say %q", code, c.Message, w)
 			}
-			ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(code)
-				_, _ = w.Write([]byte(`{"detail":"no compatible model"}`))
-			}))
-			t.Cleanup(ml.Close)
-			t.Setenv("ML_API_URL", ml.URL)
-			d := runRPMReconcile(t, r, req, path)
-			c := condition(t, r, req.NamespacedName, "ForecastAvailable")
-			if d.ForecastStatus != "unavailable" || d.AppliedReplicas != 5 || c.Reason != "Unavailable" {
-				t.Fatalf("engine %q, %d: %+v, ForecastAvailable %+v", engine, code, d, c)
-			}
-			for _, w := range append(want, "forecast status: unavailable: ") {
-				if !strings.Contains(c.Message, w) {
-					t.Errorf("engine %q, %d: %q does not say %q", engine, code, c.Message, w)
-				}
-			}
-			if code != 404 && strings.Contains(c.Message, "forecaster.engine") {
-				t.Errorf("engine %q, %d: %q blames the engine", engine, code, c.Message)
-			}
+		}
+		if code != 404 && strings.Contains(c.Message, "forecaster.engine") {
+			t.Errorf("%d: %q blames the engine", code, c.Message)
 		}
 	}
 }
@@ -608,8 +608,13 @@ func TestV2LeadIsFrozenAndNeedsABudget(t *testing.T) {
 	if d.ForecastStatus != "lead_insufficient" || f.stub.requests.Load() != before || f.pa(t).Status.Prediction.Lead != nil {
 		t.Fatalf("without a budget: %+v", d)
 	}
-	if c := f.cond(t, "PredictionReady"); c.Reason != "LeadInsufficient" || !strings.Contains(c.Message, "fallbackDelaySeconds") {
-		t.Fatalf("PredictionReady: %+v", c)
+	// The message names the engine too: an autoscaler that was written for the older one has no startup budget, and it became a
+	// statistical one with the CRD, without a word in it.
+	c := f.cond(t, "PredictionReady")
+	for _, want := range []string{"engine statistical, the default", "spec.behavior.startup.fallbackDelaySeconds", "spec.prediction.engine: legacyLstm"} {
+		if c.Reason != "LeadInsufficient" || !strings.Contains(c.Message, want) {
+			t.Fatalf("PredictionReady: %+v, want %q in it", c, want)
+		}
 	}
 	// A budget whose lead exceeds the horizon: no lead either.
 	big := int32(3500)

@@ -17,13 +17,19 @@ ROOT = Path(__file__).resolve().parents[2]
 CHART = ROOT / "charts" / "predictive-autoscaler"
 NS = "pa-system"
 NEW_CRD = "predictiveautoscalers.autoscaling.devkuban.com"
-BASE = {
+BASE = {                                                      # names no engine: the statistical one
     "prometheus": {"url": "http://prometheus-server.monitoring.svc:80"},
     "networkPolicy": {"prometheus": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}},
                       "metricsFrom": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}]},
-    "training": {"targets": [{"namespace": "shop", "name": "web-pa", "schedule": "0 */6 * * *"},
-                             {"namespace": "shop", "name": "api-pa", "schedule": "30 */6 * * *"}]},
 }
+LEGACY = {"forecaster": {"engine": "legacyLstm"},             # the older engine, with a training for two autoscalers
+          "training": {"targets": [{"namespace": "shop", "name": "web-pa", "schedule": "0 */6 * * *"},
+                                   {"namespace": "shop", "name": "api-pa", "schedule": "30 */6 * * *"}]}}
+both_engines = pytest.mark.parametrize("engine", [{}, LEGACY], ids=["statistical", "legacyLstm"])
+
+
+def components(engine):
+    return {"operator", "forecaster"} | ({"trainer"} if engine else set())
 
 
 def _merge(a, b):
@@ -66,7 +72,31 @@ def pod_specs(docs):
             yield d, pod
 
 
-# --- RBAC: three service accounts, least privilege ------------------------------------------------------------------
+# --- the default install ----------------------------------------------------------------------------------------------
+
+def test_the_default_install_is_the_operator_and_the_statistical_forecaster(tmp_path):
+    """With nothing but the address of the metrics store and the selector of its pods."""
+    docs = helm({"prometheus": BASE["prometheus"], "networkPolicy": {"prometheus": BASE["networkPolicy"]["prometheus"]}}, tmp_path)
+    ours = sorted((d["kind"], d["metadata"]["name"].removeprefix("pa-predictive-autoscaler-")) for d in docs)
+    assert ours == sorted([
+        ("CustomResourceDefinition", NEW_CRD), ("Deployment", "operator"), ("Deployment", "forecaster"),
+        ("Service", "forecaster"), ("Service", "operator-metrics"), ("PersistentVolumeClaim", "forecast-state"),
+        ("Secret", "forecaster-tls"), ("ServiceAccount", "operator"), ("ServiceAccount", "forecaster"),
+        ("NetworkPolicy", "operator"), ("NetworkPolicy", "forecaster"),
+        *[(kind, name) for name in ("operator", "operator-write", "operator-scale", "operator-targets", "forecaster")
+          for kind in ("ClusterRole", "ClusterRoleBinding")],
+        ("Role", "operator-lease"), ("RoleBinding", "operator-lease")])
+    images = {c["image"].rsplit("/", 1)[1].split(":")[0] for _, pod in pod_specs(docs) for c in pod["containers"]}
+    assert images == {"predictive-autoscaler-operator", "predictive-autoscaler-forecaster-statistical"}
+    # The one default that decides it is the CRD's too, or an autoscaler would ask for the engine that is not installed.
+    (crd,) = by_kind(docs, "CustomResourceDefinition")
+    spec = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+    values = yaml.safe_load((CHART / "values.yaml").read_text())
+    assert values["forecaster"]["engine"] == spec["prediction"]["properties"]["engine"]["default"] == "statistical"
+    assert values["operator"]["useCentralForecast"] is False
+
+
+# --- RBAC: a service account for each component, least privilege -----------------------------------------------------
 
 def rules_of(docs, name):
     role = next(d for d in docs if d["kind"] == "ClusterRole" and d["metadata"]["name"] == name)
@@ -74,8 +104,9 @@ def rules_of(docs, name):
             for r in role["rules"]}
 
 
-def test_rbac_matches_the_documented_least_privilege_table(render):
-    docs = render()
+@both_engines
+def test_rbac_matches_the_documented_least_privilege_table(render, engine):
+    docs = render(engine)
     ro = ("get", "list", "watch")
     assert rules_of(docs, "pa-predictive-autoscaler-operator") == {
         (("autoscaling.devkuban.com",), ("predictiveautoscalers",), (), ro),
@@ -101,7 +132,8 @@ def test_rbac_matches_the_documented_least_privilege_table(render):
     }
     read_only = {(("autoscaling.devkuban.com",), ("predictiveautoscalers",), (), ("get",)),
                  (("apps",), ("deployments",), (), ("get",))}
-    assert rules_of(docs, "pa-predictive-autoscaler-trainer") == read_only
+    if engine:
+        assert rules_of(docs, "pa-predictive-autoscaler-trainer") == read_only
     # With authentication (the default) the forecasting service also checks callers' tokens.
     assert rules_of(docs, "pa-predictive-autoscaler-forecaster") == read_only | {
         (("authentication.k8s.io",), ("tokenreviews",), (), ("create",))}
@@ -402,8 +434,9 @@ def test_the_scale_targets_ci_value_set_renders_the_named_write():
     assert "kind: RoleBinding" in text and "namespace: shop" in text
 
 
-def test_no_role_can_create_workloads_or_read_secrets(render):
-    docs = render()
+@both_engines
+def test_no_role_can_create_workloads_or_read_secrets(render, engine):
+    docs = render(engine)
     for role in by_kind(docs, "ClusterRole") + by_kind(docs, "Role"):
         for r in role["rules"]:
             assert "*" not in r["verbs"] and "*" not in r["resources"] and "*" not in r.get("apiGroups", [])
@@ -416,10 +449,11 @@ def test_no_role_can_create_workloads_or_read_secrets(render):
                 assert set(r["verbs"]) <= {"get", "list"}, r
 
 
-def test_each_component_runs_as_its_own_service_account(render):
-    docs = render()
+@both_engines
+def test_each_component_runs_as_its_own_service_account(render, engine):
+    docs = render(engine)
     sas = {d["metadata"]["name"] for d in by_kind(docs, "ServiceAccount")}
-    assert sas == {f"pa-predictive-autoscaler-{c}" for c in ("operator", "forecaster", "trainer")}
+    assert sas == {f"pa-predictive-autoscaler-{c}" for c in components(engine)}
     for d, pod in pod_specs(docs):
         component = d["metadata"]["labels"]["app.kubernetes.io/component"]
         assert pod["serviceAccountName"] == f"pa-predictive-autoscaler-{component}"
@@ -480,8 +514,9 @@ def test_watched_namespaces_limit_where_the_operator_can_scale(render):
 
 # --- workloads: non-root, read-only root, explicit writable paths ---------------------------------------------------
 
-def test_every_container_is_non_root_read_only_and_drops_all_capabilities(render):
-    docs = render({"operator": {"forecastLedger": {"enabled": True}}})
+@both_engines
+def test_every_container_is_non_root_read_only_and_drops_all_capabilities(render, engine):
+    docs = render(_merge(engine, {"operator": {"forecastLedger": {"enabled": True}}}))
     seen = set()
     for d, pod in pod_specs(docs):
         ps = pod["securityContext"]
@@ -491,18 +526,19 @@ def test_every_container_is_non_root_read_only_and_drops_all_capabilities(render
             cs = c["securityContext"]
             assert cs == {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True, "capabilities": {"drop": ["ALL"]}}
             seen.add(c["name"])
-    assert seen == {"operator", "forecaster", "trainer"}
+    assert seen == components(engine)
 
 
-def test_writable_paths_are_exactly_the_documented_ones(render):
-    docs = render({"operator": {"forecastLedger": {"enabled": True}}})
+@both_engines
+def test_writable_paths_are_exactly_the_documented_ones(render, engine):
+    docs = render(_merge(engine, {"operator": {"forecastLedger": {"enabled": True}}}))
     writable, read_only = {}, {}
     for d, pod in pod_specs(docs):
         for c in pod["containers"]:
             for m in c.get("volumeMounts", []):
                 (read_only if m.get("readOnly") else writable).setdefault(c["name"], set()).add(m["mountPath"])
-    assert writable == {"operator": {"/var/lib/predictive-autoscaler"}, "forecaster": {"/models", "/tmp"},
-                        "trainer": {"/models", "/tmp"}}
+    data = {"/models", "/tmp"} if engine else {"/state", "/tmp"}
+    assert writable == {c: {"/var/lib/predictive-autoscaler"} if c == "operator" else data for c in components(engine)}
     assert read_only == {"operator": {"/var/run/secrets/predictive-autoscaler/forecaster-token",
                                       "/etc/predictive-autoscaler/forecaster-ca"},
                          "forecaster": {"/etc/predictive-autoscaler/tls"}}
@@ -532,16 +568,18 @@ def test_the_ledger_is_off_by_default(render):
     assert "/var/lib/predictive-autoscaler" not in {m["mountPath"] for m in c.get("volumeMounts", [])}
 
 
-def test_no_cold_start_and_no_benchmark_experiments(render):
-    for d, pod in pod_specs(render()):
+@both_engines
+def test_no_cold_start_and_no_benchmark_experiments(render, engine):
+    for d, pod in pod_specs(render(engine)):
         names = {e["name"] for e in pod["containers"][0]["env"]}
         assert not names & {"COLD_START_CRONJOB", "ALLOW_BENCHMARK_EXPERIMENTS", "ENSEMBLE_EXPERIMENT", "SEASONAL_EXPERIMENT"}
 
 
 # --- references and names -------------------------------------------------------------------------------------------
 
-def test_references_point_at_the_releases_own_objects(render):
-    docs = render()
+@both_engines
+def test_references_point_at_the_releases_own_objects(render, engine):
+    docs = render(engine)
     ident = {(d["kind"], d["metadata"].get("namespace", ""), d["metadata"]["name"]) for d in docs}
     op = next(d for d in by_kind(docs, "Deployment") if d["metadata"]["name"] == "pa-predictive-autoscaler-operator")
     env = {e["name"]: e.get("value") for e in op["spec"]["template"]["spec"]["containers"][0]["env"]}
@@ -555,7 +593,7 @@ def test_references_point_at_the_releases_own_objects(render):
 
 
 def test_one_training_cronjob_per_target(render):
-    docs = render()
+    docs = render(LEGACY)
     jobs = by_kind(docs, "CronJob")
     targets = {j["metadata"]["annotations"]["autoscaling.devkuban.com/training-target"]: j for j in jobs}
     assert set(targets) == {"shop/web-pa", "shop/api-pa"}
@@ -572,35 +610,37 @@ def test_one_training_cronjob_per_target(render):
 def test_training_epochs_are_optional(render):
     env_of = lambda docs: [{e["name"]: e.get("value") for e in j["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["env"]}
                            for j in by_kind(docs, "CronJob")]
-    assert all("TRAINING_EPOCHS" not in env for env in env_of(render()))
-    assert all(env["TRAINING_EPOCHS"] == "3" for env in env_of(render({"training": {"epochs": 3}})))
+    assert all("TRAINING_EPOCHS" not in env for env in env_of(render(LEGACY)))
+    trained = env_of(render(_merge(LEGACY, {"training": {"epochs": 3}})))
+    assert len(trained) == 2 and all(env["TRAINING_EPOCHS"] == "3" for env in trained)
 
 
 def test_rwx_models_need_no_affinity_and_duplicate_targets_fail(render):
-    docs = render({"forecaster": {"persistence": {"accessMode": "ReadWriteMany"}}})
-    assert all("affinity" not in j["spec"]["jobTemplate"]["spec"]["template"]["spec"] for j in by_kind(docs, "CronJob"))
-    dup = {"training": {"targets": [BASE["training"]["targets"][0]] * 2}}
-    p = render(dup, check=False)
+    jobs = by_kind(render(_merge(LEGACY, {"forecaster": {"persistence": {"accessMode": "ReadWriteMany"}}})), "CronJob")
+    assert len(jobs) == 2 and all("affinity" not in j["spec"]["jobTemplate"]["spec"]["template"]["spec"] for j in jobs)
+    p = render(_merge(LEGACY, {"training": {"targets": LEGACY["training"]["targets"][:1] * 2}}), check=False)
     assert p.returncode != 0 and "lists shop/web-pa twice" in p.stderr
 
 
-def test_long_release_names_stay_within_kubernetes_limits(tmp_path):
+@both_engines
+def test_long_release_names_stay_within_kubernetes_limits(tmp_path, engine):
     release = "a-very-long-release-name-for-predictive-autoscaling-x"     # Helm's maximum: 53 characters
     assert len(release) == 53
-    docs = helm(BASE, tmp_path, release=release)
+    docs = helm(_merge(BASE, engine), tmp_path, release=release)
     for d in docs:
         limit = 52 if d["kind"] == "CronJob" else 63
         assert len(d["metadata"]["name"]) <= (253 if d["kind"] == "CustomResourceDefinition" else limit), d["metadata"]["name"]
 
 
-def test_no_object_is_shared_with_a_legacy_install(render):
+@both_engines
+def test_no_object_is_shared_with_a_legacy_install(render, engine):
     base = subprocess.run(["kubectl", "kustomize", str(ROOT / "k8s-manifests" / "base")], capture_output=True, text=True)
     if base.returncode != 0:
         if os.environ.get("CI"):
             pytest.fail(base.stderr)
         pytest.skip("kubectl kustomize not usable here")
     legacy = {(d["kind"], d["metadata"].get("namespace", ""), d["metadata"]["name"]) for d in yaml.safe_load_all(base.stdout) if d}
-    ours = {(d["kind"], d["metadata"].get("namespace", ""), d["metadata"]["name"]) for d in render()}
+    ours = {(d["kind"], d["metadata"].get("namespace", ""), d["metadata"]["name"]) for d in render(engine)}
     assert ours & legacy == {("CustomResourceDefinition", "", NEW_CRD)}
 
 
@@ -620,10 +660,10 @@ def test_the_crd_is_protected_and_versioned(render):
 
 
 def test_the_model_volume_is_retained_or_brought(render):
-    pvc = by_kind(render(), "PersistentVolumeClaim")
-    assert len(pvc) == 1 and pvc[0]["metadata"]["annotations"] == {
+    pvc = by_kind(render(LEGACY), "PersistentVolumeClaim")
+    assert len(pvc) == 1 and pvc[0]["metadata"]["name"].endswith("-models") and pvc[0]["metadata"]["annotations"] == {
         "helm.sh/resource-policy": "keep", "argocd.argoproj.io/sync-options": "Prune=false,Delete=false"}
-    docs = render({"forecaster": {"persistence": {"existingClaim": "models-v1"}}})
+    docs = render(_merge(LEGACY, {"forecaster": {"persistence": {"existingClaim": "models-v1"}}}))
     assert not by_kind(docs, "PersistentVolumeClaim")
     claims = {v["persistentVolumeClaim"]["claimName"] for _, pod in pod_specs(docs) for v in pod.get("volumes", [])
               if "persistentVolumeClaim" in v}
@@ -636,9 +676,10 @@ def test_the_chart_renders_no_autoscaler(render):
 
 # --- network policies -------------------------------------------------------------------------------------------------
 
-def test_network_policies_isolate_each_component(render):
-    nps = {d["metadata"]["name"].rsplit("-", 1)[1]: d["spec"] for d in by_kind(render(), "NetworkPolicy")}
-    assert set(nps) == {"operator", "forecaster", "trainer"}
+@both_engines
+def test_network_policies_isolate_each_component(render, engine):
+    nps = {d["metadata"]["name"].rsplit("-", 1)[1]: d["spec"] for d in by_kind(render(engine), "NetworkPolicy")}
+    assert set(nps) == components(engine)
     for spec in nps.values():
         assert spec["policyTypes"] == ["Ingress", "Egress"]
         dns, api, prom = spec["egress"][:3]
@@ -648,7 +689,7 @@ def test_network_policies_isolate_each_component(render):
     forecaster_from = nps["forecaster"]["ingress"][0]["from"]
     assert forecaster_from[0]["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "operator"
     assert nps["forecaster"]["ingress"][0]["ports"] == [{"protocol": "TCP", "port": 8443}]
-    assert "ingress" not in nps["trainer"]                                   # no ingress at all
+    assert not engine or "ingress" not in nps["trainer"]                     # no ingress at all
     assert nps["operator"]["egress"][3]["to"][0]["podSelector"]["matchLabels"]["app.kubernetes.io/component"] == "forecaster"
 
 
@@ -661,14 +702,16 @@ def test_network_policies_need_a_prometheus_peer_and_can_be_disabled(tmp_path):
     assert not by_kind(off, "NetworkPolicy")
 
 
-def test_api_server_cidrs_narrow_the_egress(render):
-    nps = by_kind(render({"networkPolicy": {"kubeAPI": {"cidrs": ["10.43.0.1/32"]}}}), "NetworkPolicy")
+@both_engines
+def test_api_server_cidrs_narrow_the_egress(render, engine):
+    nps = by_kind(render(_merge(engine, {"networkPolicy": {"kubeAPI": {"cidrs": ["10.43.0.1/32"]}}})), "NetworkPolicy")
+    assert len(nps) == len(components(engine))
     assert all(np["spec"]["egress"][1]["to"] == [{"ipBlock": {"cidr": "10.43.0.1/32"}}] for np in nps)
 
 
-
-def test_cilium_mode_moves_the_api_allow_to_the_kube_apiserver_entity(render):
-    docs = render({"networkPolicy": {"kubeAPI": {"cidrs": [], "ports": [6443], "cilium": True}}})
+@both_engines
+def test_cilium_mode_moves_the_api_allow_to_the_kube_apiserver_entity(render, engine):
+    docs = render(_merge(engine, {"networkPolicy": {"kubeAPI": {"cidrs": [], "ports": [6443], "cilium": True}}}))
     nps = {np["metadata"]["name"].rsplit("-", 1)[1]: np["spec"] for np in by_kind(docs, "NetworkPolicy")}
     for spec in nps.values():                                                # no API rule, and no rule without a peer
         assert all(rule.get("to") for rule in spec["egress"]), spec["egress"]
@@ -678,7 +721,7 @@ def test_cilium_mode_moves_the_api_allow_to_the_kube_apiserver_entity(render):
     sel = cnp["spec"]["endpointSelector"]
     assert sel["matchLabels"]["app.kubernetes.io/instance"] == "pa"
     assert sel["matchExpressions"] == [{"key": "app.kubernetes.io/component", "operator": "In",
-                                        "values": ["operator", "forecaster", "trainer"]}]
+                                        "values": ["operator", "forecaster"] + (["trainer"] if engine else [])}]
     assert cnp["spec"]["egress"] == [{"toEntities": ["kube-apiserver"],
                                       "toPorts": [{"ports": [{"port": "6443", "protocol": "TCP"}]}]}]
     assert not by_kind(render(), "CiliumNetworkPolicy")                      # off by default
@@ -693,12 +736,15 @@ def test_cilium_mode_rejects_api_cidrs(tmp_path):
 
 def test_images_prefer_the_digest(render):
     digest = "sha256:" + "a" * 64
-    docs = render({"images": {"operator": {"digest": digest}, "forecaster": {"tag": "v9"}}})
-    images = {c["name"]: c["image"] for _, pod in pod_specs(docs) for c in pod["containers"]}
-    assert images["operator"] == f"ghcr.io/bakmurat/predictive-autoscaler-operator@{digest}"
-    assert images["forecaster"] == images["trainer"] == "ghcr.io/bakmurat/predictive-autoscaler-ml-api:v9"
-    default = {c["name"]: c["image"] for _, pod in pod_specs(render()) for c in pod["containers"]}
-    assert default["operator"].endswith(":0.1.0")                          # appVersion
+    own = {"images": {"operator": {"digest": digest}, "statisticalForecaster": {"tag": "v8"}, "forecaster": {"tag": "v9"}}}
+    images = lambda docs: {c["name"]: c["image"] for _, pod in pod_specs(docs) for c in pod["containers"]}  # noqa: E731
+    repository = "ghcr.io/bakmurat/predictive-autoscaler-"
+    assert images(render(own)) == {"operator": f"{repository}operator@{digest}",
+                                   "forecaster": f"{repository}forecaster-statistical:v8"}
+    assert images(render(_merge(LEGACY, own))) == {"operator": f"{repository}operator@{digest}",
+                                                   "forecaster": f"{repository}ml-api:v9", "trainer": f"{repository}ml-api:v9"}
+    assert images(render()) == {"operator": f"{repository}operator:0.1.0",                 # appVersion
+                                "forecaster": f"{repository}forecaster-statistical:0.1.0"}
 
 
 @pytest.mark.parametrize("bad", [
@@ -809,10 +855,11 @@ def test_the_forecaster_is_scraped_over_tls(render):
     assert sm["spec"]["endpoints"][0]["scheme"] == "https"
 
 
-def test_alert_rules_are_opt_in_and_identical_for_both_rule_engines(render):
-    assert not by_kind(render(), "PrometheusRule") and not by_kind(render(), "VMRule")
-    docs = render({"metrics": {"alerts": {"prometheusRule": {"enabled": True}, "vmRule": {"enabled": True},
-                                          "labels": {"team": "platform"}}}})
+@both_engines
+def test_alert_rules_are_opt_in_and_identical_for_both_rule_engines(render, engine):
+    assert not by_kind(render(engine), "PrometheusRule") and not by_kind(render(engine), "VMRule")
+    docs = render(_merge(engine, {"metrics": {"alerts": {"prometheusRule": {"enabled": True}, "vmRule": {"enabled": True},
+                                                         "labels": {"team": "platform"}}}}))
     (pr,), (vr,) = by_kind(docs, "PrometheusRule"), by_kind(docs, "VMRule")
     assert pr["spec"] == vr["spec"] and pr["metadata"]["namespace"] == NS
     rules = pr["spec"]["groups"][0]["rules"]
@@ -834,6 +881,23 @@ def test_alert_rules_are_opt_in_and_identical_for_both_rule_engines(render):
     services = {d["metadata"]["name"] for d in by_kind(docs, "Service")}
     jobs = {re.search(r'job="([^"]+)"', r["expr"]).group(1) for r in rules if "absent(" in r["expr"]}
     assert jobs and jobs <= services
+
+
+def test_the_missing_forecast_alert_speaks_of_the_installed_engine(render):
+    """Without behavior.centralForecast an autoscaler's upper bound is not trusted for good, as nobody asked for it: that is no
+    alert. The older engine has no such reason, and there it is the first training that takes its time."""
+    def rule(engine):
+        docs = render(_merge(engine, {"metrics": {"alerts": {"prometheusRule": {"enabled": True}}}}))
+        (pr,) = by_kind(docs, "PrometheusRule")
+        (r,) = [r for r in pr["spec"]["groups"][0]["rules"] if r["alert"] == "PredictiveAutoscalerForecastUnavailable"]
+        return r["expr"], r["annotations"]["description"]
+    (expr, text), (older_expr, older_text) = rule({}), rule(LEGACY)
+    normal = "EvidenceCollecting|NoNetBenefit|NotReleased|NotEvaluated|Disabled"
+    assert f'reason=~"{normal}|NotTrusted"' in expr and f'reason=~"{normal}"' in older_expr
+    assert "first day" in text and "training" not in text
+    assert "Engine legacyLstm: expected until the first training has enough history" in older_text
+    comment = next(line for line in (CHART / "values.yaml").read_text().splitlines() if line.strip().startswith("forecastFor:"))
+    assert "first day" in comment and "training" not in comment
 
 
 ALERT_DURATIONS = {"PredictiveAutoscalerNotReady": "notReadyFor", "PredictiveAutoscalerTelemetryUnavailable": "telemetryFor",
@@ -940,8 +1004,9 @@ def _render_notes(tmp_path, values, upgrade=False):
 
 @pytest.mark.parametrize("extra,want,unwanted", [
     ({}, ["NOT renewed automatically"], ["DELETES the model"]),
-    ({"forecaster": {"persistence": {"retain": False}}}, ["DELETES the model"], []),
-    ({"forecaster": {"persistence": {"retain": False, "existingClaim": "models"}}}, [], ["DELETES the model"]),
+    (LEGACY, ["NOT renewed automatically"], ["DELETES the model"]),
+    (_merge(LEGACY, {"forecaster": {"persistence": {"retain": False}}}), ["DELETES the model"], []),
+    (_merge(LEGACY, {"forecaster": {"persistence": {"retain": False, "existingClaim": "models"}}}), [], ["DELETES the model"]),
     ({"forecaster": {"tls": {"source": "existingSecret", "existingSecret": "x"}}}, [], ["NOT renewed automatically"]),
 ])
 def test_notes_warn_about_self_signed_expiry_and_retention(tmp_path, extra, want, unwanted):
@@ -955,6 +1020,8 @@ def test_notes_warn_about_self_signed_expiry_and_retention(tmp_path, extra, want
 def test_notes_on_upgrade_explain_the_crd_and_install_notes_do_not(tmp_path):
     up = _render_notes(tmp_path, BASE, upgrade=True)
     assert "Helm never upgrades the CRD" in up and "at\nleast the required one" in up and "--kubeconfig <file> --context <context>" in up
+    said = up[up.index("Helm never upgrades the CRD"):]
+    assert "docs/upgrading.md" in said[:said.index("kubectl ")]           # some revisions need something before their CRD
     assert "Helm never upgrades the CRD" not in _render_notes(tmp_path, BASE)
     # Whoever installed the released chart has no charts/ folder; and an image built again under its old tag replaces no pod.
     version = yaml.safe_load((CHART / "Chart.yaml").read_text())["version"]
@@ -972,31 +1039,65 @@ def test_the_notes_say_which_label_a_prometheus_operator_may_want(tmp_path):
     assert hint not in _render_notes(tmp_path, BASE)
 
 
-# --- the statistical forecaster profile (C2.6) ---------------------------------------------------------------------
+# --- the notes of the two engines ----------------------------------------------------------------------------------
 
-STAT = {"forecaster": {"engine": "statistical"}, "training": {"targets": []}}
-
-
-def test_the_notes_of_the_statistical_engine_say_what_a_forecast_needs_and_never_ask_for_a_training(tmp_path):
-    notes = _render_notes(tmp_path, _merge(BASE, STAT))
-    for wrong in ("training.targets", "successful training", "no model will be trained", "235"):
+def test_the_notes_say_what_a_forecast_needs_and_never_ask_for_a_training(tmp_path):
+    notes = _render_notes(tmp_path, BASE)
+    for wrong in ("training.targets", "successful training", "no model will be trained", "235", "legacyLstm"):
         assert wrong not in notes, wrong
     assert "no training" in notes and "Recommend mode" in notes and "docs/predictive-scaling.md" in notes
-    for field in ("spec.prediction.engine: statistical", "spec.prediction.sampleIntervalSeconds: 60",
-                  "spec.prediction.updateIntervalSeconds: 60", "spec.behavior.startup.fallbackDelaySeconds",
-                  "spec.behavior.centralForecast.shortageCost", "spec.metrics.requests.capacityPerReplica"):
-        assert field in notes, field
+    # Exactly what an autoscaler has to say: everything of spec.prediction has a default that fits.
+    assert re.findall(r"^  (spec\.\S+)", notes, re.M) == ["spec.metrics.requests.capacityPerReplica",
+                                                         "spec.behavior.startup.fallbackDelaySeconds",
+                                                         "spec.behavior.centralForecast.shortageCost"]
     # Whether the operator may use what the autoscalers collect: the one setting that is not on the autoscaler.
     assert "operator.useCentralForecast is false" in notes and "NotReleased" in notes
-    released = _render_notes(tmp_path, _merge(BASE, _merge(STAT, {"operator": {"useCentralForecast": True}})))
+    released = _render_notes(tmp_path, _merge(BASE, {"operator": {"useCentralForecast": True}}))
     assert "operator.useCentralForecast is true" in released and "NotReleased" not in released
 
 
-def test_the_notes_of_the_legacy_engine_keep_the_training(tmp_path):
-    notes = _render_notes(tmp_path, BASE)
+def test_the_notes_of_the_older_engine_ask_for_a_training_and_for_the_engine_in_each_autoscaler(tmp_path):
+    notes = _render_notes(tmp_path, _merge(BASE, LEGACY))
     assert "Forecasts need a successful training per autoscaler (training.targets)" in notes
-    assert "statistical" not in notes and "useCentralForecast" not in notes and "No training targets" not in notes
-    assert "no model will be trained" in _render_notes(tmp_path, _merge(BASE, {"training": {"targets": []}}))
+    assert "spec.prediction.engine: legacyLstm" in notes and "docs/legacy-engine.md" in notes
+    assert "useCentralForecast" not in notes and "No training targets" not in notes and "--reuse-values" not in notes
+    assert "no model will be trained" in _render_notes(tmp_path, _merge(BASE, _merge(LEGACY, {"training": {"targets": []}})))
+
+
+def test_an_upgrade_changes_the_engine_unless_the_values_name_the_older_one(tmp_path):
+    """helm upgrade -f my-values.yaml takes this chart's defaults for what the file leaves out; with --reuse-values the
+    defaults of the previous chart stay in force, and so does its engine."""
+    engine = lambda docs: forecaster_of(docs)["spec"]["template"]["metadata"]["annotations"][  # noqa: E731
+        "autoscaling.devkuban.com/forecaster-engine"]
+    assert engine(helm(BASE, tmp_path)) == "statistical"
+    assert "ran the older engine, legacyLstm, until now" in _render_notes(tmp_path, BASE, upgrade=True)
+    # Values from before with a training: refused, so nothing of the release changes. The message says both ways on, and the new
+    # engine's image is part of its own: the values from before name another one.
+    refused = helm(_merge(BASE, {"training": LEGACY["training"]}), tmp_path, check=False)
+    assert refused.returncode != 0 and "has no trainers" in refused.stderr
+    new, older = refused.stderr.split(", or set ")
+    assert "Remove training.targets and name images.statisticalForecaster" in new
+    assert older.startswith("forecaster.engine: legacyLstm") and "docs/upgrading.md" in older
+
+    shutil.copy(ROOT / "ml-engine" / "tests" / "fixtures" / "chart-values-f7807fa.yaml", tmp_path / "chart" / "values.yaml")
+    kept = _render_notes(tmp_path, BASE, upgrade=True)
+    assert "The older engine stays because your values name it or because of --reuse-values" in kept
+    assert "spec.prediction.engine: legacyLstm" in kept and "One that names no engine is a statistical one" in kept
+    assert "the next upgrade without it installs the statistical engine" in " ".join(kept.split())   # Helm does not store it
+    (tmp_path / "chart" / "templates" / "notes-under-test.yaml").unlink()
+    assert engine(helm(BASE, tmp_path, chart=tmp_path / "chart")) == "legacyLstm"
+
+
+@pytest.mark.parametrize("persistence,kept", [({}, True), ({"retain": False}, False), ({"retain": False, "existingClaim": "models"}, True)],
+                         ids=["default", "not retained", "own claim"])
+def test_the_notes_of_an_upgrade_say_what_became_of_the_older_engines_volume(tmp_path, persistence, kept):
+    """Helm deletes a claim that the chart no longer renders, unless it is told to keep it. The question is only for a release
+    from before: most upgrades, and an install that is repeated after a failure, never had that engine."""
+    values = _merge(BASE, {"forecaster": {"persistence": persistence}})
+    (note,) = [" ".join(p.split()) for p in _render_notes(tmp_path, values, upgrade=True).split("\n\n") if "older engine" in p]
+    assert note.startswith("Only if this release ran the older engine, legacyLstm, until now") and "docs/upgrading.md" in note
+    assert ("its model volume is kept" in note, "its model volume, with every trained model, is deleted" in note) == (kept, not kept)
+    assert "older engine" not in _render_notes(tmp_path, values)
 
 
 @pytest.mark.parametrize("extra,want,unwanted", [
@@ -1005,12 +1106,12 @@ def test_the_notes_of_the_legacy_engine_keep_the_training(tmp_path):
     ({"forecaster": {"persistence": {"retain": False}}}, "", "DELETES"),              # the other engine's volume
 ])
 def test_the_notes_warn_about_the_volume_the_engine_uses(tmp_path, extra, want, unwanted):
-    notes = _render_notes(tmp_path, _merge(BASE, _merge(STAT, extra)))
+    notes = _render_notes(tmp_path, _merge(BASE, extra))
     assert want in notes and unwanted not in notes
 
 
 def test_the_notes_never_show_the_metrics_url(tmp_path):
-    for engine in ({}, STAT):                              # it may carry a token in its path; helm status prints the notes
+    for engine in ({}, LEGACY):                            # it may carry a token in its path; helm status prints the notes
         notes = _render_notes(tmp_path, _merge(BASE, _merge(engine, {"prometheus": {"url": "http://prom:9090/marker"}})))
         assert "marker" not in notes
 
@@ -1019,13 +1120,18 @@ def forecaster_of(docs):
     return next(d for d in by_kind(docs, "Deployment") if d["metadata"]["name"].endswith("-forecaster"))
 
 
+# --- the statistical forecaster (C2.6) -------------------------------------------------------------------------------
+
 def test_the_statistical_profile_runs_the_light_image_with_its_own_state(render):
-    docs = render(STAT)
+    docs = render()
     dep = forecaster_of(docs)
     pod = dep["spec"]["template"]["spec"]
     (c,) = pod["containers"]
     assert c["image"].startswith("ghcr.io/bakmurat/predictive-autoscaler-forecaster-statistical:")
-    assert c["command"] == ["python", "-m", "api.serve", "statistical"]
+    # Each image starts its own service. A command would stay behind when an upgrade fails and the older engine comes back, and
+    # its image can start this service too (k8s-operator/controllers/helm_upgrade_envtest_test.go).
+    assert not {"command", "args"} & set(c) and 'CMD ["python", "-m", "api.serve", "statistical"]' in (
+        ROOT / "ml-engine" / "Dockerfile.statistical").read_text()
     assert c["resources"] == {"requests": {"cpu": "250m", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "512Mi"}}
     assert dep["spec"]["strategy"] == {"type": "Recreate"} and dep["spec"]["replicas"] == 1
     env = {e["name"]: e.get("value") for e in c["env"]}
@@ -1046,32 +1152,25 @@ def test_the_statistical_profile_runs_the_light_image_with_its_own_state(render)
     assert pvc["spec"]["accessModes"] == ["ReadWriteOnce"] and pvc["spec"]["resources"]["requests"]["storage"] == "2Gi"
     assert pvc["metadata"]["annotations"] == {"helm.sh/resource-policy": "keep",
                                               "argocd.argoproj.io/sync-options": "Prune=false,Delete=false"}
-    assert not by_kind(docs, "CronJob")                                          # no trainers in this profile
-    nps = {d["metadata"]["name"].rsplit("-", 1)[1] for d in by_kind(docs, "NetworkPolicy")}
-    assert nps == {"operator", "forecaster", "trainer"}                          # the policies stay
-
-
-def test_the_statistical_profile_refuses_training_targets(render):
-    p = render({"forecaster": {"engine": "statistical"}}, check=False)          # BASE lists two targets
-    assert p.returncode != 0 and "has no trainers" in p.stderr
+    assert not [d for d in docs if d["kind"] == "CronJob" or d["metadata"]["name"].endswith("-trainer")]
+    named = [d for d in render({"forecaster": {"engine": "statistical"}}) if d["kind"] != "Secret"]    # written out: the same
+    assert named == [d for d in docs if d["kind"] != "Secret"]
 
 
 def test_the_statistical_state_can_be_brought_or_released(render):
-    docs = render(_merge(STAT, {"forecaster": {"statistical": {"persistence": {"existingClaim": "state-v1",
-                                                                               "retain": False}}}}))
+    docs = render({"forecaster": {"statistical": {"persistence": {"existingClaim": "state-v1", "retain": False}}}})
     assert not by_kind(docs, "PersistentVolumeClaim")
     claims = {v["persistentVolumeClaim"]["claimName"] for v in forecaster_of(docs)["spec"]["template"]["spec"]["volumes"]
               if "persistentVolumeClaim" in v}
     assert claims == {"state-v1"}
-    released = by_kind(render(_merge(STAT, {"forecaster": {"statistical": {"persistence": {"retain": False}}}})),
-                       "PersistentVolumeClaim")
+    released = by_kind(render({"forecaster": {"statistical": {"persistence": {"retain": False}}}}), "PersistentVolumeClaim")
     assert "annotations" not in released[0]["metadata"]
 
 
 def test_switching_profiles_keeps_the_service_and_both_volumes(render):
     # Upgrade legacy -> statistical and roll back: the Deployment keeps its name and (immutable) selector, the Service
     # and the operator's URL stay, and each profile's retained claim survives the other profile's releases.
-    legacy, stat = render(), render(STAT)
+    legacy, stat = render(LEGACY), render()
     for a, b in ((legacy, stat), (stat, legacy)):
         fa, fb = forecaster_of(a), forecaster_of(b)
         assert fa["metadata"]["name"] == fb["metadata"]["name"]
@@ -1087,7 +1186,7 @@ def test_switching_profiles_keeps_the_service_and_both_volumes(render):
     for pvc in (models, state):                                   # helm keeps a claim the next release no longer renders
         assert pvc["metadata"]["annotations"]["helm.sh/resource-policy"] == "keep"
     assert forecaster_of(legacy)["spec"]["template"]["metadata"]["annotations"][
-        "autoscaling.devkuban.com/forecaster-engine"] == "legacyLstm"           # the default profile is unchanged
+        "autoscaling.devkuban.com/forecaster-engine"] == "legacyLstm"
     assert by_kind(legacy, "CronJob")
 
 
@@ -1101,7 +1200,7 @@ def test_switching_profiles_keeps_the_service_and_both_volumes(render):
                                  {"forecaster": {"statistical": {"autoscalerIdleReleaseHours": -1}}},
                                  {"forecaster": {"statistical": {"autoscalerIdleReleaseHours": "24h"}}}])
 def test_the_statistical_values_are_validated(render, bad):
-    assert render(_merge(STAT, bad), check=False).returncode != 0
+    assert render(bad, check=False).returncode != 0
 
 
 @pytest.mark.parametrize("quota,size,ok", [("1536Mi", "2Gi", True), ("1638Mi", "2Gi", True), ("1639Mi", "2Gi", False),
@@ -1110,8 +1209,7 @@ def test_the_statistical_values_are_validated(render, bad):
                                            ("800Mi", "1024000Ki", True), ("801Mi", "1024000Ki", False)])
 def test_the_state_quota_must_leave_a_fifth_of_the_charts_volume(render, quota, size, ok):
     # R3-10 f: a quota at or above the volume's size never takes effect; the volume fills first and the journal fails.
-    p = render(_merge(STAT, {"forecaster": {"statistical": {"stateQuota": quota, "persistence": {"size": size}}}}),
-               check=False)
+    p = render({"forecaster": {"statistical": {"stateQuota": quota, "persistence": {"size": size}}}}, check=False)
     assert (p.returncode == 0) is ok, p.stderr
     if not ok:
         assert f"stateQuota ({quota}) must be at most 80% of forecaster.statistical.persistence.size ({size})" in p.stderr
@@ -1119,19 +1217,19 @@ def test_the_state_quota_must_leave_a_fifth_of_the_charts_volume(render, quota, 
 
 def test_the_state_quota_is_not_checked_against_a_brought_claim_or_the_other_engine(render):
     big = {"stateQuota": "50Gi"}                                   # the chart cannot see an existing claim's capacity
-    docs = render(_merge(STAT, {"forecaster": {"statistical": {**big, "persistence": {"existingClaim": "state-v1"}}}}))
+    docs = render({"forecaster": {"statistical": {**big, "persistence": {"existingClaim": "state-v1"}}}})
     env = {e["name"]: e.get("value") for e in forecaster_of(docs)["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert env["FORECAST_STATE_QUOTA_BYTES"] == str(50 << 30)
-    render({"forecaster": {"statistical": big}})                   # legacyLstm: the statistical values are unused
+    render(_merge(LEGACY, {"forecaster": {"statistical": big}}))   # legacyLstm: the statistical values are unused
     helm_doc = (ROOT / "docs" / "helm.md").read_text()
     assert "at most 80 % of" in helm_doc and "existingClaim" in helm_doc
 
 
 def test_the_autoscaler_limit_and_idle_release_are_values(render):
-    docs = render(_merge(STAT, {"forecaster": {"statistical": {"maxAutoscalers": 24, "autoscalerIdleReleaseHours": 0}}}))
+    docs = render({"forecaster": {"statistical": {"maxAutoscalers": 24, "autoscalerIdleReleaseHours": 0}}})
     env = {e["name"]: e.get("value") for e in forecaster_of(docs)["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert env["FORECAST_MAX_AUTOSCALERS"] == "24" and env["FORECAST_AUTOSCALER_IDLE_SECONDS"] == "0"
-    legacy = {e["name"] for e in forecaster_of(render())["spec"]["template"]["spec"]["containers"][0]["env"]}
+    legacy = {e["name"] for e in forecaster_of(render(LEGACY))["spec"]["template"]["spec"]["containers"][0]["env"]}
     assert not legacy & {"FORECAST_MAX_AUTOSCALERS", "FORECAST_AUTOSCALER_IDLE_SECONDS"}    # the statistical engine's only
     helm_doc = (ROOT / "docs" / "helm.md").read_text()
     assert all(v in helm_doc for v in ("forecaster.statistical.maxAutoscalers", "AutoscalerLimitReached",
@@ -1140,8 +1238,8 @@ def test_the_autoscaler_limit_and_idle_release_are_values(render):
 
 def test_a_lab_qualification_is_opt_in_read_only_and_statistical_only(render):
     # C2.8 lab evaluation only: off by default; when set, one read-only file and get on the kube-system Namespace.
-    assert not [r for r in by_kind(render(STAT), "ClusterRole") if r["metadata"]["name"].endswith("cluster-identity")]
-    lab = _merge(STAT, {"forecaster": {"statistical": {"labQualification": {"configMap": "pa-lab", "key": "q.json"}}}})
+    assert not [r for r in by_kind(render(), "ClusterRole") if r["metadata"]["name"].endswith("cluster-identity")]
+    lab = {"forecaster": {"statistical": {"labQualification": {"configMap": "pa-lab", "key": "q.json"}}}}
     undigested = render(lab, check=False)                              # the evaluation image must be pinned by digest
     assert undigested.returncode != 0 and "needs images.statisticalForecaster.digest" in undigested.stderr
     digest = "sha256:" + "d" * 64
@@ -1161,21 +1259,20 @@ def test_a_lab_qualification_is_opt_in_read_only_and_statistical_only(render):
     assert mounts["/etc/predictive-autoscaler/lab-qualification"] is True
     vol = next(v for v in pod["volumes"] if v["name"] == "lab-qualification")
     assert vol["configMap"] == {"name": "pa-lab", "items": [{"key": "q.json", "path": "lab-qualification.json"}]}
-    legacy = render({"forecaster": {"statistical": {"labQualification": {"configMap": "pa-lab"}}}}, check=False)
+    legacy = render(_merge(LEGACY, {"forecaster": {"statistical": {"labQualification": {"configMap": "pa-lab"}}}}), check=False)
     assert legacy.returncode != 0 and "needs forecaster.engine: statistical" in legacy.stderr
-    assert render(_merge(STAT, {"forecaster": {"statistical": {"labQualification": {"configMap": "Bad_Name"}}}}),
-                  check=False).returncode != 0
+    assert render({"forecaster": {"statistical": {"labQualification": {"configMap": "Bad_Name"}}}}, check=False).returncode != 0
 
 
 def test_a_demonstration_qualification_is_opt_in_read_only_statistical_only_and_never_beside_a_lab_one(render):
     # A scoped live demonstration only: off by default; when set, two read-only files from one ConfigMap (the
     # qualification and the contract it names) and get on the kube-system Namespace; never with a lab qualification.
-    base = render(STAT)
+    base = render()
     assert not [r for r in by_kind(base, "ClusterRole") if r["metadata"]["name"].endswith("cluster-identity")]
     (c0,) = forecaster_of(base)["spec"]["template"]["spec"]["containers"]
     assert not [e for e in c0["env"] if "QUALIFICATION" in e["name"] or "DEMONSTRATION" in e["name"]]
-    demo = _merge(STAT, {"forecaster": {"statistical": {"demonstrationQualification": {
-        "configMap": "pa-demo", "key": "q.json", "contractKey": "c.json"}}}})
+    demo = {"forecaster": {"statistical": {"demonstrationQualification": {
+        "configMap": "pa-demo", "key": "q.json", "contractKey": "c.json"}}}}
     undigested = render(demo, check=False)                             # the evaluation image must be pinned by digest
     assert undigested.returncode != 0 and "needs images.statisticalForecaster.digest" in undigested.stderr
     digest = "sha256:" + "d" * 64
@@ -1210,7 +1307,7 @@ def test_a_demonstration_qualification_is_opt_in_read_only_statistical_only_and_
                if v["name"] == "demonstration-qualification")
     assert [i["key"] for i in vol["configMap"]["items"]] == ["demonstration-qualification.json",
                                                              "demonstration-contract.json"]
-    plain = render(_merge(STAT, {"images": {"statisticalForecaster": {"digest": digest}}}))
+    plain = render({"images": {"statisticalForecaster": {"digest": digest}}})
     def other(ds):                      # everything but the forecaster Deployment, the identity read and the TLS Secret
         return [d for d in ds if d["kind"] != "Secret" and not d["metadata"]["name"].endswith("cluster-identity")
                 and not (d["kind"] == "Deployment" and d["metadata"]["name"].endswith("-forecaster"))]
@@ -1219,7 +1316,7 @@ def test_a_demonstration_qualification_is_opt_in_read_only_statistical_only_and_
     both = render(_merge(demo, {"forecaster": {"statistical": {"labQualification": {"configMap": "pa-lab"}}}}),
                   check=False)
     assert both.returncode != 0 and "at most one of the two documents" in both.stderr
-    legacy = render({"forecaster": {"statistical": {"demonstrationQualification": {"configMap": "pa-demo"}}}},
+    legacy = render(_merge(LEGACY, {"forecaster": {"statistical": {"demonstrationQualification": {"configMap": "pa-demo"}}}}),
                     check=False)
     assert legacy.returncode != 0 and "needs forecaster.engine: statistical" in legacy.stderr
     same_key = render(_merge(demo, {"forecaster": {"statistical": {"demonstrationQualification": {
@@ -1251,7 +1348,7 @@ def _forecaster_env(docs):
     return {e["name"]: e.get("value") for e in container["env"]}
 
 
-@pytest.mark.parametrize("engine", [{}, STAT])
+@both_engines
 def test_the_forecaster_gets_the_operators_watched_namespaces_from_the_same_value(render, engine):
     docs = render(_merge(engine, {"operator": {"watchNamespaces": ["shop", "payments"]}}))
     assert _forecaster_env(docs)["WATCH_NAMESPACES"] == _operator_env(docs)["WATCH_NAMESPACES"] == "shop,payments"
@@ -1288,13 +1385,11 @@ def _store_access(docs):
     return {component: envs[0] for component, envs in out.items()}
 
 
-@pytest.mark.parametrize("extra,components", [
-    ({}, {"operator", "forecaster", "trainer"}),
-    ({"forecaster": {"engine": "statistical"}, "training": {"targets": []}}, {"operator", "forecaster"}),
-    ({"forecaster": {"auth": {"enabled": False}}}, {"operator", "forecaster", "trainer"}),   # the operator's only volumes
-    ({"operator": {"forecastLedger": {"enabled": True}}}, {"operator", "forecaster", "trainer"}),
-], ids=["legacy", "statistical", "no-forecaster-auth", "ledger"])
-def test_every_component_that_reads_the_store_gets_the_same_access(render, extra, components):
+@pytest.mark.parametrize("extra", [{}, {"forecaster": {"auth": {"enabled": False}}},                # the operator's only volumes
+                                   {"operator": {"forecastLedger": {"enabled": True}}}],
+                         ids=["defaults", "no-forecaster-auth", "ledger"])
+@both_engines
+def test_every_component_that_reads_the_store_gets_the_same_access(render, engine, extra):
     auth = ("", {"secretName": "store-auth", "optional": True, "items": [
         {"key": k, "path": k} for k in ("token", "username", "password")]})          # these keys only, whichever exist
     ca = ("ca.crt", {"secretName": "store-ca", "items": [{"key": "ca.crt", "path": "ca.crt"}]})
@@ -1306,8 +1401,8 @@ def test_every_component_that_reads_the_store_gets_the_same_access(render, extra
             ({"url": STORE_ALL["url"], "caSecret": "store-ca"}, {"PROMETHEUS_CA_FILE": ca}),
             ({"headers": STORE_ALL["headers"]}, {"PROMETHEUS_HEADERS": headers}),
             (STORE_ALL, {"PROMETHEUS_AUTH_DIR": auth, "PROMETHEUS_CA_FILE": ca, "PROMETHEUS_HEADERS": headers})):
-        docs = render(_merge(extra, {"prometheus": prometheus}))
-        assert _store_access(docs) == {c: want for c in components}, prometheus
+        docs = render(_merge(_merge(engine, extra), {"prometheus": prometheus}))
+        assert _store_access(docs) == {c: want for c in components(engine)}, prometheus
         # The chart never creates these Secrets and grants no component a read of Secrets.
         assert not [d for d in by_kind(docs, "Secret") if d["metadata"]["name"].startswith("store-")]
         assert not any("secrets" in r["resources"] for d in docs if d["kind"] in ("Role", "ClusterRole") for r in d["rules"])
@@ -1362,21 +1457,25 @@ def test_the_schema_accepts_the_store_urls_that_every_component_accepts(render):
         assert _operator_env(docs)["PROMETHEUS_URL"] == _forecaster_env(docs)["PROMETHEUS_URL"] == url, case
 
 
-def test_an_upgrade_that_reuses_values_from_before_these_settings_renders_as_before(tmp_path):
+@both_engines
+def test_an_upgrade_that_reuses_values_from_before_these_settings_renders_as_before(tmp_path, engine):
     # helm upgrade --reuse-values keeps the old chart's defaults, which have no prometheus.auth at all.
-    docs = helm(_merge(BASE, {"prometheus": {"auth": None, "caSecret": None, "headers": None}}), tmp_path)
-    assert _store_access(docs) == {c: {} for c in ("operator", "forecaster", "trainer")}
+    docs = helm(_merge(_merge(BASE, engine), {"prometheus": {"auth": None, "caSecret": None, "headers": None}}), tmp_path)
+    assert _store_access(docs) == {c: {} for c in components(engine)}
 
 
 @pytest.mark.parametrize("extra", [
-    {}, MONITORING, {"prometheus": STORE_ALL}, {**STAT, "operator": {"useCentralForecast": True}},
+    {}, MONITORING, {"prometheus": STORE_ALL}, {"operator": {"useCentralForecast": True}},
     _merge(MONITORING, {"metrics": {"labels": {"release": "kps"}, "alerts": {"decisionStaleMinutes": 30, "atMaximumFor": "20m"}}}),
     {"dashboards": {"enabled": True}, "operator": {"forecastLedger": {"enabled": True}}},
-], ids=["defaults", "monitoring", "store access", "statistical", "new values", "dashboard and ledger"])
-def test_an_upgrade_that_reuses_the_values_of_the_previous_chart_renders_as_a_fresh_one(tmp_path, extra):
+], ids=["defaults", "monitoring", "store access", "central forecast", "new values", "dashboard and ledger"])
+@both_engines
+def test_an_upgrade_that_reuses_the_values_of_the_previous_chart_renders_as_a_fresh_one(tmp_path, engine, extra):
     # helm upgrade --reuse-values puts the old release's values, defaults included, in the place of this chart's values.yaml:
-    # a value added since has no default at all. Without one a rule had no duration, and three alerts fired at once.
+    # a value added since has no default at all. Without one a rule had no duration, and three alerts fired at once. The
+    # engine is named here, because its default is another one now.
     values = _merge(BASE, _merge({"forecaster": {"tls": {"source": "existingSecret", "existingSecret": "tls"}}}, extra))
+    values = _merge(values, engine or {"forecaster": {"engine": "statistical"}})
     fresh, notes = helm(values, tmp_path), _render_notes(tmp_path, values, upgrade=True)
     shutil.copy(ROOT / "ml-engine" / "tests" / "fixtures" / "chart-values-f7807fa.yaml", tmp_path / "chart" / "values.yaml")
     assert _render_notes(tmp_path, values, upgrade=True) == notes

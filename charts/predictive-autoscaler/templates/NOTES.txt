@@ -5,27 +5,31 @@ New autoscalers run in Recommend mode: they publish recommendations and change n
 {{- if $stat }}
 spec.mode: Active on each one.
 
-Forecasts come from the statistical engine. There is no training: the forecasting service loads the autoscaler's request
-history from your metrics store once, and each day again once a day, or every hour while points are missing in it.
-An autoscaler uses a forecast with all of these:
-  spec.prediction.engine: statistical
-  spec.prediction.families: [seasonalNaive]       yesterday's traffic; only this forecast can be judged
-  spec.prediction.sampleIntervalSeconds: 60 and spec.prediction.updateIntervalSeconds: 60 (the defaults are too slow)
+Forecasts need no training: the forecasting service loads the autoscaler's request history from your metrics store once,
+and each day again once a day, or every hour while points are missing in it. An autoscaler uses a forecast with all of these:
+  spec.metrics.requests.capacityPerReplica        requests per second one replica serves
   spec.behavior.startup.fallbackDelaySeconds      how long a new pod takes until it is Ready, until 20 starts were measured
   spec.behavior.centralForecast.shortageCost      how many idle replica-minutes one replica-minute of shortage is worth
-  spec.metrics.requests.capacityPerReplica        requests per second one replica serves
 and only on days for which the last week says that it pays (condition PredictionReady). The operator judges that on the
-demand your metrics store has recorded. It takes three days that were measured and had forecasts, and yesterday must be
-one that was measured. With four complete UTC days in the store it can be within minutes, else after three or four. Until
-then, and on every other day, the reactive rule applies.
+demand your metrics store has recorded, which it can only do with the default spec.prediction.families: [seasonalNaive].
+It takes three days that were measured and had forecasts, and yesterday must be one that was measured. With four complete
+UTC days in the store it can be within minutes, else after three or four. Until then, and on every other day, the reactive
+rule applies.
 {{- if .Values.operator.useCentralForecast }}
 
 operator.useCentralForecast is true: on those days the forecast may raise the decision.
 {{- else }}
 
-operator.useCentralForecast is false (the default): that evidence is collected and published, and NO decision uses a
-forecast; PredictionReady shows NotReleased once one would pay. Upgrade with operator.useCentralForecast: true to allow
-it; the evidence is kept.
+operator.useCentralForecast is false: that evidence is collected and published, and NO decision uses a forecast;
+PredictionReady shows NotReleased once one would pay. Upgrade with operator.useCentralForecast: true to allow it; the
+evidence is kept.
+{{- end }}
+{{- if .Release.IsUpgrade }}
+{{- $models := .Values.forecaster.persistence }}
+
+Only if this release ran the older engine, legacyLstm, until now (it was the default before CRD revision 11): its service is
+gone, and its model volume{{ if or $models.retain $models.existingClaim }} is kept{{ else }}, with every trained model, is deleted (forecaster.persistence.retain is false){{ end }}.
+docs/upgrading.md says how to stay with that engine.
 {{- end }}
 
 From nothing to predictive scaling, step by step, with a complete example:
@@ -33,9 +37,24 @@ From nothing to predictive scaling, step by step, with a complete example:
   on GitHub (main branch, once this version is merged):
   https://github.com/Bakmurat/predictive-autoscaler/blob/main/docs/predictive-scaling.md
 {{- else }}
-spec.mode: Active on each one. Forecasts need a successful training per autoscaler (training.targets): by default
-it trains on up to 7 days of request history and needs at least 235 usable 10-minute points (about 39 hours); until
-then the reactive rule applies.
+spec.mode: Active on each one.
+
+This release runs the older forecasting engine (forecaster.engine: legacyLstm). Each autoscaler has to name it too:
+  spec.prediction.engine: legacyLstm
+One that names no engine is a statistical one. This service has no forecast for it, so only the reactive rule scales it.
+{{- if .Release.IsUpgrade }}
+The chart's default is statistical now. The older engine stays because your values name it or because of --reuse-values,
+which keeps the defaults of the chart that this release was installed from. That flag holds for this one upgrade: the
+next upgrade without it installs the statistical engine. To stay, write forecaster.engine: legacyLstm into your values.
+{{- end }}
+
+Forecasts need a successful training per autoscaler (training.targets): by default it trains on up to 7 days of request
+history and needs at least 235 usable 10-minute points (about 39 hours); until then the reactive rule applies.
+
+The older engine, from the image to the training:
+  in your checkout: docs/legacy-engine.md
+  on GitHub (main branch, once this version is merged):
+  https://github.com/Bakmurat/predictive-autoscaler/blob/main/docs/legacy-engine.md
 {{- end }}
 
 User Guide (every feature, end to end):
@@ -63,8 +82,8 @@ NetworkPolicies are on: they only work with a CNI that enforces them.
 {{- end }}
 {{- if .Release.IsUpgrade }}
 
-Upgrade: Helm never upgrades the CRD in crds/. If this version ships a newer CRD, apply it first (to the cluster
-this release is in), from a checkout or from the released chart:
+Upgrade: Helm never upgrades the CRD in crds/. If this version ships a newer CRD, read in docs/upgrading.md what to do
+before it, then apply it (to the cluster this release is in), from a checkout or from the released chart:
   kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
   helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version {{ .Chart.Version }} | kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f -
 The operator logs the CRD revision it found and the one it requires, and waits until the installed revision is at

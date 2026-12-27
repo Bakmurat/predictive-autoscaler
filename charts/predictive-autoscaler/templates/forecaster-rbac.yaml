@@ -1,4 +1,9 @@
-{{- range $component := list "forecaster" "trainer" }}
+{{- /* Only the older engine has a trainer. */}}
+{{- $components := list "forecaster" }}
+{{- if not (include "pa.statistical" .) }}
+{{- $components = append $components "trainer" }}
+{{- end }}
+{{- range $component := $components }}
 apiVersion: v1
 kind: ServiceAccount
 metadata:

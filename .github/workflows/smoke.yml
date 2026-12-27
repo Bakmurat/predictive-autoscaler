@@ -1,5 +1,6 @@
 # The install smoke test (hack/smoke-kind.sh): the chart on a throwaway kind cluster with images built from this commit.
 # It proves what rendering cannot: permissions, storage, training and reload, the CRD gate, network policies, retention.
+# It runs the older engine, the one with a training; quickstart.yml runs the default one.
 # Required before any release (DESIGN-B5). Same security rules as ci.yml: read-only token, no secrets, pinned tools.
 name: smoke
 

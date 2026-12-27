@@ -34,7 +34,7 @@ func v2EnvFixture(t *testing.T, mode string) (*envFixture, *v2Stub, func()) {
 	capacity := resource.MustParse("10")
 	fallback := int32(120)
 	pa.Spec.Metrics.Requests = &autoscalerv1alpha1.RequestsMetric{Enabled: true, CapacityPerReplica: &capacity}
-	pa.Spec.Prediction.Engine = autoscalerv1alpha1.EngineStatistical
+	pa.Spec.Prediction.ForecastV2Settings = fiveMinuteSettings()
 	pa.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{Startup: &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: &fallback}}
 	if err := f.c.Update(ctx, &pa); err != nil {
 		t.Fatal(err)
@@ -94,9 +94,8 @@ func TestEnvtestV2ActiveWritesOnlyAVerifiedForecast(t *testing.T) {
 	}
 }
 
-// The CRD's rule on spec.prediction and the operator's resolver decide historyDays alike: engine statistical needs two
-// days (the calibration scale is fitted from residuals one day apart), the legacy engine keeps one. An absent engine
-// is the v1 path: admitted, and the v2 resolver is never consulted for it.
+// The CRD's rule on spec.prediction and the operator's resolver decide historyDays alike: engine statistical, also as the
+// default, needs two days (the calibration scale is fitted from residuals one day apart), the legacy engine keeps one.
 func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -104,12 +103,12 @@ func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 		name     string
 		pred     map[string]interface{}
 		admitted bool
-		v2Path   bool
 	}{
-		{"hist-statistical-1", map[string]interface{}{"engine": "statistical", "historyDays": int64(1)}, false, true},
-		{"hist-statistical-2", map[string]interface{}{"engine": "statistical", "historyDays": int64(2)}, true, true},
-		{"hist-legacy-1", map[string]interface{}{"engine": "legacyLstm", "sampleIntervalSeconds": int64(600), "historyDays": int64(1)}, true, true},
-		{"hist-no-engine-1", map[string]interface{}{"historyDays": int64(1)}, true, false},
+		{"hist-statistical-1", map[string]interface{}{"engine": "statistical", "historyDays": int64(1)}, false},
+		{"hist-statistical-2", map[string]interface{}{"engine": "statistical", "historyDays": int64(2)}, true},
+		{"hist-legacy-1", map[string]interface{}{"engine": "legacyLstm", "sampleIntervalSeconds": int64(600), "historyDays": int64(1)}, true},
+		{"hist-no-engine-1", map[string]interface{}{"historyDays": int64(1)}, false},
+		{"hist-no-engine-2", map[string]interface{}{"historyDays": int64(2)}, true},
 	} {
 		u := &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": autoscalerv1alpha1.GroupVersion.String(), "kind": "PredictiveAutoscaler",
@@ -123,9 +122,6 @@ func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 		if err != nil && !strings.Contains(err.Error(), "historyDays must be at least 2 with engine statistical") {
 			t.Errorf("%s: the refusal does not name the rule: %v", c.name, err)
 		}
-		if !c.v2Path {
-			continue
-		}
 		raw, _ := json.Marshal(c.pred)
 		var spec autoscalerv1alpha1.PredictiveAutoscalerSpec
 		if jerr := json.Unmarshal(raw, &spec.Prediction); jerr != nil {
@@ -137,13 +133,15 @@ func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 	}
 }
 
-// The CRD's rules on spec and the operator's own check agree on which settings let the central forecast's evidence grow.
-// Both intervals are 300 s when they are not set, so leaving one out is refused as well. The rules concern only an
-// autoscaler that sets centralForecast.
+// The CRD's rules on spec and the operator's own check agree on which settings let the central forecast's evidence grow. What
+// is left out has a default that fits: nothing of spec.prediction is needed. The rules concern only an autoscaler that sets
+// centralForecast.
 func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
+	// The interval may be one that nobody wrote: the CRD of earlier revisions stored 300 in every autoscaler with a prediction.
 	const engine, cadence = "behavior.centralForecast needs prediction.engine statistical",
-		"behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120"
+		"behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120 " +
+			"(60 is the default of both, but an autoscaler from before CRD revision 11 has updateIntervalSeconds 300 stored: write 60)"
 	create := func(name string, prediction, behavior map[string]interface{}) (*unstructured.Unstructured, error) {
 		spec := map[string]interface{}{"targetDeployment": map[string]interface{}{"name": "web", "namespace": f.req.Namespace},
 			"minReplicas": int64(1), "maxReplicas": int64(3)}
@@ -176,13 +174,17 @@ func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 		"grid-60-update-120":  {statistical(60, 120), ""},
 		"grid-120-update-60":  {statistical(120, 60), ""},
 		"grid-120-update-120": {statistical(120, 120), ""},
-		"grid-default":        {statistical(0, 60), cadence},
+		"grid-default":        {statistical(0, 60), ""},
 		"grid-180":            {statistical(180, 60), cadence},
-		"update-default":      {statistical(60, 0), cadence},
+		"grid-300-no-engine":  {map[string]interface{}{"sampleIntervalSeconds": int64(300)}, cadence},
+		"update-default":      {statistical(60, 0), ""},
 		"update-121":          {statistical(60, 121), cadence},
-		"no-prediction":       {nil, engine},
-		"no-engine":           {map[string]interface{}{"sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, engine},
+		"update-300-alone":    {statistical(0, 300), cadence},
+		"no-prediction":       {nil, ""},
+		"empty-prediction":    {map[string]interface{}{}, ""},
+		"no-engine":           {map[string]interface{}{"sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, ""},
 		"legacy-engine":       {map[string]interface{}{"engine": "legacyLstm", "sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, engine},
+		"legacy-engine-alone": {map[string]interface{}{"engine": "legacyLstm"}, engine},
 	} {
 		_, err := create(name, c.prediction, map[string]interface{}{"centralForecast": map[string]interface{}{"shortageCost": int64(120)}})
 		if (err == nil) != (c.refusal == "") || (err != nil && !strings.Contains(err.Error(), c.refusal)) {

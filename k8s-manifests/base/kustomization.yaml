@@ -1,3 +1,5 @@
+# The older engine, with ml-api and its training CronJob: its autoscalers need spec.prediction.engine: legacyLstm. The
+# default engine is installed by the Helm chart (docs/getting-started.md).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 

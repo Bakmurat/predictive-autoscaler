@@ -57,9 +57,10 @@ spec:
       {{- end }}
       containers:
         - name: forecaster
+          {{- /* No command: each image starts its own service. Helm 3 compares with the last upgrade that worked, so a command
+                 set by one that failed would stay here and start the wrong service in the older engine's image. */}}
           {{- if $stat }}
           image: {{ include "pa.image" (list . .Values.images.statisticalForecaster) }}
-          command: ["python", "-m", "api.serve", "statistical"]
           {{- else }}
           image: {{ include "pa.image" (list . .Values.images.forecaster) }}
           {{- end }}

@@ -86,6 +86,7 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 	if out.SettingsErr == nil {
 		s := out.Settings
 		want.SettingsSHA256 = s.fingerprint()
+		want.DecisionIntervalSeconds = int32(v2DecisionInterval(reconcileInterval, s.SampleIntervalSeconds))
 		c := v2LeadDecisionInterval(reconcileInterval, s.SampleIntervalSeconds)
 		fallback := int64(-1)
 		if cfg.Fallback != nil {
@@ -106,8 +107,10 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 		want.FrozenLeadSeconds = int32(frozen)
 		switch {
 		case !ok:
-			out.leadProblem = "no startup budget: set spec.behavior.startup.fallbackDelaySeconds until enough " +
-				fmt.Sprintf("starts are measured (%d completed starts of the current pod template)", startupMinSamples)
+			// Also what an autoscaler of the older engine shows that does not name it: nothing else would tell its owner.
+			out.leadProblem = fmt.Sprintf("engine statistical, the default, has to know how long a new pod takes until it is Ready: set "+
+				"spec.behavior.startup.fallbackDelaySeconds until enough starts are measured (%d completed starts of the current pod "+
+				"template); for the older engine set spec.prediction.engine: legacyLstm", startupMinSamples)
 		default:
 			// The larger of what startup, decision interval and allowance need and the configured minimum lead, on the
 			// grid. The startup budget d is published as measured or configured: the minimum never alters it.

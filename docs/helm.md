@@ -1,21 +1,25 @@
 # Installing with Helm
 
-The chart `charts/predictive-autoscaler` installs the three components, each with its own service account and the
-least privilege it needs. It installs no PredictiveAutoscaler: those belong with the workloads they scale.
+The chart `charts/predictive-autoscaler` installs the operator and the forecasting service, each with its own service
+account and the least privilege it needs. It installs no PredictiveAutoscaler: those belong with the workloads they
+scale. This page is the reference. The shortest way to a first installation is [getting started](getting-started.md).
 
 ```
-helm install pa charts/predictive-autoscaler -n predictive-autoscaler --create-namespace -f my-values.yaml
+helm upgrade --install pa charts/predictive-autoscaler -n predictive-autoscaler --create-namespace -f my-values.yaml
 # from a release (docs/releasing.md):
-# helm install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z -n predictive-autoscaler --create-namespace -f my-values.yaml
+# helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z -n predictive-autoscaler --create-namespace -f my-values.yaml
 ```
+
+The same command applies a change of `my-values.yaml`, and can be repeated after a failure. Before a new version, read
+[upgrading.md](upgrading.md#every-upgrade).
 
 Requirements: Kubernetes 1.33–1.35 (the versions the chart is tested against: rendered and schema-checked on 1.33, 1.34
 and 1.35, the operator's envtest on 1.35; the chart's `kubeVersion` admits any version from 1.33, but later ones are
 untested), and a Prometheus-compatible query API with the request metrics of your
 workloads. Install **one release per cluster**, or give several releases disjoint `operator.watchNamespaces`: each
 release elects its own leader in its own namespace, so two releases watching the same namespace would both scale its
-autoscalers. With Helm 3, `helm template` needs `--kube-version` (its offline default is older than 1.33). Argo CD passes
-the cluster's version itself.
+autoscalers. Before Helm 3.18, `helm template` needs `--kube-version`, because its offline default is older than 1.33.
+Argo CD passes the cluster's version itself.
 
 ## The values you must set
 
@@ -27,23 +31,32 @@ prometheus:
 networkPolicy:
   prometheus:                                        # where Prometheus runs (or set networkPolicy.enabled: false)
     namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
-training:
-  targets:                                           # one training CronJob per autoscaler
-    - {namespace: shop, name: web-pa, schedule: "0 */6 * * *"}   # the PredictiveAutoscaler's name (TRAINING_TARGET=shop/web-pa)
 ```
 
-These are the values of the default engine. With `forecaster.engine: statistical` there is no training, and
-`training.targets` is refused: [predictive-scaling.md](predictive-scaling.md) has the complete values file and autoscaler.
+`values.yaml` documents every option, and `values.schema.json` rejects unknown keys and malformed values. Nothing has to
+be trained. A forecast needs one day of requests in your metrics store, and about four days of them before it may act
+([predictive scaling](predictive-scaling.md)). Until then each autoscaler runs on the reactive rule. New autoscalers run
+in Recommend mode: they publish recommendations and change nothing until `spec.mode: Active`.
 
-`values.yaml` documents every option, and `values.schema.json` rejects unknown keys and malformed values. A forecast
-needs enough request history (seven-day default lookback; at least 235 usable 10-minute points with the default model,
-subject to the trainer's sequence and gap checks and a complete recent inference window) and a training run per autoscaler. Until then each autoscaler runs on the reactive rule,
-and new autoscalers run in Recommend mode (they publish recommendations and change nothing until `spec.mode: Active`).
+**The rest has a default. It does not fit every cluster:**
+
+| Value | Default | Set it when |
+|---|---|---|
+| `images.operator`, `images.statisticalForecaster` | the released images | You build the images yourself. There is no release yet, so now that is always ([how](getting-started.md#2-build-the-images)). |
+| `networkPolicy.prometheus.ports` | `[9090]` | The pods of your metrics store listen on another port. |
+| `forecaster.statistical.persistence.storageClass` | the cluster's default class | There is none, or you want another one for the 2 GiB volume (ReadWriteOnce). |
+| `networkPolicy.dns` | `kube-dns` in `kube-system` | Your cluster's DNS pods have another label or namespace. |
+| `networkPolicy.kubeAPI` | any address, on ports 443 and 6443 | Your API server listens on another port, or you want to allow its addresses only ([network policies](#network-policies)). |
+| `forecaster.tls.source` | `selfSigned` | You use Argo CD ([certificates](#authentication-between-the-operator-and-the-forecasting-service)). |
+| `operator.useCentralForecast` | `false` | Forecasts may act, where an autoscaler asks for it. |
+| `forecaster.statistical.maxAutoscalers` | `8` | You have more autoscalers ([with its resources](#the-statistical-forecaster)). |
+
+The older forecasting engine, which trains a neural network, needs other values: [legacy-engine.md](legacy-engine.md).
 
 ## A metrics store that needs credentials, a tenant header or a private CA
 
-The operator, the forecasting service and the trainer all read your metrics store. These values give all of them the
-same access:
+The operator and the forecasting service both read your metrics store, and so does the older engine's trainer. These
+values give all of them the same access:
 
 | Value | What it is |
 |---|---|
@@ -107,14 +120,12 @@ Prometheus, Azure Monitor) are not supported directly. Run a signing proxy that 
 | Component | Runs as | Can do | Writes to |
 |---|---|---|---|
 | operator (Deployment; leader election always on; one replica and Recreate when the ledger uses a claim) | uid 65532 | read autoscalers and Deployments; write replicas only through `deployments/scale` (none with `operator.rbac.scaleWrite: false`, a shadow Recommend-only install: the operator may then only get `deployments/scale`, and an Active autoscaler's write fails with Forbidden; with `operator.rbac.scaleTargets`, a list of Deployment names, `update` on `deployments/scale` carries `resourceNames` with exactly those names while `get` stays unrestricted, see below), its status and events, cluster-wide when every namespace is watched, otherwise only in `operator.watchNamespaces` (the reads stay cluster-wide; the release namespace gets only the Lease and its events). The watched namespaces must exist before install, and when you narrow or change them on an upgrade, check that the old write bindings are gone (with pruning off, Argo CD keeps them); read HPAs, KEDA ScaledObjects, VPAs and legacy-group autoscalers (coexistence); get/list the ReplicaSets and Pods of its targets (startup measurement, `ScaleOutBlocked`), bound like the writes; read its own CRD (revision gate); emit events; a Lease in the release namespace | nothing (or `/var/lib/predictive-autoscaler` with `operator.forecastLedger.enabled`) |
-| forecasting service (Deployment, 1 replica) | uid 10001 | get autoscalers and Deployments; create TokenReviews when authentication is enabled | `/models` (the model volume), `/tmp` (an emptyDir with a size limit) |
-| trainer (one CronJob per `training.targets` entry) | uid 10001 | get autoscalers and Deployments | `/models`, `/tmp` |
+| forecasting service (Deployment, 1 replica) | uid 10001 | get autoscalers and Deployments; create TokenReviews when authentication is enabled | `/state` (its journal; with the older engine `/models`), `/tmp` (an emptyDir with a size limit) |
+| trainer, only with `forecaster.engine: legacyLstm` (one CronJob per `training.targets` entry) | uid 10001 | get autoscalers and Deployments | `/models`, `/tmp` |
 
 Every container runs non-root with a read-only root filesystem, no privilege escalation, all capabilities dropped and
 seccomp `RuntimeDefault`. HOME, TMPDIR, the XDG and Keras directories point into `/tmp`. No role can create Jobs or
-Pods or read Secrets; Pods and ReplicaSets are only read (get/list), by the operator, where it scales. The chart has no cold start: retrain by hand with
-`kubectl -n <ns> create job --from=cronjob/<cronjob> <name>` (the CronJob's annotation
-`autoscaling.devkuban.com/training-target` names its autoscaler).
+Pods or read Secrets; Pods and ReplicaSets are only read (get/list), by the operator, where it scales.
 
 ### Limiting the replica write to named Deployments
 
@@ -208,7 +219,8 @@ operator:
 ## The CRD
 
 - Helm installs `crds/` once and never upgrades or deletes it. Before `helm upgrade` to a release with a newer CRD,
-  apply it explicitly:
+  read [what changed](upgrading.md#every-upgrade), because some revisions need something from you first. Then apply it
+  explicitly:
 
   ```
   kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
@@ -220,40 +232,49 @@ operator:
   a conflict and leaves the old revision in place, and the new operator then waits, unready, on the revision gate (seen
   in the soak, observation O2). The CRD is the only object it takes over.
 
-- Upgrading the forecasting service is a short outage: it is one replica with the Recreate strategy (its model volume
-  may be ReadWriteOnce), so the old pod stops before the new one is ready. While the operator keeps running it uses a
-  usable cached forecast, or else the reactive rule on live telemetry, subject to the usual scaling safeguards
-  (headroom, stabilization, cooldown, conflict checks). The pods that the last forecasts asked for stay for five minutes
-  and then go step by step. Beyond that, losing the forecaster adds no hold of its own, and only a bounded wait: a refused
-  connection costs nothing, and whatever else the forecaster does (accept requests without answering, drop packets, answer
-  slowly), all forecast requests of all autoscalers together wait at most 5 s plus one sixth of the elapsed time, 10 s in
-  a 30-second round
+  Do the same before a **first installation** on a cluster that has had a release before, for `helm uninstall` leaves the
+  CRD there. Helm 3 does not touch the old one, and the operator waits; Helm 4 ends with `conflict occurred while
+  applying object` when Helm 3 had made it.
+
+- Upgrading the forecasting service is a short outage: it is one replica with the Recreate strategy (its volume may be
+  ReadWriteOnce), so the old pod stops before the new one is ready. Meanwhile the operator decides with the
+  reactive rule on live telemetry, subject to the usual scaling safeguards (headroom, stabilization, cooldown, conflict
+  checks); the older engine can go on with [its last forecast](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
+  The pods that the last forecasts asked for stay for five minutes and then go step by step. Beyond that, losing the
+  forecaster adds no hold of its own, and only a bounded wait: a refused connection costs nothing, and whatever else the
+  forecaster does (accept requests without answering, drop packets, answer slowly), all forecast requests of all
+  autoscalers together wait at most 5 s plus one sixth of the elapsed time, 10 s in a 30-second round
   ([configuration.md](configuration.md#waiting-for-the-forecasting-service-and-the-metrics-backend)). Missing telemetry
-  triggers the existing telemetry hold (user guide, [section 7](user-guide.md#7-get-forecasts)). Upgrade outside your peak
-  if you rely on the forecast's lead time.
+  triggers the existing telemetry hold (user guide, [section 7](user-guide.md#7-get-forecasts)). Upgrade outside your
+  peak if you rely on the forecast's lead time.
 
 - The CRD carries a revision label (`autoscaling.devkuban.com/crd-revision`). The operator reads it before starting.
   Revisions: 1 = the first `autoscaling.devkuban.com` schema; 2 = adds `spec.behavior.scaleDown.headroomPercent`; 3 =
   adds `spec.metrics.requests.capacityPerReplica` and deprecates `targetRPS` ([upgrading.md](upgrading.md)); 4 = adds
   the forecast contract v2 settings (`spec.prediction.engine` and the keys after it), `spec.behavior.startup` and
   `status.prediction`; 5 = adds `spec.prediction.families`; 6 = adds `spec.behavior.scaleDown.demandMemorySeconds`; 10 =
-  adds `spec.behavior.centralForecast` and `status.centralForecast` (7 to 9 were steps of this preview, never released).
-  While the installed CRD is older than it needs, the operator starts no
-  controller and does not campaign for leadership: its liveness probe passes and its readiness probe fails, with the
+  adds `spec.behavior.centralForecast` and `status.centralForecast` (7 to 9 were steps of this preview, never released);
+  11 = makes `statistical` the default of `spec.prediction.engine` and 60 that of `updateIntervalSeconds` and
+  `sampleIntervalSeconds` beside it, and adds `status.prediction.decisionIntervalSeconds` ([before you apply
+  it](upgrading.md#the-statistical-engine-is-the-default-crd-revision-11)).
+  While the installed CRD is older than it needs, the operator starts no controller and does not campaign for leadership: its liveness probe passes and its readiness probe fails, with the
   reason in the log.
 - `helm uninstall` keeps the CRD, and with it every PredictiveAutoscaler. Delete the CRD by hand only if you want them
   gone.
 
 ## Argo CD
 
+- **Set `forecaster.tls.source`** to `certManager` or `existingSecret`. The default, `selfSigned`, does not work: Argo CD
+  renders the chart again and again, and each time the chart makes another certificate
+  ([the three sources](#authentication-between-the-operator-and-the-forecasting-service)).
 - The CRD is annotated `argocd.argoproj.io/sync-options: Prune=false,Delete=false,ServerSideApply=true` and
   `argocd.argoproj.io/sync-wave: "-1"`. It is applied before the workloads, and deleting the chart's Application
   leaves it, and all autoscalers, in place.
-- The model volume created by the chart is kept too (`forecaster.persistence.retain`, on by default): Helm's
-  `resource-policy: keep` plus Argo's `Prune=false,Delete=false`. Use `forecaster.persistence.existingClaim` to manage
-  the claim yourself. **Turning `retain` off on a running release removes that protection from the existing claim**:
-  a later uninstall (or Application delete) then deletes the volume and every trained model. The install notes warn
-  when it is off.
+- The volume created by the chart is kept too (`forecaster.statistical.persistence.retain`, on by default; with the
+  older engine `forecaster.persistence.retain`): Helm's `resource-policy: keep` plus Argo's `Prune=false,Delete=false`.
+  Use `existingClaim` beside it to manage the claim yourself. **Turning `retain` off on a running release removes that
+  protection from the existing claim**: a later uninstall (or Application delete) then deletes the volume with its
+  journal, or with every trained model. The install notes warn when it is off.
 - The autoscalers are not the chart's. They live with their workloads, in the app's own Application, and are deleted
   with it. That is safe: the operator has no finalizer, and the Deployment keeps its replica count; only autoscaling
   stops. To keep an autoscaler when its Application is deleted, annotate it
@@ -264,57 +285,56 @@ operator:
 They are on by default, and work only with a CNI that enforces them.
 - The forecasting service accepts connections only from the operator (and from `networkPolicy.metricsFrom` on its
   port).
-- The trainer accepts none.
-- All three may reach DNS, the Kubernetes API and Prometheus. The operator may also reach the forecasting service.
+- Both may reach DNS, the Kubernetes API and Prometheus. The operator may also reach the forecasting service.
+- The older engine's trainer accepts no connection and may reach the same three.
 
 Enforcement depends on the CNI. Some implementations apply a new pod's policies only once their agent has learned the
 pod, and let its first connections through (kind's kube-network-policies did for about ten seconds in the smoke test).
-Tighten `networkPolicy.kubeAPI.cidrs` to your API server's addresses: the default allows any address on ports
-443/6443. Whether a policy sees the `kubernetes` Service's ClusterIP or the translated endpoint address depends on the
-CNI (Kubernetes leaves the order of Service translation and policy evaluation to the implementation), so an allow for
-the ClusterIP alone is not portable. Configure the addresses and ports your CNI evaluates; the endpoints are listed by
+Tighten `networkPolicy.kubeAPI.cidrs` to your API server's addresses: the default allows any address on ports 443/6443.
+Whether a policy sees the `kubernetes` Service's ClusterIP or the translated endpoint address depends on the CNI
+(Kubernetes leaves the order of Service translation and policy evaluation to the implementation), so an allow for the
+ClusterIP alone is not portable. Configure the addresses and ports your CNI evaluates; the endpoints are listed by
 `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes` (often the control-plane node IPs on
-6443, but check). **Keep the list current:** when a control-plane node gets a new address (a rebuild, a new DHCP lease, a
-restarted kind cluster), a list with only the old one cuts the operator, the forecasting service and the trainer off from
-the API, and scaling stops until you update it. The operator then stays unready and its log says so. **Cilium** normally excludes node addresses from CIDR matching (unless `policyCIDRMatchMode: nodes`),
-so an ipBlock for the API server may never match; Cilium's documented way is a CiliumNetworkPolicy with
-`toEntities: [kube-apiserver]`. Note that `cidrs: []` renders a ports-only rule that allows **every** destination on
-those ports, and allow rules add up, so adding a Cilium policy next to it does not narrow anything: the default is a
-connectivity fallback, not API-only isolation. On Cilium, set `networkPolicy.kubeAPI.cilium: true` (with `cidrs: []`):
-the chart then leaves the API rule out of its NetworkPolicies and renders one CiliumNetworkPolicy for the operator,
-forecaster and trainer that allows the `kubeAPI.ports` to the `kube-apiserver` entity only. It needs Cilium's CRDs
-(`cilium.io/v2`) and fails on a non-empty `cidrs`. Set `networkPolicy.enabled: false` if your CNI ignores policies or you manage them elsewhere.
+6443, but check). **Keep the list current:** when a control-plane node gets a new address (a rebuild, a new DHCP lease,
+a restarted kind cluster), a list with only the old one cuts the operator and the forecasting service off from the API,
+and scaling stops until you update it. The operator then stays unready and its log says so. **Cilium** normally excludes
+node addresses from CIDR matching (unless `policyCIDRMatchMode: nodes`), so an ipBlock for the API server may never
+match; Cilium's documented way is a CiliumNetworkPolicy with `toEntities: [kube-apiserver]`. Note that `cidrs: []`
+renders a ports-only rule that allows **every** destination on those ports, and allow rules add up, so adding a Cilium
+policy next to it does not narrow anything: the default is a connectivity fallback, not API-only isolation. On Cilium,
+set `networkPolicy.kubeAPI.cilium: true` (with `cidrs: []`): the chart then leaves the API rule out of its
+NetworkPolicies and renders one CiliumNetworkPolicy for all its pods that allows the `kubeAPI.ports` to the
+`kube-apiserver` entity only. It needs Cilium's CRDs (`cilium.io/v2`) and fails on a non-empty `cidrs`. Set
+`networkPolicy.enabled: false` if your CNI ignores policies or you manage them elsewhere.
 
 ## Persistence
 
-The forecasting service and the trainer share the model volume.
-- With `ReadWriteOnce` (the default), each training pod is scheduled on the forecasting service's node.
-- `ReadWriteMany` removes that constraint.
-- Never use `ReadWriteOncePod`, for the chart's claim or an `existingClaim`: the trainer must mount the claim the
-  forecasting service holds.
-- The trainer serializes publications with `flock`, so the volume's filesystem must support it. Local disks and most
-  block CSI drivers do; some NFS setups do not.
+The forecasting service keeps one volume, `ReadWriteOnce`, 2 GiB by default: its journal
+([State](#the-statistical-forecaster)). Losing it loses the evidence for the forecast's upper bound, nothing else: the
+request history is in your metrics store, and the evidence for the central forecast in each autoscaler's status.
 
-## Statistical forecaster profile (preview)
+The older engine keeps its models on another volume, shared with its trainer
+([what that volume needs](legacy-engine.md#7-the-model-volume)).
 
-`forecaster.engine: statistical` replaces the TensorFlow forecasting service with the light statistical forecaster
-(forecast contract v2, `window-max-rps/v1`): image `images.statisticalForecaster` (built from
-`ml-engine/Dockerfile.statistical`; no TensorFlow, Keras, CUDA, pandas or scikit-learn), started as
-`python -m api.serve statistical`. The default stays `legacyLstm` until the release evaluation (design C2.8).
+## The statistical forecaster
 
-- **What it serves:** `POST /v2/predict`, `POST /v2/history`, `/health`, `/ready` and `/metrics` only, behind the same
-  TokenReview authentication and TLS as the legacy service. Benchmark and legacy experiment switches (`ALLOW_BENCHMARK_EXPERIMENTS`,
-  `SEASONAL_EXPERIMENT`, ...) stop it from starting.
-- **How decisions use it (a preview):** the operator asks it for a forecast for every autoscaler with
-  `spec.prediction.engine: statistical`.
+This is the forecasting service that the chart installs by default (`forecaster.engine: statistical`; forecast contract
+v2, `window-max-rps/v1`). Its image is `images.statisticalForecaster`, built from `ml-engine/Dockerfile.statistical`,
+without TensorFlow, Keras, CUDA, pandas or scikit-learn, and started as `python -m api.serve statistical`.
+
+- **What it serves:** `POST /v2/predict`, `POST /v2/history`, `/health`, `/ready` and `/metrics` only, behind
+  TokenReview authentication and TLS. The switches for benchmarks and for experiments of the older service
+  (`ALLOW_BENCHMARK_EXPERIMENTS`, `SEASONAL_EXPERIMENT`, ...) stop it from starting.
+- **How decisions use it (a preview):** the operator asks it for a forecast for every autoscaler, except those that name
+  the older engine.
   - The forecast's **central value** may raise a decision when the autoscaler sets `spec.behavior.centralForecast` and the
     release `operator.useCentralForecast: true`, on days when it recently paid for itself. The walkthrough:
     [predictive-scaling.md](predictive-scaling.md).
   - Its calibrated **upper bound** may not: the service issues it, calibrates it on matured windows and reports its quality
     (the `predictive_autoscaler_forecast_*` metrics), but every answer has `predictive_eligible: false` until the release
     gates pass.
-- **Resources:** `forecaster.statistical.resources` (requests 256Mi and 250m CPU, limits 512Mi and 1 CPU) instead of
-  `forecaster.resources`; one replica, `Recreate`.
+- **Resources:** `forecaster.statistical.resources` (requests 256Mi and 250m CPU, limits 512Mi and 1 CPU); one replica,
+  `Recreate`. `forecaster.resources` and `forecaster.persistence` belong to the older engine.
 - **State:** a retained 2Gi claim (`<release>-forecast-state`, `forecaster.statistical.persistence`) mounted at
   `/state` holds the forecast journal (SQLite, WAL) and the fit artifacts, with a journal budget of
   `forecaster.statistical.stateQuota` (1536Mi). Issuances and outcomes are kept 7 days online, then compacted into
@@ -343,13 +363,18 @@ The forecasting service and the trainer share the model volume.
   `..._journal_permanent_failure` (1 once the five attempts are used up), `..._journal_failures_total`,
   `..._journal_recovery_attempts_total` and `..._journal_recoveries_total`, and the alert
   `PredictiveAutoscalerForecastJournalUnhealthy` (`metrics.alerts.journalFor`, 15m).
-- **No trainers:** fits run inside the service on a bounded worker (one process, 30 s, 384 MiB address space); the
-  training CronJobs are not rendered, and `training.targets` with this engine is refused.
-- **Switching:** the Deployment, Service and operator URL stay the same in both profiles, and each profile's claim is
-  kept (`helm.sh/resource-policy: keep`) when the other one is installed, so both engines find their volume again. Go
-  back to `legacyLstm` with `helm upgrade -f <your old values>`. `helm rollback` needs Helm 3.22 or later for this:
-  earlier versions stop with `no PersistentVolumeClaim with the name ... found`, mark the release failed and change
-  nothing.
+- **No trainers:** there is nothing to train for the default forecast. The fitted model that `spec.prediction.families`
+  can add runs inside the service on a bounded worker (one process, 30 s, 384 MiB address space). No training CronJob is
+  rendered, and `training.targets` with this engine is refused.
+- **Switching:** the Deployment, Service and operator URL stay the same with both engines. When the other one is
+  installed, each engine's claim is kept (`helm.sh/resource-policy: keep`) if its `persistence.retain` is `true`, the
+  default, so both find their volume again; with `false` Helm deletes it. Go back to `legacyLstm` with
+  `helm upgrade -f <your old values>`. `helm rollback` needs Helm 3.22 or later for this: earlier versions stop halfway
+  with `no PersistentVolumeClaim with the name ... found`. The statistical service then still runs, some objects of the
+  older one are there, and the release is marked as failed. After that, and after an upgrade that failed, delete the
+  forecasting service's Deployment before the next upgrade
+  ([why](upgrading.md#the-statistical-engine-is-the-default-crd-revision-11)). An autoscaler names its engine too
+  ([both places](legacy-engine.md#8-change-the-engine)).
 - **Checks:** `hack/sbom-check-statistical.py` checks the pinned requirements and the Dockerfile offline (part of the
   test suite); with `--image <ref>` it lists the built image's packages and shared libraries and imports the service
   with TensorFlow blocked (needs docker: a release gate). `hack/statistical-envelope.py` estimates memory, CPU, latency
@@ -382,9 +407,9 @@ The forecasting service and the trainer share the model volume.
   from the current registration. `predictive_autoscaler_forecaster_autoscaler_slots`,
   `..._autoscaler_slot_limit`, `..._autoscaler_slot_refusals_total` and `..._autoscaler_slot_releases_total{reason}`
   (`not_found`, `replaced`, `idle`) on the forecaster's `/metrics` show the registry.
-- **Families and the challenger:** `spec.prediction.families` (`[seasonalNaive, statistical]` by default) lists what
-  is forecast; `[seasonalNaive]` removes E1-product entirely (no fit, no candidate), and seasonal-naive is always
-  required (CRD revision 5). E1 is selected over a trusted seasonal-naive only on bound **same-policy costs**: once the
+- **Families and the challenger:** `spec.prediction.families` lists what is forecast. The default, `[seasonalNaive]`, is
+  the demand of one day earlier, with no fit. `[seasonalNaive, statistical]` adds the fitted model E1-product as a
+  challenger; seasonal-naive is always required. E1 is selected only on bound **same-policy costs**: once the
   retained paired evidence meets `challengerMinPairs` and `challengerMinHours`, both forecasts' issued bounds are
   replayed through the operator's own v2 policy for that autoscaler (`ml-engine/forecasting/policy_sim.py`, held
   decision for decision to the Go replay by `k8s-operator/controllers/testdata/v2-policy-parity.json`), and E1's
@@ -559,12 +584,12 @@ installation's metrics (its `job` and `pa_install_namespace`), and every alert c
 |---|---|---|---|
 | `PredictiveAutoscalerNotReady` | `Ready` is not True (reconciles fail) | `notReadyFor` 15m | warning |
 | `PredictiveAutoscalerTelemetryUnavailable` | the request rate cannot be measured, so the replica count is held. Never for a target paused at 0 replicas | `telemetryFor` 10m | warning |
-| `PredictiveAutoscalerForecastUnavailable` | no forecast is used. Legacy engine: expected until the first training has enough history. Statistical engine: the forecasting service or its data is missing, or the forecast is not trusted. Never for `spec.prediction.enabled: false` or a target paused at 0 replicas, nor while a central forecast is not used for a normal reason (`EvidenceCollecting`, `NoNetBenefit`, `NotReleased`, `NotEvaluated`). Label `fallback`: `reactive` (decisions use the measured rate) or `capacity_hold` (no per-replica capacity: nothing is forecast or calculated and the count is held; set `capacityPerReplica`) | `forecastFor` 2h | info |
+| `PredictiveAutoscalerForecastUnavailable` | no forecast is used. Expected on the first day of a new workload. After that the forecasting service, the history in your metrics store or `behavior.startup.fallbackDelaySeconds` is missing. Never for `spec.prediction.enabled: false` or a target paused at 0 replicas, nor while a forecast that arrives is not used for a normal reason (`NotTrusted`, `EvidenceCollecting`, `NoNetBenefit`, `NotReleased`, `NotEvaluated`). With `forecaster.engine: legacyLstm`: expected until the first training has enough history. Label `fallback`: `reactive` (decisions use the measured rate) or `capacity_hold` (no per-replica capacity: nothing is forecast or calculated and the count is held; set `capacityPerReplica`) | `forecastFor` 2h | info |
 | `PredictiveAutoscalerConflict` | another replica writer targets the Deployment of an autoscaler in mode `Active`, so the operator writes nothing. Never in Recommend mode: running beside an HPA to compare the two is a normal use | `conflictFor` 5m | warning |
 | `PredictiveAutoscalerNotScaling` | mode `Active`, but `ScalingActive` is False: the replica count does not follow the demand (`CheckFailed`, `TargetNotAllowed`, `CapacityMissing`, a failing reconcile). Never for a paused target, a conflict or a missing request rate, which the alerts above cover | `notScalingFor` 10m | warning |
 | `PredictiveAutoscalerScaleOutBlocked` | pods of the target cannot be scheduled or created (`ScaleOutBlocked`) | `scaleOutBlockedFor` 10m | warning |
 | `PredictiveAutoscalerAtMaximum` | the demand needed more than `maxReplicas` in at least half of the last ten minutes (`ScalingLimited`). A lasting shortage fires it after about 15 minutes, demand around the maximum a little later | `atMaximumFor` 10m | warning |
-| `PredictiveAutoscalerModelStale` | forecasts in the last hour came from a model whose training cutoff is older than `modelStaleHours` (26) | 15m | warning |
+| `PredictiveAutoscalerModelStale` | `forecaster.engine: legacyLstm`: forecasts in the last hour came from a model whose training cutoff is older than `modelStaleHours` (26) | 15m | warning |
 | `PredictiveAutoscalerNotDeciding` | the operator is scraped, but its last decision for the autoscaler (`predictive_autoscaler_last_decision_timestamp_seconds`) is older than `decisionStaleMinutes` 10, or lies in the future because its clock was changed. Never while `Ready` is False. With `spec.prediction.updateIntervalSeconds` above 600, raise the value | 2m | critical |
 | `PredictiveAutoscalerOperatorDown` | no operator scrape target is up (down or missing); a healthy scrape does not prove reconciles succeed, which `NotReady` covers | `absentFor` 10m | critical |
 | `PredictiveAutoscalerForecasterDown` | no forecaster scrape target is up | `absentFor` 10m | warning |
@@ -598,8 +623,8 @@ The certificate comes from `forecaster.tls.source`:
 | `existingSecret` | certificates managed elsewhere | yours: a Secret with `tls.crt`, `tls.key` and `ca.crt` |
 
 When the certificate files change, the forecasting service restarts itself within about a minute to load them, and
-the operator reloads the CA. For those seconds the operator uses a recent cached forecast or the reactive rule. The
-smoke test runs a rotation.
+the operator reloads the CA. For those seconds decisions are reactive (the older engine can go on with its last
+forecast). The smoke test runs a rotation.
 
 **Extra certificate names and routes.** `forecaster.tls.extraDNSNames` adds names to the certificate, so the operator
 can dial the forecaster through a named route (`operator.forecasterAddress`, for example the C2.8 evaluation's

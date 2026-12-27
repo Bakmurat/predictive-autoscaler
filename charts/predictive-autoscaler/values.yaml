@@ -5,12 +5,12 @@ images:
     repository: ghcr.io/bakmurat/predictive-autoscaler-operator
     tag: ""        # default: the chart's appVersion
     digest: ""     # sha256:... ; preferred over the tag when set
-  forecaster:      # the forecasting service; the trainer runs the same image
-    repository: ghcr.io/bakmurat/predictive-autoscaler-ml-api
+  statisticalForecaster:   # the forecasting service (forecaster.engine: statistical)
+    repository: ghcr.io/bakmurat/predictive-autoscaler-forecaster-statistical
     tag: ""
     digest: ""
-  statisticalForecaster:   # the light statistical forecaster (forecaster.engine: statistical): no TensorFlow
-    repository: ghcr.io/bakmurat/predictive-autoscaler-forecaster-statistical
+  forecaster:      # the older engine's service and trainer, with TensorFlow (forecaster.engine: legacyLstm)
+    repository: ghcr.io/bakmurat/predictive-autoscaler-ml-api
     tag: ""
     digest: ""
   pullPolicy: IfNotPresent
@@ -54,8 +54,8 @@ operator:
   # reviewed replacement, update the uid here: the operator restarts with the new list.
   writeAllowlist: []
   # true releases central forecasts (spec.behavior.centralForecast) for decisions, on the days for which the evidence of
-  # the week before says that they pay. false (default): the operator collects and publishes that evidence, and no
-  # decision uses it. Preview: the method was tuned offline on public traces and is not validated for any release.
+  # the week before says that they pay. false: the operator collects and publishes that evidence, and no decision uses
+  # it. Preview: the method was tuned offline on public traces and is not validated for any release.
   useCentralForecast: false
   # host:port the operator dials instead of the forecaster Service (empty: the Service). For an evaluation-owned route
   # in front of the forecaster (C2.8's scheduled forecast outages). With authentication on, the host must be listed in
@@ -75,12 +75,13 @@ operator:
   affinity: {}
 
 forecaster:
-  # legacyLstm: the TensorFlow forecasting service, its model volume and the training CronJobs (the default).
-  # statistical: the light, TensorFlow-free forecaster (forecast contract v2) with its own state volume and no trainers
-  # (a preview). Its central forecast may raise a decision where operator.useCentralForecast and the autoscaler's
-  # behavior.centralForecast allow it (docs/predictive-scaling.md); its upper bound may not before its release gates
-  # pass. The default changes only after that evaluation.
-  engine: legacyLstm
+  # Which forecasting service is installed.
+  # statistical: a small service without training. It reads the request history from the metrics store and keeps a journal
+  # on its own volume. Its central forecast may raise a decision where operator.useCentralForecast and the autoscaler's
+  # behavior.centralForecast allow it (docs/predictive-scaling.md); its upper bound may not before its release gates pass.
+  # legacyLstm: the older service, with TensorFlow, a model volume and a training CronJob per autoscaler
+  # (docs/legacy-engine.md). Its autoscalers name it too: spec.prediction.engine: legacyLstm.
+  engine: statistical
   statistical:
     resources:
       requests: {cpu: 250m, memory: 256Mi}
@@ -136,10 +137,10 @@ forecaster:
     # More names in the certificate (selfSigned, certManager), e.g. operator.forecasterAddress's host. selfSigned keeps an
     # existing Secret on upgrade, so new names need a rotation: delete the Secret, then helm upgrade (docs/helm.md).
     extraDNSNames: []
-  resources:
+  resources:                 # of the older engine's service (statistical.resources: the other's)
     requests: {cpu: 500m, memory: 1Gi}
     limits: {memory: 4Gi}
-  persistence:               # the model volume, shared with the trainer
+  persistence:               # the older engine's model volume, shared with the trainer
     existingClaim: ""        # a claim managed outside the chart: ReadWriteOnce or ReadWriteMany, never ReadWriteOncePod
     storageClass: ""         # empty: the cluster default
     size: 5Gi
@@ -152,7 +153,7 @@ forecaster:
   tolerations: []
   affinity: {}
 
-training:
+training:                    # of the older engine (forecaster.engine: legacyLstm); the statistical one has none
   # One CronJob per autoscaler to train for: {namespace, name, schedule}. Empty: no training (Recommend mode still
   # reports reactive recommendations).
   targets: []
@@ -199,12 +200,12 @@ metrics:
     labels: {}                         # added to every alert, e.g. {team: platform}
     notReadyFor: 15m                   # Ready=False (reconcile failing)
     telemetryFor: 10m                  # TelemetryAvailable=False (the operator holds the replica count)
-    forecastFor: 2h                    # ForecastAvailable=False; expected during the legacy engine's training warm-up
+    forecastFor: 2h                    # ForecastAvailable=False; expected on a workload's first day (no yesterday to look at)
     conflictFor: 5m                    # Active and ConflictDetected=True (another replica writer; nothing is written)
     notScalingFor: 10m                 # Active and ScalingActive=False (a failed check, a target that is not allowed, ...)
     scaleOutBlockedFor: 10m            # ScaleOutBlocked=True (unschedulable pods, a quota); longer than a node takes to join
     atMaximumFor: 10m                  # ScalingLimited=True half of the last ten minutes (needs more than maxReplicas)
-    modelStaleHours: 26                # served model's training cutoff older than this
+    modelStaleHours: 26                # served model's training cutoff older than this (engine legacyLstm)
     decisionStaleMinutes: 10           # the operator is up, its last decision older than this (keep above updateIntervalSeconds)
     absentFor: 10m                     # a scrape target down or missing
     journalFor: 15m                    # the statistical forecaster's journal unhealthy (it retries by itself first)

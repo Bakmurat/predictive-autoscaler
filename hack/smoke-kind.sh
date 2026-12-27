@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # The install smoke test (B5b-3, DESIGN-B5; Codex task-08 r23-r30): the Helm chart on a throwaway kind cluster, with a
-# metrics backend holding a week of labelled synthetic history. Rendering cannot prove permissions, storage, the CRD gate
-# or connectivity; this does:
+# metrics backend holding a week of labelled synthetic history. It runs the older engine (legacyLstm), the one with a
+# training, a model volume and a third service account. The default engine runs end to end in quickstart/kind.sh up and
+# up --predictive. Rendering cannot prove permissions, storage, the CRD gate or connectivity; this does:
 #   1. a cold install without models: the operator passes the CRD gate, the autoscaler compiles its query, measures the
 #      request rate and recommends reactively in Recommend mode, nothing is scaled;
 #   2. the service accounts' real permissions (kubectl auth can-i);
@@ -200,7 +201,7 @@ images:
   forecaster: {repository: ${FORECASTER_IMAGE%:*}, tag: ${FORECASTER_IMAGE##*:}}
   pullPolicy: Never
 prometheus: {url: "http://vm.monitoring.svc:8428"}
-forecaster: {resources: {requests: {cpu: 200m, memory: 512Mi}, limits: {memory: 3Gi}}, persistence: {size: 1Gi}}
+forecaster: {engine: legacyLstm, resources: {requests: {cpu: 200m, memory: 512Mi}, limits: {memory: 3Gi}}, persistence: {size: 1Gi}}
 training:
   targets: [{namespace: demo, name: web-pa, schedule: "0 0 1 1 *"}]
   epochs: 2
@@ -230,7 +231,7 @@ spec:
       enabled: true
       capacityPerReplica: "4"
       source: {preset: prometheus, query: '$QUERY'}
-  prediction: {updateIntervalSeconds: 60, horizonMinutes: 60, leadTimeMinutes: 15}
+  prediction: {engine: legacyLstm, horizonMinutes: 60, leadTimeMinutes: 15}
 EOF
 
 # 1. cold install

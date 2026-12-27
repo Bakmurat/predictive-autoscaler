@@ -1,4 +1,4 @@
-# The smallest install: no policies (a CNI that ignores them), no training yet.
+# The smallest install: no policies (a CNI that ignores them), no authentication between the two components.
 prometheus:
   url: http://prometheus:9090
 networkPolicy:

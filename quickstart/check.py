@@ -27,7 +27,7 @@ def check(data, phase, since):
         if phase != "stopped":
             assert actual == 1, "Recommend changed replicas"
     if phase == "recommend":
-        assert condition("ForecastAvailable", "False"), "fresh install unexpectedly has a model"
+        assert condition("ForecastAvailable", "False"), "a fresh install unexpectedly has a forecast"
     if phase in ("forecast", "active"):
         assert condition("ForecastAvailable", "True")
         issued = datetime.datetime.fromisoformat(status["lastPrediction"].replace("Z", "+00:00"))

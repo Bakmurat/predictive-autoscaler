@@ -141,6 +141,9 @@ def replacement_for(legacy, name):
     spec = copy.deepcopy(legacy.get("spec") or {})
     spec["mode"] = "Recommend"
     spec.setdefault("targetDeployment", {})["namespace"] = tns
+    # The engine it had; the default is another one now. Without prediction the operator looks 20 minutes ahead, and the
+    # CRD would fill in 15.
+    spec.setdefault("prediction", {"leadTimeMinutes": 20}).setdefault("engine", "legacyLstm")
     labels = {k: v for k, v in (meta.get("labels") or {}).items() if k not in NOT_COPIED_LABELS}
     annotations = {k: v for k, v in (meta.get("annotations") or {}).items()
                    if k not in DROP_ANNOTATIONS and not k.startswith(GITOPS_ANNOTATION_PREFIXES)}

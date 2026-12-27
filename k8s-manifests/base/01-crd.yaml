@@ -9,7 +9,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
     controller-gen.kubebuilder.io/version: v0.20.1
   labels:
-    autoscaling.devkuban.com/crd-revision: "10"
+    autoscaling.devkuban.com/crd-revision: "11"
   name: predictiveautoscalers.autoscaling.devkuban.com
 spec:
   group: autoscaling.devkuban.com
@@ -82,9 +82,10 @@ spec:
                   centralForecast:
                     description: |-
                       CentralForecast lets the forecast's central value (the window's point peak) raise the decision instead of the
-                      calibrated upper bound, on days for which a replay of the recorded demand says that it pays. It needs prediction.engine
-                      statistical, prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120: the evidence
-                      compares decisions at most 150 seconds apart. Absent: the upper bound and its coverage trust decide, as before.
+                      calibrated upper bound, on days for which a replay of the recorded demand says that it pays. The defaults of spec.prediction
+                      fit it. It is refused with prediction.engine legacyLstm, and with a prediction.sampleIntervalSeconds or
+                      prediction.updateIntervalSeconds above 120: the evidence compares decisions at most 150 seconds apart. Absent: the
+                      upper bound and its coverage trust decide.
                     properties:
                       shortageCost:
                         description: |-
@@ -112,7 +113,7 @@ spec:
                           more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
                           a start, a leader change, a changed query or a gap in the measurements, nothing is scaled down until it spans the
                           whole time again.
-                          0, the default, disables it.
+                          0 disables it. Default 0.
                         format: int32
                         maximum: 3600
                         minimum: 0
@@ -215,9 +216,9 @@ spec:
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
                       enabled:
-                        default: false
-                        description: Enabled indicates if request metrics should be
-                          used
+                        description: |-
+                          Enabled lets engine legacyLstm forecast the request rate; without true it makes no forecast. Only that engine reads it.
+                          The request rate is measured and scales in any case.
                         type: boolean
                       source:
                         description: 'Source names the request-rate signal of the
@@ -318,19 +319,21 @@ spec:
                       Defaults to true.
                     type: boolean
                   engine:
+                    default: statistical
                     description: |-
-                      Engine selects the forecast path. statistical uses forecast contract v2: a calibrated upper bound of the peak
-                      request rate in the lead window, used only when the operator verifies it as trusted. legacyLstm, or no engine,
-                      keeps the v1 path.
+                      Engine selects where the forecasts come from. statistical, the default, needs no training: the forecast is the
+                      demand of the day before, read from the metrics store, and the operator uses it only where its evidence allows it.
+                      legacyLstm is the older engine, a neural network: it needs a training for every autoscaler, and a chart installed
+                      with forecaster.engine legacyLstm.
                     enum:
                     - statistical
                     - legacyLstm
                     type: string
                   families:
                     description: |-
-                      Families restricts the forecast families the service issues and may select (default both). [seasonalNaive]
-                      removes E1-product as a candidate (for example a naive-only evaluation arm). seasonalNaive is always required:
-                      the statistical family is selected only over a trusted seasonal-naive forecast.
+                      Families lists the forecast families the service issues and may select. The default, [seasonalNaive], is the demand of
+                      the day before. [seasonalNaive, statistical] adds a fitted model (E1-product), selected only over a trusted
+                      seasonal-naive forecast, so seasonalNaive is always required.
                     items:
                       enum:
                       - seasonalNaive
@@ -350,25 +353,27 @@ spec:
                     type: integer
                   horizonMinutes:
                     default: 60
-                    description: HorizonMinutes is how far ahead to predict (in minutes)
+                    description: HorizonMinutes is how far ahead to predict (in minutes),
+                      at most 60 with engine statistical
                     format: int32
                     minimum: 5
                     type: integer
                   leadTimeMinutes:
                     default: 15
-                    description: LeadTimeMinutes is how early to scale before predicted
-                      load
+                    description: |-
+                      LeadTimeMinutes is how early to scale before predicted load with engine legacyLstm. Engine statistical does not use it:
+                      it chooses its lead from spec.behavior.startup and minLeadSeconds.
                     format: int32
                     minimum: 1
                     type: integer
                   minLeadSeconds:
                     description: |-
-                      MinLeadSeconds is the shortest lead the operator selects (default 0: no minimum). The lead is the larger of this
-                      and what the startup budget, the decision interval and the actuation allowance need, rounded up to the forecast
-                      grid; a minimum beyond the horizon is refused, and the measured startup delay is never changed by it. The
-                      forecast covers the window from the next grid step to the lead: a longer lead extends that window, it does not
-                      promise scaling exactly that long before a rise. Predictive eligibility is granted only for validated
-                      configurations (grid, lead, risk and family set); see the user guide.
+                      MinLeadSeconds is the shortest lead the operator selects (default 600, or the horizon when that is shorter; 0: no
+                      minimum). The lead is the larger of this and what the startup budget, the decision interval and the actuation
+                      allowance need, rounded up to the forecast grid; a minimum beyond the horizon is refused, and the measured startup
+                      delay is never changed by it. The forecast covers the window from the next grid step to the lead: a longer lead
+                      extends that window, it does not promise scaling exactly that long before a rise. Predictive eligibility is granted
+                      only for validated configurations (grid, lead, risk and family set); see the user guide.
                     format: int32
                     maximum: 3600
                     minimum: 0
@@ -414,8 +419,12 @@ spec:
                         type: integer
                     type: object
                   sampleIntervalSeconds:
-                    description: 'SampleIntervalSeconds is the forecast grid (default
-                      300): a minute multiple that divides a day.'
+                    default: 60
+                    description: |-
+                      SampleIntervalSeconds is the forecast grid: a minute multiple that divides a day. Every decision, the reactive part
+                      included, is made on a step of this grid: with 300 the operator decides every five minutes, also when
+                      updateIntervalSeconds is 60. status.prediction.decisionIntervalSeconds says how often it decides. Engine legacyLstm
+                      does not use it.
                     enum:
                     - 60
                     - 120
@@ -522,8 +531,10 @@ spec:
                         type: integer
                     type: object
                   updateIntervalSeconds:
-                    default: 300
-                    description: UpdateIntervalSeconds is how often to update predictions
+                    default: 60
+                    description: |-
+                      UpdateIntervalSeconds is how often the operator decides, the reactive part included. With engine statistical it is
+                      rounded up to the forecast grid (sampleIntervalSeconds).
                     format: int32
                     minimum: 60
                     type: integer
@@ -531,8 +542,8 @@ spec:
                 x-kubernetes-validations:
                 - message: historyDays must be at least 2 with engine statistical
                     (the calibration scale is fitted from residuals one day apart)
-                  rule: '!has(self.engine) || self.engine != ''statistical'' || !has(self.historyDays)
-                    || self.historyDays >= 2'
+                  rule: (has(self.engine) && self.engine != 'statistical') || !has(self.historyDays)
+                    || self.historyDays >= 2
               resources:
                 description: Resources configuration for replica calculation
                 properties:
@@ -584,16 +595,18 @@ spec:
             - message: minReplicas must not exceed maxReplicas
               rule: self.minReplicas <= self.maxReplicas
             - message: behavior.centralForecast needs prediction.engine statistical
+                (the default)
               rule: '!has(self.behavior) || !has(self.behavior.centralForecast) ||
-                (has(self.prediction) && has(self.prediction.engine) && self.prediction.engine
-                == ''statistical'')'
-            - message: behavior.centralForecast needs prediction.sampleIntervalSeconds
-                60 or 120 and prediction.updateIntervalSeconds at most 120 (both are
-                300 when not set)
+                !has(self.prediction) || !has(self.prediction.engine) || self.prediction.engine
+                == ''statistical'''
+            - message: 'behavior.centralForecast needs prediction.sampleIntervalSeconds
+                60 or 120 and prediction.updateIntervalSeconds at most 120 (60 is
+                the default of both, but an autoscaler from before CRD revision 11
+                has updateIntervalSeconds 300 stored: write 60)'
               rule: '!has(self.behavior) || !has(self.behavior.centralForecast) ||
-                (has(self.prediction) && has(self.prediction.sampleIntervalSeconds)
-                && self.prediction.sampleIntervalSeconds <= 120 && has(self.prediction.updateIntervalSeconds)
-                && self.prediction.updateIntervalSeconds <= 120)'
+                !has(self.prediction) || ((!has(self.prediction.sampleIntervalSeconds)
+                || self.prediction.sampleIntervalSeconds <= 120) && (!has(self.prediction.updateIntervalSeconds)
+                || self.prediction.updateIntervalSeconds <= 120))'
           status:
             description: PredictiveAutoscalerStatus defines the observed state of
               PredictiveAutoscaler
@@ -1072,6 +1085,12 @@ spec:
                   cappedReplicas:
                     format: int32
                     type: integer
+                  decisionIntervalSeconds:
+                    description: |-
+                      DecisionIntervalSeconds is the time from one decision to the next, for the reactive part as for the forecast:
+                      spec.prediction.updateIntervalSeconds rounded up to the forecast grid, spec.prediction.sampleIntervalSeconds.
+                    format: int32
+                    type: integer
                   decisionOrigin:
                     description: DecisionOrigin and ValidUntil bound the last forecast's
                       use.
@@ -1150,8 +1169,8 @@ spec:
                     description: |-
                       LeadBasis fingerprints what the lead was frozen for: the forecast settings (SettingsSHA256),
                       spec.behavior.startup (fallbackDelaySeconds, minimumDelaySeconds, actuationAllowanceSeconds) and the decision
-                      interval (spec.prediction.updateIntervalSeconds on the sample grid). Without spec.behavior.centralForecast the lead
-                      never shrinks automatically while it is unchanged.
+                      interval (DecisionIntervalSeconds). Without spec.behavior.centralForecast the lead never shrinks automatically while
+                      it is unchanged.
                     type: string
                   model:
                     description: Model is the selected model family.

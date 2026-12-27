@@ -4,20 +4,21 @@
 | Component | What it does | Where |
 |---|---|---|
 | **Operator** (Go, controller-runtime) | Watches `PredictiveAutoscaler` objects; every reconcile reads the current request rate, asks the forecasting service for a forecast, combines both and sets the target Deployment's replica count. Appends one JSON line per decision (and per forecast attempt) to an optional ledger (`FORECAST_LOG`). | `k8s-operator/` |
-| **Forecasting service** (`ml-api`, Python/FastAPI) | Serves forecasts for the next hour in six 10-minute steps from the trained model blended with the seven-day pattern; refuses when its input window is not complete enough. | `ml-engine/api/` |
-| **Trainer** (CronJob) | Every six hours trains a model for one workload from the last seven days of request rate and writes it, with a provenance sidecar, to the model volume; the service reloads it. | `ml-engine/training/`, `k8s-manifests/base/10-training-cronjob.yaml` |
-| **Metrics store** (yours) | Prometheus-compatible endpoint holding the workload request counter; read by all three. | — |
+| **Forecasting service** (Python/FastAPI) | Forecasts the highest request rate of the next minutes from the request history itself: the rate of one day earlier. Keeps a journal of its forecasts and of what came of them; refuses when the history is not there. | `ml-engine/api/statistical.py`, `ml-engine/forecasting/` |
+| **Metrics store** (yours) | Prometheus-compatible endpoint holding the workload request counter; read by both. | — |
 
-This is the default engine, `legacyLstm`. With `forecaster.engine: statistical` a small service without TensorFlow
-forecasts from the request history itself, and there is no trainer: [predictive-scaling.md](predictive-scaling.md).
+This is the default engine, `statistical`: [predictive-scaling.md](predictive-scaling.md). The older one, `legacyLstm`,
+has another service, `ml-api` (`ml-engine/api/main.py`), and a **trainer**, a CronJob for each autoscaler
+(`ml-engine/training/`): [legacy-engine.md](legacy-engine.md).
 
 ## One decision
 1. **Reactive:** current request rate (req/min) → `ceil(rate / capacity per replica)`. The capacity is
    `metrics.requests.capacityPerReplica` (or the deprecated `targetRPS`); the forecast and the headroom floor use the same
    value, and there is no default.
-2. **Forecast:** the highest forecast inside the lead window (`leadTimeMinutes`) → replicas; scaled toward `minReplicas`
-   when the forecast's confidence is below 0.7; discarded when its first step exceeds 10× the current rate; limited by an
-   overestimate cap after consecutive forecasts well above the reactive need.
+2. **Forecast:** the highest forecast inside the lead window → replicas. The operator chooses the window: at least ten
+   minutes, and longer when new pods take longer to start. The forecast counts only with `behavior.centralForecast`, on
+   days when it recently paid for itself, and at most `prediction.predictiveExtra` above the reactive need. (The older
+   engine's forecast always counts, with [safeguards of its own](legacy-engine.md#5-how-a-decision-uses-the-forecast).)
 3. **Combine:** `max(forecast, reactive)`, clamped to `[minReplicas, maxReplicas]`.
 4. **Apply:** scale up at once; scale down gradually (5 minutes continuously lower, 2-minute cooldown, then at most
    `max(ceil(10 %), 2)` pods per step, and no step below what a decision of the last 5 minutes asked for within the
@@ -33,7 +34,8 @@ forecasts from the request history itself, and there is no trainer: [predictive-
 ## Signals and units
 - The request rate is in **requests per minute** internally; `capacityPerReplica` (and the deprecated `targetRPS`) in
   the CRD is per second (×60).
-- Forecast steps are anchored at the end of the input window on a 10-minute grid; targets are 10–60 minutes ahead.
+- Forecasts and decisions are made on one grid, a step of one minute by default. The older engine has six steps of ten
+  minutes, 10–60 minutes ahead.
 
 ## Evidence trail
 The ledger (`FORECAST_LOG`) records every forecast attempt (issued, refused, unavailable) and every decision with its

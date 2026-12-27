@@ -7,8 +7,8 @@ import (
 
 // PredictiveAutoscalerSpec defines the desired state of PredictiveAutoscaler
 // +kubebuilder:validation:XValidation:rule="self.minReplicas <= self.maxReplicas",message="minReplicas must not exceed maxReplicas"
-// +kubebuilder:validation:XValidation:rule="!has(self.behavior) || !has(self.behavior.centralForecast) || (has(self.prediction) && has(self.prediction.engine) && self.prediction.engine == 'statistical')",message="behavior.centralForecast needs prediction.engine statistical"
-// +kubebuilder:validation:XValidation:rule="!has(self.behavior) || !has(self.behavior.centralForecast) || (has(self.prediction) && has(self.prediction.sampleIntervalSeconds) && self.prediction.sampleIntervalSeconds <= 120 && has(self.prediction.updateIntervalSeconds) && self.prediction.updateIntervalSeconds <= 120)",message="behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120 (both are 300 when not set)"
+// +kubebuilder:validation:XValidation:rule="!has(self.behavior) || !has(self.behavior.centralForecast) || !has(self.prediction) || !has(self.prediction.engine) || self.prediction.engine == 'statistical'",message="behavior.centralForecast needs prediction.engine statistical (the default)"
+// +kubebuilder:validation:XValidation:rule="!has(self.behavior) || !has(self.behavior.centralForecast) || !has(self.prediction) || ((!has(self.prediction.sampleIntervalSeconds) || self.prediction.sampleIntervalSeconds <= 120) && (!has(self.prediction.updateIntervalSeconds) || self.prediction.updateIntervalSeconds <= 120))",message="behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120 (60 is the default of both, but an autoscaler from before CRD revision 11 has updateIntervalSeconds 300 stored: write 60)"
 type PredictiveAutoscalerSpec struct {
 	// TargetDeployment specifies the deployment to scale
 	TargetDeployment TargetDeployment `json:"targetDeployment"`
@@ -54,9 +54,10 @@ type BehaviorConfig struct {
 	Startup *StartupBehavior `json:"startup,omitempty"`
 
 	// CentralForecast lets the forecast's central value (the window's point peak) raise the decision instead of the
-	// calibrated upper bound, on days for which a replay of the recorded demand says that it pays. It needs prediction.engine
-	// statistical, prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120: the evidence
-	// compares decisions at most 150 seconds apart. Absent: the upper bound and its coverage trust decide, as before.
+	// calibrated upper bound, on days for which a replay of the recorded demand says that it pays. The defaults of spec.prediction
+	// fit it. It is refused with prediction.engine legacyLstm, and with a prediction.sampleIntervalSeconds or
+	// prediction.updateIntervalSeconds above 120: the evidence compares decisions at most 150 seconds apart. Absent: the
+	// upper bound and its coverage trust decide.
 	// +optional
 	CentralForecast *CentralForecastBehavior `json:"centralForecast,omitempty"`
 }
@@ -237,15 +238,19 @@ type ScaleDownBehavior struct {
 	// more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
 	// a start, a leader change, a changed query or a gap in the measurements, nothing is scaled down until it spans the
 	// whole time again.
-	// 0, the default, disables it.
+	// 0 disables it. Default 0.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=3600
 	// +optional
 	DemandMemorySeconds *int32 `json:"demandMemorySeconds,omitempty"`
 }
 
-// DefaultScaleDownHeadroomPercent applies when spec.behavior.scaleDown.headroomPercent is absent.
-const DefaultScaleDownHeadroomPercent int32 = 10
+const (
+	// DefaultScaleDownHeadroomPercent applies when spec.behavior.scaleDown.headroomPercent is absent.
+	DefaultScaleDownHeadroomPercent int32 = 10
+	// DefaultScaleDownDemandMemorySeconds applies when spec.behavior.scaleDown.demandMemorySeconds is absent (0: off).
+	DefaultScaleDownDemandMemorySeconds int32 = 0
+)
 
 // ScaleDownHeadroomPercent is the effective scale-down headroom (the default when the field or a parent is absent).
 func (s PredictiveAutoscalerSpec) ScaleDownHeadroomPercent() int32 {
@@ -263,10 +268,10 @@ func (s PredictiveAutoscalerSpec) CentralForecast() *CentralForecastBehavior {
 	return s.Behavior.CentralForecast
 }
 
-// ScaleDownDemandMemorySeconds is the effective demand memory (0, off, when the field or a parent is absent).
+// ScaleDownDemandMemorySeconds is the effective demand memory (the default when the field or a parent is absent).
 func (s PredictiveAutoscalerSpec) ScaleDownDemandMemorySeconds() int32 {
 	if s.Behavior == nil || s.Behavior.ScaleDown == nil || s.Behavior.ScaleDown.DemandMemorySeconds == nil {
-		return 0
+		return DefaultScaleDownDemandMemorySeconds
 	}
 	return *s.Behavior.ScaleDown.DemandMemorySeconds
 }
@@ -349,8 +354,8 @@ type MemoryMetric struct {
 // +kubebuilder:validation:XValidation:rule="!(has(self.capacityPerReplica) && has(self.targetRPS))",message="set capacityPerReplica or the deprecated targetRPS, not both"
 // +kubebuilder:validation:XValidation:rule="!has(self.capacityPerReplica) || (isQuantity(string(self.capacityPerReplica)) && quantity(string(self.capacityPerReplica)).isGreaterThan(quantity('0')) && quantity(string(self.capacityPerReplica)).compareTo(quantity('1000000')) <= 0)",message="capacityPerReplica must be greater than 0 and at most 1000000 requests per second"
 type RequestsMetric struct {
-	// Enabled indicates if request metrics should be used
-	// +kubebuilder:default=false
+	// Enabled lets engine legacyLstm forecast the request rate; without true it makes no forecast. Only that engine reads it.
+	// The request rate is measured and scales in any case.
 	// +optional
 	Enabled bool `json:"enabled"`
 
@@ -428,7 +433,7 @@ type MetricSourceStatus struct {
 }
 
 // PredictionConfig defines prediction settings
-// +kubebuilder:validation:XValidation:rule="!has(self.engine) || self.engine != 'statistical' || !has(self.historyDays) || self.historyDays >= 2",message="historyDays must be at least 2 with engine statistical (the calibration scale is fitted from residuals one day apart)"
+// +kubebuilder:validation:XValidation:rule="(has(self.engine) && self.engine != 'statistical') || !has(self.historyDays) || self.historyDays >= 2",message="historyDays must be at least 2 with engine statistical (the calibration scale is fitted from residuals one day apart)"
 type PredictionConfig struct {
 	// Enabled turns the forecasting component on or off. When false the operator scales the target from
 	// the reactive request-rate rule only, which makes it a matched reactive-only control for benchmarks.
@@ -436,18 +441,20 @@ type PredictionConfig struct {
 	// +kubebuilder:default=true
 	Enabled *bool `json:"enabled,omitempty"`
 
-	// HorizonMinutes is how far ahead to predict (in minutes)
+	// HorizonMinutes is how far ahead to predict (in minutes), at most 60 with engine statistical
 	// +kubebuilder:default=60
 	// +kubebuilder:validation:Minimum=5
 	HorizonMinutes int32 `json:"horizonMinutes,omitempty"`
 
-	// LeadTimeMinutes is how early to scale before predicted load
+	// LeadTimeMinutes is how early to scale before predicted load with engine legacyLstm. Engine statistical does not use it:
+	// it chooses its lead from spec.behavior.startup and minLeadSeconds.
 	// +kubebuilder:default=15
 	// +kubebuilder:validation:Minimum=1
 	LeadTimeMinutes int32 `json:"leadTimeMinutes,omitempty"`
 
-	// UpdateIntervalSeconds is how often to update predictions
-	// +kubebuilder:default=300
+	// UpdateIntervalSeconds is how often the operator decides, the reactive part included. With engine statistical it is
+	// rounded up to the forecast grid (sampleIntervalSeconds).
+	// +kubebuilder:default=60
 	// +kubebuilder:validation:Minimum=60
 	UpdateIntervalSeconds int32 `json:"updateIntervalSeconds,omitempty"`
 
@@ -554,7 +561,7 @@ type PredictiveAutoscalerStatus struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:shortName=pa
-//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=10"
+//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=11"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-options=Prune=false,Delete=false,ServerSideApply=true"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-wave=-1"
 //+kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.targetDeployment.name"

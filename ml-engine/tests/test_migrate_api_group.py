@@ -337,6 +337,15 @@ def test_plan_refuses_an_unrelated_namesake(tmp_path):
 
 # --- prepare -------------------------------------------------------------------------------------------------------
 
+def test_a_replacement_keeps_the_engine_and_the_lead_of_an_autoscaler_without_prediction(tmp_path):
+    """The operator's own default is 20 minutes; the CRD fills in 15 where prediction is present."""
+    bare = legacy_pa("web-pa", "shop")
+    del bare["spec"]["prediction"]
+    c = Cluster(tmp_path, base_objects(**{k(LEGACY, "shop", "web-pa"): bare}))
+    assert c.plan().returncode == 0 and c.step("prepare").returncode == 0
+    assert c.objects[k(NEW, "shop", "web-pa")]["spec"]["prediction"] == {"engine": "legacyLstm", "leadTimeMinutes": 20}
+
+
 def test_prepare_creates_bound_recommend_replacements(tmp_path):
     marked = legacy_pa("web-pa", "shop", labels={"argocd.argoproj.io/instance": "shop", "app.kubernetes.io/instance": "x",
                                                   "app.kubernetes.io/managed-by": "Helm", "tier": "web"},
@@ -346,7 +355,8 @@ def test_prepare_creates_bound_recommend_replacements(tmp_path):
     p = c.step("prepare")
     assert p.returncode == 0, p.stdout + p.stderr
     new = c.objects[k(NEW, "shop", "web-pa")]
-    assert new["spec"]["mode"] == "Recommend" and new["spec"]["prediction"]["leadTimeMinutes"] == 20
+    assert new["spec"]["mode"] == "Recommend" and new["spec"]["prediction"] == {
+        "horizonMinutes": 60, "leadTimeMinutes": 20, "engine": "legacyLstm"}  # the engine it had: the default is another one now
     ann = new["metadata"]["annotations"]
     assert ann["autoscaling.devkuban.com/migrated-from"] == "shop/web-pa"
     assert ann["autoscaling.devkuban.com/migrated-from-uid"] == "uid-old-shop-web-pa"

@@ -27,18 +27,21 @@ const (
 	// CRDRevisionLabel is the label on the CRD that numbers its schema revision (a kubebuilder marker on the type).
 	CRDRevisionLabel = "autoscaling.devkuban.com/crd-revision"
 	// RequiredCRDRevision is the lowest CRD revision this operator works with.
-	RequiredCRDRevision = 10 // 2: spec.behavior.scaleDown.headroomPercent; 3: spec.metrics.requests.capacityPerReplica;
+	RequiredCRDRevision = 11 // 2: spec.behavior.scaleDown.headroomPercent; 3: spec.metrics.requests.capacityPerReplica;
 	// 4: the forecast contract v2 settings (spec.prediction), spec.behavior.startup and status.prediction;
 	// 5: spec.prediction.families (an older CRD would prune it, silently widening a naive-only autoscaler);
 	// 6: spec.behavior.scaleDown.demandMemorySeconds (an older CRD would prune it, silently switching it off);
 	// 10: spec.behavior.centralForecast and status.centralForecast (an older CRD would prune them: the evidence is in the status, and
-	// a restart would forget it, the outages too). 7 to 9 were steps of it that were never released.
+	// a restart would forget it, the outages too). 7 to 9 were steps of it that were never released;
+	// 11: the default engine is statistical, and one decision every 60 s on a grid of 60 s (an older CRD writes 300 s into
+	// every new autoscaler and refuses spec.behavior.centralForecast without the fields that now have defaults), and
+	// status.prediction.decisionIntervalSeconds
 )
 
 // applyCRD is what to do about an older CRD. --force-conflicts, because Helm created the CRD as another field manager:
 // without it the apply stops on a conflict and changes nothing.
-const applyCRD = "apply this release's CRD, and the operator starts by itself: " +
-	"kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/ (without the repository: " +
+const applyCRD = "read in docs/upgrading.md what has to be done before the new CRD, then apply this release's CRD, and the " +
+	"operator starts by itself: kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/ (without the repository: " +
 	"helm show crds <chart> --version <version> | kubectl apply --server-side --force-conflicts -f -)"
 
 // CRDName is the operator's own CRD.

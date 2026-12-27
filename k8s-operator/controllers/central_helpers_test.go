@@ -105,14 +105,11 @@ func (f *v2Fixture) wantCentral(t *testing.T, when, reason string, today int64) 
 	return st
 }
 
-// setCadence sets the forecast grid (0: not set) and the update interval.
+// setCadence sets the forecast grid and the update interval.
 func setCadence(t *testing.T, f *v2Fixture, grid, update int32) {
 	t.Helper()
 	a := f.pa(t)
-	a.Spec.Prediction.SampleIntervalSeconds, a.Spec.Prediction.UpdateIntervalSeconds = nil, update
-	if grid > 0 {
-		a.Spec.Prediction.SampleIntervalSeconds = &grid
-	}
+	a.Spec.Prediction.SampleIntervalSeconds, a.Spec.Prediction.UpdateIntervalSeconds = &grid, update
 	if err := f.r.Update(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -254,7 +251,7 @@ func historyBinding(t *testing.T) v2Binding {
 	t.Helper()
 	var spec autoscalerv1alpha1.PredictiveAutoscalerSpec
 	if err := json.Unmarshal([]byte(`{"prediction": {"horizonMinutes": 60, "sampleIntervalSeconds": 120, "updateIntervalSeconds": 120,
-		"historyDays": 7, "families": ["seasonalNaive"]}}`), &spec); err != nil {
+		"historyDays": 7, "minLeadSeconds": 0, "families": ["seasonalNaive"]}}`), &spec); err != nil {
 		t.Fatal(err)
 	}
 	s, err := resolveV2Settings(spec)

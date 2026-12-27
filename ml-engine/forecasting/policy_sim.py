@@ -219,6 +219,7 @@ def replay(params: PolicyParams, steps: Sequence[Step], current: int) -> List[De
 # --- the policy of a live autoscaler ------------------------------------------------------------------------------
 
 DEFAULT_HEADROOM_PERCENT = 10            # Go DefaultScaleDownHeadroomPercent
+DEFAULT_DEMAND_MEMORY_S = 0              # Go DefaultScaleDownDemandMemorySeconds
 MAX_DEMAND_MEMORY_S = 3600               # the CRD's maximum of demandMemorySeconds
 DEFAULT_RECONCILE_S, MIN_RECONCILE_S = 60, 30
 MAX_CAPACITY_RPS = 1e6
@@ -284,7 +285,7 @@ def resolve_policy(spec: Mapping, settings, lead) -> Tuple[Optional[PolicyParams
     if not isinstance(headroom, int) or isinstance(headroom, bool) or not 0 <= headroom <= 99:
         return None, "malformed spec.behavior.scaleDown.headroomPercent"
     memory = scale_down.get("demandMemorySeconds")
-    memory = 0 if memory is None else memory
+    memory = DEFAULT_DEMAND_MEMORY_S if memory is None else memory
     if not isinstance(memory, int) or isinstance(memory, bool) or not 0 <= memory <= MAX_DEMAND_MEMORY_S:
         return None, "malformed spec.behavior.scaleDown.demandMemorySeconds"
     return PolicyParams(min_replicas=lo, max_replicas=hi, capacity_rpm=cap, headroom_percent=headroom,

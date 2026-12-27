@@ -28,7 +28,8 @@ DAY, DT, LEAD = 86400, 300, 1200
 QUERY = 'sum(rate(istio_requests_total{destination_workload="web",destination_workload_namespace="shop"}[5m]))'
 SHA = hashlib.sha256(QUERY.encode()).hexdigest()
 T0 = 1_793_923_200 - 1_793_923_200 % DAY + 3 * DAY       # three days of history before the first request
-PREDICTION = {"horizonMinutes": 60, "sampleIntervalSeconds": DT, "historyDays": 2,
+PREDICTION = {"horizonMinutes": 60, "sampleIntervalSeconds": DT, "historyDays": 2, "minLeadSeconds": 0,
+              "families": ["seasonalNaive", "statistical"],
               "calibration": {"minWindows": 16, "maxScores": 64, "minMiscoverageBps": 600}}  # 16: rank needs a >= 1/17
 from api.identity import CLUSTER_WIDE  # noqa: E402
 
@@ -1073,7 +1074,7 @@ def test_observations_from_before_the_settlement_was_part_of_their_name_are_not_
 
 def history_pa(dt=300, lead=1200, days=3):
     pa = pa_object({"horizonMinutes": 60, "sampleIntervalSeconds": dt, "updateIntervalSeconds": dt, "historyDays": days,
-                    "families": ["seasonalNaive"]})
+                    "minLeadSeconds": 0, "families": ["seasonalNaive"]})
     pa["status"]["prediction"]["lead"].update(seconds=lead, startupDelaySeconds=90)
     return pa
 

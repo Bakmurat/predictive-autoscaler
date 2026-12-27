@@ -962,7 +962,7 @@ func TestWhyADemandIsNotReplayed(t *testing.T) {
 		{naive, 9, query, ""},
 		{naive, 28, query, ""},
 		{naive, 8, query, "spec.prediction.historyDays is 8 and a replay needs at least 9: the week that is judged, the day before it and the current one"},
-		{v2Default().Families, 14, query, families},
+		{[]string{"seasonalNaive", "statistical"}, 14, query, families},
 		{[]string{"statistical"}, 14, query, families},
 		{nil, 14, query, families},
 		{naive, 14, query + " offset -1d", `the query uses "offset", which is not known to give for a past time what it gave then`},

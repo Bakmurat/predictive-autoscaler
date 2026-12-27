@@ -235,12 +235,15 @@ def effective_update_interval(value) -> int:
 
 @dataclass(frozen=True)
 class ForecastSettings:
+    """The settings of an autoscaler, and what an absent field means (operator: v2Default in forecast_v2.go; the CRD fills
+    in only engine, horizonMinutes and the two intervals). Every decision, the reactive part included, is made on a step of
+    the grid, so the grid and the update interval are 60 s together."""
     engine: str = "statistical"
-    sample_interval_seconds: int = 300
+    sample_interval_seconds: int = 60
     seasonality: str = "daily"
     history_days: int = 14
     horizon_seconds: int = 3600
-    min_lead_seconds: int = 0                # the lead is never shorter than this (rounded up to the grid)
+    min_lead_seconds: int = 600              # the lead is never shorter than this (rounded up to the grid)
     update_interval_seconds: int = DEFAULT_UPDATE_INTERVAL_SECONDS   # the operator's reconcile period (see below)
     settlement_seconds: int = 120
     outcome_grace_seconds: int = 600
@@ -248,7 +251,7 @@ class ForecastSettings:
     calibration: CalibrationSettings = field(default_factory=CalibrationSettings)
     trust: TrustSettings = field(default_factory=TrustSettings)
     predictive_extra: PredictiveExtraSettings = field(default_factory=PredictiveExtraSettings)
-    families: Tuple[str, ...] = ("seasonalNaive", "statistical")   # sorted; seasonalNaive always present
+    families: Tuple[str, ...] = ("seasonalNaive",)   # sorted; seasonalNaive always present
 
     @property
     def freshness_seconds(self) -> int:
@@ -356,7 +359,7 @@ def resolve_settings(pa: Mapping) -> ForecastSettings:
     history_days = pred.get("historyDays", d.history_days)
     if not _is_int(history_days) or not 1 <= history_days <= MAX_HISTORY_DAYS:
         raise ContractRefused(f"spec.prediction.historyDays must be in 1..{MAX_HISTORY_DAYS}, got {history_days!r}")
-    min_lead = pred.get("minLeadSeconds", d.min_lead_seconds)
+    min_lead = pred.get("minLeadSeconds", min(d.min_lead_seconds, horizon))   # a short horizon alone is no error
     if not _is_int(min_lead) or not 0 <= min_lead <= MAX_HORIZON_SECONDS:
         raise ContractRefused(f"spec.prediction.minLeadSeconds must be in 0..{MAX_HORIZON_SECONDS}, got {min_lead!r}")
     update = effective_update_interval(pred.get("updateIntervalSeconds"))
@@ -459,7 +462,7 @@ def validated_profile(s: ForecastSettings, lead_seconds: int) -> Optional[Valida
     set, the engine, the seasonality, the outcome timing and every calibration and trust setting must be the
     defaults: those are what was qualified, and a monitor with other thresholds is another monitor. The update
     interval is the live object's (resolve_settings): the qualification issued one bound per 60 s grid step, so an
-    object reconciled every 30 s, 300 s (the CRD's default) or anything else is not this profile."""
+    object reconciled every 30 s, 300 s (the CRD's default before revision 10) or anything else is not this profile."""
     d = ForecastSettings()
     if (s.engine, s.seasonality, s.settlement_seconds, s.outcome_grace_seconds, s.calibration, s.trust) != \
             (d.engine, d.seasonality, d.settlement_seconds, d.outcome_grace_seconds, d.calibration, d.trust):

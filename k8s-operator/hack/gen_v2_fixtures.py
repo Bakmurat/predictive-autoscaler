@@ -29,13 +29,18 @@ OUT = os.path.join(ROOT, "k8s-operator", "controllers", "testdata", "v2-contract
 SHA = "b" * 64
 ORIGIN = int(datetime(2026, 11, 6, 12, 0, tzinfo=timezone.utc).timestamp())
 
-# spec.prediction objects, as the API server stores them (the CRD adds enabled/horizonMinutes/leadTimeMinutes/
-# updateIntervalSeconds defaults whenever spec.prediction is present).
-CRD_DEFAULTS = {"enabled": True, "horizonMinutes": 60, "leadTimeMinutes": 15, "updateIntervalSeconds": 300}
+# spec.prediction objects, as the API server stores them (the CRD adds these defaults whenever spec.prediction is present).
+CRD_DEFAULTS = {"enabled": True, "engine": "statistical", "horizonMinutes": 60, "leadTimeMinutes": 15,
+                "updateIntervalSeconds": 60, "sampleIntervalSeconds": 60}
+# What engine statistical meant alone before CRD revision 11, written out: the binding, the leads and the frozen identities
+# below are those of a five-minute grid.
+FIVE_MINUTES = {"engine": "statistical", "sampleIntervalSeconds": 300, "updateIntervalSeconds": 300, "minLeadSeconds": 0,
+                "families": ["seasonalNaive", "statistical"]}
 SETTINGS_CASES = [
     ("absent", None),
     ("crd-defaults", {}),
     ("statistical", {"engine": "statistical"}),
+    ("five-minute-grid", FIVE_MINUTES),
     ("one-minute-grid", {"engine": "statistical", "sampleIntervalSeconds": 60}),
     ("ten-minute-grid-50min", {"engine": "statistical", "sampleIntervalSeconds": 600, "horizonMinutes": 50}),
     ("eight-minute-grid-56min", {"engine": "statistical", "sampleIntervalSeconds": 480, "horizonMinutes": 56}),
@@ -60,9 +65,12 @@ SETTINGS_CASES = [
     ("min-lead-rounded", {"engine": "statistical", "minLeadSeconds": 541}),
     ("min-lead-equals-horizon", {"engine": "statistical", "sampleIntervalSeconds": 60, "horizonMinutes": 10,
                                  "minLeadSeconds": 600}),
+    ("no-min-lead", {"engine": "statistical", "minLeadSeconds": 0}),
+    ("horizon-below-the-default-min-lead", {"engine": "statistical", "horizonMinutes": 5}),
     ("families-reordered", {"engine": "statistical", "families": ["statistical", "seasonalNaive"]}),
     # the operator's update interval is part of the identity: the validated profile's 60 s, the operator's default
-    # for 0 (60 s) and its floor (30 s); every other case carries the CRD's default, 300 s
+    # for 0 (60 s) and its floor (30 s); every other case carries the CRD's default, 60 s. update-60 writes out what the
+    # first three cases leave to the defaults
     ("update-60", {"engine": "statistical", "sampleIntervalSeconds": 60, "families": ["seasonalNaive"],
                    "minLeadSeconds": 600, "updateIntervalSeconds": 60}),
     ("update-zero-is-default", {"engine": "statistical", "updateIntervalSeconds": 0}),
@@ -76,7 +84,7 @@ SETTINGS_CASES = [
     ("families-empty", {"engine": "statistical", "families": []}),
     ("seven-minute-grid", {"engine": "statistical", "sampleIntervalSeconds": 420}),
     ("horizon-too-long", {"engine": "statistical", "horizonMinutes": 70}),
-    ("horizon-not-multiple", {"engine": "statistical", "horizonMinutes": 7}),
+    ("horizon-not-multiple", {"engine": "statistical", "sampleIntervalSeconds": 300, "horizonMinutes": 7}),
     ("lstm-off-grid", {"engine": "legacyLstm", "sampleIntervalSeconds": 300}),
     ("risk-too-high", {"engine": "statistical", "risk": {"miscoverageBps": 3000}}),
     ("rank-infeasible", {"engine": "statistical", "calibration": {"minWindows": 16, "maxScores": 16,
@@ -153,7 +161,7 @@ def settings_cases():
 def evidence_cases():
     out = []
     cadence = [case for case in SETTINGS_CASES if case[0] in ("update-60", "update-120")]
-    for name, pred in SETTINGS_CASES[:8] + cadence:
+    for name, pred in SETTINGS_CASES[:9] + cadence:
         s = c.resolve_settings(pa_with(pred))
         for lead in sorted({s.sample_interval_seconds * 2, s.horizon_seconds}):
             out.append({"settings_case": name, "lead_seconds": lead,
@@ -166,7 +174,7 @@ def evidence_cases():
 def legacy_identity():
     """The frozen pre-change identity, re-derived: the current canonical settings and evidence-key body WITHOUT the
     keys this method added hash to exactly the frozen values, so nothing else moved the identity."""
-    s = c.resolve_settings(pa_with({"engine": "statistical"}))
+    s = c.resolve_settings(pa_with(FIVE_MINUTES))
     # Trust policy v1: today's identity without what v2 added (two trust keys, the minimum lead), under v1's name
     # and rolling budget.
     canon = s.canonical()
@@ -231,7 +239,7 @@ def lead_cases():
     auto = [{"startup": d, "decision_interval": dt, "allowance": a, "interval": dt, "min_lead": m,
              "lead": c.automatic_lead_seconds(d, dt, a, dt, m)}
             for d in (0, 1, 59, 60, 420, 899) for dt in (60, 300, 600) for a in (0, 15, 30) for m in (0, 541, 600, 3600)]
-    settings = c.resolve_settings(pa_with({"engine": "statistical"}))
+    settings = c.resolve_settings(pa_with(FIVE_MINUTES))
     checks = []
     base = {"seconds": 1200, "startupDelaySeconds": 420, "actuationAllowanceSeconds": 30, "method": "measured",
             "sampleCount": 25, "observedGeneration": 3}
@@ -242,8 +250,8 @@ def lead_cases():
                 ("exactly-covers", {"seconds": 900, "startupDelaySeconds": 570})]
     for name, upd in variants:
         lead = {**base, **upd}
-        sel, why = c.resolve_lead(pa_with({"engine": "statistical"}, lead), settings, 3)
-        checks.append({"name": name, "settings": "statistical", "lead": lead, "valid": sel is not None, "why": why})
+        sel, why = c.resolve_lead(pa_with(FIVE_MINUTES, lead), settings, 3)
+        checks.append({"name": name, "settings": "five-minute-grid", "lead": lead, "valid": sel is not None, "why": why})
     # The validated profile's settings: a published lead below the configured minimum is refused.
     profile = dict(next(p for n, p in SETTINGS_CASES if n == "min-lead-600"))
     profile_settings = c.resolve_settings(pa_with(profile))
@@ -255,8 +263,8 @@ def lead_cases():
         checks.append({"name": name, "settings": "min-lead-600", "lead": lead, "valid": sel is not None, "why": why})
     missing = dict(base)
     missing.pop("sampleCount")
-    sel, why = c.resolve_lead(pa_with({"engine": "statistical"}, missing), settings, 3)
-    checks.append({"name": "missing-key", "settings": "statistical", "lead": missing, "valid": sel is not None,
+    sel, why = c.resolve_lead(pa_with(FIVE_MINUTES, missing), settings, 3)
+    checks.append({"name": "missing-key", "settings": "five-minute-grid", "lead": missing, "valid": sel is not None,
                    "why": why})
     windows = []
     for dt, lead_s, d, a in ((300, 1200, 420, 30), (60, 600, 120, 15), (600, 3600, 900, 0), (300, 900, 570, 30)):
@@ -269,7 +277,7 @@ def lead_cases():
 
 
 def binding_and_response(eligible=True):
-    settings = c.resolve_settings(pa_with({"engine": "statistical"}))
+    settings = c.resolve_settings(pa_with(FIVE_MINUTES))
     lead = c.LeadSelection(1200, 420, 30, "measured", 25, 3)
     bound = c.BoundRequest(autoscaler_namespace="shop", autoscaler_name="web-pa", signal=SIGNAL, settings=settings,
                            settings_sha256=settings.fingerprint(), decision_origin=ORIGIN, lead=lead, lead_problem="")

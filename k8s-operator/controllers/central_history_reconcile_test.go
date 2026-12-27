@@ -1013,6 +1013,27 @@ func TestEveryStatusWriteHasAnEnd(t *testing.T) {
 			t.Errorf("%s: %d writes, %+v, %v", what, writes, res, err)
 		}
 	}
+
+	// So has the one of a reconcile that ends before a decision: there is no target.
+	f, _ := recordingHarness(t, autoscalerv1alpha1.ModeActive, fewDays)
+	if err := f.r.Delete(context.Background(), targetOf(t, f)); err != nil {
+		t.Fatal(err)
+	}
+	writes := 0
+	wrapClient(f.r, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, _ client.Client, _ string, _ client.Object, _ ...client.SubResourceUpdateOption) error {
+		writes++
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Second):
+			t.Error("no target: the write has no end")
+			return nil
+		}
+	}})
+	f.at(10)
+	if _, err := f.r.Reconcile(context.Background(), f.req); writes != 1 || !errors.Is(err, context.DeadlineExceeded) {
+		t.Errorf("no target: %d writes, %v", writes, err)
+	}
 }
 
 // The clock is ahead over midnight, and the replay of the next day lets the forecast in. It is put right while a decision reads the target's scale. Then the pods that
@@ -1553,7 +1574,9 @@ func TestNoHistoryIsAskedForThatCannotBeReplayed(t *testing.T) {
 		edit func(*autoscalerv1alpha1.PredictiveAutoscaler)
 		why  string
 	}{
-		"both families": {func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Prediction.Families = nil },
+		"both families": {func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			a.Spec.Prediction.Families = []string{"seasonalNaive", "statistical"}
+		},
 			"only the seasonal-naive forecast can be replayed: set spec.prediction.families to [seasonalNaive]"},
 		"too few days": {func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Prediction.HistoryDays = &eight },
 			"spec.prediction.historyDays is 8 and a replay needs at least 9: the week that is judged, the day before it and the current one"},

@@ -361,7 +361,7 @@ func TestV2PublishedLeadCarriesEveryKey(t *testing.T) {
 
 func fixtureBinding(t *testing.T, f *v2Fixtures) v2Binding {
 	b := f.Responses.Binding
-	s := fixtureSettings(t, f, "statistical")
+	s := fixtureSettings(t, f, "five-minute-grid")
 	if s.fingerprint() != b.SettingsSHA256 || s.MiscoverageBps != b.NominalMiscoverageBps || s.SampleIntervalSeconds != b.SampleIntervalSeconds {
 		t.Fatal("the fixture binding's settings differ")
 	}
@@ -498,13 +498,13 @@ func TestV2PredictiveReplicasCap(t *testing.T) {
 	}
 }
 
-func TestV2SelectionNeedsTheStatisticalEngine(t *testing.T) {
+func TestV2SelectionTakesEveryEngineButTheLegacyOne(t *testing.T) {
 	off := false
 	for _, c := range []struct {
 		pred autoscalerv1alpha1.PredictionConfig
 		want bool
 	}{
-		{autoscalerv1alpha1.PredictionConfig{}, false},
+		{autoscalerv1alpha1.PredictionConfig{}, true}, // the API server fills in the default only where spec.prediction is set
 		{autoscalerv1alpha1.PredictionConfig{ForecastV2Settings: autoscalerv1alpha1.ForecastV2Settings{Engine: "legacyLstm"}}, false},
 		{autoscalerv1alpha1.PredictionConfig{ForecastV2Settings: autoscalerv1alpha1.ForecastV2Settings{Engine: "statistical"}}, true},
 		{autoscalerv1alpha1.PredictionConfig{Enabled: &off, ForecastV2Settings: autoscalerv1alpha1.ForecastV2Settings{Engine: "statistical"}}, false},

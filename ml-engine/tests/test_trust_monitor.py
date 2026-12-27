@@ -279,8 +279,8 @@ def test_only_the_validated_profile_is_on_the_allowlist():
                   {"trust": {"acuteConsecutiveMisses": 6}}, {"trust": {"minShadowHours": 24}},
                   {"calibration": {"etaBps": 25}}, {"settlementSeconds": 60}, {"outcomeGraceSeconds": 300}):
         assert c.validated_profile(profile_settings(**other), 600) is None, other
-    default = c.resolve_settings({"spec": {"prediction": {}}})               # 300 s grid, both families
-    assert all(c.validated_profile(default, lead) is None for lead in (600, 1200))
+    default = c.resolve_settings({"spec": {"prediction": {}}})               # the defaults are this profile
+    assert c.validated_profile(default, 600) is c.VALIDATED_PROFILES[0] and c.validated_profile(default, 1200) is None
     assert (Q.GRID, Q.LEAD, Q.NOMINAL_BPS, Q.FAMILIES) == (60, 600, 1000, 1)  # what the qualification job measures
 
 
@@ -294,7 +294,7 @@ def test_the_update_interval_is_part_of_the_validated_profile_and_of_the_identit
     assert base.canonical()["settings"]["update_interval_seconds"] == 60
     sig = c.bind_request(svc_helpers.body(svc_helpers.T0), svc_helpers.Reader(),
                          watch=CLUSTER_WIDE, now_ms=svc_helpers.T0 * 1000 + 10_000).signal
-    # 300 is what the CRD writes into every object that does not set it; 10 is raised to the operator's floor.
+    # 300 is what the CRD wrote into every object that did not set it, until revision 11; 10 is raised to the operator's floor.
     for configured, effective in ((30, 30), (10, 30), (61, 61), (120, 120), (300, 300), (3600, 3600)):
         s = profile_settings(updateIntervalSeconds=configured)
         assert s.update_interval_seconds == effective, configured
@@ -336,7 +336,7 @@ def test_the_lead_is_never_below_the_configured_minimum():
     s = profile_settings()
     assert (s.min_lead_seconds, c.minimum_lead_seconds(s)) == (600, 600)
     assert c.minimum_lead_seconds(profile_settings(minLeadSeconds=541)) == 600
-    assert c.resolve_settings({"spec": {"prediction": {}}}).min_lead_seconds == 0
+    assert c.resolve_settings({"spec": {"prediction": {}}}).min_lead_seconds == 600
     for bad in (-1, 3601, 1.5, "600", True):
         with pytest.raises(c.ContractRefused, match="minLeadSeconds"):
             profile_settings(minLeadSeconds=bad)

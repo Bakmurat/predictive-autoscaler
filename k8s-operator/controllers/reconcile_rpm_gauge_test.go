@@ -71,7 +71,7 @@ func rpmGaugeReconciler(t *testing.T) (*PredictiveAutoscalerReconciler, *autosca
 			MinReplicas:      1, MaxReplicas: 12,
 			Mode:       autoscalerv1alpha1.ModeActive, // these tests exercise scaling (Recommend is the default)
 			Metrics:    autoscalerv1alpha1.MetricsConfig{Requests: &autoscalerv1alpha1.RequestsMetric{TargetRPS: 10}},
-			Prediction: autoscalerv1alpha1.PredictionConfig{HorizonMinutes: 60, LeadTimeMinutes: 20},
+			Prediction: legacyPrediction(),
 		},
 	}
 	replicas := int32(1)

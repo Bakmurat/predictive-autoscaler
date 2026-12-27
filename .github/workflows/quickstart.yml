@@ -48,11 +48,12 @@ jobs:
       - name: build the images from this commit
         run: |
           docker build -q -t pa-quickstart/operator:ci k8s-operator
+          docker build -q -t pa-quickstart/forecaster:ci -f ml-engine/Dockerfile.statistical ml-engine
           docker build -q -t pa-quickstart/ml-api:ci ml-engine
       - name: fresh install, real request telemetry, activation and stop
         env:
           OPERATOR_IMAGE: pa-quickstart/operator:ci
-          FORECASTER_IMAGE: pa-quickstart/ml-api:ci
+          FORECASTER_IMAGE: pa-quickstart/forecaster:ci
           PA_QUICKSTART_STATE: ${{ runner.temp }}/pa-real
         run: |
           quickstart/kind.sh up
@@ -73,7 +74,7 @@ jobs:
           cp -a "$PA_QUICKSTART_STATE" "${PA_QUICKSTART_STATE}-offline"
           echo unavailable > "${PA_QUICKSTART_STATE}-offline/kubeconfig"
           PA_QUICKSTART_STATE="${PA_QUICKSTART_STATE}-offline" quickstart/kind.sh down
-      - name: explicit synthetic history, training, fresh forecast and activation
+      - name: "the older engine: synthetic history, training, fresh forecast and activation"
         env:
           OPERATOR_IMAGE: pa-quickstart/operator:ci
           FORECASTER_IMAGE: pa-quickstart/ml-api:ci

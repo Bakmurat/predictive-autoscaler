@@ -32,9 +32,15 @@ func testAutoscaler() *autoscalerv1alpha1.PredictiveAutoscaler {
 			Metrics: autoscalerv1alpha1.MetricsConfig{
 				Requests: &autoscalerv1alpha1.RequestsMetric{Enabled: true, TargetRPS: 30},
 			},
-			Prediction: autoscalerv1alpha1.PredictionConfig{HorizonMinutes: 60, LeadTimeMinutes: 20},
+			Prediction: legacyPrediction(),
 		},
 	}
+}
+
+// legacyPrediction selects the older engine, whose forecasts come over POST /predict (the v1 path).
+func legacyPrediction() autoscalerv1alpha1.PredictionConfig {
+	return autoscalerv1alpha1.PredictionConfig{HorizonMinutes: 60, LeadTimeMinutes: 20,
+		ForecastV2Settings: autoscalerv1alpha1.ForecastV2Settings{Engine: autoscalerv1alpha1.EngineLegacyLSTM}}
 }
 
 // TestNullPredictionDecodesAsZero documents WHY the API must never serve a null step. It is a

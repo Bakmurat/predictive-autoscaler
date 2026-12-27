@@ -12,8 +12,8 @@
  "calibration_method": "normalized-window-score/two-part-scale/v1",
  "evidence": [
   {
-   "evidence_key": "2c2942256b4209e909a9d9f067541791314aafd7118be46ee2d3d081180e0850",
-   "lead_seconds": 600,
+   "evidence_key": "876e35286b452513afd89894f3bd9d82d533da8d8f2c5df57eabe251233bff2d",
+   "lead_seconds": 120,
    "settings_case": "absent",
    "signal": {
     "autoscaler_uid": "pa-uid",
@@ -22,9 +22,49 @@
    }
   },
   {
-   "evidence_key": "b56d34e54d6ca5173f2a133e0e4be765ec3a4fe1d582a936291a1b60f1020e8a",
+   "evidence_key": "8d30408a0408fa275fed3ff2f47c012b33f70ad86c9897300970681661160f05",
    "lead_seconds": 3600,
    "settings_case": "absent",
+   "signal": {
+    "autoscaler_uid": "pa-uid",
+    "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "target_uid": "dep-uid"
+   }
+  },
+  {
+   "evidence_key": "876e35286b452513afd89894f3bd9d82d533da8d8f2c5df57eabe251233bff2d",
+   "lead_seconds": 120,
+   "settings_case": "crd-defaults",
+   "signal": {
+    "autoscaler_uid": "pa-uid",
+    "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "target_uid": "dep-uid"
+   }
+  },
+  {
+   "evidence_key": "8d30408a0408fa275fed3ff2f47c012b33f70ad86c9897300970681661160f05",
+   "lead_seconds": 3600,
+   "settings_case": "crd-defaults",
+   "signal": {
+    "autoscaler_uid": "pa-uid",
+    "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "target_uid": "dep-uid"
+   }
+  },
+  {
+   "evidence_key": "876e35286b452513afd89894f3bd9d82d533da8d8f2c5df57eabe251233bff2d",
+   "lead_seconds": 120,
+   "settings_case": "statistical",
+   "signal": {
+    "autoscaler_uid": "pa-uid",
+    "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "target_uid": "dep-uid"
+   }
+  },
+  {
+   "evidence_key": "8d30408a0408fa275fed3ff2f47c012b33f70ad86c9897300970681661160f05",
+   "lead_seconds": 3600,
+   "settings_case": "statistical",
    "signal": {
     "autoscaler_uid": "pa-uid",
     "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -34,7 +74,7 @@
   {
    "evidence_key": "87074f7eb1ab5816a58a1ba30f80d199fdc4d0ed2527f0d3be941d9bc352d6aa",
    "lead_seconds": 600,
-   "settings_case": "crd-defaults",
+   "settings_case": "five-minute-grid",
    "signal": {
     "autoscaler_uid": "pa-uid",
     "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -44,7 +84,7 @@
   {
    "evidence_key": "692162d6635647c0bc304fc9dba30585285ab481cde9b513ff65e8aaf8892b07",
    "lead_seconds": 3600,
-   "settings_case": "crd-defaults",
+   "settings_case": "five-minute-grid",
    "signal": {
     "autoscaler_uid": "pa-uid",
     "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -52,27 +92,7 @@
    }
   },
   {
-   "evidence_key": "87074f7eb1ab5816a58a1ba30f80d199fdc4d0ed2527f0d3be941d9bc352d6aa",
-   "lead_seconds": 600,
-   "settings_case": "statistical",
-   "signal": {
-    "autoscaler_uid": "pa-uid",
-    "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "target_uid": "dep-uid"
-   }
-  },
-  {
-   "evidence_key": "692162d6635647c0bc304fc9dba30585285ab481cde9b513ff65e8aaf8892b07",
-   "lead_seconds": 3600,
-   "settings_case": "statistical",
-   "signal": {
-    "autoscaler_uid": "pa-uid",
-    "query_sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
-    "target_uid": "dep-uid"
-   }
-  },
-  {
-   "evidence_key": "9d7119541f9e080eb492adf4b776001420b048e72a496966257f387de0ea1687",
+   "evidence_key": "876e35286b452513afd89894f3bd9d82d533da8d8f2c5df57eabe251233bff2d",
    "lead_seconds": 120,
    "settings_case": "one-minute-grid",
    "signal": {
@@ -82,7 +102,7 @@
    }
   },
   {
-   "evidence_key": "35cbd73b44742842ab840605ff2de30a80ac4bbc2a379dcfbeec090b6fa10c9c",
+   "evidence_key": "8d30408a0408fa275fed3ff2f47c012b33f70ad86c9897300970681661160f05",
    "lead_seconds": 3600,
    "settings_case": "one-minute-grid",
    "signal": {
@@ -92,7 +112,7 @@
    }
   },
   {
-   "evidence_key": "a2f90bc1c752ac8a78a6f9358d403e10af186d9653a8b0c9c30a2ed0ec155b1a",
+   "evidence_key": "27aee2a57bd5b7fa5962caf2d9f5c883515f4e70f6475f8734fbb855dc5ef7c9",
    "lead_seconds": 1200,
    "settings_case": "ten-minute-grid-50min",
    "signal": {
@@ -102,7 +122,7 @@
    }
   },
   {
-   "evidence_key": "a4d1bcf0fd22680ab1e6c787b90cf90ba85a7785ff81897860f351cdc0d98ae2",
+   "evidence_key": "7c16132564a7b0c8a15bf672afe1d3ee8f3257f9cb13026d724d44feb6fcfa5c",
    "lead_seconds": 3000,
    "settings_case": "ten-minute-grid-50min",
    "signal": {
@@ -112,7 +132,7 @@
    }
   },
   {
-   "evidence_key": "5c84b5e9da111da781076bdbeec0fc42d8c4e9d69ca6045fd8b35c27ae14b0d3",
+   "evidence_key": "8450d044c1c2bd1bcd920a885290c237712febd82ebe61793464c1f5cbf9e874",
    "lead_seconds": 960,
    "settings_case": "eight-minute-grid-56min",
    "signal": {
@@ -122,7 +142,7 @@
    }
   },
   {
-   "evidence_key": "2c7e3ee22fcb92ee0b271052224b435a39c5a9db756c18316578dc4d15ffa1af",
+   "evidence_key": "ff4b7a22d246ab85b93332c5e12ecf3a6f71597f97fbe187e7ad89c57e69e08c",
    "lead_seconds": 3360,
    "settings_case": "eight-minute-grid-56min",
    "signal": {
@@ -132,7 +152,7 @@
    }
   },
   {
-   "evidence_key": "e2d098667ed5292cca1a164a94e9513eda796b8af890baea0b17241497176277",
+   "evidence_key": "d58b5861803205da186ffbe847b3600a4ac77b51c4472396cd926dd871e312d3",
    "lead_seconds": 1200,
    "settings_case": "legacy-lstm",
    "signal": {
@@ -142,7 +162,7 @@
    }
   },
   {
-   "evidence_key": "660f79753623ee99f44ac9d0432fa7cd266164aef0bce994ecbdebb043f03a6c",
+   "evidence_key": "2d0b6cb2598f57c557cb2601d8e299cc08274bd0b96f7c8c9f1b1150e367c0b1",
    "lead_seconds": 3600,
    "settings_case": "legacy-lstm",
    "signal": {
@@ -152,7 +172,7 @@
    }
   },
   {
-   "evidence_key": "34df5dbc3b885a5bdc9c1cb6b60030e51ac6f1da234d00931edb2bcc9488b4e8",
+   "evidence_key": "58838bac9c431fe8696f90c4bf40938cabd83407c7b0c8c8d52bbaf0b37fa478",
    "lead_seconds": 1200,
    "settings_case": "legacy-lstm-history-one-day",
    "signal": {
@@ -162,7 +182,7 @@
    }
   },
   {
-   "evidence_key": "141c3c4e1228c2c3852cfad67f4a28e0e1f265c32aed662365428592b5a33bc3",
+   "evidence_key": "36aa9fa41709e046b5635413abf967e5ccd18b79675ebf8e6d14b13d4b2b65ae",
    "lead_seconds": 3600,
    "settings_case": "legacy-lstm-history-one-day",
    "signal": {
@@ -192,8 +212,8 @@
    }
   },
   {
-   "evidence_key": "f449184a48b2666b5bef2dd602f96937f6cef5af76335db8c318f9a463a621f9",
-   "lead_seconds": 600,
+   "evidence_key": "f793d926264ca9027148bb8172ae34fc00fefd821470e033ac2c30337e6a68ba",
+   "lead_seconds": 120,
    "settings_case": "update-120",
    "signal": {
     "autoscaler_uid": "pa-uid",
@@ -202,7 +222,7 @@
    }
   },
   {
-   "evidence_key": "25aca5c763342400256fcaf8cc2042692681e8fea22977915f5a142e627e3128",
+   "evidence_key": "147d676437427ccf57ccb0001ff6ba437c2baf62f27775222c8e8428f8cc28f4",
    "lead_seconds": 3600,
    "settings_case": "update-120",
    "signal": {
@@ -1957,7 +1977,7 @@
      "startupDelaySeconds": 420
     },
     "name": "valid",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": true,
     "why": ""
    },
@@ -1971,7 +1991,7 @@
      "startupDelaySeconds": 420
     },
     "name": "other-generation",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": false,
     "why": "the lead was selected for generation 2, the object is at 3"
    },
@@ -1985,7 +2005,7 @@
      "startupDelaySeconds": 420
     },
     "name": "off-grid",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": false,
     "why": "the lead must be a positive multiple of the cadence within the horizon"
    },
@@ -1999,7 +2019,7 @@
      "startupDelaySeconds": 420
     },
     "name": "beyond-horizon",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": false,
     "why": "the lead must be a positive multiple of the cadence within the horizon"
    },
@@ -2013,7 +2033,7 @@
      "startupDelaySeconds": 420
     },
     "name": "does-not-cover",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": false,
     "why": "the lead does not cover startup delay + decision interval + actuation allowance"
    },
@@ -2027,7 +2047,7 @@
      "startupDelaySeconds": 420
     },
     "name": "unknown-method",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": false,
     "why": "lead method 'guessed' is unknown"
    },
@@ -2041,7 +2061,7 @@
      "startupDelaySeconds": 420
     },
     "name": "negative",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": false,
     "why": "lead fields must be non-negative integers"
    },
@@ -2055,7 +2075,7 @@
      "startupDelaySeconds": 420
     },
     "name": "configured",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": true,
     "why": ""
    },
@@ -2069,7 +2089,7 @@
      "startupDelaySeconds": 570
     },
     "name": "exactly-covers",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": true,
     "why": ""
    },
@@ -2124,7 +2144,7 @@
      "startupDelaySeconds": 420
     },
     "name": "missing-key",
-    "settings": "statistical",
+    "settings": "five-minute-grid",
     "valid": false,
     "why": "status.prediction.lead is malformed"
    }
@@ -5117,40 +5137,62 @@
  },
  "settings": [
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
-   "fingerprint": "4f19f7f9e0ef15e7cfe33b058051ec8e39706cfa89cdf3b110c8fc07b132aaec",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "974a8b35611cf1c6b2f341d0b86f2d93ed935999eb93090e194cc34ffb8f6840",
    "name": "absent",
    "prediction": null,
-   "steps": 12
+   "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "473d4574818138dd53c0ead04300426aea96e60f591c8c6f2fadbd50abf1d4f6",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "974a8b35611cf1c6b2f341d0b86f2d93ed935999eb93090e194cc34ffb8f6840",
    "name": "crd-defaults",
    "prediction": {
     "enabled": true,
+    "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
-   "steps": 12
+   "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "473d4574818138dd53c0ead04300426aea96e60f591c8c6f2fadbd50abf1d4f6",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "974a8b35611cf1c6b2f341d0b86f2d93ed935999eb93090e194cc34ffb8f6840",
    "name": "statistical",
    "prediction": {
     "enabled": true,
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
+   },
+   "steps": 60
+  },
+  {
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
+   "fingerprint": "473d4574818138dd53c0ead04300426aea96e60f591c8c6f2fadbd50abf1d4f6",
+   "name": "five-minute-grid",
+   "prediction": {
+    "enabled": true,
+    "engine": "statistical",
+    "families": [
+     "seasonalNaive",
+     "statistical"
+    ],
+    "horizonMinutes": 60,
+    "leadTimeMinutes": 15,
+    "minLeadSeconds": 0,
+    "sampleIntervalSeconds": 300,
     "updateIntervalSeconds": 300
    },
    "steps": 12
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "bfee7444df1527d8369d93d66fb9be0d89680a9fd233b2f0348b27aa747952c0",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "974a8b35611cf1c6b2f341d0b86f2d93ed935999eb93090e194cc34ffb8f6840",
    "name": "one-minute-grid",
    "prediction": {
     "enabled": true,
@@ -5158,13 +5200,13 @@
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
     "sampleIntervalSeconds": 60,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3000,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":600,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "1c4633beef297dca5f9a979ecd9ef59f9bbae4e6db408110af9f6f9d32906068",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3000,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":600,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "d4f4da730b3c53e237c360d8bc0a04498fcf3f334d7e14285d00f0e3080f4cad",
    "name": "ten-minute-grid-50min",
    "prediction": {
     "enabled": true,
@@ -5172,13 +5214,13 @@
     "horizonMinutes": 50,
     "leadTimeMinutes": 15,
     "sampleIntervalSeconds": 600,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "steps": 5
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3360,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":480,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "6069c0962b85d297395ff35eacc205e121489ce18d2deea9ab5195cfead53154",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3360,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":480,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "101f8bf5169104a54489b5f4c6bcf8bcb3a4c5ed3aa349edba556fce90d9cd48",
    "name": "eight-minute-grid-56min",
    "prediction": {
     "enabled": true,
@@ -5186,13 +5228,13 @@
     "horizonMinutes": 56,
     "leadTimeMinutes": 15,
     "sampleIntervalSeconds": 480,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "steps": 7
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"legacyLstm\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":600,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "25eb6fde4fd67f5e491804831ad207854c0a614f347ecdfa9083b55f2e3ecfb0",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"legacyLstm\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":600,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "dd6a1aeced273a21d03a9a04b6af9f0d37545aa09c6c49a25aa2139c2fcbc63d",
    "name": "legacy-lstm",
    "prediction": {
     "enabled": true,
@@ -5200,13 +5242,13 @@
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
     "sampleIntervalSeconds": 600,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "steps": 6
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"legacyLstm\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":1,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":600,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "c26bf8eb43a94a65d4f45c8c5aee3413104aa1368516c9265092a4deb3394c91",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"legacyLstm\",\"families\":[\"seasonalNaive\"],\"history_days\":1,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":600,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "b046ca2cbaa39f3231b631d5c062351f6ad2cfc2b82fa72a96b48d145e47f552",
    "name": "legacy-lstm-history-one-day",
    "prediction": {
     "enabled": true,
@@ -5215,13 +5257,13 @@
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
     "sampleIntervalSeconds": 600,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "steps": 6
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":25,\"max_miscoverage_bps\":2000,\"max_scores\":600,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":50,\"min_windows\":200,\"retention_days\":10,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":21,\"horizon_seconds\":2400,\"min_lead_seconds\":0,\"outcome_grace_seconds\":900,\"predictive_extra\":{\"max_percent\":25,\"max_replicas\":0},\"risk\":{\"miscoverage_bps\":500},\"sample_interval_seconds\":120,\"seasonality\":\"daily\",\"settlement_seconds\":90,\"trust\":{\"acute_consecutive_misses\":4,\"acute_recent_windows\":40,\"challenger_cost_ratio_bps\":10100,\"challenger_exit_loss_ratio_bps\":10500,\"challenger_loss_ratio_bps\":9000,\"challenger_min_hours\":60,\"challenger_min_pairs\":70,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":300,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":6,\"min_availability_bps\":9000,\"min_prospective_windows\":80,\"min_shadow_hours\":72,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":12,\"repromotion_windows\":20,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":30},\"update_interval_seconds\":300}}",
-   "fingerprint": "d6e78a7f44bbd0b73b275477d3a92257fd70d47b38202b1e9b850b0cfff8d3a8",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":25,\"max_miscoverage_bps\":2000,\"max_scores\":600,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":50,\"min_windows\":200,\"retention_days\":10,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":21,\"horizon_seconds\":2400,\"min_lead_seconds\":600,\"outcome_grace_seconds\":900,\"predictive_extra\":{\"max_percent\":25,\"max_replicas\":0},\"risk\":{\"miscoverage_bps\":500},\"sample_interval_seconds\":120,\"seasonality\":\"daily\",\"settlement_seconds\":90,\"trust\":{\"acute_consecutive_misses\":4,\"acute_recent_windows\":40,\"challenger_cost_ratio_bps\":10100,\"challenger_exit_loss_ratio_bps\":10500,\"challenger_loss_ratio_bps\":9000,\"challenger_min_hours\":60,\"challenger_min_pairs\":70,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":300,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":6,\"min_availability_bps\":9000,\"min_prospective_windows\":80,\"min_shadow_hours\":72,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":12,\"repromotion_windows\":20,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":30},\"update_interval_seconds\":60}}",
+   "fingerprint": "53befd2ac08e671bcb5ad958078864374893e7454cacc06f21693f951486cf9e",
    "name": "everything",
    "prediction": {
     "calibration": {
@@ -5265,13 +5307,13 @@
      "repromotionWindows": 20,
      "worstDayMinOutcomes": 30
     },
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "steps": 20
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "7244717520909c9be332d5468bd21e0f6be3c30b24f7fa0cd16350a1dae9687e",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "974a8b35611cf1c6b2f341d0b86f2d93ed935999eb93090e194cc34ffb8f6840",
    "name": "naive-only",
    "prediction": {
     "enabled": true,
@@ -5281,13 +5323,14 @@
     ],
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
-   "steps": 12
+   "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "46f3ced7b2b792b660b354307f71cd050a399b463b435d91bd471209a36ae71b",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "974a8b35611cf1c6b2f341d0b86f2d93ed935999eb93090e194cc34ffb8f6840",
    "name": "min-lead-600",
    "prediction": {
     "enabled": true,
@@ -5299,13 +5342,13 @@
     "leadTimeMinutes": 15,
     "minLeadSeconds": 600,
     "sampleIntervalSeconds": 60,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":541,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "7f30b18c18e7eaf20e67d25707edbd7f9d3cdaa8c499e2592424b4c5ea0ba5bd",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":541,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "c2aa53962e1bee5d09b0397b84157dd848c06a68fe485de96b5ea02288203deb",
    "name": "min-lead-rounded",
    "prediction": {
     "enabled": true,
@@ -5313,13 +5356,14 @@
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
     "minLeadSeconds": 541,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
-   "steps": 12
+   "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "ad5fcee0adb314ca6e6bc0e9d05a23d0a469d43b2d9d73a049a344c91dc703c4",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "950f02a3f8545f9569e86b35a5d4bf4d1cd7e4840167e0cdfb4ed8133a26e410",
    "name": "min-lead-equals-horizon",
    "prediction": {
     "enabled": true,
@@ -5328,13 +5372,42 @@
     "leadTimeMinutes": 15,
     "minLeadSeconds": 600,
     "sampleIntervalSeconds": 60,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "steps": 10
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":300}}",
-   "fingerprint": "473d4574818138dd53c0ead04300426aea96e60f591c8c6f2fadbd50abf1d4f6",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "32eead4141388ab12f783a5ccf9c1d25b94140ea41b7a7658ba319c29c4acd69",
+   "name": "no-min-lead",
+   "prediction": {
+    "enabled": true,
+    "engine": "statistical",
+    "horizonMinutes": 60,
+    "leadTimeMinutes": 15,
+    "minLeadSeconds": 0,
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
+   },
+   "steps": 60
+  },
+  {
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":300,\"min_lead_seconds\":300,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "0f574b76bed96b7ff4d57a90c52597b9115dbee776e75048762238757dd60a8d",
+   "name": "horizon-below-the-default-min-lead",
+   "prediction": {
+    "enabled": true,
+    "engine": "statistical",
+    "horizonMinutes": 5,
+    "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
+   },
+   "steps": 5
+  },
+  {
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "37a2f129886e06c05e185ea67d3e5552a321b544293bc550efa7681224dfef6e",
    "name": "families-reordered",
    "prediction": {
     "enabled": true,
@@ -5345,9 +5418,10 @@
     ],
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
-   "steps": 12
+   "steps": 60
   },
   {
    "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
@@ -5368,43 +5442,46 @@
    "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
-   "fingerprint": "4f19f7f9e0ef15e7cfe33b058051ec8e39706cfa89cdf3b110c8fc07b132aaec",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":60}}",
+   "fingerprint": "974a8b35611cf1c6b2f341d0b86f2d93ed935999eb93090e194cc34ffb8f6840",
    "name": "update-zero-is-default",
    "prediction": {
     "enabled": true,
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
     "updateIntervalSeconds": 0
    },
-   "steps": 12
+   "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":30}}",
-   "fingerprint": "96edebae31a5ea2b403df4d68a91736a2c01be3b4a28e58d8f2506d47aad4bec",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":30}}",
+   "fingerprint": "39c8136d464553ec57d81692ff6b8157a9cfacc7d8bbb99e4ad25cd8bf0f8d28",
    "name": "update-below-floor",
    "prediction": {
     "enabled": true,
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
     "updateIntervalSeconds": 10
    },
-   "steps": 12
+   "steps": 60
   },
   {
-   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\",\"statistical\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":0,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":300,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":120}}",
-   "fingerprint": "ad7bc2d8b465f6be960fd52934092d586b4a7d26dbdc2c97c0e8565154d90184",
+   "canonical": "{\"schema\":\"forecast-settings/v1\",\"settings\":{\"calibration\":{\"eta_bps\":50,\"max_miscoverage_bps\":2500,\"max_scores\":512,\"method\":\"normalized-window-score/two-part-scale/v1\",\"min_miscoverage_bps\":100,\"min_windows\":128,\"retention_days\":7,\"scale_bins\":8,\"scale_floor_bps\":500,\"scale_min_season_bps\":8000},\"engine\":\"statistical\",\"families\":[\"seasonalNaive\"],\"history_days\":14,\"horizon_seconds\":3600,\"min_lead_seconds\":600,\"outcome_grace_seconds\":600,\"predictive_extra\":{\"max_percent\":50,\"max_replicas\":2},\"risk\":{\"miscoverage_bps\":1000},\"sample_interval_seconds\":60,\"seasonality\":\"daily\",\"settlement_seconds\":120,\"trust\":{\"acute_consecutive_misses\":5,\"acute_recent_windows\":64,\"challenger_cost_ratio_bps\":10200,\"challenger_exit_loss_ratio_bps\":10000,\"challenger_loss_ratio_bps\":9500,\"challenger_min_hours\":48,\"challenger_min_pairs\":64,\"consecutive_alarm_ppm\":7000,\"coverage_tolerance_bps\":500,\"day_alarm_ppm\":8000,\"max_fit_age_hours\":12,\"min_availability_bps\":9500,\"min_prospective_windows\":64,\"min_shadow_hours\":48,\"miss_dependence_bps\":1750,\"policy\":\"budgeted-coverage-tests/v2\",\"repromotion_hours\":24,\"repromotion_windows\":32,\"rolling_alarm_ppm\":33000,\"seven_day_alarm_ppm\":2000,\"worst_day_min_outcomes\":24},\"update_interval_seconds\":120}}",
+   "fingerprint": "7b9c6b93fccfaac3804a853e547e35e2110dd24b1d6f10fd9ae73f8412719c0e",
    "name": "update-120",
    "prediction": {
     "enabled": true,
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
     "updateIntervalSeconds": 120
    },
-   "steps": 12
+   "steps": 60
   },
   {
    "name": "disabled",
@@ -5413,7 +5490,8 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "forecasting is disabled for this autoscaler (spec.prediction.enabled)"
   },
@@ -5427,7 +5505,8 @@
     ],
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.families must include seasonalNaive (the statistical family is selected only over a trusted seasonal-naive forecast)"
   },
@@ -5442,7 +5521,8 @@
     ],
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.families must list distinct families of ('seasonalNaive', 'statistical'), got ['seasonalNaive', 'seasonalNaive']"
   },
@@ -5457,7 +5537,8 @@
     ],
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.families must list distinct families of ('seasonalNaive', 'statistical'), got ['seasonalNaive', 'lstm']"
   },
@@ -5469,7 +5550,8 @@
     "families": [],
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.families must list distinct families of ('seasonalNaive', 'statistical'), got []"
   },
@@ -5481,7 +5563,7 @@
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
     "sampleIntervalSeconds": 420,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.sampleIntervalSeconds must be one of (60, 120, 180, 240, 300, 360, 480, 600), got 420"
   },
@@ -5492,9 +5574,10 @@
     "engine": "statistical",
     "horizonMinutes": 70,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
-   "refused": "horizon 70 min must be at most 60 min, at most 60 steps and a multiple of the 300 s cadence"
+   "refused": "horizon 70 min must be at most 60 min, at most 60 steps and a multiple of the 60 s cadence"
   },
   {
    "name": "horizon-not-multiple",
@@ -5503,7 +5586,8 @@
     "engine": "statistical",
     "horizonMinutes": 7,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 300,
+    "updateIntervalSeconds": 60
    },
    "refused": "horizon 7 min must be at most 60 min, at most 60 steps and a multiple of the 300 s cadence"
   },
@@ -5515,7 +5599,7 @@
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
     "sampleIntervalSeconds": 300,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "refused": "engine legacyLstm supports only the 600 s grid"
   },
@@ -5529,7 +5613,8 @@
     "risk": {
      "miscoverageBps": 3000
     },
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.risk.miscoverageBps must be an integer in 100..2500, got 3000"
   },
@@ -5545,7 +5630,8 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "calibration.minMiscoverageBps is infeasible: with minWindows scores the order-statistic rank exceeds the sample count"
   },
@@ -5559,7 +5645,8 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "calibration.retentionDays cannot hold minWindows nonoverlapping windows at this horizon"
   },
@@ -5574,7 +5661,8 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "calibration.maxScores must hold at least minWindows scores"
   },
@@ -5591,7 +5679,8 @@
     "risk": {
      "miscoverageBps": 2400
     },
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "the nominal miscoverage must lie within the adaptive bounds"
   },
@@ -5609,7 +5698,8 @@
     "risk": {
      "miscoverageBps": 1000
     },
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "calibration.minMiscoverageBps must be below maxMiscoverageBps"
   },
@@ -5620,10 +5710,11 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
     "trust": {
      "acuteRecentWindows": 600
     },
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "refused": "trust window counts exceed the calibration buffer"
   },
@@ -5634,10 +5725,11 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
     "trust": {
      "minShadowHours": 200
     },
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "refused": "trust.minShadowHours exceeds the retention"
   },
@@ -5648,11 +5740,12 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
     "trust": {
      "challengerExitLossRatioBps": 9000,
      "challengerLossRatioBps": 9500
     },
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "refused": "trust.challengerExitLossRatioBps must not be below challengerLossRatioBps"
   },
@@ -5664,7 +5757,8 @@
     "historyDays": 29,
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.historyDays must be in 1..28, got 29"
   },
@@ -5675,8 +5769,9 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
     "settlementSeconds": 901,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.settlementSeconds must be in 0..900, got 901"
   },
@@ -5688,7 +5783,8 @@
     "historyDays": 1,
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "historyDays must be at least 2 with engine statistical: the calibration scale is fitted from residuals one day apart"
   },
@@ -5700,7 +5796,8 @@
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
     "minLeadSeconds": 3601,
-    "updateIntervalSeconds": 300
+    "sampleIntervalSeconds": 60,
+    "updateIntervalSeconds": 60
    },
    "refused": "spec.prediction.minLeadSeconds must be in 0..3600, got 3601"
   },
@@ -5713,7 +5810,7 @@
     "leadTimeMinutes": 15,
     "minLeadSeconds": 601,
     "sampleIntervalSeconds": 60,
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "refused": "minLeadSeconds, rounded up to the cadence, exceeds the horizon"
   },
@@ -5724,10 +5821,11 @@
     "engine": "statistical",
     "horizonMinutes": 60,
     "leadTimeMinutes": 15,
+    "sampleIntervalSeconds": 60,
     "trust": {
      "minProspectiveWindows": 32
     },
-    "updateIntervalSeconds": 300
+    "updateIntervalSeconds": 60
    },
    "refused": "trust.minProspectiveWindows must be at least acuteRecentWindows"
   }

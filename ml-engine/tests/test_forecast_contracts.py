@@ -27,7 +27,7 @@ from api.identity import CLUSTER_WIDE  # noqa: E402
 def pa_object(prediction=None, lead=LEAD, generation=3):
     pa = {"metadata": {"uid": "pa-uid", "generation": generation},
           "spec": {"targetDeployment": {"name": "web", "namespace": "shop"}, "mode": "Recommend",
-                   "prediction": prediction if prediction is not None else {"horizonMinutes": 60}},
+                   "prediction": prediction if prediction is not None else {"sampleIntervalSeconds": 300}},
           "status": {"metricSource": {"query": QUERY, "sha256": SHA, "observedGeneration": generation,
                                       "targetUID": "dep-uid", "contract": CONTRACT}}}
     if lead is not None:
@@ -67,21 +67,59 @@ def request(**over):
 def test_defaults_resolve_and_the_fingerprint_is_stable():
     s = c.resolve_settings(pa_object(prediction={}))
     assert s == c.ForecastSettings()
-    assert (s.sample_interval_seconds, s.horizon_seconds, s.steps, s.history_days) == (300, 3600, 12, 14)
-    assert s.freshness_seconds == 120 + 600
+    assert (s.engine, s.sample_interval_seconds, s.update_interval_seconds, s.min_lead_seconds, s.families) == \
+        ("statistical", 60, 60, 600, ("seasonalNaive",))
+    assert (s.horizon_seconds, s.steps, s.history_days) == (3600, 60, 14)
+    assert s.freshness_seconds == 120 + 120
     # Field order and dict identity do not matter; every resolved value does.
     assert s.fingerprint() == c.resolve_settings(copy.deepcopy(pa_object(prediction={}))).fingerprint()
     assert len(s.fingerprint()) == 64
 
 
 @pytest.mark.parametrize("change", [
-    {"sampleIntervalSeconds": 60}, {"historyDays": 7}, {"horizonMinutes": 30}, {"settlementSeconds": 60},
+    {"sampleIntervalSeconds": 300}, {"historyDays": 7}, {"horizonMinutes": 30}, {"settlementSeconds": 60},
     {"outcomeGraceSeconds": 300}, {"risk": {"miscoverageBps": 500}}, {"calibration": {"minWindows": 160}},
     {"trust": {"minShadowHours": 72}}, {"predictiveExtra": {"maxReplicas": 0}}, {"engine": "legacyLstm",
                                                                                 "sampleIntervalSeconds": 600},
 ])
 def test_every_setting_changes_the_fingerprint(change):
     assert c.resolve_settings(pa_object(prediction=change)).fingerprint() != settings_sha(pa_object(prediction={}))
+
+
+# What the guide's example wrote out before these values were the defaults.
+LONG_FORM = {"engine": "statistical", "sampleIntervalSeconds": 60, "updateIntervalSeconds": 60, "minLeadSeconds": 600,
+             "families": ["seasonalNaive"]}
+
+
+@pytest.mark.parametrize("short", [None, {}, {"engine": "statistical"},
+                                   {"engine": "statistical", "enabled": True, "horizonMinutes": 60, "leadTimeMinutes": 15,
+                                    "updateIntervalSeconds": 60, "sampleIntervalSeconds": 60}])   # the last one as the API server stores {}
+def test_the_short_and_the_long_form_have_the_same_fingerprint(short):
+    """So an autoscaler that drops the lines keeps its evidence."""
+    pa = pa_object()
+    pa["spec"]["prediction"] = short
+    assert settings_sha(pa) == settings_sha(pa_object(prediction=LONG_FORM))
+
+
+@pytest.mark.parametrize("key,value,attr,resolved", [
+    ("sampleIntervalSeconds", 300, "sample_interval_seconds", 300),
+    ("updateIntervalSeconds", 300, "update_interval_seconds", 300),
+    ("minLeadSeconds", 0, "min_lead_seconds", 0),
+    ("families", ["seasonalNaive", "statistical"], "families", ("seasonalNaive", "statistical")),
+])
+def test_a_value_that_is_written_out_wins_over_the_default(key, value, attr, resolved):
+    pa = pa_object(prediction={key: value})
+    assert getattr(c.resolve_settings(pa), attr) == resolved
+    assert settings_sha(pa) != settings_sha(pa_object(prediction={}))
+
+
+def test_a_horizon_below_the_default_minimum_lead_shortens_it():
+    """horizonMinutes alone must not make an autoscaler invalid; a minimum lead that is written out still can."""
+    for horizon in (5, 9, 10, 60):
+        s = c.resolve_settings(pa_object(prediction={"horizonMinutes": horizon}))
+        assert (s.min_lead_seconds, c.minimum_lead_seconds(s)) == (min(600, horizon * 60),) * 2
+    with pytest.raises(ContractRefused, match="minLeadSeconds"):
+        c.resolve_settings(pa_object(prediction={"horizonMinutes": 5, "minLeadSeconds": 600}))
 
 
 def test_mode_and_legacy_lead_do_not_change_the_fingerprint():

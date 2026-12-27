@@ -23,13 +23,13 @@ production-ready. Known limits, most important first:
    private CA work (helm.md). Amazon, Google and Azure managed Prometheus sign requests or use short-lived cloud
    credentials: they need a signing proxy in front. Client certificates (mutual TLS) are not supported.
 5. **Deployments only.** StatefulSets and other kinds with a scale subresource are not supported.
-6. **The central forecast knows a daily pattern only** (engine `statistical`, `behavior.centralForecast`; a preview, off
-   by default). It is yesterday's traffic at the same time: Monday is predicted from Sunday and Saturday from Friday.
-   With quiet weekends it adds nothing on Monday, and on Saturday it can add pods nobody needs. Holidays, trends and
-   single events are not known. The reactive rule applies on all these days. `prediction.predictiveExtra` limits the pods
-   a wrong forecast asks for, the scale-down waits hold them for some time after it, and after a day on which it lost
-   more than 1 % of the pod time it stays out for a day. The check compares calculated pod counts, not latency, and the
-   method was tuned offline on public traces; it is not validated for any release. How to use it:
+6. **The forecast knows a daily pattern only** (it raises a decision only with `behavior.centralForecast`; a preview,
+   off by default). It is yesterday's traffic at the same time: Monday is predicted from Sunday and Saturday from
+   Friday. With quiet weekends it adds nothing on Monday, and on Saturday it can add pods nobody needs. Holidays, trends
+   and single events are not known. The reactive rule applies on all these days. `prediction.predictiveExtra` limits the
+   pods a wrong forecast asks for, the scale-down waits hold them for some time after it, and after a day on which it
+   lost more than 1 % of the pod time it stays out for a day. The check compares calculated pod counts, not latency, and
+   the method was tuned offline on public traces; it is not validated for any release. How to use it:
    [predictive-scaling.md](predictive-scaling.md).
 
    **What the check does not see** ([the rules](configuration.md#central-forecast-preview)):
@@ -45,37 +45,40 @@ production-ready. Known limits, most important first:
      than that. The operator's own comparison keeps it out only after a day on which it lost more than 1 % that way.
    - With more than about sixteen outages a day fewer than three days are left as evidence, and the forecast is not used.
    - Where the query or the settings allow no replay there is no evidence, and the forecast is not used.
-7. **One workload per trainer** (engine `legacyLstm`). The training CronJob trains for one PredictiveAutoscaler
-   (`TRAINING_TARGET`), on its compiled query. A workload without a model gets no forecast (422) and runs reactive-only.
-   Models are keyed by namespace and name. Models from earlier versions carry no query provenance and must be retrained
-   after an upgrade.
+7. **History first.** The first forecast needs one day of requests in your metrics store, and a forecast may act only
+   after about four days have been recorded. A new workload is scaled by the reactive rule until then.
 8. **Single forecasting replica on a ReadWriteOnce volume:** it is a single point of failure (the operator falls back to
-   the reactive rule when it is down), and with engine `legacyLstm` the trainer must run on the same node.
-9. **Operator state in memory:** the stabilization timers, overestimate tracking and forecast cache are lost on restart
+   the reactive rule when it is down).
+9. **Operator state in memory:** the stabilization timers, the demand memory and the forecast cache are lost on restart
    and when leadership moves to another instance. Scale-down holds restart conservatively (see Configuration: a fresh
-   state is held as if a scale write had just happened, at least 10 minutes before a scale-down), but forecast-dependent decisions may differ from an uninterrupted run.
+   state is held as if a scale write had just happened, at least 10 minutes before a scale-down), but forecast-dependent
+   decisions may differ from an uninterrupted run.
 10. **Permissions and authentication outside the chart:** the Helm chart gives each component its own least-privilege
     service account, NetworkPolicies, and TokenReview authentication over TLS between the operator and the forecasting
     service (helm.md). The plain manifests in `k8s-manifests/` still share one broad role and run the forecasting
     service without authentication.
-11. **Silent configuration mistakes:** ignored CRD fields (CPU, memory, resources, container), defaults that differ from
-    the README, and, with engine `legacyLstm`, `metrics.requests.enabled` defaulting to `false` (see configuration.md).
+11. **Silent configuration mistakes:** ignored CRD fields (CPU, memory, resources, container); see configuration.md.
     A missing per-replica capacity is no longer silent (it holds and reports `CapacityConfigured=False`), but admission
     does not require one yet.
-12. **Heavy footprint** (engine `legacyLstm`)**:** the forecasting image includes TensorFlow (about 1 CPU / 1 GiB
-    requested); the neural component has not shown a consistent advantage over the seasonal pattern in the evaluations
-    so far.
-13. **The upper bound of a statistical forecast is eligible in one validated configuration only** (engine `statistical`,
-    without `behavior.centralForecast`), and not before its release gates pass: a 60-second grid, a 60-second update
-    interval (`updateIntervalSeconds: 60`; the CRD's default is 300), a 600-second lead, the default 90 % target and the
-    seasonal-naive family alone, with default calibration and trust settings. Any other grid, lead, target or family set
-    is forecast and scored but stays reactive (`ConfigurationNotValidated`): at shorter leads the trust rules either
-    demoted a correctly calibrated forecast too often on autocorrelated noise or detected a bad one too slowly, and
-    nothing else has been validated. The rules' thresholds are computed under one stated model of the misses and
-    qualified by simulation on named noise models; they are not a guarantee for real traffic, they need about 10 hours
-    40 minutes (64 windows) to detect a bound that misses 40 % of the time, and they do not detect a mild sustained
-    undercoverage. The calibration itself is not validated for workloads that idle at or near zero (user guide, section
-    11: coverage about 80 % instead of 90 % at low discrete load in the acceptance simulations).
+12. **The older engine, `legacyLstm`** ([its page](legacy-engine.md)), has limits of its own:
+    - **One training per autoscaler.** The training CronJob trains for one PredictiveAutoscaler (`TRAINING_TARGET`), on
+      its compiled query. A workload without a model gets no forecast (422) and runs reactive-only. Models are keyed by
+      namespace and name. Models from earlier versions carry no query provenance and must be retrained after an upgrade.
+    - **The trainer must run on the forecasting service's node**, unless the model volume is `ReadWriteMany`.
+    - **`metrics.requests.enabled` is `false` when it is not set**, and then it never forecasts.
+    - **A heavy footprint.** The forecasting image includes TensorFlow (about 1 CPU / 1 GiB requested); the neural
+      component has not shown a consistent advantage over the seasonal pattern in the evaluations so far.
+13. **The upper bound of a statistical forecast is eligible in one validated configuration only** (without
+    `behavior.centralForecast`), and not before its release gates pass: the defaults, a 60-second grid, a 60-second
+    update interval, a 600-second lead, the 90 % target and the seasonal-naive family alone, with default calibration
+    and trust settings. Any other grid, lead, target or family set is forecast and scored but stays reactive
+    (`ConfigurationNotValidated`): at shorter leads the trust rules either demoted a correctly calibrated forecast too
+    often on autocorrelated noise or detected a bad one too slowly, and nothing else has been validated. The rules'
+    thresholds are computed under one stated model of the misses and qualified by simulation on named noise models; they
+    are not a guarantee for real traffic, they need about 10 hours 40 minutes (64 windows) to detect a bound that misses
+    40 % of the time, and they do not detect a mild sustained undercoverage. The calibration itself is not validated for
+    workloads that idle at or near zero (user guide, section 11: coverage about 80 % instead of 90 % at low discrete
+    load in the acceptance simulations).
 14. **No published images, chart or releases yet:** the chart is installed from the source tree (helm.md); images are
     built from source (getting-started.md).
 

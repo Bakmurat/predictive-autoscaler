@@ -274,9 +274,16 @@ carries the release and its namespace. */}}
 {{- /* No forecast used (forecasting enabled), split by why: a reactive fallback, or a hold for a missing capacity. */ -}}
 {{- $noForecast := printf "((%s == 0) unless on (namespace, autoscaler) (max by (namespace, autoscaler) (predictive_autoscaler_forecasting_enabled{%s}) == 0) %s)" (printf $cond "ForecastAvailable" "True") $op $notPaused -}}
 {{- $noCapacity := printf $cond "CapacityConfigured" "False" -}}
-{{- /* Normal states of a central forecast that is not used. They excuse the reactive fallback only: without a capacity
-       nothing is scaled, whatever the forecast's reason. */ -}}
-{{- $expected := printf $reason "ForecastAvailable" "EvidenceCollecting|NoNetBenefit|NotReleased|NotEvaluated|Disabled" -}}
+{{- /* Normal states of a forecast that is not used. They excuse the reactive fallback only: without a capacity nothing is
+       scaled, whatever the forecast's reason. NotTrusted (the statistical engine) is about the upper bound, and that is what
+       an autoscaler has that asks for no central forecast. */ -}}
+{{- $normal := "EvidenceCollecting|NoNetBenefit|NotReleased|NotEvaluated|Disabled" -}}
+{{- $why := "Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false." -}}
+{{- if include "pa.statistical" . -}}
+{{- $normal = printf "%s|NotTrusted" $normal -}}
+{{- $why = "Expected on a workload's first day: the forecast is the demand of the day before. Later something is missing: the forecasting service, its history, the startup time (spec.behavior.startup.fallbackDelaySeconds) or the engine (this release does not run legacyLstm). A forecast that is collecting evidence, does not pay, is not trusted or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false." -}}
+{{- end -}}
+{{- $expected := printf $reason "ForecastAvailable" $normal -}}
 {{- /* Active, and not scaling for a reason no other alert covers: a paused target is somebody's choice, a conflict and
        an unmeasured rate (a hold, or the bounds enforced meanwhile) have their own. */ -}}
 {{- $notScaling := printf "(%s == 1) and on (namespace, autoscaler) (%s == 1) unless on (namespace, autoscaler) (%s == 1) unless on (namespace, autoscaler) ((%s == 1) and on (namespace, autoscaler) (%s == 0))" (printf $cond "ScalingActive" "False") $active (printf $reason "ScalingActive" "TargetPaused|Conflict") (printf $reason "ScalingActive" "TelemetryHold|BoundsEnforced") (printf $cond "TelemetryAvailable" "True") -}}
@@ -299,7 +306,7 @@ carries the release and its namespace. */}}
   (dict "alert" "PredictiveAutoscalerForecastUnavailable" "for" $a.forecastFor "severity" "info"
         "expr" (printf "label_replace(%s unless on (namespace, autoscaler) (%s == 1) unless on (namespace, autoscaler) (%s == 1), \"fallback\", \"reactive\", \"\", \"\") or label_replace(%s and on (namespace, autoscaler) (%s == 1), \"fallback\", \"capacity_hold\", \"\", \"\")" $noForecast $noCapacity $expected $noForecast $noCapacity)
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: no forecast used"
-        "description" "{{ if eq $labels.fallback \"capacity_hold\" }}No per-replica capacity is configured (CapacityConfigured=False, reason CapacityMissing): no forecast is requested and the replica count is held, not scaled on the measured rate. Set spec.metrics.requests.capacityPerReplica.{{ else }}Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false.{{ end }}")
+        "description" (printf "{{ if eq $labels.fallback \"capacity_hold\" }}No per-replica capacity is configured (CapacityConfigured=False, reason CapacityMissing): no forecast is requested and the replica count is held, not scaled on the measured rate. Set spec.metrics.requests.capacityPerReplica.{{ else }}Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). %s{{ end }}" $why))
   (dict "alert" "PredictiveAutoscalerConflict" "for" $a.conflictFor "severity" "warning"
         "expr" (printf "(%s == 1) and on (namespace, autoscaler) (%s == 1)" (printf $cond "ConflictDetected" "True") $active)
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: another replica writer targets the Deployment"

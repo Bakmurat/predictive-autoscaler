@@ -58,7 +58,9 @@ COST_REPLAY_TRUST = {"minShadowHours": 1, "minProspectiveWindows": 4, "worstDayM
 
 def pa_object(i, interval, lead, history_days, cost_replay=False):
     q = query_for(i)
-    prediction = {"sampleIntervalSeconds": interval, "historyDays": history_days, "horizonMinutes": 60}
+    # Both families, because the one with a fit costs more, and the lead below without a minimum.
+    prediction = {"sampleIntervalSeconds": interval, "historyDays": history_days, "horizonMinutes": 60, "minLeadSeconds": 0,
+                  "families": ["seasonalNaive", "statistical"]}
     spec = {"targetDeployment": {"name": f"web-{i}", "namespace": "shop"}, "prediction": prediction}
     if cost_replay:
         prediction.update(calibration={"minWindows": 16, "maxScores": 64, "minMiscoverageBps": 600},

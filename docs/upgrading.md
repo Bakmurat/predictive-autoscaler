@@ -2,10 +2,19 @@
 
 ## Every upgrade
 
-The sections below say what changed. The steps are always the same:
+The steps are always the same:
 
-1. **Build the new checkout's images under a new tag**, and push them. The commit is a good tag. With the tag you
-   already run, Helm reports success and changes nothing: no pod is replaced, and the old version goes on.
+1. **Read what changed since your version.** Some changes need something from you **before** the new CRD is applied.
+   This prints the revision of the CRD that you have now:
+
+   ```sh
+   kubectl --kubeconfig <file> --context <context> get crd predictiveautoscalers.autoscaling.devkuban.com \
+     -o jsonpath='{.metadata.labels.autoscaling\.devkuban\.com/crd-revision}{"\n"}'
+   ```
+
+   The sections below are in order, the newest change first. Read them down to the one of your revision.
+2. **Build the new checkout's images under a new tag**, and push them. The commit is a good tag. An image that was built
+   again under the tag you already run is not used: its pod is not replaced, and the old version goes on.
 
    ```sh
    TAG=$(git rev-parse --short=12 HEAD)
@@ -17,10 +26,15 @@ The sections below say what changed. The steps are always the same:
    echo $TAG
    ```
 
-   The second image is for `forecaster.engine: statistical`. The default engine uses
-   [another one](getting-started.md#1-prepare-metrics-and-images).
-2. **Write the new tag** into both `tag:` entries of `my-values.yaml`.
-3. **Apply the CRD, then upgrade the release.** Helm never upgrades a CRD, and the new operator waits, unready, for the
+   The older engine has [another image](legacy-engine.md#1-build-its-image) in place of the second one.
+3. **Write the new tag** into `my-values.yaml`, for the two images that you built.
+4. **Try the upgrade.** This changes nothing, and prints only what is wrong, such as a value that the new chart refuses:
+
+   ```sh
+   helm --kubeconfig <file> --kube-context <context> upgrade pa charts/predictive-autoscaler \
+     -n predictive-autoscaler -f my-values.yaml --dry-run=server > /dev/null
+   ```
+5. **Apply the CRD, then upgrade the release.** Helm never upgrades a CRD, and the new operator waits, unready, for the
    revision it needs.
 
    ```sh
@@ -28,13 +42,116 @@ The sections below say what changed. The steps are always the same:
    helm --kubeconfig <file> --kube-context <context> upgrade pa charts/predictive-autoscaler \
      -n predictive-autoscaler -f my-values.yaml --wait --timeout 6m
    ```
-4. **Check that the pods were replaced.** The operator and the forecasting service must be Ready, and their images must
+6. **Check that the pods were replaced.** The operator and the forecasting service must be Ready, and their images must
    end in the new tag:
 
    ```sh
    kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler get pods \
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
+
+## The statistical engine is the default (CRD revision 11)
+
+An autoscaler without `prediction.engine` and a chart without `forecaster.engine` now use `statistical`, which needs no
+training. Until now they used the older engine, `legacyLstm`. It still works, but you have to name it, in both places
+([its own page](legacy-engine.md)).
+
+**Do this before you apply the new CRD.** The API server fills in defaults whenever it reads an object. An autoscaler
+that was stored without the field therefore changes its engine at the moment the CRD is applied, and the operator that
+still runs follows. The service of the older engine has no forecast for it, so only the reactive rule scales it. A few
+seconds later the operator's next status update stores the new engine in it. Applying the old CRD again does not undo
+that.
+
+1. **List your autoscalers, and keep the output.** `<none>` under `ENGINE` means that the field is missing. `<none>`
+   under `EVERY` too means that the autoscaler has no `prediction` at all:
+
+   ```sh
+   kubectl --kubeconfig <file> --context <context> get predictiveautoscalers.autoscaling.devkuban.com -A \
+     -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,ENGINE:.spec.prediction.engine,EVERY:.spec.prediction.updateIntervalSeconds'
+   ```
+
+   **Is the new CRD there already?** Then every one with a `prediction` has an engine. This lists those in which nobody
+   wrote it:
+
+   ```sh
+   kubectl --kubeconfig <file> --context <context> get predictiveautoscalers.autoscaling.devkuban.com -A -o json --show-managed-fields | jq -r '.items[]
+     | select(.spec.prediction.engine == "statistical" and all(.metadata.managedFields[]; .fieldsV1["f:spec"]["f:prediction"]["f:engine"] == null))
+     | "\(.metadata.namespace)/\(.metadata.name)"'
+   ```
+2. **To keep the older engine**, write it into each of these, and into the file that it comes from:
+
+   ```sh
+   kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type=merge -p '{"spec":{"prediction":{"engine":"legacyLstm"}}}'
+   ```
+
+   Is there no `prediction` at all in it? Then write
+   `{"engine":"legacyLstm","updateIntervalSeconds":60,"leadTimeMinutes":20}`: that is what it runs with, and the old CRD
+   would fill in 300 and 15.
+
+   In `my-values.yaml` it is `forecaster: {engine: legacyLstm}`.
+3. **To take the new one:**
+   - In `my-values.yaml`, name its image (`images.statisticalForecaster`) and remove `training.targets`. What you set
+     for the older service's volume and resources does not count for this one. Without a default storage class in your
+     cluster, set `forecaster.statistical.persistence.storageClass`. For more than eight autoscalers, raise
+     `forecaster.statistical.maxAutoscalers` ([with its resources](helm.md#the-statistical-forecaster)).
+   - [Predictive scaling](predictive-scaling.md) says what an autoscaler needs for a forecast that may act. Add that
+     after the upgrade, for the old CRD refuses it. Write `updateIntervalSeconds: 60` in the same change: the old CRD has
+     stored 300 there, and with that the API server refuses `behavior.centralForecast`.
+   - The model volume stays, unused, until you delete it. **Not with `forecaster.persistence.retain: false`**: then the
+     upgrade deletes it, with every trained model. If you may want to go back, keep it by hand:
+
+     ```sh
+     kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler annotate pvc pa-predictive-autoscaler-models helm.sh/resource-policy=keep
+     ```
+4. **Go on with [the steps of every upgrade](#every-upgrade)**: the images, the values, the CRD, the release.
+
+**If the upgrade fails**, for example because an image cannot be pulled or the volume finds no storage, delete the
+forecasting service's Deployment before you upgrade again, whichever engine you then choose. Helm 3 compares with the
+last upgrade that worked, so it would leave parts of the failed one in it. The volumes stay:
+
+```sh
+kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler delete deployment pa-predictive-autoscaler-forecaster
+```
+
+**What `helm upgrade` does with `forecaster.engine`:**
+
+- With `-f my-values.yaml`, without any values, or with `--reset-then-reuse-values`, the new default applies: the
+  statistical service replaces the older one, unless your values name that. If they still have `training.targets`, the
+  chart refuses, and the release stays as it is.
+- With `--reuse-values` the release keeps every value it has, also the defaults of the chart it was installed from. So
+  the older engine stays, for this one upgrade: the next one without the flag takes the new default. An autoscaler that
+  names no engine is a statistical one all the same, and gets no forecast. `PredictionReady` and `ForecastAvailable`
+  then name the two engines, or, for an autoscaler without `behavior.startup`, ask for a start time and name the older
+  engine. Name the engine in the autoscaler or in the values.
+
+**What else changes for an autoscaler that is already there:**
+
+- **It keeps its 300 seconds** (`EVERY` in your list). The old CRD wrote `updateIntervalSeconds: 300` into every
+  autoscaler with a `prediction` that left it out, so it goes on deciding every five minutes, with or without a
+  forecast. Write `updateIntervalSeconds: 60`, the default of every new one. To apply your file again without the field
+  does not take the 300 away.
+- **One that already names `engine: statistical`** gets the new defaults for what it leaves out: `sampleIntervalSeconds`
+  60 (was 300), `families: [seasonalNaive]` (was both) and `minLeadSeconds` 600 (was 0). Its evidence was about the old
+  values and starts again. Write the old values out to keep it. Otherwise, with enough recorded days, the evidence is
+  there again within two decisions, and in Active mode the forecast may then act, also where it was out until now. To
+  read the evidence first, set `mode: Recommend` before you upgrade.
+- **One with the values that the guide's example had** (`families: [seasonalNaive]`, `sampleIntervalSeconds: 60`,
+  `updateIntervalSeconds: 60` and `minLeadSeconds: 600`) has exactly the new defaults. It keeps its evidence, and these
+  four lines and `engine: statistical` can go. Keep the example's `behavior.scaleDown.demandMemorySeconds: 600`: its
+  default is still 0.
+- **The statistical engine takes fewer settings.** `historyDays: 1` or a `horizonMinutes` above 60, which the older
+  engine accepts, stop its forecasts: `PredictionReady` says `SettingsInvalid`, and the reactive rule goes on.
+- **`status.prediction.decisionIntervalSeconds`** is new. It says how often the autoscaler decides.
+
+**Rolling back:**
+
+1. Name the engine in every autoscaler, for the CRD stays as it is. The earlier operator has other defaults for what a
+   statistical one leaves out. So write `families: [seasonalNaive]` and `minLeadSeconds: 600` into that one, or its
+   evidence starts again.
+2. Delete the forecasting service's Deployment, as after an upgrade that failed.
+3. Upgrade the release to the old chart with your old values. That brings the older service and its models back.
+   `helm rollback` does it too, but only from Helm 3.22 on. An earlier one stops halfway: it leaves the new service
+   running and the release marked as failed. Then go on with step 2.
 
 ## Central forecast, preview (CRD revision 10)
 
@@ -48,14 +165,15 @@ it: a cluster that ran one of them begins its evidence anew.
 Nothing changes for an autoscaler that does not set `behavior.centralForecast`. For one that does:
 
 - **The API server accepts it only** with `prediction.engine: statistical`, and with `prediction.sampleIntervalSeconds` and
-  `prediction.updateIntervalSeconds` of 60 (up to 120 each). Both are 300 when absent, so write them out.
+  `prediction.updateIntervalSeconds` of 60 (up to 120 each). From revision 11 on these are the defaults, and only another
+  value is refused.
 - **No decision uses it** unless the operator is installed with `operator.useCentralForecast: true`. Without that the
   evidence is only collected and published.
 - **It can act within minutes.** The demand that your metrics store already holds is the evidence. So with
-  `spec.mode: Active`, `prediction.families: [seasonalNaive]`, four complete UTC days in the store and an operator that is
-  released for it, a central forecast that paid for itself on these days raises the replica count from the decision after
-  the first forecast on, usually the third. The limits are the predictive-extra cap (2 replicas or 50 % by default) and
-  `maxReplicas`. To read the report first, set `spec.mode: Recommend`.
+  `spec.mode: Active`, `prediction.families: [seasonalNaive]`, which is the default since revision 11, four complete UTC days
+  in the store and an operator that is released for it, a central forecast that paid for itself on these days raises the
+  replica count from the decision after the first forecast on, usually the third. The limits are the predictive-extra cap (2
+  replicas or 50 % by default) and `maxReplicas`. To read the report first, set `spec.mode: Recommend`.
 - **It needs `prediction.families: [seasonalNaive]` and `prediction.historyDays` of 9 or more** (14 when absent). With other
   values the recorded demand cannot be judged, the forecast is not used, and the message says so.
 - **The forecasting service needs this release too** (`POST /v2/history`). With an older one there is no evidence, and the
@@ -80,7 +198,7 @@ Nothing changes for an autoscaler that does not set `behavior.centralForecast`. 
 
 ## Statistical engine: the history is read once, short gaps are bridged (no new CRD revision)
 
-This concerns only autoscalers with `engine: statistical`.
+This concerns every autoscaler but those with `engine: legacyLstm`.
 
 - **Much smaller queries.** The forecasting service read the whole history again for every request: 20,160 points a
   minute with 14 days and a 60-second step. It now keeps the history in memory, reads each day again once a day (every
@@ -153,16 +271,17 @@ operator watched it (a pod already Ready when first seen, or one that recovered 
 ## Forecast families (CRD revision 5)
 
 Revision 5 adds `spec.prediction.families`: the forecast families the statistical forecaster issues and may select
-(`[seasonalNaive, statistical]` when unset; `[seasonalNaive]` removes E1-product as a candidate; seasonal-naive is always
-required). Apply the CRD before the operator, as for every revision: an older CRD would prune the field and silently
-widen a naive-only autoscaler, so the operator waits, unready, until revision 5 is installed. Nothing changes for an
-autoscaler that does not set it.
+(`[seasonalNaive, statistical]` when unset, from revision 11 on `[seasonalNaive]`, which has no E1-product as a
+candidate; seasonal-naive is always required). Apply the CRD before the operator, as for every revision: an older CRD
+would prune the field and silently widen a naive-only autoscaler, so the operator waits, unready, until revision 5 is
+installed. Nothing changes for an autoscaler that does not set it.
 
 ## Forecast contract v2 settings (CRD revision 4)
 
 Revision 4 adds the statistical engine's settings (`spec.prediction.engine` and the keys after it), the startup budget
-(`spec.behavior.startup`) and `status.prediction`. Apply the CRD before the operator, as for every revision (the operator
-waits, unready, on an older one). Autoscalers without `engine: statistical` behave exactly as before.
+(`spec.behavior.startup`) and `status.prediction`. Apply the CRD before the operator, as for every revision (the
+operator waits, unready, on an older one). It changed nothing for autoscalers without `engine: statistical`. Since
+revision 11 that is the default ([above](#the-statistical-engine-is-the-default-crd-revision-11)).
 
 An autoscaler switched to `engine: statistical` needs a startup budget for its forecasts to count: set
 `spec.behavior.startup.fallbackDelaySeconds` to the time from scale-out to Ready that nine of ten of your starts need,
@@ -170,7 +289,7 @@ or let the operator measure 20 starts. It also reads the target's ReplicaSets an
 and to report `ScaleOutBlocked`. The chart grants these with a new role, `<release>-operator-targets`, bound like the
 write role (only in `operator.watchNamespaces` when set); the plain manifests in `k8s-manifests/` grant them
 cluster-wide. Where they are not granted it reports `PodsUnreadable` and uses only the configured budget. Switching back
-(`engine: legacyLstm` or no engine) returns to the v1 path; `status.prediction` and `PredictionReady` are removed.
+(`engine: legacyLstm`) returns to the v1 path; `status.prediction` and `PredictionReady` are removed.
 
 ## capacityPerReplica replaces the hidden defaults
 
@@ -254,8 +373,9 @@ legacy group before anything is migrated. **Do not do that.** Use the overlay `d
 kubectl kustomize deploy/migration | kubectl apply --server-side -f -
 ```
 
-It installs into namespace `predictive-autoscaler`, prefixes every name with `pa-` (the ClusterRole and its binding
-included), points the operator at its own forecasting service, and leaves cold start off. The two operators also elect
+It installs the [older engine](legacy-engine.md), which is the one the legacy install had. It uses the namespace
+`predictive-autoscaler`, prefixes every name with `pa-` (the ClusterRole and its binding included), points the operator
+at its own forecasting service, and leaves cold start off. The two operators also elect
 on different Leases (`predictive-autoscaler.autoscaling.devkuban.com`; the legacy one used
 `predictive-autoscaler-leader`), so both run side by side. Set the training CronJob's `TRAINING_TARGET` to the
 replacement you train first (step 4). Its RBAC can read every namespace, as the legacy one could.
@@ -290,6 +410,9 @@ What each step checks:
     GitOps ownership: `argocd.argoproj.io/*` annotations, and the labels `argocd.argoproj.io/instance`,
     `kustomize.toolkit.fluxcd.io/name`, `helm.toolkit.fluxcd.io/name`, `app.kubernetes.io/instance` and
     `app.kubernetes.io/managed-by`.
+  - It writes `prediction.engine: legacyLstm` into each replacement. That is the engine of the legacy install and of the
+    overlay above. After the migration you can [change to the default engine](legacy-engine.md#8-change-the-engine),
+    which needs no training.
   - It never changes a legacy object, and it refuses an existing object without that provenance.
 - **Training is needed again.** Models are bound to the autoscaler's UID and compiled query, so the legacy models are
   not served for the new objects. Until the first training succeeds, a replacement reports "model unavailable" and

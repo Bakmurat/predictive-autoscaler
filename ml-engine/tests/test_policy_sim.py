@@ -3,6 +3,7 @@ Go-generated parity fixture; its cost integrals are hand-checked; its paired com
 
 import json
 import os
+import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -32,6 +33,17 @@ def test_the_fixture_is_large_and_exercises_the_policy():
     assert [c["input"].get("decision_interval_seconds") for c in cs[72:]] == [60] * 3 + [120] * 3 + [300] * 3    # the gaps
     assert sum(d["applied"] < d["current"] for d in decisions) >= 50
     assert sum(d["cap_binding"] for d in decisions) >= 20
+
+
+def test_both_sides_have_the_same_defaults():
+    """The replay scores the policy the operator runs. A default that changes on one side only would score another one."""
+    operator = Path(__file__).resolve().parents[2] / "k8s-operator"
+    go = (operator / "api/v1alpha1/predictiveautoscaler_types.go").read_text()
+    go += (operator / "controllers/predictiveautoscaler_controller.go").read_text()
+    for name, ours in (("DefaultScaleDownHeadroomPercent int32", P.DEFAULT_HEADROOM_PERCENT),
+                       ("DefaultScaleDownDemandMemorySeconds int32", P.DEFAULT_DEMAND_MEMORY_S),
+                       ("defaultReconcileSeconds", P.DEFAULT_RECONCILE_S), ("minReconcileSeconds", P.MIN_RECONCILE_S)):
+        assert re.findall(rf"^\t{name}\s+= (\d+)\b", go, re.M) == [str(ours)], name
 
 
 def test_both_sides_name_the_same_rule():

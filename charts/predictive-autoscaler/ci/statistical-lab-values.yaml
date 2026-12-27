@@ -3,7 +3,6 @@
 prometheus:
   url: http://prometheus:9090
 forecaster:
-  engine: statistical
   statistical:
     labQualification:
       configMap: pa-lab-qualification

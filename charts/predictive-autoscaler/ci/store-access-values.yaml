@@ -11,6 +11,8 @@ networkPolicy:
   prometheus:
     ipBlocks: ["192.0.2.20/32"]            # example address (documentation range)
     ports: [443]
+forecaster:
+  engine: legacyLstm                       # the one with a trainer
 training:
   targets:
     - {namespace: shop, name: web-pa, schedule: "0 */6 * * *"}

@@ -1,0 +1,12 @@
+# The older engine (docs/legacy-engine.md): its service with a model volume, and a training for two autoscalers.
+prometheus:
+  url: http://prometheus-server.monitoring.svc:80
+networkPolicy:
+  prometheus:
+    namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
+forecaster:
+  engine: legacyLstm
+training:
+  targets:
+    - {namespace: shop, name: web-pa, schedule: "0 */6 * * *"}
+    - {namespace: shop, name: api-pa, schedule: "30 */6 * * *"}

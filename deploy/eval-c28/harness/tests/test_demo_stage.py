@@ -206,19 +206,27 @@ def test_a_rendered_object_with_any_qualified_setting_changed_is_not_the_profile
 @pytest.mark.parametrize("lead", [0, 60, 180, 540, 660, 1200])
 def test_another_minimum_lead_is_not_the_qualified_profile(lead):
     """minLeadSeconds decides the lead the operator selects: with any other value the selected lead is not 600 s, and
-    the configuration at that lead is not on the allowlist. (Absent is 0.)"""
+    the configuration at that lead is not on the allowlist."""
     C = contracts()
     pa = copy.deepcopy(demo.render(prod_like())["pas"][0])
     pred = pa["spec"]["prediction"]
     pred["minLeadSeconds"] = lead
-    if lead == 0:
-        del pred["minLeadSeconds"]
     s = C.resolve_settings(pa)
     st = pa["spec"]["behavior"]["startup"]
     selected = C.automatic_lead_seconds(st["minimumDelaySeconds"], s.update_interval_seconds,
                                         st["actuationAllowanceSeconds"], s.sample_interval_seconds, s.min_lead_seconds)
     assert selected == max(180, lead) != 600
     assert C.validated_profile(s, selected) is None
+    assert any("minLeadSeconds" in x for x in demo.qualified_prediction_problems(pred, pred["families"]))
+
+
+def test_the_minimum_lead_is_written_out_although_it_is_the_default():
+    """Absent is 600 since CRD revision 11. Before it was 0, so what is recorded and compared here names it."""
+    C = contracts()
+    pa = copy.deepcopy(demo.render(prod_like())["pas"][0])
+    pred = pa["spec"]["prediction"]
+    written = C.resolve_settings(pa)
+    assert pred.pop("minLeadSeconds") == written.min_lead_seconds == 600 and C.resolve_settings(pa) == written
     assert any("minLeadSeconds" in x for x in demo.qualified_prediction_problems(pred, pred["families"]))
 
 

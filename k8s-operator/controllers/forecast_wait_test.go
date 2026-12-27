@@ -437,7 +437,7 @@ func fleetHarness(t *testing.T, engine string, n int) (*PredictiveAutoscalerReco
 	var req ctrl.Request
 	var path string
 	var f *v2Fixture
-	if engine == "" {
+	if engine == autoscalerv1alpha1.EngineLegacyLSTM {
 		r, req, path, _ = recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000") // 3000 rpm at 600 per replica: 5
 	} else {
 		f = v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
@@ -452,7 +452,7 @@ func fleetHarness(t *testing.T, engine string, n int) (*PredictiveAutoscalerReco
 // allowance does not cover are not sent, and each autoscaler's reactive decision is made and written once.
 func TestADeafForecasterCostsTheFleetOneAllowanceAndDelaysNoReactiveDecision(t *testing.T) {
 	const n = 4
-	for _, engine := range []string{"", autoscalerv1alpha1.EngineStatistical} {
+	for _, engine := range []string{autoscalerv1alpha1.EngineLegacyLSTM, autoscalerv1alpha1.EngineStatistical} {
 		for _, accepts := range []bool{true, false} {
 			name := "engine=" + engine + "/the service accepts and never answers"
 			if !accepts {
@@ -505,7 +505,7 @@ func TestADeafForecasterCostsTheFleetOneAllowanceAndDelaysNoReactiveDecision(t *
 					if c.Status != "False" || c.Reason != "Unavailable" {
 						t.Fatalf("%s ForecastAvailable: %+v", q.Name, c)
 					}
-					if engine != "" {
+					if engine == autoscalerv1alpha1.EngineStatistical {
 						c := condition(t, r, q.NamespacedName, "PredictionReady")
 						if c.Status != "False" || c.Reason != "DataUnavailable" ||
 							!(strings.Contains(c.Message, "did not answer within") || strings.Contains(c.Message, "not asked")) {
@@ -540,9 +540,9 @@ func TestSlowAndMixedForecastFleetsWaitAtMostTheAllowance(t *testing.T) {
 		hung         int // how many of the n autoscalers' requests never answer; the others answer after `slow`
 	}{
 		{"slow successes (v2)", autoscalerv1alpha1.EngineStatistical, 0},
-		{"slow error statuses (v1)", "", 0},
+		{"slow error statuses (v1)", autoscalerv1alpha1.EngineLegacyLSTM, 0},
 		{"some hung, the others slow (v2)", autoscalerv1alpha1.EngineStatistical, 2},
-		{"some hung, the others slow (v1)", "", 2},
+		{"some hung, the others slow (v1)", autoscalerv1alpha1.EngineLegacyLSTM, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			shortWaits(t, testWaits)
@@ -599,7 +599,7 @@ func TestSlowAndMixedForecastFleetsWaitAtMostTheAllowance(t *testing.T) {
 			if sent >= 3*n {
 				t.Fatalf("all %d requests were sent: slow answers were not charged", sent)
 			}
-			if tc.engine != "" && tc.hung == 0 && answered == 0 {
+			if tc.engine == autoscalerv1alpha1.EngineStatistical && tc.hung == 0 && answered == 0 {
 				t.Fatal("the first slow answer fits the allowance and must be used")
 			}
 		})
@@ -614,7 +614,7 @@ func TestAHungMetricsBackendCostsTheFleetOneAllowanceAndEveryDecisionHolds(t *te
 	for _, accepts := range []bool{true, false} {
 		t.Run(fmt.Sprintf("accepts=%v", accepts), func(t *testing.T) {
 			shortWaits(t, testWaits)
-			r, reqs, path, _ := fleetHarness(t, "", n)
+			r, reqs, path, _ := fleetHarness(t, autoscalerv1alpha1.EngineLegacyLSTM, n)
 			for _, q := range reqs {
 				setReplicas(t, r, q, 5) // zero traffic would ask for 1
 			}

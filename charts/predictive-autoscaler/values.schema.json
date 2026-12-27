@@ -173,7 +173,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "engine": {"enum": ["legacyLstm", "statistical"], "description": "statistical: the TensorFlow-free forecaster (a preview, docs/predictive-scaling.md); no trainers."},
+        "engine": {"enum": ["legacyLstm", "statistical"], "description": "The forecasting service to install. statistical: no training (docs/predictive-scaling.md). legacyLstm: the older one, with a training per autoscaler (docs/legacy-engine.md)."},
         "statistical": {
           "type": "object",
           "additionalProperties": false,

@@ -753,7 +753,8 @@ clean executing checkout.
   Secret of the installed revision by UID (metadata only), both chart trees (extracted once under the evidence
   directory and verified file by file against git's listing), the live forecaster against the installed rendering
   (every field, minus enumerated server defaults), the release's pods, the other helpers' safety conditions, the
-  permission proof for the operator, the forecaster AND the trainer, and the argument array, whose options are an
+  permission proof for the operator, the forecaster AND the trainer (the evaluation's release has one; with this commit's
+  chart a statistical release has none, and no plan is made for it), and the argument array, whose options are an
   exact ordered list.
 - **The call** is journalled with the shared intent protocol (unsafe, the intent, the launch identity, then the
   release of the command), so every other helper's "no open intent" gate sees it.
