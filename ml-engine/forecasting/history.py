@@ -120,8 +120,8 @@ class RpsGrid:
     chunks: int                                 # queries of this read
 
     @property
-    def timestamps(self) -> Tuple[int, ...]:
-        return tuple(self.start + i * self.interval_seconds for i in range(len(self.values)))
+    def timestamps(self) -> range:
+        return range(self.start, self.start + len(self.values) * self.interval_seconds, self.interval_seconds)
 
     @property
     def observed_count(self) -> int:
@@ -347,12 +347,13 @@ class RollingHistory:
             first = start // DAY * DAY
             days = [self._days[d] for d in range(first, end + 1, DAY)]
             window = slice((start - first) // dt, (end - first) // dt + 1)
-            values = np.concatenate([d.values for d in days])[window].tolist()
-            received = np.concatenate([d.received for d in days])[window].tolist()
+            values = np.concatenate([d.values for d in days])[window]
+            missing = np.flatnonzero(np.isnan(values)).tolist()
+            values, received = values.tolist(), np.concatenate([d.received for d in days])[window].tolist()
+            for i in missing:
+                values[i] = received[i] = None
             return RpsGrid(query_sha256=self.signal.sha256, interval_seconds=dt, start=start, end=end,
-                           values=tuple(None if v != v else v for v in values),
-                           received_at_ms=tuple(None if v != v else at for v, at in zip(values, received)),
-                           read_completed_ms=receipt_ms(), response_sha256=self._digest.hexdigest(), chunks=queries)
+                           values=tuple(values), received_at_ms=tuple(received), read_completed_ms=receipt_ms(), response_sha256=self._digest.hexdigest(), chunks=queries)
         finally:
             self._lock.release()
 

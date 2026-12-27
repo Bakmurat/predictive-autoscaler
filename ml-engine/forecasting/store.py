@@ -756,27 +756,25 @@ class ForecastStore:
                     isinstance(at, bool) or at < 0:
                 raise StoreError(f"invalid observation ({ts!r}, {v!r}, {at!r})")
             rows.append((ts, float(v), at))
-        new = dup = corrected = 0
+        first, corrections = [], []
         with self._lock, self._guard("record observations"):
             self._require_healthy()
             self._check_quota((len(series.encode()) + OBSERVATION_ROW_BYTES) * len(rows) + RECORD_SLACK_BYTES)
             with self._tx():
+                have = dict(self._db.execute("SELECT event_time, value FROM observations WHERE series = ? AND event_time BETWEEN ? AND ?",
+                                             (series, min(rows)[0], max(rows)[0]))) if rows else {}
                 for ts, v, received_ms in rows:
-                    have = self._db.execute("SELECT value FROM observations WHERE series = ? AND event_time = ?",
-                                            (series, ts)).fetchone()
-                    if have is None:
-                        self._db.execute("INSERT INTO observations (series, event_time, value, first_received_ms, "
-                                         "source_sha256) VALUES (?,?,?,?,?)", (series, ts, v, received_ms,
-                                                                               source_sha256))
-                        new += 1
-                    elif have[0] == v:
-                        dup += 1
-                    else:
-                        self._db.execute("INSERT INTO observation_corrections (series, event_time, value, "
-                                         "received_ms, source_sha256) VALUES (?,?,?,?,?)",
-                                         (series, ts, v, received_ms, source_sha256))
-                        corrected += 1
-        return ObservationReceipt(new, dup, corrected)
+                    row = (series, ts, v, received_ms, source_sha256)
+                    if ts not in have:
+                        have[ts] = v
+                        first.append(row)
+                    elif have[ts] != v:
+                        corrections.append(row)
+                self._db.executemany("INSERT INTO observations (series, event_time, value, first_received_ms, source_sha256) "
+                                     "VALUES (?,?,?,?,?)", first)
+                self._db.executemany("INSERT INTO observation_corrections (series, event_time, value, received_ms, source_sha256) "
+                                     "VALUES (?,?,?,?,?)", corrections)
+        return ObservationReceipt(len(first), len(rows) - len(first) - len(corrections), len(corrections))
 
     def observations(self, series: str, lo: int, hi: int) -> List[Tuple[int, float, int]]:
         """[(event_time, value, first_received_ms)] for lo <= event_time <= hi, first receipts only."""

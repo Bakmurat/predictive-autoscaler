@@ -1,5 +1,6 @@
 """C2.2: the forecast journal (SQLite WAL): immutability, retries, crashes, disk full, corruption, recovery, retention."""
 
+import collections
 import json
 import os
 import random
@@ -311,6 +312,26 @@ def test_the_first_receipt_is_kept_and_corrections_are_audit_only(store):
                 [(T0, True, 1)], [(T0, 1.0, -1)], [(T0, 1.0, 1.5)]):
         with pytest.raises(StoreError):
             store.record_observations("s", bad, SRC)
+
+
+def test_a_batch_is_recorded_like_one_sample_after_the_other(store):
+    """In any order, with an event time twice in one batch, with several series, and an empty one."""
+    rng, first, corrections = random.Random(9), {}, {"a": [], "b": []}
+    for _ in range(80):
+        series, want = rng.choice("ab"), collections.Counter()
+        batch = [(T0 + DT * rng.randrange(60), float(rng.randrange(3)), rng.randrange(10 ** 6)) for _ in range(rng.randrange(12))]
+        for ts, v, at in batch:
+            kind = "new" if (series, ts) not in first else "duplicate" if first[series, ts][0] == v else "corrected"
+            want[kind] += 1
+            if kind == "new":
+                first[series, ts] = v, at
+            elif kind == "corrected":
+                corrections[series].append((ts, v, at))
+        got = store.record_observations(series, batch, SRC)
+        assert (got.new, got.duplicate, got.corrected) == (want["new"], want["duplicate"], want["corrected"])
+    for series in "ab":
+        assert store.observations(series, 0, 10 ** 11) == sorted((ts, *seen) for (of, ts), seen in first.items() if of == series)
+        assert store.corrections(series) == corrections[series] != []
 
 
 # --- checkpoints and exactly-once recovery ----------------------------------------------------------------------

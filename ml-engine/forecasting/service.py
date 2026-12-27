@@ -99,6 +99,8 @@ import time
 from dataclasses import dataclass, replace
 from typing import Callable, Dict, Mapping, Optional, Tuple
 
+import numpy as np
+
 from api.identity import API_GROUP, API_VERSION, AutoscalerNotFound, LookupFailed, ProvenanceRefused
 from api.identity import CLUSTER_WIDE, WatchPolicy
 from data.metrics_store import store_get
@@ -234,6 +236,7 @@ class ForecastService:
         self._cluster_uid: Optional[str] = None         # read once it succeeds (a pod never changes cluster)
         self._uppers: Dict = {}                         # (namespace, autoscaler) -> issued bounds of its epoch
         self._costs: Dict = {}                          # (namespace, autoscaler) -> (cache key, costs)
+        self._recorded: Dict[Tuple[str, str], Tuple[str, Series]] = {}  # (namespace, autoscaler) -> what _record compared last
         self._histories: Dict[Tuple[str, str], RollingHistory] = {}     # (namespace, autoscaler) -> its kept history
         self._histories_lock = threading.Lock()         # guards the dict only: never held while a store is asked
         self._sweep_lock = threading.Lock()             # one check of a full registry at a time
@@ -420,6 +423,7 @@ class ForecastService:
             self.store.reopen()
         self._uppers.clear()
         self._costs.clear()
+        self._recorded.clear()
         self._compacted_s = None
 
     # --- the request --------------------------------------------------------------------------------------------
@@ -522,20 +526,16 @@ class ForecastService:
         ek, t = bound.evidence_key, bound.decision_origin
         window = bound.window
         policy = cal.CalibrationPolicy.from_settings(s, lead.lead_seconds)
-        series_key = observed_series(sig, s)
-        received = {ts: (v, at) for ts, v, at in store.observations(series_key, grid.start, grid.end)}
-        # Only what the journal does not have goes to it: new points, and values that changed after its newest point was
-        # received.
-        newest = max((at for _, at in received.values()), default=0)
-        new = [(ts, v, at) for ts, v, at in zip(grid.timestamps, grid.values, grid.received_at_ms) if v is not None
-               and (ts not in received or (at > newest and v != received[ts][0]))]
-        if new:
-            store.record_observations(series_key, new, grid.response_sha256)
-            received.update((ts, (v, at)) for ts, v, at in store.observations(series_key, new[0][0], new[-1][0]))
+        series_key, series = observed_series(sig, s), Series.from_grid(grid)
+        self._record(bound, grid, series_key, series)
         # Close what has settled, then fold everything new into the state exactly once.
         now_s = now_ms // 1000
         for model in RECIPES:
-            for iss in store.open_issuances(ek, model, now_s - s.settlement_seconds):
+            ended = store.open_issuances(ek, model, now_s - s.settlement_seconds)
+            received = {ts: (v, at) for ts, v, at in store.observations(
+                series_key, max(grid.start, min(iss.key.window_start for iss in ended)),
+                min(grid.end, max(iss.key.window_end for iss in ended)))} if ended else {}
+            for iss in ended:
                 res = issued_outcome(iss.payload(), model, received=received, now_ms=now_ms,
                                      settlement_s=s.settlement_seconds, grace_s=s.outcome_grace_seconds)
                 if res is not None:
@@ -545,7 +545,7 @@ class ForecastService:
         iss = store.get_issuance(key)
         if iss is None:
             self._refuse_late(bound, now_ms)
-            bundle = self._build(bound, grid, state, policy)
+            bundle = self._build(bound, grid, series, state, policy)
             decided = store.write_checkpoint(ek, state, state["last_outcome_seq"])   # the trust transition, durably
             issued_at = self.clock.now_ms()
             self._refuse_late(bound, issued_at)
@@ -559,6 +559,28 @@ class ForecastService:
             self._compacted_s = now_s
         self._export(bound, state, grid, now_s, token, current)
         return self._response(bound, iss.payload())
+
+    def _record(self, bound: BoundRequest, grid: RpsGrid, series_key: str, series: Series) -> None:
+        """The journal gets what it does not have: new points, and values that changed. The first request compares its whole
+        history with the journal, and there only a value counts as changed that came after the journal's newest point. Every
+        later request looks for what is not as in the request before: that is the last minute, as a rule."""
+        name = (bound.signal.namespace, bound.autoscaler_name)
+        key, before = self._recorded.get(name, (None, None))
+        first = key != series_key
+        there = np.isfinite(series.values)
+        if not first:
+            there &= series.values != before.on(series.start, series.end)
+        look = np.flatnonzero(there).tolist()
+        if look:
+            dt = grid.interval_seconds
+            lo, hi = (grid.start, grid.end) if first else (grid.start + look[0] * dt, grid.start + look[-1] * dt)
+            have = {ts: (v, at) for ts, v, at in self.store.observations(series_key, lo, hi)}
+            newest = max((at for _, at in have.values()), default=0) if first else -1
+            new = [(ts, v, at) for ts, v, at in ((grid.start + i * dt, grid.values[i], grid.received_at_ms[i]) for i in look)
+                   if ts not in have or (at > newest and v != have[ts][0])]
+            if new:
+                self.store.record_observations(series_key, new, grid.response_sha256)
+        self._recorded[name] = series_key, series                         # only now: what the journal did not take comes again
 
     @staticmethod
     def _refuse_late(bound: BoundRequest, now_ms: int) -> None:
@@ -669,11 +691,10 @@ class ForecastService:
             state["scale"] = cur
         return None if cur["params"] is None else cal.Scale.from_wire(cur["params"])
 
-    def _build(self, bound: BoundRequest, grid, state: Dict, policy) -> Dict:
+    def _build(self, bound: BoundRequest, grid: RpsGrid, series: Series, state: Dict, policy) -> Dict:
         now_ms = self.clock.now_ms()
         s, lead, window, t = bound.settings, bound.lead, bound.window, bound.decision_origin
         dt = s.sample_interval_seconds
-        series = Series.from_grid(grid)
         input_end = grid.latest_observed()
         ks = KernelSettings(dt)
         targets = window.target_timestamps
@@ -727,7 +748,7 @@ class ForecastService:
                 verdict, new_h = T.evaluate(inputs, state["trust"], replace(g, replay_suite_passed=False), s.trust,
                                             pairs=pairs, costs=costs)
         state["trust"] = new_h
-        through = max(at for at, v in zip(grid.received_at_ms, grid.values) if v is not None)   # actual receipts
+        through = max(at for at in grid.received_at_ms if at is not None)                       # actual receipts
         return {"schema": "forecast-issuance/v1", "evidence_mode": "prospective",
                 "forecast_contract": FORECAST_CONTRACT,
                 "evidence_key": bound.evidence_key, "settings_sha256": bound.settings_sha256,
@@ -985,6 +1006,7 @@ class ForecastService:
         with self._lock:
             self._uppers.pop((namespace, autoscaler), None)
             self._costs.pop((namespace, autoscaler), None)
+            self._recorded.pop((namespace, autoscaler), None)
             self._published.pop((namespace, autoscaler), None)
 
     # --- families, the release gate and same-policy costs -------------------------------------------------------------
