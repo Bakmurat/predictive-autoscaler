@@ -3,6 +3,7 @@
 import json
 import os
 import random
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -188,7 +189,8 @@ def test_open_issuances_are_in_window_end_order(store):
 @pytest.mark.parametrize("seed", range(6))
 def test_what_a_request_asks_for_is_what_the_whole_journal_says(tmp_path, seed):
     """Issuances of several epochs, late ones and ones that end at the same time, outcomes in any order and some never, retention, and a
-    store that is opened again: the answers from what the store remembers are those of a look at everything."""
+    store that is opened again, with the note of the one before and without: the answers from what the store remembers are those of a
+    look at everything."""
     rng = random.Random(seed)
     path, epochs = tmp_path / "j.sqlite", [c * 64 for c in "abc"]
     s = open_store(path, retention_seconds=7200, observation_retention_seconds=7200)
@@ -222,8 +224,10 @@ def test_what_a_request_asks_for_is_what_the_whole_journal_says(tmp_path, seed):
                 state, last, _ = s.recover(e, count_fold, initial)
                 s.write_checkpoint(e, state, last)
             answers["after"] += s.compact(now)["issuances"]
-        if rng.random() < 0.03:
+        if rng.random() < 0.05:
             s.close()
+            if rng.random() < 0.5:
+                os.unlink(f"{path}.closed")
             s = open_store(path, clock=ManualClock(now * 1000), retention_seconds=7200, observation_retention_seconds=7200)
             answers["newest"] += 1
     assert answers["open"] > 300 and answers["after"] > 100 and answers["newest"] > 5, answers
@@ -241,6 +245,7 @@ def test_the_newest_issuance_is_another_one_when_it_was_retired(tmp_path):
     checkpoint_all(s)
     assert s.compact(T0 + 86400 + 1000)["issuances"] == 1 and s.latest_issuance(EK) == longer
     assert s.compact(T0 + 86400 + 2000)["issuances"] == 1 and s.latest_issuance(EK) is None
+    assert s.compact(T0 + 86400 + 3000)["issuances"] == 0 and not s._newest and not s._settled        # and of an epoch that is gone nothing stays
 
 
 def test_what_a_request_asks_for_costs_the_same_after_a_week(store, monkeypatch):
@@ -265,6 +270,12 @@ def test_what_a_request_asks_for_costs_the_same_after_a_week(store, monkeypatch)
             cost[n] = len(steps)
         store._db.set_progress_handler(None, 1)
     assert cost[1499] < 1.2 * cost[100], cost
+    store.close()
+    again, steps = open_store(store.path, clock=store.clock), []               # and the first request after a proper end costs no more
+    again._db.set_progress_handler(lambda: steps.append(1), 1)
+    assert not again.open_issuances(EK, TWO[0], now) and not again.open_issuances(EK, TWO[1], now)
+    assert again.latest_issuance(EK).key.decision_origin == now and len(steps) < cost[100], (len(steps), cost)
+    again.close()
 
 
 def test_a_compaction_costs_what_it_removes(tmp_path):
@@ -504,6 +515,48 @@ def test_damaged_pages_are_detected(tmp_path):
     with pytest.raises(StoreUnavailable):
         s = open_store(p)
         s.verify()
+
+
+@pytest.mark.parametrize("end, looks", [("closed", False), ("crashed", True), ("closed, opened and crashed", True),
+                                        ("closed after a failure", True), ("closed, and changed by somebody", True),
+                                        ("closed, and half a note", True)])
+def test_a_start_reads_the_whole_journal_unless_it_was_closed_well(tmp_path, end, looks):
+    (tmp_path / "state").mkdir()
+    p = tmp_path / "state" / "j.sqlite"
+    s = open_store(p)
+    for k in range(40):
+        s.commit_issuance(key(T0 + k * DT), {"pad": "y" * 3000, "k": k}, models=MODELS)
+    s._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    if end == "closed after a failure":
+        s._fail("simulated I/O failure")
+    if end != "crashed":
+        s.close()
+    if end == "closed, opened and crashed":
+        s = open_store(p)
+    if end == "closed, and half a note":
+        note = p.with_name("j.sqlite.closed")
+        note.write_text(note.read_text()[:-20])
+    if end.endswith("crashed"):
+        shutil.copytree(tmp_path / "state", tmp_path / "left")         # what a process leaves that ends here
+        s.close()
+        p = tmp_path / "left" / "j.sqlite"
+    then, data = p.stat(), bytearray(p.read_bytes())
+    for off in range(len(data) // 8192 * 4096, len(data), 4096):       # only a look at every page finds it: these hold issuances
+        data[off + 8:off + 64] = b"\xff" * 56
+    p.write_bytes(bytes(data))
+    if end != "closed, and changed by somebody":
+        os.utime(p, ns=(then.st_atime_ns, then.st_mtime_ns))
+    if looks:
+        with pytest.raises(StoreCorrupt, match="quick_check"):
+            open_store(p)
+        return
+    s = open_store(p)
+    with pytest.raises(StoreUnavailable):                              # found by the first who reads it
+        s.issuances()
+    assert not s.healthy
+    s.close()
+    with pytest.raises(StoreCorrupt, match="quick_check"):             # and it was not closed well this time
+        open_store(p)
 
 
 def test_a_tampered_bundle_is_corrupt_and_disables_the_store(store, tmp_path):

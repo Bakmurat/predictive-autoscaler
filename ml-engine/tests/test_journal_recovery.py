@@ -173,7 +173,7 @@ def test_a_tampered_record_keeps_the_journal_failed_across_reopen(tmp_path):
     with pytest.raises(StoreCorrupt):
         s.get_issuance(key())
     for _ in range(3):
-        with pytest.raises(StoreCorrupt):                          # quick_check passes; the record checksums do not
+        with pytest.raises(StoreCorrupt):                          # SQLite's check passes; the record checksums do not
             s.reopen()
         assert not s.healthy and "checksum" in s.problem
     with pytest.raises(StoreUnavailable):

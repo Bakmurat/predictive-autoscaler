@@ -169,7 +169,7 @@ class ServiceConfig:
     slot_idle_seconds: int = DAY         # a registration without a request for this long is released; 0: never
     store_id: Optional[str] = None       # a fixed journal identity (deterministic tests); None: random at creation
     retention_seconds: int = 7 * DAY     # issuances and outcomes kept online (observations: 28 days)
-    compact_every_seconds: int = 3600
+    compact_every_seconds: int = 600              # often: requests wait for it, and it takes as long as what it removes
     build: Q.BuildInfo = Q.BuildInfo("unknown", False)               # the image's build record
     lab_qualification: Optional[Q.LabQualification] = None          # verified by forecasting.qualification.load
     # verified, with its contract, by forecasting.demonstration.load; never beside a lab qualification
