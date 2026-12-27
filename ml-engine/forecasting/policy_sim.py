@@ -219,7 +219,7 @@ def replay(params: PolicyParams, steps: Sequence[Step], current: int) -> List[De
 # --- the policy of a live autoscaler ------------------------------------------------------------------------------
 
 DEFAULT_HEADROOM_PERCENT = 10            # Go DefaultScaleDownHeadroomPercent
-DEFAULT_DEMAND_MEMORY_S = 0              # Go DefaultScaleDownDemandMemorySeconds
+DEFAULT_DEMAND_MEMORY_S = 600            # Go DefaultScaleDownDemandMemorySeconds
 MAX_DEMAND_MEMORY_S = 3600               # the CRD's maximum of demandMemorySeconds
 DEFAULT_RECONCILE_S, MIN_RECONCILE_S = 60, 30
 MAX_CAPACITY_RPS = 1e6

@@ -1,6 +1,7 @@
 """C2.8a: the same-policy cost simulator. Its replay is held decision for decision to the operator's replayV2 by the
 Go-generated parity fixture; its cost integrals are hand-checked; its paired comparison is bound and matched."""
 
+import dataclasses
 import json
 import os
 import re
@@ -90,7 +91,6 @@ def test_what_was_asked_for_holds_pods_for_five_minutes_and_adds_none():
 
 
 def test_the_policy_fingerprint_changes_only_with_a_demand_memory():
-    import dataclasses
     from forecasting.contracts import canonical_json, sha256_hex
     p = P.PolicyParams(1, 12, 600, 10, 2, 50)
     old = {k: v for k, v in dataclasses.asdict(p).items() if k != "demand_memory_seconds"}
@@ -189,7 +189,6 @@ def test_identical_forecasts_cost_the_same():
 
 
 def test_the_policy_fingerprint_names_every_parameter():
-    import dataclasses
     base = PARAMS.fingerprint()
     for change in ({"min_replicas": 2}, {"max_replicas": 11}, {"capacity_rpm": 601}, {"headroom_percent": 10},
                    {"max_extra_replicas": 3}, {"max_extra_percent": 40}, {"startup_delay_seconds": 90},
@@ -247,10 +246,14 @@ def test_the_decision_interval_follows_the_operator(update, dt, want):
 def test_resolve_policy_reads_the_autoscalers_own_policy():
     p, why = P.resolve_policy(spec(behavior={"scaleDown": {"headroomPercent": 25}}),
                               settings(predictiveExtra={"maxReplicas": 3, "maxPercent": 40}), Lead())
-    assert why == "" and p == P.PolicyParams(1, 12, 600.0, 25, 3, 40, 90, 60)
+    assert why == "" and p == P.PolicyParams(1, 12, 600.0, 25, 3, 40, 90, 60, demand_memory_seconds=600)
     default, _ = P.resolve_policy(spec(), settings(), Lead())
     assert default.headroom_percent == 10 and (default.max_extra_replicas, default.max_extra_percent) == (2, 50)
+    assert default.demand_memory_seconds == P.DEFAULT_DEMAND_MEMORY_S == 600
     assert P.resolve_policy(spec(behavior={"scaleDown": {"headroomPercent": None}}), settings(), Lead())[0] == default
+    for written in (0, 900):                                            # a written value holds, 0 (off) too
+        p, _ = P.resolve_policy(spec(behavior={"scaleDown": {"demandMemorySeconds": written}}), settings(), Lead())
+        assert p == dataclasses.replace(default, demand_memory_seconds=written)
 
 
 @pytest.mark.parametrize("over,lead,why", [({"metrics": {}}, Lead(), "capacity"), ({}, None, "lead"),
