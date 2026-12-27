@@ -22,6 +22,7 @@ reason the library's error is not kept as the cause: a traceback would print it.
 from __future__ import annotations
 
 import concurrent.futures
+import functools
 import http.client
 import os
 import socket
@@ -84,6 +85,12 @@ def _failure(e: Exception) -> TransportFailure:
     if isinstance(e, OSError) and not isinstance(e, ssl.SSLError) and e.errno:
         return TransportFailure(os.strerror(e.errno).lower())
     return TransportFailure("the connection was cut or the answer is not valid HTTP (check http or https, and the port)")
+
+
+@functools.lru_cache(maxsize=1)
+def _public_authorities() -> ssl.SSLContext:
+    """Trust in the system's authorities, read once: that takes more than ten milliseconds of processor time."""
+    return ssl.create_default_context()
 
 
 def _try_timeout(sock, seconds: float) -> None:
@@ -173,10 +180,13 @@ def bounded_request(method: str, url: str, *, body: Optional[bytes] = None, head
                 raise DeadlineExceeded("deadline passed after connecting")
             sock.settimeout(remaining())
             if u.scheme == "https":
-                ctx = ssl_context or ssl.create_default_context()
+                ctx = ssl_context or _public_authorities()
                 sock = ctx.wrap_socket(sock, server_hostname=host, do_handshake_on_connect=False)
                 sock.do_handshake()
-            conn = (http.client.HTTPSConnection if u.scheme == "https" else http.client.HTTPConnection)(host, port)
+                # The context is not used again, but without one http.client reads all of the system's authorities, each time.
+                conn = http.client.HTTPSConnection(host, port, context=ctx)
+            else:
+                conn = http.client.HTTPConnection(host, port)
             conn.sock = sock   # use our connected, watched socket; http.client never opens another
             path = (u.path or "/") + (f"?{u.query}" if u.query else "")
             try:
