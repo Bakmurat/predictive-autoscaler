@@ -7,24 +7,30 @@ STATE="${PA_QUICKSTART_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/predictive-a
 KIND="${KIND:-kind}"
 NS=predictive-autoscaler
 NODE_IMAGE="${NODE_IMAGE:-kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0}"
-VM_IMAGE=victoriametrics/victoria-metrics:v1.153.0
 ACTION="${1:-help}"
 [ "$#" = 0 ] || shift
 usage() {
   cat <<'EOF'
-Usage: quickstart/kind.sh up [--synthetic-history] | status | active | stop | down
+Usage: quickstart/kind.sh up [--predictive | --synthetic-history] | status | active | compare [--check] | stop | down
   up      Build/load images, create a private kind cluster; verify Recommend leaves one replica.
+          --predictive runs the light statistical engine on two copies of one application with the same demand, one
+          of them allowed to act on the forecast (quickstart/predictive/, about 5 minutes; then "active", "compare").
           --synthetic-history explicitly imports generated history, trains, and verifies a forecast.
   active  Opt in to /scale writes on this demo; wait for healthy scaled replicas.
+  compare With --predictive: what each copy did in every traffic wave so far (failed and slow requests, pods, cost).
+          --check waits for the next complete wave and fails unless the copy with the forecast had enough pods by the end
+          of the wave's 30-second ramp, more than the other one at its beginning, and fewer failed or slow requests.
   stop    Return to Recommend; leave the workload's replica count where it is.
   down    Delete only the recorded demo cluster, including its models and metrics.
 Environment: PA_QUICKSTART_STATE (private directory), KIND (binary), NODE_IMAGE,
              OPERATOR_IMAGE / FORECASTER_IMAGE (prebuilt local repository:tag).
 EOF
 }
-case "$ACTION" in help|-h|--help) usage; exit 0 ;; up|status|active|stop|down) ;; *) usage >&2; exit 2 ;; esac
-SYNTHETIC=0
+case "$ACTION" in help|-h|--help) usage; exit 0 ;; up|status|active|compare|stop|down) ;; *) usage >&2; exit 2 ;; esac
+SYNTHETIC=0 PREDICTIVE=0 CHECK=0
 if [ "$ACTION" = up ] && [ "${1:-}" = --synthetic-history ]; then SYNTHETIC=1; shift; fi
+if [ "$ACTION" = up ] && [ "${1:-}" = --predictive ]; then PREDICTIVE=1; shift; fi
+if [ "$ACTION" = compare ] && [ "${1:-}" = --check ]; then CHECK=1; shift; fi
 [ "$#" = 0 ] || { usage >&2; exit 2; }
 for tool in python3 docker "$KIND" kubectl helm; do
   command -v "$tool" >/dev/null || { echo "Missing tool: $tool" >&2; exit 2; }
@@ -60,8 +66,13 @@ guard() {
 diagnose() {
   log "Demo retained in $STATE; inspect with quickstart/kind.sh status (same PA_QUICKSTART_STATE)."
   k get pods -A -o wide || true
-  k -n demo get pa web-pa -o yaml || true
-  k -n "$NS" logs -l app.kubernetes.io/component=trainer --tail=30 || true
+  k -n demo get pa -o yaml || true
+  local c components="operator forecaster"
+  [ "$(cat "$STATE/predictive" 2>/dev/null)" = 1 ] || components+=" trainer"      # the statistical engine has none
+  for c in $components; do
+    log "Last lines of the $c:"
+    k -n "$NS" logs -l "app.kubernetes.io/component=$c" --tail=30 || true
+  done
 }
 wait_for() {
   local seconds=$1 description=$2; shift 2
@@ -81,9 +92,16 @@ status() {
   log "Private kubeconfig: $KCFG; context: kind-$CLUSTER"
 }
 
+. "$ROOT/quickstart/predictive/run.sh"
+
 if [ "$ACTION" != up ]; then
   guard
+  if [ "$(cat "$STATE/predictive" 2>/dev/null)" = 1 ] && [ "$ACTION" != down ]; then
+    "p_$ACTION"
+    exit 0
+  fi
   case "$ACTION" in
+    compare) echo "compare needs a run started with: quickstart/kind.sh up --predictive" >&2; exit 2 ;;
     status) status ;;
     active)
       k -n demo patch pa web-pa --type merge -p '{"spec":{"mode":"Active"}}'
@@ -117,9 +135,11 @@ if grep -Fxq "$CLUSTER" "$STATE/existing-clusters"; then echo "Cluster name alre
 printf '%s\n' predictive-autoscaler-quickstart-v1 > "$STATE/owner"
 printf '%s\n' "$CLUSTER" > "$STATE/cluster"
 printf '%s\n' "$SYNTHETIC" > "$STATE/synthetic"
+printf '%s\n' "$PREDICTIVE" > "$STATE/predictive"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/started-at"
 log "State: $STATE; cluster: $CLUSTER. Failures leave resources for inspection."
 OPERATOR_IMAGE="${OPERATOR_IMAGE:-pa-quickstart/operator:dev}"
+if [ "$PREDICTIVE" = 1 ]; then FORECASTER_IMAGE="${FORECASTER_IMAGE:-pa-quickstart/forecaster:dev}"; fi
 FORECASTER_IMAGE="${FORECASTER_IMAGE:-pa-quickstart/ml-api:dev}"
 for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE"; do
   [[ "$img" == *:* && "$img" != *@* && "${img##*:}" != */* ]] || {
@@ -129,11 +149,13 @@ done
 if [ "${OPERATOR_IMAGE}" = pa-quickstart/operator:dev ]; then
   docker build -t "$OPERATOR_IMAGE" "$ROOT/k8s-operator"
 fi
+if [ "${FORECASTER_IMAGE}" = pa-quickstart/forecaster:dev ]; then
+  docker build -t "$FORECASTER_IMAGE" -f "$ROOT/ml-engine/Dockerfile.statistical" "$ROOT/ml-engine"
+fi
 if [ "${FORECASTER_IMAGE}" = pa-quickstart/ml-api:dev ]; then
   docker build -t "$FORECASTER_IMAGE" "$ROOT/ml-engine"
 fi
 for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE"; do docker image inspect "$img" >/dev/null; done
-docker pull -q "$VM_IMAGE" >/dev/null
 if ! "$KIND" create cluster --name "$CLUSTER" --image "$NODE_IMAGE" --kubeconfig "$KCFG" --wait 120s --retain; then
   docker inspect --type container --format '{{.Id}}' "$CLUSTER-control-plane" > "$STATE/node-id" 2>/dev/null || true
   log "kind creation failed; recorded any retained node for quickstart/kind.sh down. State: $STATE"
@@ -142,9 +164,12 @@ fi
 docker inspect --type container --format '{{.Id}}' "$CLUSTER-control-plane" > "$STATE/node-id"
 k get namespace kube-system -o jsonpath='{.metadata.uid}' > "$STATE/cluster-uid"
 guard
-for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE" "$VM_IMAGE"; do
+# Only what was built here. The node pulls the metrics store itself: "kind load" fails on a pulled multi-platform image when
+# Docker keeps its images in containerd, the default since Docker 29 ("content digest ... not found").
+for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE"; do
   "$KIND" load docker-image --name "$CLUSTER" "$img"
 done
+if [ "$PREDICTIVE" = 1 ]; then p_install; exit 0; fi
 k create namespace monitoring
 k create namespace demo
 k -n demo create configmap demo-scripts --from-file="$ROOT/quickstart/app.py"
@@ -162,7 +187,7 @@ if [ "$SYNTHETIC" = 1 ]; then
   log "SYNTHETIC HISTORY: generated eight-day series; demonstrates mechanics, not forecast accuracy."
   k -n monitoring patch deploy traffic --type strategic -p '{"spec":{"template":{"spec":{"containers":[{"name":"traffic","command":["python3","/demo/synth.py","http://vm.monitoring.svc:8428"]}]}}}}'
 fi
-wait_for 180 "metrics store ready" k -n monitoring rollout status deploy/vm --timeout=5s
+wait_for 300 "metrics store ready" k -n monitoring rollout status deploy/vm --timeout=5s
 wait_for 180 "HTTP demo ready" k -n demo rollout status deploy/web --timeout=5s
 if [ "$SYNTHETIC" = 1 ]; then
   backfilled() { k -n monitoring logs deploy/traffic | grep -q 'backfill done'; }

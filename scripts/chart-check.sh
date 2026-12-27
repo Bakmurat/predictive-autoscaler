@@ -14,13 +14,30 @@ command -v helm >/dev/null || { echo "chart-check: helm not found" >&2; exit 2; 
 command -v kubeconform >/dev/null || { echo "chart-check: kubeconform not found" >&2; exit 2; }
 echo "chart-check: $(helm version --short), kubeconform $(kubeconform -v)"
 rc=0
+W="$(mktemp -d)"
+trap 'rm -r "$W"' EXIT
+# Each schema is downloaded once. A download that failed is tried again, until one fails for good; a failed validation
+# is not.
+TRIES=3
+conform() {
+  local try
+  for try in $(seq "$TRIES"); do
+    if kubeconform -cache "$W/schemas" -strict -summary -kubernetes-version "$1" -output text \
+        -skip CustomResourceDefinition,ServiceMonitor,VMServiceScrape,PrometheusRule,VMRule,Certificate,CiliumNetworkPolicy \
+        "$W/render.yaml" > "$W/said.txt"; then
+      cat "$W/said.txt"; return 0
+    fi
+    grep -q "failed downloading schema" "$W/said.txt" || break
+    [ "$try" -lt "$TRIES" ] && sleep $((5 * try)) || TRIES=1
+  done
+  cat "$W/said.txt"; return 1
+}
+mkdir "$W/schemas"
 for values in "$CHART"/ci/*-values.yaml; do
   name="$(basename "$values")"
   helm lint --strict "$CHART" -f "$values" --kube-version 1.35.0 >/dev/null || { echo "FAIL lint $name" >&2; rc=1; continue; }
   for v in $VERSIONS; do
-    if helm template pa "$CHART" -n pa-system --include-crds --kube-version "$v" -f "$values" \
-        | kubeconform -strict -summary -kubernetes-version "$v" -output text \
-            -skip CustomResourceDefinition,ServiceMonitor,VMServiceScrape,PrometheusRule,VMRule,Certificate,CiliumNetworkPolicy; then
+    if helm template pa "$CHART" -n pa-system --include-crds --kube-version "$v" -f "$values" > "$W/render.yaml" && conform "$v"; then
       echo "ok   $name on Kubernetes $v"
     else
       echo "FAIL $name on Kubernetes $v" >&2; rc=1

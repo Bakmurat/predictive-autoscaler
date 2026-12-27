@@ -4,6 +4,7 @@ series, unstable AR, causality and determinism."""
 import math
 import os
 import sys
+import time
 
 import numpy as np
 import pytest
@@ -122,20 +123,121 @@ def with_gap(s, lo, hi):
     return Series(s.start, s.interval, v)
 
 
+@pytest.mark.parametrize("lead", [300, 1200, 3600])
+def test_the_naive_peaks_of_a_whole_series_are_the_kernels(lead):
+    s = daily(4, 300)
+    v = s.values.copy()
+    v[np.random.default_rng(1).random(len(v)) < 0.003] = np.nan
+    v[500:506] = np.nan
+    s, ks = Series(s.start, 300, v), KernelSettings(300)
+    got, available = S.seasonal_naive_peaks(s, lead, ks), 0
+    assert len(got) == len(v)
+    for i, peak in enumerate(got):
+        t = s.start + i * 300
+        try:
+            want = max(S.seasonal_naive(s, t, range(t + 300, t + lead + 1, 300), ks))
+            available += 1
+            assert peak == want, t
+        except KernelUnavailable:
+            assert math.isnan(peak), t
+    assert 0 < available < 3 * DAY // 300
+    short = Series(s.start, 300, s.values[:DAY // 300 - 1])
+    assert np.isnan(S.seasonal_naive_peaks(short, lead, ks)).all()       # not one origin has a whole window of lags
+
+
 def test_seasonal_naive_needs_every_lagged_slot():
     s = daily(3, 300)
     ks = KernelSettings(300)
     e = s.end
     targets = targets_after(e, 300)
-    gap = with_gap(s, targets[2] - DAY, targets[2] - DAY)
+    gap = with_gap(s, targets[2] - DAY, targets[3] - DAY)
     with pytest.raises(KernelUnavailable) as err:
         S.seasonal_naive(gap, e, targets, ks)
     assert err.value.reason == "history"
+    lacking = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(targets[2] - DAY))
+    assert lacking in err.value.message                  # the first time that is missing, readable
     with pytest.raises(KernelUnavailable):               # a lag after the input end is never used
         S.seasonal_naive(s, e - DAY, [e + 300], ks)
     young = Series(s.start, 300, s.values[: DAY // 300 - 1])
     with pytest.raises(KernelUnavailable):               # under one day of history
         S.seasonal_naive(young, young.end, targets_after(young.end, 300), ks)
+
+
+# --- a short gap in the lagged day ------------------------------------------------------------------------------------
+
+@pytest.mark.parametrize("dt,missing,bridged", [
+    (60, 1, True), (60, 4, True), (60, 5, True), (60, 6, False), (60, 9, False), (120, 2, True), (120, 3, False),
+    (180, 1, True), (180, 2, False), (240, 1, True), (240, 2, False), (300, 1, True), (300, 2, False), (360, 1, False),
+    (480, 1, False), (600, 1, False)])
+def test_a_gap_of_at_most_five_minutes_takes_the_higher_neighbour(dt, missing, bridged):
+    s, ks = daily(3, dt), KernelSettings(dt)
+    targets = targets_after(s.end, dt, 10)
+    first = targets[2] - DAY
+    gap = with_gap(s, first, first + (missing - 1) * dt)
+    untouched = gap.values.copy()
+    if not bridged:                                                   # not one point of it, whichever a window holds
+        for t in [t for t in targets if first <= t - DAY < first + missing * dt]:
+            with pytest.raises(KernelUnavailable):
+                S.seasonal_naive(gap, s.end, [t], ks)
+        return
+    higher = max(s.at(first - dt), s.at(first + missing * dt))
+    assert S.seasonal_naive(gap, s.end, targets, ks) == [
+        higher if first <= t - DAY < first + missing * dt else s.at(t - DAY) for t in targets]
+    np.testing.assert_array_equal(gap.values, untouched)
+
+
+@pytest.mark.parametrize("left,right", [(3.0, 8.0), (8.0, 3.0), (0.0, 0.0)])
+def test_the_bridge_is_the_higher_side_whichever_it_is(left, right):
+    v = np.full(2 * DAY // 60, 5.0)
+    v[100:107] = [left, *[np.nan] * 5, right]
+    s = Series(T0, 60, v)
+    targets = [T0 + DAY + i * 60 for i in range(100, 107)]
+    assert S.seasonal_naive(s, s.end, targets, KernelSettings(60)) == [left, *[max(left, right)] * 5, right]
+
+
+def test_a_gap_at_the_edge_of_what_is_known_is_not_bridged():
+    v = np.full(2 * DAY // 60, 5.0)
+    ks = KernelSettings(60)
+    v[:3] = np.nan                                                    # nothing before it: the workload's beginning
+    with pytest.raises(KernelUnavailable):
+        S.seasonal_naive(Series(T0, 60, v), T0 + 2 * DAY - 60, [T0 + DAY + 120], ks)
+    v = np.full(2 * DAY // 60, 5.0)
+    v[-3:] = np.nan                                                   # nothing after it: the end of the series
+    s = Series(T0, 60, v)
+    with pytest.raises(KernelUnavailable):
+        S.seasonal_naive(s, s.end, [s.end + DAY], ks)
+
+
+def test_the_right_hand_neighbour_must_have_been_known_at_the_input_end():
+    s, ks = daily(3, 60), KernelSettings(60)
+    e = s.end - 3600                                                  # an origin an hour ago: later values exist
+    gap = with_gap(s, e - 180, e - 60)
+    target = [e - 120 + DAY]
+    assert S.seasonal_naive(gap, e, target, ks) == [max(s.at(e - 240), s.at(e))]      # the input end closes it
+    with pytest.raises(KernelUnavailable):                            # a minute earlier the gap was still open
+        S.seasonal_naive(gap, e - 60, target, ks)
+    assert math.isfinite(gap.at(e))
+
+
+def test_only_the_naive_forecast_bridges_a_gap():
+    s, ks = daily(9, 300), KernelSettings(300)
+    t = s.end - DAY
+    gap = with_gap(s, t, t)
+    assert S.seasonal_naive(gap, s.end, [t + DAY], ks) == [max(s.at(t - 300), s.at(t + 300))]
+    assert math.isnan(gap.at(t)) and math.isnan(S.residual(gap, t, ks))          # the series and E1's inputs: a gap
+    assert S.complete_segment_start(gap, s.end, 14 * ks.m) == t + 300
+
+
+def test_two_gaps_in_one_window_are_judged_one_by_one():
+    s, ks = daily(3, 60), KernelSettings(60)
+    targets = targets_after(s.end, 60, 15)
+    a = targets[1] - DAY
+    two = with_gap(with_gap(s, a, a + 4 * 60), a + 6 * 60, a + 10 * 60)                 # one observed point between
+    got = S.seasonal_naive(two, s.end, targets, ks)
+    assert got[1:6] == [max(s.at(a - 60), s.at(a + 300))] * 5 and got[6] == s.at(a + 300)
+    assert got[7:12] == [max(s.at(a + 300), s.at(a + 660))] * 5
+    with pytest.raises(KernelUnavailable):                            # a short one does not excuse a long one
+        S.seasonal_naive(with_gap(with_gap(s, a, a + 60), a + 4 * 60, a + 9 * 60), s.end, targets, ks)
 
 
 def test_profile_support_needs_three_prior_days():

@@ -9,13 +9,14 @@ S6 (validated): the live autoscaler resolves to the demonstration's validated pr
 (profile membership, checked offline on the live object) AND its request reached the forecasting service, which
 answered for this autoscaler with a reason of missing history or data (Codex, review of PR #86). Proof that the
 service answered: either an issued forecast (status.prediction.issuanceID) that is not yet trusted for a history,
-calibration or shadow reason, or PredictionReady DataUnavailable whose message is the service's own 503 body
-(mlapi_client.go: "ML API returned status 503: <body>") with error HistoryInsufficient, or DataUnavailable for data
-that is too old (not "history unavailable": that is the service failing to read its metrics backend). A transport or
-TLS failure, a refused request, the registration limit, or a configuration, settings or lead refusal is a failure.
-A configuration, settings or lead refusal, or a live object outside the profile, fails at once (exit 2); any other
-answer that is not accepted may be transient (a metrics outage, a forecaster restart) and is asked again until the
-caller's deadline, which then fails with the last verdict (exit 3).
+calibration or shadow reason, or a PredictionReady whose message is the service's own 503 body (mlapi_client.go:
+"ML API returned status 503: <body>") with error HistoryInsufficient, or DataUnavailable for data that is too old (not
+"history unavailable": there the service has not read its metrics backend, or not all of it yet).
+The body decides, not the condition's reason: that is the body's error, and DataUnavailable from an older operator. A
+transport or TLS failure, a refused request, the registration limit, or a configuration, settings or lead refusal is a
+failure. A configuration, settings or lead refusal of the operator, or a live object outside the profile, fails at once
+(exit 2); any other answer that is not accepted may be transient (a metrics outage, a forecaster restart) and is asked
+again until the caller's deadline, which then fails with the last verdict (exit 3).
 
 S7 (pods): exactly the expected number of the component's pods, every one Running with every container ready and
 never restarted.
@@ -38,6 +39,18 @@ _BODY = re.compile(r"ML API returned status 503: (\{.*\})\s*$", re.S)
 def service_answer(ready: dict, prediction: dict) -> tuple:
     """(answered, why): whether PredictionReady shows an answer of the forecasting service with an accepted reason."""
     reason, msg = ready.get("reason"), ready.get("message") or ""
+    m = _BODY.search(msg)
+    if m:
+        try:
+            detail = json.loads(m.group(1)).get("detail") or {}
+            err, text = detail.get("error"), str(detail.get("message") or "")
+        except (ValueError, AttributeError):
+            return False, f"{reason} with an unreadable body: {msg[:200]}"
+        if err == "DataUnavailable" and text.startswith("history unavailable"):
+            return False, f"the service has not read its metrics backend: {text[:200]}"
+        if err in SERVICE_503_REASONS:
+            return True, f"the service answered 503 {err}: {text[:120]}"
+        return False, f"the service answered 503 {err}, not a missing-history or data reason"
     if reason in REFUSED:
         return False, f"refused: {reason}: {msg[:200]}"
     if reason in SERVICE_TRUST_REASONS:
@@ -45,19 +58,7 @@ def service_answer(ready: dict, prediction: dict) -> tuple:
             return False, f"trust reason {reason} without an issued forecast"
         return True, f"the service issued {prediction['issuanceID']}; not trusted yet: {reason}"
     if reason == "DataUnavailable":
-        m = _BODY.search(msg)
-        if not m:
-            return False, f"DataUnavailable without the service's 503 body (transport or TLS?): {msg[:200]}"
-        try:
-            detail = json.loads(m.group(1)).get("detail") or {}
-            err, text = detail.get("error"), str(detail.get("message") or "")
-        except (ValueError, AttributeError):
-            return False, f"DataUnavailable with an unreadable body: {msg[:200]}"
-        if err == "DataUnavailable" and text.startswith("history unavailable"):
-            return False, f"the service could not read its metrics backend: {text[:200]}"
-        if err in SERVICE_503_REASONS:
-            return True, f"the service answered 503 {err}: {text[:120]}"
-        return False, f"the service answered 503 {err}, not a missing-history or data reason"
+        return False, f"DataUnavailable without the service's 503 body (transport or TLS?): {msg[:200]}"
     return False, f"PredictionReady {ready.get('status')}/{reason} is not an accepted answer: {msg[:200]}"
 
 
@@ -75,7 +76,7 @@ def validated(pa: dict, contracts) -> tuple:
         problems.append(f"selected lead {None if sel is None else sel.lead_seconds} ({why})")
     if contracts.validated_profile(settings, 600) is None:
         problems.append("the live object is not the validated profile")
-    permanent = bool(problems) or ready.get("reason") in PERMANENT
+    permanent = bool(problems) or (ready.get("reason") in PERMANENT and not _BODY.search(ready.get("message") or ""))
     answered, how = service_answer(ready, st.get("prediction") or {})
     if not answered:
         problems.append(how)
@@ -127,13 +128,17 @@ def selftest() -> int:
         return {"metadata": {"generation": 2}, "status": {"prediction": pred,
                 "conditions": [{"type": "PredictionReady", "status": status, "reason": reason, "message": message}]}}
     body = 'ML API returned status 503: {"detail":{"error":"%s","message":"x"}}'
-    ok = [pa("DataUnavailable", body % "HistoryInsufficient"),
+    ok = [pa("HistoryInsufficient", body % "HistoryInsufficient"),
+          pa("DataUnavailable", body % "HistoryInsufficient"),       # an operator that did not pass the reason on
           pa("DataUnavailable", body.replace('"x"', '"the newest finalized observation is too old"') % "DataUnavailable"),
           pa("CalibrationInsufficient", issued="iss-1"), pa("HistoryInsufficient", issued="iss-1")]
     bad = [pa("DataUnavailable", 'Post "https://c28-forecast-route:8443/v2/predict": tls: failed to verify certificate'),
            pa("RequestRefused", 'ML API refused the request (status 422): {"detail":{"error":"IdentityMismatch"}}'),
            pa("AutoscalerLimitReached", body % "AutoscalerLimitReached"),
            pa("DataUnavailable", body % "StateUnavailable"), pa("DataUnavailable", body % "AutoscalerLimitReached"),
+           pa("StateUnavailable", body % "StateUnavailable"), pa("IdentityMismatch", body % "IdentityMismatch"),
+           pa("DataUnavailable", body.replace('"x"', '"history unavailable: the history is being loaded from the metrics '
+                                              'store: 6 of 15 days so far"') % "DataUnavailable"),
            pa("ConfigurationNotValidated"), pa("SettingsInvalid"), pa("LeadInsufficient"), pa("NotEligible"),
            pa("DataUnavailable", "ML API returned status 503: not json"),
            pa("DataUnavailable", body.replace('"x"', '"history unavailable: connection refused"') % "DataUnavailable"),
@@ -146,6 +151,7 @@ def selftest() -> int:
         code, v = validated(p, Contracts)
         want = 2 if p["status"]["conditions"][0]["reason"] in PERMANENT else 3
         assert code == want, (p, v, want)
+    assert validated(pa("LeadInsufficient", body % "LeadInsufficient"), Contracts)[0] == 3     # one late request
     assert validated({"status": {}}, Contracts)[0] == 1
     Contracts.lead = 900
     assert validated(ok[0], Contracts)[0] == 2

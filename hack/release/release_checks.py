@@ -6,7 +6,7 @@ decision is unit-tested (release_checks_test.py; Codex partner review of PR #14)
   release_checks.py absent <registry> <repository> <tag>    # registry API (GHCR_USER/GHCR_TOKEN); exit 0 only on an
                                                              # authenticated HTTP 404 MANIFEST_UNKNOWN/NAME_UNKNOWN
   release_checks.py ci <repo> <sha> <check-runs.json> <workflow-runs.json>
-  release_checks.py chart-images <version> <registry/owner> <rendered.jsonl>
+  release_checks.py chart-images <version> <registry/owner> <legacyLstm.jsonl> <statistical.jsonl>    # one rendering per engine
   release_checks.py digest <value>
 
 Each command exits 0 when the check passes and prints the problems otherwise (exit 1). A failed check never falls back
@@ -133,12 +133,20 @@ def check_ci(check_runs, workflow_runs, sha, repo, required=REQUIRED_CHECKS, eve
     return problems
 
 
-def check_chart_images(docs, version, prefix):
-    """The packaged chart's defaults, rendered with only the required non-image values and one training target, select
-    exactly this release's images, component by component: operator, forecaster, and every trainer CronJob."""
-    want = {"operator": f"{prefix}/predictive-autoscaler-operator:{version}",
-            "forecaster": f"{prefix}/predictive-autoscaler-ml-api:{version}",
-            "trainer": f"{prefix}/predictive-autoscaler-ml-api:{version}"}
+# The images a rendering of each forecaster.engine runs. The statistical engine has no trainers.
+CHART_IMAGES = {
+    "legacyLstm": {"operator": "predictive-autoscaler-operator", "forecaster": "predictive-autoscaler-ml-api",
+                   "trainer": "predictive-autoscaler-ml-api"},
+    "statistical": {"operator": "predictive-autoscaler-operator",
+                    "forecaster": "predictive-autoscaler-forecaster-statistical"},
+}
+
+
+def check_chart_images(docs, version, prefix, engine):
+    """The packaged chart's defaults, rendered for one forecaster.engine with only the required non-image values (and one
+    training target where the engine trains), select exactly this release's images, component by component: operator,
+    forecaster, and every trainer CronJob."""
+    want = {comp: f"{prefix}/{image}:{version}" for comp, image in CHART_IMAGES[engine].items()}
     found = {"operator": [], "forecaster": [], "trainer": []}
     for d in docs:
         if not isinstance(d, dict):
@@ -157,6 +165,9 @@ def check_chart_images(docs, version, prefix):
         found[comp].append((name, images))
     problems = []
     for comp, items in found.items():
+        if comp not in want:
+            problems += [f"{comp} {name}: engine {engine} has no {comp}" for name, _ in items]
+            continue
         if not items or (comp != "trainer" and len(items) != 1):
             problems.append(f"{comp}: expected {'at least one' if comp == 'trainer' else 'exactly one'} workload, found {len(items)}")
         for name, images in items:
@@ -186,9 +197,14 @@ def main(argv):
         repo, sha, cr, wr = args
         problems = check_ci(json.load(open(cr)).get("check_runs", []), json.load(open(wr)).get("workflow_runs", []), sha, repo)
     elif cmd == "chart-images":
-        version, prefix, path = args
-        docs = [json.loads(line) for line in open(path) if line.strip() not in ("", "null")]
-        problems = check_chart_images(docs, version, prefix)
+        version, prefix, *paths = args
+        if len(paths) != len(CHART_IMAGES):
+            problems = [f"expected one rendering per engine ({', '.join(CHART_IMAGES)}), got {len(paths)}"]
+        else:
+            problems = []
+            for engine, path in zip(CHART_IMAGES, paths):
+                docs = [json.loads(line) for line in open(path) if line.strip() not in ("", "null")]
+                problems += [f"engine {engine}: {p}" for p in check_chart_images(docs, version, prefix, engine)]
     else:
         print(__doc__)
         return 2

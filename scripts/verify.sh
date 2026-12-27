@@ -6,8 +6,8 @@
 # swallows pytest's exit code, and a red test ships as green. That happened once (f6d0083);
 # it must not be possible again.
 #
-# Exit status: 0 only if go vet, go test -race and pytest ALL pass. Any other status is a
-# failure and publication is gated on this script returning 0 (see README, "Testing").
+# Exit status: 0 only if go vet, go test with and without -race, and pytest ALL pass. Any other
+# status is a failure and publication is gated on this script returning 0 (see README, "Testing").
 #
 # Usage:
 #   scripts/verify.sh                 # full run, log to logs/verify-<utc>.log
@@ -71,8 +71,14 @@ if [ "$run_go" = 1 ]; then
   else
     ( cd k8s-operator && "$GO" vet ./... ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
     status_line "go vet" "$rc" | tee -a "$LOG"; [ "$rc" -eq 0 ] || overall=1
-    ( cd k8s-operator && "$GO" test -race -count=1 ./... ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+    # With the race detector the controllers package takes four to seven minutes, on a busy machine more than ten, and Go
+    # ends a package after ten. The limit only bounds a hung test: no test is skipped to fit it.
+    ( cd k8s-operator && "$GO" test -race -count=1 -timeout 25m ./... ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
     status_line "go test -race" "$rc" | tee -a "$LOG"; [ "$rc" -eq 0 ] || overall=1
+    # Long tests that only calculate are skipped there (calculates in central_helpers_test.go), for the detector finds nothing
+    # in them and makes them eight times as long. Without it every test of the package runs.
+    ( cd k8s-operator && "$GO" test -count=1 -timeout 25m ./controllers ) 2>&1 | tee -a "$LOG"; rc=${PIPESTATUS[0]}
+    status_line "go test" "$rc" | tee -a "$LOG"; [ "$rc" -eq 0 ] || overall=1
     # The C2.8 evaluation fixture (its own module, standard library only).
     # check-build-context.sh compiles exactly the files the image's Dockerfile copies (no docker needed).
     ( cd deploy/eval-c28/fixture && "$GO" vet ./... && "$GO" test -race -count=1 ./... \

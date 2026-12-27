@@ -902,9 +902,8 @@ _raw_ensemble = os.getenv("ENSEMBLE_EXPERIMENT")
 ensemble_experiments = EnsembleExperiment.parse_all(_raw_ensemble) if _raw_ensemble is not None else []
 ENSEMBLE_HISTORY_HOURS = int(os.getenv("ENSEMBLE_HISTORY_HOURS", "360"))
 
-# Initialize VictoriaMetrics collector
-vm_url = os.getenv("VICTORIA_METRICS_URL", "http://vmselect-vmst.monitoring.svc.cluster.local:8481/select/0/prometheus")
-vm_collector = VictoriaMetricsCollector(vm_url)
+# Initialize VictoriaMetrics collector (the benchmark arms): the same store, so its credentials go nowhere else
+vm_collector = VictoriaMetricsCollector(PROMETHEUS_URL)
 
 async def fetch_metrics_from_vm(application: str, namespace: str, metric_type: str, hours: int = 168) -> List[Dict]:
     """Fetch metrics from VictoriaMetrics for the given application."""
@@ -928,8 +927,8 @@ async def fetch_metrics_from_vm(application: str, namespace: str, metric_type: s
 
         return []
 
-    except Exception as e:
-        logger.error(f"Failed to fetch metrics from VictoriaMetrics: {e}")
+    except Exception as e:                      # its text may quote the store's answer (data.metrics_store)
+        logger.error(f"Failed to fetch metrics from VictoriaMetrics: {type(e).__name__}")
         return []
 
 @app.get("/health")

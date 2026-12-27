@@ -17,6 +17,7 @@ import joblib
 sys.path.append(str(Path(__file__).parent.parent))
 
 from models.lstm_model import LSTMForecastModel, purged_split_indices
+from data.metrics_store import shown_url
 from data.victoriametrics_collector import VictoriaMetricsCollector
 from data import gapfill
 
@@ -389,7 +390,7 @@ def train_requests_only(
         Training result dictionary with tmp_model_path for atomic rename
     """
     logger.info(f"=== Training requests-only LSTM model for {app_name} ===")
-    logger.info(f"VictoriaMetrics: {vm_url}")
+    logger.info(f"VictoriaMetrics: {shown_url(vm_url)}")
     logger.info(f"Target: {namespace}/{workload_name}")
     logger.info(f"Fetching {hours} hours of data")
 
@@ -493,7 +494,7 @@ def train_from_victoriametrics(
         Dictionary with training results
     """
     logger.info(f"=== Training LSTM models for {app_name} ===")
-    logger.info(f"VictoriaMetrics: {vm_url}")
+    logger.info(f"VictoriaMetrics: {shown_url(vm_url)}")
     logger.info(f"Target: {namespace}/{pod_pattern}/{container}")
     logger.info(f"Fetching {hours} hours of data")
     if use_request_metrics:
@@ -606,8 +607,9 @@ def main():
         "model_dir": Path(TRAINING_CONFIG["model_dir"])
     }
 
+    shown = {**CONFIG, "victoria_metrics_url": shown_url(CONFIG["victoria_metrics_url"])}
     logger.info("=== LSTM Training Pipeline ===")
-    logger.info(f"Configuration: {json.dumps(CONFIG, indent=2, default=str)}")
+    logger.info(f"Configuration: {json.dumps(shown, indent=2, default=str)}")
 
     all_results = []
 
@@ -637,7 +639,7 @@ def main():
     with open(summary_path, 'w') as f:
         json.dump({
             "training_date": datetime.utcnow().isoformat(),
-            "config": CONFIG,
+            "config": shown,
             "results": all_results
         }, f, indent=2, default=str)
 

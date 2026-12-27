@@ -24,7 +24,7 @@ WORKDIR /app
 COPY --from=builder /usr/local /usr/local
 # Only the modules the statistical service imports (listed explicitly: the legacy service is never in this image).
 COPY api/admission.py api/auth.py api/identity.py api/serve.py api/statistical.py ./api/
-COPY data/bounded_http.py data/history.py ./data/
+COPY data/bounded_http.py data/history.py data/metrics_store.py ./data/
 COPY forecasting/ ./forecasting/
 # A fixed numeric non-root user (the chart runs it as 10001 with a read-only root filesystem; writable: /state, /tmp).
 RUN useradd --uid 10001 --user-group --create-home --shell /usr/sbin/nologin app && chown -R 10001:10001 /app

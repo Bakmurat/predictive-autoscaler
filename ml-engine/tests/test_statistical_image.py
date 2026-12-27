@@ -86,7 +86,9 @@ def test_the_dockerfile_copies_exactly_what_the_service_imports():
     assert p.returncode == 0, p.stderr
     used = set(json.loads(p.stdout.strip().splitlines()[-1]))
     assert "api/main.py" not in used and used
-    copied = {s for s in sbom.ALLOWED_COPIES if s.endswith(".py")}
+    copied = {s for line in GOOD_DOCKERFILE.splitlines() if line.startswith("COPY ") and "--from=" not in line
+              for s in line.split()[1:-1] if s.endswith(".py")}
+    assert copied == {s for s in sbom.ALLOWED_COPIES if s.endswith(".py")}
     for path in used:
         assert path in copied or path.startswith("forecasting/"), f"{path} is imported but not in the image"
     assert copied <= used, f"copied but unused: {copied - used}"

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -136,6 +137,168 @@ func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 	}
 }
 
+// The CRD's rules on spec and the operator's own check agree on which settings let the central forecast's evidence grow.
+// Both intervals are 300 s when they are not set, so leaving one out is refused as well. The rules concern only an
+// autoscaler that sets centralForecast.
+func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
+	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
+	const engine, cadence = "behavior.centralForecast needs prediction.engine statistical",
+		"behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120"
+	create := func(name string, prediction, behavior map[string]interface{}) (*unstructured.Unstructured, error) {
+		spec := map[string]interface{}{"targetDeployment": map[string]interface{}{"name": "web", "namespace": f.req.Namespace},
+			"minReplicas": int64(1), "maxReplicas": int64(3)}
+		if prediction != nil {
+			spec["prediction"] = prediction
+		}
+		if behavior != nil {
+			spec["behavior"] = behavior
+		}
+		u := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": autoscalerv1alpha1.GroupVersion.String(), "kind": "PredictiveAutoscaler",
+			"metadata": map[string]interface{}{"name": name, "namespace": f.req.Namespace}, "spec": spec}}
+		return u, f.c.Create(context.Background(), u)
+	}
+	statistical := func(grid, update int64) map[string]interface{} { // 0: not set
+		m := map[string]interface{}{"engine": "statistical"}
+		if grid > 0 {
+			m["sampleIntervalSeconds"] = grid
+		}
+		if update > 0 {
+			m["updateIntervalSeconds"] = update
+		}
+		return m
+	}
+	for name, c := range map[string]struct {
+		prediction map[string]interface{}
+		refusal    string // "": accepted
+	}{
+		"grid-60-update-60":   {statistical(60, 60), ""},
+		"grid-60-update-120":  {statistical(60, 120), ""},
+		"grid-120-update-60":  {statistical(120, 60), ""},
+		"grid-120-update-120": {statistical(120, 120), ""},
+		"grid-default":        {statistical(0, 60), cadence},
+		"grid-180":            {statistical(180, 60), cadence},
+		"update-default":      {statistical(60, 0), cadence},
+		"update-121":          {statistical(60, 121), cadence},
+		"no-prediction":       {nil, engine},
+		"no-engine":           {map[string]interface{}{"sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, engine},
+		"legacy-engine":       {map[string]interface{}{"engine": "legacyLstm", "sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, engine},
+	} {
+		_, err := create(name, c.prediction, map[string]interface{}{"centralForecast": map[string]interface{}{"shortageCost": int64(120)}})
+		if (err == nil) != (c.refusal == "") || (err != nil && !strings.Contains(err.Error(), c.refusal)) {
+			t.Errorf("%s: %v, want %q", name, err, c.refusal)
+		}
+		plain, err := create(name+"-plain", c.prediction, map[string]interface{}{"scaleDown": map[string]interface{}{}})
+		if err != nil {
+			t.Errorf("%s: without centralForecast it must be accepted: %v", name, err)
+			continue
+		}
+		if c.refusal == engine {
+			continue
+		}
+		raw, _ := json.Marshal(plain.Object["spec"]) // as stored, defaults included
+		var spec autoscalerv1alpha1.PredictiveAutoscalerSpec
+		if err := json.Unmarshal(raw, &spec); err != nil {
+			t.Fatal(err)
+		}
+		out := &v2Outcome{published: autoscalerv1alpha1.PredictionStatus{Lead: &autoscalerv1alpha1.PredictionLead{}}}
+		out.Settings, out.SettingsErr = resolveV2Settings(spec)
+		if reason, detail := centralGap(out, true, false); reason != map[bool]string{true: "CadenceTooSlow"}[c.refusal == cadence] {
+			t.Errorf("%s: the operator says %q (%s), admission %q", name, reason, detail, c.refusal)
+		}
+	}
+}
+
+// What the operator publishes about the central forecast is accepted by the API server and stored whole: what it saw while there
+// is no lead, and so no basis, the days after the clock stepped back over midnight, and the longest lists. It keys the days by date,
+// so a date in the list twice would cost the autoscaler its whole status.
+func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
+	f, _, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
+	ctx := context.Background()
+	read := func() *autoscalerv1alpha1.PredictiveAutoscaler {
+		var pa autoscalerv1alpha1.PredictiveAutoscaler
+		if err := f.c.Get(ctx, f.req.NamespacedName, &pa); err != nil {
+			t.Fatal(err)
+		}
+		return &pa
+	}
+	pa, sixty := read(), int32(60)
+	pa.Spec.Prediction.SampleIntervalSeconds, pa.Spec.Prediction.UpdateIntervalSeconds = &sixty, 60
+	pa.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{CentralForecast: &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: 120}} // no startup budget: no lead
+	if err := f.c.Update(ctx, pa); err != nil {
+		t.Fatal(err)
+	}
+	now := v2Origin.Add(10 * time.Second)
+	f.r.Clock = func() time.Time { return now }
+	for range 2 {
+		now = now.Add(time.Minute)
+		reconcileOnce(t, f.r, f.req)
+	}
+	st := read().Status.CentralForecast
+	if st == nil || st.Reason != "NotEvaluated" || st.Basis != "" || len(st.Days) != 0 || !st.LastLook.Time.Equal(now) || st.PublishedBy != f.r.process ||
+		!f.r.knowsEvidence(f.req.String(), read()) {
+		t.Fatalf("status.centralForecast without a lead: %+v", st)
+	}
+	restarted := publishedEvidence(st, now)
+	if restarted.process = st.PublishedBy; !equality.Semantic.DeepEqual(restarted.status(false, st.Reason, st.Message), st) {
+		t.Fatalf("status.centralForecast without a lead, after a restart: %+v", st)
+	}
+
+	now = time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
+	e := &centralEvidence{basis: "b", fleets: shadowPair{without: newShadowFleet(now, 1), with: newShadowFleet(now, 2)}}
+	e.know(now.Add(-time.Hour), goodDays(now, 1, 1))
+	step := func(minutes int, pods podCount) {
+		now = now.Add(time.Duration(minutes) * time.Minute)
+		e.step(r, r.now(), policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, pods, f64(1200), f64(20))
+	}
+	for _, minutes := range []int{0, 1, -3, 1, 1, 1, 1, 1, 1, 1} { // so little back does not take the replay along
+		step(minutes, podCount{ready: 2, current: 2})
+	}
+	step(1, podCount{ready: 1, lost: 1, current: 2})
+	update := func(st *autoscalerv1alpha1.CentralForecastStatus) error {
+		pa := read()
+		pa.Status.CentralForecast = st
+		return f.c.Status().Update(ctx, pa)
+	}
+	accepted := func(what string) *autoscalerv1alpha1.CentralForecastStatus {
+		st := e.status(false, "EvidenceCollecting", "")
+		if err := update(st); err != nil {
+			t.Fatalf("%s: %v, %+v", what, err, st)
+		}
+		if again := publishedEvidence(read().Status.CentralForecast, now).status(false, "EvidenceCollecting", ""); !equality.Semantic.DeepEqual(again, st) {
+			t.Fatalf("%s, after a restart: %+v, was %+v", what, again, st)
+		}
+		return st
+	}
+	if st := accepted("after the clock stepped back"); len(st.Days) != 3 || len(st.Live) != 2 || st.Live[1].MeasuredSeconds != 300 || st.VirtualReplicas != 2 ||
+		!st.InOutage || len(st.Outages) != 1 || !st.LastLook.Time.Equal(now) {
+		t.Fatalf("%+v", st)
+	}
+	for range 2 * centralMaxOutages { // an outage every five hours, after which some minutes are compared
+		step(1, podCount{ready: 1, lost: 1, current: 2})
+		for range 5 {
+			step(1, podCount{ready: 2, current: 2})
+		}
+		step(300, podCount{ready: 2, current: 2})
+	}
+	h := &centralHistory{Start: (now.Unix()/60 - 10*1440) * 60, Interval: 60, RPS: make([]*float64, 10*1440), Base: make([]*float64, 10*1440)}
+	e.take(h, 60, 120)
+	accepted("the report of a recording without a rate")
+	for i := range h.RPS {
+		h.RPS[i] = f64(10)
+	}
+	e.take(h, 60, 120)
+	st = accepted("the longest lists")
+	if len(st.Days) != centralWindowDays || len(st.Live) != 2 || len(st.Outages) != centralMaxOutages {
+		t.Fatalf("setup: %d days, %d live, %d outages", len(st.Days), len(st.Live), len(st.Outages))
+	}
+	st.Days[2].Date = st.Days[3].Date
+	if err := update(st); err == nil {
+		t.Fatal("precondition: the API server must reject a date that is listed twice")
+	}
+}
+
 func TestEnvtestV2SchemaValidates(t *testing.T) {
 	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -187,5 +350,57 @@ func TestEnvtestV2SchemaValidates(t *testing.T) {
 		"seasonality": "daily", "historyDays": int64(14), "settlementSeconds": int64(120), "outcomeGraceSeconds": int64(600),
 		"risk": map[string]interface{}{"miscoverageBps": int64(1000)}, "predictiveExtra": map[string]interface{}{"maxReplicas": int64(0)}})); err != nil {
 		t.Fatalf("valid v2 settings must be accepted: %v", err)
+	}
+}
+
+// The evidence and the report of a replay as the API server stores them: the CRD has every field and accepts the values. The longest recording has
+// 28 days. It is replayed from its first midnight on, so the report never has more dates than that, and the CRD allows no more.
+func TestEnvtestCentralHistoryIsStored(t *testing.T) {
+	f, stub, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
+	ctx := context.Background()
+	now := v2Origin.Add(10 * time.Second)
+	f.r.Clock = func() time.Time { return now }
+	var pa autoscalerv1alpha1.PredictiveAutoscaler
+	if err := f.c.Get(ctx, f.req.NamespacedName, &pa); err != nil {
+		t.Fatal(err)
+	}
+	sixty, most := int32(60), int32(28)
+	pa.Spec.Prediction.SampleIntervalSeconds, pa.Spec.Prediction.UpdateIntervalSeconds, pa.Spec.Prediction.HistoryDays = &sixty, 60, &most
+	pa.Spec.Prediction.Families = []string{"seasonalNaive"}
+	pa.Spec.Behavior.CentralForecast = &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: 120}
+	if err := f.c.Update(ctx, &pa); err != nil {
+		t.Fatal(err)
+	}
+	rec := &recording{}
+	stub.set("collecting", 100)
+	stub.mu.Lock()
+	stub.history = rec.serve(t, func() *autoscalerv1alpha1.PredictiveAutoscaler {
+		var a autoscalerv1alpha1.PredictiveAutoscaler
+		if err := f.c.Get(ctx, f.req.NamespacedName, &a); err != nil {
+			t.Error(err)
+		}
+		return &a
+	})
+	stub.mu.Unlock()
+	for i := 0; i < 2; i++ {
+		reconcileOnce(t, f.r, f.req)
+		now = now.Add(time.Minute)
+	}
+	e := f.r.central[f.req.NamespacedName.String()]
+	if e == nil || e.report == nil {
+		t.Fatal("no replay")
+	}
+	if err := f.c.Get(ctx, f.req.NamespacedName, &pa); err != nil {
+		t.Fatal(err)
+	}
+	st := pa.Status.CentralForecast
+	got, _ := json.Marshal(st.History)
+	want, _ := json.Marshal(e.report)
+	if string(got) != string(want) || len(st.History.Days) != 28 {
+		t.Fatalf("stored report (%d days)\n%s\nwant\n%s", len(st.History.Days), got, want)
+	}
+	if len(st.Days) != 7 || st.Days[0].MeasuredSeconds != 86340 || st.Days[0].ForecastSeconds != 86340 || st.Days[0].ReplicaSeconds < 86340 ||
+		len(st.Live) != 1 || st.Live[0].MeasuredSeconds != 60 || st.Reason != "NotReleased" {
+		t.Fatalf("stored evidence: %+v", st)
 	}
 }

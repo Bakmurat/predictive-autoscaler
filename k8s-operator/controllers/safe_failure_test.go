@@ -9,7 +9,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -157,6 +160,28 @@ func TestQueryCurrentRPMOnlyAcceptsOneFiniteMeasurement(t *testing.T) {
 	}
 }
 
+// A store that cannot answer completely must fail the query, each in its own words: VictoriaMetrics' cluster version
+// reads deny_partial_response, Thanos Query partial_response (partial answers are its default, and only "warnings" says
+// so); others ignore both. A warning alone is no partial answer: Prometheus annotates complete ones too.
+func TestQueryCurrentRPMAsksForACompleteAnswer(t *testing.T) {
+	const query = `sum(rate(requests_total[1m]))`
+	var asked url.Values
+	vm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		asked = req.URL.Query()
+		fmt.Fprint(w, `{"status":"success","warnings":["PromQL info: metric might not be a counter"],`+
+			`"data":{"resultType":"vector","result":[{"value":[1,"5"]}]}}`)
+	}))
+	t.Cleanup(vm.Close)
+	t.Setenv("VICTORIAMETRICS_URL", vm.URL)
+	rpm, err := (&PredictiveAutoscalerReconciler{}).queryCurrentRPM(context.Background(), query)
+	if err != nil || rpm != 300 {
+		t.Fatalf("a complete answer with a warning is a measurement: %v, %v", rpm, err)
+	}
+	if want := (url.Values{"query": {query}, "deny_partial_response": {"1"}, "partial_response": {"false"}}); !reflect.DeepEqual(asked, want) {
+		t.Fatalf("asked %v, want %v", asked, want)
+	}
+}
+
 func TestUnifiedDesired(t *testing.T) {
 	for _, tc := range []struct {
 		name                       string
@@ -233,6 +258,48 @@ func TestReconcileHoldsWhenTheCurrentRateIsUnavailable(t *testing.T) {
 				if v, present := gaugeValue(t, g, req.Name, req.Namespace); present {
 					t.Fatalf("%s gauge %v must be absent without a measurement", name, v)
 				}
+			}
+		})
+	}
+}
+
+// A query that matches nothing holds like every other missing measurement, and the message adds the usual cause that no
+// other place shows: a range too short for the scrape interval. The istio preset's range is fixed, so it names the way out.
+func TestAnEmptyAnswerSaysWhatToCheck(t *testing.T) {
+	const empty = `{"status":"success","data":{"resultType":"vector","result":[]}}`
+	const two = `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"5"]},{"value":[1,"6"]}]}}`
+	hint, wayOut := "a range such as [1m] needs a scrape interval of at most a quarter of it", "the prometheus preset with a longer range, such as [5m]"
+	if !strings.Contains(istioQueryTemplate, "[1m]") {
+		t.Fatalf("the hint names another range than the istio preset has: %s", istioQueryTemplate)
+	}
+	for _, tc := range []struct {
+		name, body   string
+		source       *autoscalerv1alpha1.MetricSource
+		hint, wayOut bool
+	}{
+		{"the default source", empty, nil, true, true},
+		{"the istio preset", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetIstio}, true, true},
+		{"the user's own query", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
+			Query: `sum(rate(requests_total{app="{{ .Name }}"}[1m]))`}, true, false},
+		{"several series are another mistake", two, nil, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "")
+			vmServer(t, tc.body, 200)
+			a := getPA(t, r, req)
+			a.Spec.Metrics.Requests.Source = tc.source
+			if err := r.Update(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			d := runRPMReconcile(t, r, req, path)
+			c := condition(t, r, req.NamespacedName, "TelemetryAvailable")
+			if d.Action != "keep_current" || c.Status != "False" || c.Reason != "MetricsUnavailable" ||
+				!strings.HasPrefix(c.Message, errMetricsUnavailable.Error()+": ") || !strings.Contains(c.Message, "series, want exactly one") {
+				t.Fatalf("the hold and its message stay: %s %+v", d.Action, c)
+			}
+			if strings.Contains(c.Message, hint) != tc.hint || strings.Contains(c.Message, "the counter has disappeared") != tc.hint ||
+				strings.Contains(c.Message, wayOut) != tc.wayOut {
+				t.Fatalf("message: %s", c.Message)
 			}
 		})
 	}

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,7 +21,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -75,7 +78,7 @@ func rpmGaugeReconciler(t *testing.T) (*PredictiveAutoscalerReconciler, *autosca
 	// Real objects always carry a UID; the /scale write checks it (the fake client assigns none).
 	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: a.Namespace, UID: types.UID("uid-" + name)},
 		Spec: appsv1.DeploymentSpec{Replicas: &replicas}}
-	client := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(a).WithObjects(a, d).Build()
+	client := withReadyPods(fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(a).WithObjects(a, d).Build())
 	r := &PredictiveAutoscalerReconciler{Client: client, Scheme: scheme, Log: logr.Discard(), predictionCache: map[string]*cachedPrediction{}}
 	vm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"5"]}]}}`) // 5 req/s = 300 req/min
@@ -86,6 +89,42 @@ func rpmGaugeReconciler(t *testing.T) (*PredictiveAutoscalerReconciler, *autosca
 	t.Setenv("FORECAST_LOG", logPath)
 	t.Cleanup(func() { predictedRpmGauge.DeleteLabelValues(name, a.Namespace) })
 	return r, a, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: a.Namespace, Name: a.Name}}, logPath
+}
+
+// readyPodsAnnotation on a fake target says how many of its pods are Ready. Without it all of them are: no controller
+// runs behind the fake client, and a target that cannot serve is not scaled down (readinessFloor).
+const readyPodsAnnotation = "test/ready-pods"
+
+func withReadyPods(c client.WithWatch) client.WithWatch {
+	return interceptor.NewClient(c, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if err := c.Get(ctx, key, obj, opts...); err != nil {
+			return err
+		}
+		if d, ok := obj.(*appsv1.Deployment); ok {
+			d.Status.ReadyReplicas = *d.Spec.Replicas
+			if v, set := d.Annotations[readyPodsAnnotation]; set {
+				n, err := strconv.Atoi(v)
+				if err != nil {
+					return err
+				}
+				d.Status.ReadyReplicas = min(int32(n), *d.Spec.Replicas)
+			}
+		}
+		return nil
+	}})
+}
+
+// setReadyPods makes n of the fake target's pods Ready (at most as many as it has), also after it is scaled.
+func setReadyPods(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request, n int) {
+	t.Helper()
+	var d appsv1.Deployment
+	if err := r.Get(context.Background(), req.NamespacedName, &d); err != nil {
+		t.Fatal(err)
+	}
+	d.Annotations = map[string]string{readyPodsAnnotation: strconv.Itoa(n)}
+	if err := r.Update(context.Background(), &d); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func runRPMReconcile(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request, logPath string) decisionRecord {

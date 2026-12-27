@@ -27,10 +27,19 @@ const (
 	// CRDRevisionLabel is the label on the CRD that numbers its schema revision (a kubebuilder marker on the type).
 	CRDRevisionLabel = "autoscaling.devkuban.com/crd-revision"
 	// RequiredCRDRevision is the lowest CRD revision this operator works with.
-	RequiredCRDRevision = 5 // 2: spec.behavior.scaleDown.headroomPercent; 3: spec.metrics.requests.capacityPerReplica;
+	RequiredCRDRevision = 10 // 2: spec.behavior.scaleDown.headroomPercent; 3: spec.metrics.requests.capacityPerReplica;
 	// 4: the forecast contract v2 settings (spec.prediction), spec.behavior.startup and status.prediction;
-	// 5: spec.prediction.families (an older CRD would prune it, silently widening a naive-only autoscaler)
+	// 5: spec.prediction.families (an older CRD would prune it, silently widening a naive-only autoscaler);
+	// 6: spec.behavior.scaleDown.demandMemorySeconds (an older CRD would prune it, silently switching it off);
+	// 10: spec.behavior.centralForecast and status.centralForecast (an older CRD would prune them: the evidence is in the status, and
+	// a restart would forget it, the outages too). 7 to 9 were steps of it that were never released.
 )
+
+// applyCRD is what to do about an older CRD. --force-conflicts, because Helm created the CRD as another field manager:
+// without it the apply stops on a conflict and changes nothing.
+const applyCRD = "apply this release's CRD, and the operator starts by itself: " +
+	"kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/ (without the repository: " +
+	"helm show crds <chart> --version <version> | kubectl apply --server-side --force-conflicts -f -)"
 
 // CRDName is the operator's own CRD.
 var CRDName = "predictiveautoscalers." + autoscalerv1alpha1.GroupVersion.Group
@@ -53,16 +62,14 @@ func CheckCRDRevision(ctx context.Context, rd client.Reader, required int) error
 	}
 	raw, ok := crd.GetLabels()[CRDRevisionLabel]
 	if !ok {
-		return fmt.Errorf("CRD %s has no %s label: apply this release's CRD (charts/predictive-autoscaler/crds/) first",
-			CRDName, CRDRevisionLabel)
+		return fmt.Errorf("CRD %s has no %s label: %s", CRDName, CRDRevisionLabel, applyCRD)
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 {
 		return fmt.Errorf("CRD %s has a malformed %s label %q", CRDName, CRDRevisionLabel, raw)
 	}
 	if n < required {
-		return fmt.Errorf("CRD %s is revision %d and this operator needs %d: apply this release's CRD "+
-			"(kubectl apply --server-side -f charts/predictive-autoscaler/crds/) before upgrading", CRDName, n, required)
+		return fmt.Errorf("CRD %s is revision %d and this operator needs %d: %s", CRDName, n, required, applyCRD)
 	}
 	return nil
 }

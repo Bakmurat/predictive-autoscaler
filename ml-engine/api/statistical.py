@@ -1,9 +1,9 @@
 """The statistical forecasting service's app (forecast contract v2, C2.6): TensorFlow-free, never imports api.main.
 
-Endpoints: POST /v2/predict (forecasting.service), GET /health (liveness: always answers; reports the journal's state),
-GET /ready (503 until started and while the journal cannot support issuance, with the reason), GET /metrics (the
-bounded forecast-quality series, the service's own and process metrics). Nothing else: no legacy /predict, no /train,
-no /models, no benchmark route.
+Endpoints: POST /v2/predict and POST /v2/history (forecasting.service), GET /health (liveness: always answers; reports
+the journal's state), GET /ready (503 until started and while the journal cannot support issuance, with the reason),
+GET /metrics (the bounded forecast-quality series, the service's own and process metrics). Nothing else: no legacy
+/predict, no /train, no /models, no benchmark route.
 
 Liveness never follows the journal: a full or corrupt state volume is not repaired by a restart, so a failing /health
 would only crash-loop the pod. The service recovers the journal itself: a background task calls its maintain() every
@@ -14,8 +14,9 @@ path but the open ones protected, the token checked before the body is read), id
 forecasting.contracts) and bounded admission (api/admission.py, the same rule as the legacy _run_admitted). Started by
 api/serve.py (`python -m api.serve statistical`), which also restarts it when the TLS files rotate.
 
-Configuration (environment): PROMETHEUS_URL (required), FORECAST_STATE_DIR (default /state: the journal and fit
-artifacts, a retained volume), FORECAST_STATE_QUOTA_BYTES, FORECAST_ADMISSION, FORECAST_FIT_MODE (worker | off),
+Configuration (environment): PROMETHEUS_URL (required) with PROMETHEUS_AUTH_DIR, PROMETHEUS_CA_FILE and
+PROMETHEUS_HEADERS (data/metrics_store.py), FORECAST_STATE_DIR (default /state: the journal and fit artifacts, a
+retained volume), FORECAST_STATE_QUOTA_BYTES, FORECAST_ADMISSION, FORECAST_FIT_MODE (worker | off),
 FORECAST_MAX_AUTOSCALERS (default 8: the autoscalers registered at once; one more gets 503 AutoscalerLimitReached),
 FORECAST_AUTOSCALER_IDLE_SECONDS (default 86400: a registration without a request this long is released; 0: never) and
 the FORECASTER_AUTH* / FORECASTER_TLS_* settings of api/auth.py. FORECAST_LAB_QUALIFICATION names a reviewed
@@ -32,6 +33,7 @@ ENSEMBLE_EXPERIMENT, ...) are REFUSED: present at all, the app does not start.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import time
@@ -51,7 +53,9 @@ VERSION = "0.1.0-preview"
 BENCHMARK_SWITCHES = ("ALLOW_BENCHMARK_EXPERIMENTS", "SEASONAL_EXPERIMENT", "ENSEMBLE_EXPERIMENT",
                       "ENSEMBLE_HISTORY_HOURS", "VALIDITY_MASK", "COLD_START_CRONJOB")
 MAX_BODY = 64 << 10
-MAINTENANCE_SECONDS = 5.0      # how often the service's housekeeping runs (journal recovery, when an attempt is due)
+MAINTENANCE_SECONDS = 5.0      # how often the service's housekeeping runs (journal recovery and recorded days to read
+                               # again, when they are due)
+LOADING_ANSWER_SECONDS = 0.5   # a request that waits for the first read of its history is answered after this long
 
 
 MIN_STATE_QUOTA_BYTES, MAX_STATE_QUOTA_BYTES = 1 << 20, 1 << 40    # FORECAST_STATE_QUOTA_BYTES: 1 MiB to 1 TiB
@@ -177,6 +181,25 @@ def create_app(env: Mapping[str, str] = os.environ, service_factory: Optional[Ca
     def error(status: int, reason: str, message: str) -> JSONResponse:
         return JSONResponse({"detail": {"error": reason, "message": message}}, status_code=status)
 
+    async def run(method, body):
+        """The job's answer. The first read of a history can take longer than the operator waits, 5 s for all its
+        autoscalers together: the caller then hears at once how far it is, also when the first reads of others hold all
+        slots. The work goes on in its slot, so that a later request finds the history."""
+        job = asyncio.ensure_future(admission.run(method, body))
+        done, _ = await asyncio.wait({job}, timeout=LOADING_ANSWER_SECONDS)
+        waits = not done or isinstance(job.exception(), Busy)
+        loading = service().loading(body) if waits else None
+        if loading is None:
+            return await job
+        job.add_done_callback(unheard)
+        raise loading
+
+    def unheard(job):
+        """Nobody waits for this job any more: an error that is no answer would leave no trace."""
+        from forecasting.service import ServiceError
+        if not job.cancelled() and not isinstance(job.exception(), (type(None), Busy, ServiceError)):
+            logger.error("a request failed after its early answer", exc_info=job.exception())
+
     @app.get("/health")
     async def health():
         svc = holder["service"]
@@ -211,23 +234,30 @@ def create_app(env: Mapping[str, str] = os.environ, service_factory: Optional[Ca
             body += generate_latest(extra)
         return Response(body, media_type=CONTENT_TYPE_LATEST)
 
-    @app.post("/v2/predict")
-    async def predict(request: Request):
+    async def answer(request: Request, method: str):
         from forecasting.service import ServiceError
         raw = await request.body()
         if len(raw) > MAX_BODY:
             return error(413, "BodyTooLarge", f"the request body exceeds {MAX_BODY} bytes")
         try:
-            import json
             body = json.loads(raw)
         except ValueError:
             return error(422, "IdentityMismatch", "the request is not JSON")
         try:
-            return await admission.run(service().predict, body)
+            # Rendered as it is: FastAPI's own encoder would first copy the tens of thousands of numbers of a history.
+            return JSONResponse(await run(getattr(service(), method), body))
         except Busy as e:
             return error(503, "StateUnavailable", str(e))
         except ServiceError as e:
             return error(e.status, e.reason, e.message)
+
+    @app.post("/v2/predict")
+    async def predict(request: Request):
+        return await answer(request, "predict")
+
+    @app.post("/v2/history")
+    async def history(request: Request):
+        return await answer(request, "history")
 
     return app
 

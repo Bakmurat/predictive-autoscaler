@@ -455,6 +455,46 @@ func TestStartupTemplateChangeDiscardsTheSamples(t *testing.T) {
 	}
 }
 
+// Lost counts the target's pods that were Ready and are not now, whatever their age and the ReplicaSet they belong to: an
+// outage in the middle of a rollout takes the old pods too. Pods that never served, and those on their way out, do not count.
+func TestStartupCountsThePodsThatLostReadiness(t *testing.T) {
+	lost := podSpec{hash: "h2", createdAgo: time.Hour, readyAfter: 20 * time.Second, lostReadyAgo: 10 * time.Minute}
+	for name, tc := range map[string]struct {
+		edit func(*podSpec)
+		want int32
+	}{
+		"an hour old":                     {func(*podSpec) {}, 1},
+		"eight days old":                  {func(p *podSpec) { p.createdAgo = 8 * 24 * time.Hour }, 1},
+		"a month old":                     {func(p *podSpec) { p.createdAgo = 30 * 24 * time.Hour }, 1},
+		"crash-looping after it served":   {func(p *podSpec) { p.restarts = 7 }, 1},
+		"of the ReplicaSet before":        {func(p *podSpec) { p.hash = "h1" }, 1},
+		"Ready":                           {func(p *podSpec) { p.lostReadyAgo = 0 }, 0},
+		"never Ready":                     {func(p *podSpec) { p.readyAfter, p.lostReadyAgo = 0, 0 }, 0},
+		"never Ready in a month":          {func(p *podSpec) { p.createdAgo, p.readyAfter, p.lostReadyAgo = 30*24*time.Hour, 0, 0 }, 0},
+		"without proof that it served":    {func(p *podSpec) { p.readyAfter, p.lostReadyAgo, p.bareNotReady = 0, 0, true }, 0},
+		"terminating":                     {func(p *podSpec) { p.terminating = true }, 0},
+		"evicted":                         {func(p *podSpec) { p.phase = corev1.PodFailed }, 0},
+		"of another owner":                {func(p *podSpec) { p.hash = "" }, 0},
+		"of a ReplicaSet it does not own": {func(p *podSpec) { p.hash = "h7" }, 0},
+	} {
+		pod := lost
+		pod.name = "web-a"
+		tc.edit(&pod)
+		obs := startupReconciler(t, startupPod(pod)).observeStartup(context.Background(), "k", startupDeployment(), startupNow)
+		if !obs.Observable || obs.Lost != tc.want {
+			t.Errorf("%s: %+v, want %d", name, obs, tc.want)
+		}
+	}
+	// A pod this process saw Ready needs no proof from its status.
+	served := startupReconciler(t, startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, readyAfter: 20 * time.Second}))
+	served.observeStartup(context.Background(), "k", startupDeployment(), startupNow.Add(-time.Minute))
+	now := startupReconciler(t, startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, bareNotReady: true}))
+	now.startupTrackers = served.startupTrackers
+	if obs := now.observeStartup(context.Background(), "k", startupDeployment(), startupNow); obs.Lost != 1 {
+		t.Errorf("seen Ready a minute ago: %+v, want 1", obs)
+	}
+}
+
 func TestStartupUnreadablePodsAreReportedNotGuessed(t *testing.T) {
 	r := startupReconciler(t)
 	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
@@ -463,7 +503,7 @@ func TestStartupUnreadablePodsAreReportedNotGuessed(t *testing.T) {
 		},
 	})
 	obs := r.observeStartup(context.Background(), "k", startupDeployment(), startupNow)
-	if obs.Observable || !strings.Contains(obs.ReadError, "forbidden") || obs.SampleCount != 0 {
+	if obs.Observable || !strings.Contains(obs.ReadError, "forbidden") || obs.SampleCount != 0 || obs.Lost != 0 {
 		t.Fatalf("observation: %+v", obs)
 	}
 }
@@ -516,6 +556,64 @@ func TestStartupWithoutACertainReplicaSetAttributesNothing(t *testing.T) {
 	}
 }
 
+// Between a change of the template and its ReplicaSet no start can be attributed, but the pods that lost readiness are as
+// lost as before: they count by their owner, and what this process saw of them is not forgotten with a rollout.
+func TestLostReadinessNeedsNoCurrentReplicaSet(t *testing.T) {
+	dep := startupDeployment()
+	h1, h2 := startupReplicaSet("h1", "1", dep.Spec.Template, dep.UID), startupReplicaSet("h2", "2", dep.Spec.Template, dep.UID)
+	changed := startupDeployment()
+	changed.Spec.Template.Spec.Containers[0].Image = "nginx:2"
+	h3 := startupReplicaSet("h3", "3", changed.Spec.Template, dep.UID)
+	served := podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, readyAfter: 20 * time.Second}
+	lost, silent := served, served
+	lost.lostReadyAgo = 5 * time.Minute
+	silent.readyAfter, silent.bareNotReady = 0, true // its status does not prove that it served
+	stranger := lost
+	stranger.name, stranger.hash = "impostor", ""
+	for name, tc := range map[string]struct {
+		dep  *appsv1.Deployment
+		sets []client.Object
+		pod  podSpec
+		want int32
+	}{
+		"no ReplicaSet for the new template yet": {changed, []client.Object{h1, h2}, lost, 1},
+		"two that fit":                           {dep, []client.Object{h2, startupReplicaSet("h9", "2", dep.Spec.Template, dep.UID)}, lost, 1},
+		"somebody else's pod":                    {changed, []client.Object{h1, h2}, stranger, 0},
+		"no ReplicaSet at all":                   {dep, nil, lost, 0},
+		"without proof":                          {changed, []client.Object{h1, h2}, silent, 0},
+	} {
+		obs := startupReconcilerWith(t, tc.sets, startupPod(tc.pod)).observeStartup(context.Background(), "k", tc.dep, startupNow)
+		if !obs.Unresolved || obs.Observable || obs.Lost != tc.want {
+			t.Errorf("%s: %+v, want %d lost", name, obs, tc.want)
+		}
+	}
+	// Seen Ready, then lost, while the Deployment rolls to a new ReplicaSet.
+	r := startupReconcilerWith(t, []client.Object{h2}, startupPod(served))
+	r.observeStartup(context.Background(), "k", dep, startupNow.Add(-2*time.Minute))
+	for i, sets := range [][]client.Object{{h2}, {h2, h3}, {h2, h3}} {
+		next := startupReconcilerWith(t, sets, startupPod(silent))
+		next.startupTrackers = r.startupTrackers
+		dep := changed.DeepCopy()
+		if i > 0 {
+			dep.Annotations[revisionAnnotation] = "3"
+		}
+		if obs := next.observeStartup(context.Background(), "k", dep, startupNow.Add(time.Duration(i)*time.Minute)); obs.Lost != 1 {
+			t.Errorf("step %d of the rollout: %+v, want 1 lost", i, obs)
+		}
+	}
+	// The pods cannot be read for a moment: the outage that was seen goes on, but not for ever.
+	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return fmt.Errorf("timed out")
+		}})
+	seen := startupNow.Add(2 * time.Minute) // the last look above
+	for after, want := range map[time.Duration]int32{time.Minute: 1, lostReadinessMemory: 1, lostReadinessMemory + time.Second: 0} {
+		if obs := r.observeStartup(context.Background(), "k", dep, seen.Add(after)); obs.Lost != want || obs.ReadError == "" {
+			t.Errorf("%s after the last look: %+v, want %d lost", after, obs, want)
+		}
+	}
+}
+
 // ScaleOutBlocked through Reconcile: a Warning when a scale-out cannot complete, a Normal event when it clears.
 func TestScaleOutBlockedConditionAndEvents(t *testing.T) {
 	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
@@ -563,5 +661,26 @@ func TestScaleOutBlockedConditionAndEvents(t *testing.T) {
 	}
 	if ev := strings.Join(drain(rec), "\n"); !strings.Contains(ev, "Normal ScaleOutUnblocked") {
 		t.Fatalf("no recovery event: %s", ev)
+	}
+}
+
+// The query is invalid while a pod starts, and the reconcile ends before a decision. The start is measured all the same, as long as it
+// was. When the pod is not Ready for a moment later, it is no start of half an hour.
+func TestAStartIsMeasuredWithAnInvalidQuery(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+	serve := serveReplicaSetPods(t, f)
+	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+		a.Spec.Metrics.Requests.Source = ownQuery("{{ .Nme }}")
+	})
+	serve(podSpec{name: "new", hash: "h"})
+	f.minute(t, 0)
+	serve(podSpec{name: "new", hash: "h", readyAfter: 20 * time.Second})
+	f.minute(t, 1)
+	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Metrics.Requests.Source = nil })
+	serve(podSpec{name: "new", hash: "h", readyAfter: 30 * time.Minute})
+	f.minute(t, 31)
+	samples := f.r.startupTrackers[f.req.NamespacedName.String()].samples
+	if s, ok := samples["uid-new"]; len(samples) != 1 || !ok || s.seconds != 20 || f.cond(t, "Ready").Status != "True" {
+		t.Fatalf("%+v", samples)
 	}
 }

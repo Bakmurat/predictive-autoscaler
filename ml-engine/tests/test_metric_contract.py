@@ -54,8 +54,9 @@ def test_history_converts_once_and_keeps_gaps():
                    {"timestamp": "2026-10-09T12:00:00", "value": 30.0}]
     url, kw = f.calls[0]
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
-    assert url.startswith("http://vm/api/v1/query_range?") and q["query"] == QUERY and q["step"] == "600s"
-    assert int(q["end"]) == END and int(q["start"]) == END - 168 * 3600 and q["deny_partial_response"] == "1"
+    assert url.startswith("http://vm/api/v1/query_range?")
+    assert q == {"query": QUERY, "start": str(END - 168 * 3600), "end": str(END), "step": "600s",
+                 "deny_partial_response": "1", "partial_response": "false"}
     assert kw == {"deadline_s": 20.0, "max_bytes": 8 << 20}
 
 

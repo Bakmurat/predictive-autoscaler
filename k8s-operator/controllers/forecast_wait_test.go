@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -30,7 +31,7 @@ import (
 
 // The figures the allowance is documented with (forecast_wait.go, docs/configuration.md).
 func TestWaitPolicyFigures(t *testing.T) {
-	for name, p := range map[string]waitPolicy{"forecast": forecastWaitPolicy, "metrics": metricsWaitPolicy} {
+	for name, p := range map[string]waitPolicy{"forecast": forecastWaitPolicy, "metrics": metricsWaitPolicy, "history": historyWaitPolicy} {
 		if p.Request != 5*time.Second || p.Fleet != time.Duration(minReconcileSeconds)*time.Second || p.Key != time.Minute ||
 			p.Minimum != 250*time.Millisecond || p.Request+p.Fleet/6 != 10*time.Second { // a full allowance plus one round's refill
 			t.Fatalf("%s: %+v", name, p)
@@ -140,12 +141,123 @@ func TestWaitAllowanceIsFairToHealthyAutoscalersAndRecovers(t *testing.T) {
 	}
 }
 
-// shortWaits shortens both wait policies for a test and restores them.
+// request sends one request of key as the operator does (bounded and its done): takes is how long the service needs for it
+// (time.Hour: it never answers). True: answered before its deadline.
+func (c *fakeClock) request(a *waitAllowance, key string, takes time.Duration) bool {
+	budget, _ := a.grant(key)
+	_, done, err := a.bounded(context.Background(), key, "the service")
+	if err != nil {
+		return false // not sent
+	}
+	if takes > budget {
+		c.t = c.t.Add(budget)
+		return done(context.DeadlineExceeded) == nil
+	}
+	c.t = c.t.Add(takes)
+	return done(nil) == nil
+}
+
+// Six autoscalers, one decision a minute (at that pace an autoscaler's own allowance is full again in every round), a new
+// order in every round, as the controller's queue gives it. Requests that hang must not keep the others from asking, and a
+// query that is slow but answers must keep its answers.
+func TestHangingRequestsLeaveTheOthersTheirShare(t *testing.T) {
+	const rounds = 3000
+	for _, tc := range []struct {
+		name          string
+		hanging, slow int           // of the six: never answered, answered after 3 s
+		answer        time.Duration // of the others
+		blind         float64       // the largest share of the others' decisions without an answer
+	}{ // without the reserve: 44, 56, 69, 30, 54, 67, 29 and 0 %
+		{"one hangs", 1, 0, 50 * time.Millisecond, 0.001},
+		{"two hang", 2, 0, 50 * time.Millisecond, 0.001},
+		{"three hang", 3, 0, 50 * time.Millisecond, 0.001},
+		{"one hangs, slower answers", 1, 0, 300 * time.Millisecond, 0.10},
+		{"two hang, slower answers", 2, 0, 300 * time.Millisecond, 0.13},
+		{"three hang, slower answers", 3, 0, 300 * time.Millisecond, 0.10},
+		{"one hangs, one needs 3 s", 1, 1, 50 * time.Millisecond, 0.10},
+		{"one needs 3 s", 0, 1, 300 * time.Millisecond, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rng, clock := rand.New(rand.NewSource(7)), &fakeClock{t: time.Unix(1_800_000_000, 0)}
+			a := &waitAllowance{policy: &metricsWaitPolicy, now: clock.now}
+			blind, slowBlind := 0, 0
+			for round := 0; round < rounds; round++ {
+				began := clock.t
+				for _, i := range rng.Perm(6) {
+					key := fmt.Sprintf("pa-%d", i)
+					switch {
+					case i < tc.hanging:
+						clock.request(a, key, time.Hour)
+					case i < tc.hanging+tc.slow:
+						if !clock.request(a, key, 3*time.Second) {
+							slowBlind++
+						}
+					case !clock.request(a, key, tc.answer):
+						blind++
+					}
+					clock.t = clock.t.Add(30 * time.Millisecond) // the rest of the reconcile
+				}
+				clock.t = began.Add(time.Minute)
+			}
+			if got := float64(blind) / float64(rounds*(6-tc.hanging-tc.slow)); got > tc.blind {
+				t.Errorf("%.1f %% of the healthy autoscalers' decisions had no answer, want at most %.1f %%", 100*got, 100*tc.blind)
+			}
+			if tc.hanging == 0 && slowBlind != 0 {
+				t.Errorf("a query that answers in 3 s was cut off %d times with nobody hanging", slowBlind)
+			}
+		})
+	}
+}
+
+// The reserve is not a penalty that has to be served: a query that hung for an hour and now needs up to 4 s is answered at
+// its next request.
+func TestAQueryThatRecoversIsAnsweredAtOnce(t *testing.T) {
+	for takes := 500 * time.Millisecond; takes <= 4*time.Second; takes += 500 * time.Millisecond {
+		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+		a := &waitAllowance{policy: &metricsWaitPolicy, now: clock.now}
+		for i := 0; i < 60; i++ {
+			began := clock.t
+			if clock.request(a, "pa", time.Hour) {
+				t.Fatal("setup: it hangs")
+			}
+			clock.t = began.Add(time.Minute)
+		}
+		if !clock.request(a, "pa", takes) {
+			t.Errorf("an answer after %s is not received although the query works again", takes)
+		}
+		clock.t = clock.t.Add(time.Minute)
+		if d, _ := a.grant("pa"); d != metricsWaitPolicy.Request {
+			t.Errorf("after an answer the deadline is %s, want the full one", d)
+		}
+	}
+}
+
+// After a timeout a forecast or a measurement leaves the others a second of the fleet allowance. The request for the recorded
+// demand does not: it takes the longest of all, and its next try, ten minutes later at the earliest, has the full deadline.
+func TestOnlyTheRequestsOfADecisionLeaveAReserve(t *testing.T) {
+	for name, tc := range map[string]struct {
+		policy *waitPolicy
+		want   time.Duration
+	}{"forecast": {&forecastWaitPolicy, 4 * time.Second}, "metrics": {&metricsWaitPolicy, 4 * time.Second},
+		"history": {&historyWaitPolicy, 5 * time.Second}} {
+		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+		a := &waitAllowance{policy: tc.policy, now: clock.now}
+		if clock.request(a, "pa", time.Hour) {
+			t.Fatal("setup: it hangs")
+		}
+		clock.t = clock.t.Add(10 * time.Minute)
+		if d, _ := a.grant("pa"); d != tc.want {
+			t.Errorf("%s: the deadline after a timeout is %s, want %s", name, d, tc.want)
+		}
+	}
+}
+
+// shortWaits shortens the wait policies for a test and restores them.
 func shortWaits(t *testing.T, p waitPolicy) {
 	t.Helper()
-	oldF, oldM := forecastWaitPolicy, metricsWaitPolicy
-	forecastWaitPolicy, metricsWaitPolicy = p, p
-	t.Cleanup(func() { forecastWaitPolicy, metricsWaitPolicy = oldF, oldM })
+	oldF, oldM, oldH := forecastWaitPolicy, metricsWaitPolicy, historyWaitPolicy
+	forecastWaitPolicy, metricsWaitPolicy, historyWaitPolicy = p, p, p
+	t.Cleanup(func() { forecastWaitPolicy, metricsWaitPolicy, historyWaitPolicy = oldF, oldM, oldH })
 }
 
 // The policy of the fleet tests: one request waits at most 400 ms; the fleet allowance regains 100 ms per second.
@@ -543,6 +655,49 @@ func TestAHungMetricsBackendCostsTheFleetOneAllowanceAndEveryDecisionHolds(t *te
 				t.Fatalf("writes %v; %d of %d queries sent", writes, sent, 3*n)
 			}
 		})
+	}
+}
+
+// The first thing that goes wrong for most newcomers: the store's port or the chart's NetworkPolicy does not fit, the
+// packets are dropped, and that looks like a slow store. The message says what to check, before the error with its long
+// URL: an event is cut at 1,024 bytes. A store that refuses or answers is reachable, so nothing of it is said then.
+func TestAStoreThatNeverAnswersNamesTheNetworkPolicy(t *testing.T) {
+	shortWaits(t, testWaits)
+	const hint = "networkPolicy.prometheus"
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	a := getPA(t, r, req)
+	a.Spec.Metrics.Requests.Source = &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
+		Query: `sum(rate(x{service="{{ .Name }}",path=~"` + strings.Repeat("/a|", 400) + `"}[2m]))`}
+	if err := r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	rawURL, _ := deafService(t, false)
+	t.Setenv("PROMETHEUS_URL", rawURL)
+	runRPMReconcile(t, r, req, path)
+	c := condition(t, r, req.NamespacedName, "TelemetryAvailable")
+	if c.Reason != "MetricsUnavailable" || !strings.HasPrefix(c.Message, "the metrics backend did not answer within ") ||
+		!strings.Contains(c.Message, hint) || !strings.Contains(c.Message, "prometheus.url") {
+		t.Fatalf("TelemetryAvailable: %+v", c)
+	}
+	if ev := strings.Join(drain(rec), "\n"); !strings.Contains(ev, "Warning TelemetryUnavailable") || !strings.Contains(ev, hint) {
+		t.Fatalf("events: %s", ev)
+	}
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	refused := "http://" + ln.Addr().String()
+	ln.Close()
+	r.metricsWait = waitAllowance{}
+	for _, answer := range []string{refused, ""} {
+		if answer == "" {
+			vmServer(t, "busy", 503)
+		}
+		t.Setenv("PROMETHEUS_URL", answer)
+		runRPMReconcile(t, r, req, path)
+		if c := condition(t, r, req.NamespacedName, "TelemetryAvailable"); c.Status != "False" || strings.Contains(c.Message, hint) {
+			t.Fatalf("a store that is reachable: %+v", c)
+		}
 	}
 }
 

@@ -1,8 +1,11 @@
 """C2.6: the statistical service's app: benchmark switches refused, the open and protected paths under TokenReview (the
 legacy service's middleware, unchanged), no legacy routes, the allowlisted entrypoint and TLS rotation."""
 
+import gc
 import os
 import sys
+import threading
+import time
 
 import pytest
 from fastapi.testclient import TestClient
@@ -30,6 +33,12 @@ class FakeService:
         if self.error:
             raise self.error
         return self.answer
+
+    def history(self, body):
+        return {"history": self.predict(body)}
+
+    def loading(self, body):
+        return None
 
     def health(self):
         return {"status": "healthy", "state": "healthy"}
@@ -95,16 +104,78 @@ def test_predict_health_ready_and_metrics(tmp_path):
         assert "predictive_autoscaler_forecaster_autoscaler_slot_limit 8.0" in m.text
         assert c.post("/v2/predict", content=b"not json").status_code == 422
         assert c.post("/v2/predict", content=b"x" * (statistical.MAX_BODY + 1)).status_code == 413
+        r = c.post("/v2/history", json={"x": 2})
+        assert r.status_code == 200 and r.json() == {"history": {"ok": True}} and svc.calls == [{"x": 1}, {"x": 2}]
+        assert c.post("/v2/history", content=b"not json").status_code == 422 and c.get("/v2/history").status_code == 405
     assert svc.closed
 
 
+@pytest.mark.parametrize("path", ["/v2/predict", "/v2/history"])
 @pytest.mark.parametrize("status,reason", [(422, "IdentityMismatch"), (503, "StateUnavailable"),
                                            (503, "LeadInsufficient"), (503, "AutoscalerLimitReached")])
-def test_service_errors_keep_their_status(status, reason):
+def test_service_errors_keep_their_status(status, reason, path):
     c, _ = client(svc=FakeService(error=ServiceError(status, reason, "why")))
     with c:
-        r = c.post("/v2/predict", json={})
+        r = c.post(path, json={})
     assert r.status_code == status and r.json()["detail"]["error"] == reason
+
+
+class SlowService(FakeService):
+    """predict() lasts until `go` is set and then ends as it had to when it began; loading() is what the service says
+    about a first read meanwhile."""
+
+    def __init__(self, loading, error=None):
+        super().__init__(error=error)
+        self.go, self._loading = threading.Event(), loading
+
+    def predict(self, body):
+        error = self.error
+        assert self.go.wait(20)
+        self.calls.append(body)
+        if error:
+            raise error
+        return self.answer
+
+    def loading(self, body):
+        return self._loading
+
+
+@pytest.mark.parametrize("end", [None, ServiceError(503, "DataUnavailable", "too slow"),
+                                 RuntimeError("can't start new thread")])
+def test_a_request_that_waits_for_the_first_read_learns_how_far_it_is(monkeypatch, caplog, end):
+    """The operator hangs up after 5 s, the first read of a slow store takes longer: it must hear why, in time. What
+    becomes of the read then is no answer any more: an error nobody foresaw is in the log."""
+    assert 8 * statistical.LOADING_ANSWER_SECONDS < 5        # one worker of the operator asks for all its autoscalers
+    monkeypatch.setattr(statistical, "LOADING_ANSWER_SECONDS", 0.05)
+    text = "history unavailable: the history is being loaded from the metrics store: 6 of 15 days so far"
+    svc = SlowService(ServiceError(503, "DataUnavailable", text), error=end)
+    c, _ = client({"FORECAST_ADMISSION": "1"}, svc)
+    with c:
+        for x in (1, 2):                                     # the job goes on and keeps its slot: the second one gets none
+            r = c.post("/v2/predict", json={"x": x})
+            assert r.status_code == 503 and r.json()["detail"] == {"error": "DataUnavailable", "message": text}
+        assert svc.calls == []
+        svc.go.set()
+        svc.error = None
+        for _ in range(200):                                 # and gives it back when it ends
+            r = c.post("/v2/predict", json={"x": 3})
+            if r.status_code == 200:
+                break
+            time.sleep(0.02)
+        assert r.status_code == 200 and svc.calls == [{"x": 1}, {"x": 3}]
+        gc.collect()
+    assert "never retrieved" not in caplog.text
+    unforeseen = isinstance(end, RuntimeError)
+    assert ("failed after its early answer" in caplog.text) == ("can't start new thread" in caplog.text) == unforeseen
+
+
+def test_any_other_slow_request_is_waited_for(monkeypatch):
+    monkeypatch.setattr(statistical, "LOADING_ANSWER_SECONDS", 0.05)
+    c, svc = client(svc=SlowService(None))
+    with c:
+        threading.Timer(0.3, svc.go.set).start()
+        r = c.post("/v2/predict", json={"x": 1})
+        assert r.status_code == 200 and r.json() == {"ok": True}
 
 
 @pytest.mark.parametrize("path,method", [("/predict", "post"), ("/train", "post"), ("/models", "get"),
@@ -122,7 +193,7 @@ def test_tokenreview_protects_everything_but_the_open_paths(tmp_path):
     with c:
         assert c.get("/health").status_code == 200 and c.get("/ready").status_code == 200
         assert c.get("/metrics").status_code == 200
-        for path in ("/v2/predict", "/v2/predict/", "//v2/predict", "/docs"):
+        for path in ("/v2/predict", "/v2/predict/", "//v2/predict", "/v2/history", "/v2/history/", "/docs"):
             r = c.post(path, json={})
             assert r.status_code == 401, path
         r = c.post("/v2/predict", json={}, headers={"Authorization": "Bearer x"})
@@ -184,3 +255,25 @@ def test_readiness_follows_the_journal_and_liveness_stays_up():
     c, _ = client(svc=FakeService(ready=True))
     with c:
         assert c.get("/ready").status_code == 200
+
+
+def test_a_history_takes_a_forecasts_admission_slot():
+    class Slow(FakeService):
+        entered, go = threading.Event(), threading.Event()
+
+        def history(self, body):
+            self.entered.set()
+            assert self.go.wait(15)
+            return {}
+
+    c, svc = client({"FORECAST_ADMISSION": "1"}, Slow())
+    answers = []
+    with c:
+        t = threading.Thread(target=lambda: answers.append(c.post("/v2/history", json={}).status_code))
+        t.start()
+        assert svc.entered.wait(5)
+        r = c.post("/v2/predict", json={})
+        assert r.status_code == 503 and r.json()["detail"]["error"] == "StateUnavailable" and svc.calls == []
+        svc.go.set()
+        t.join(15)
+        assert answers == [200] and c.post("/v2/predict", json={}).status_code == 200      # the slot is free again

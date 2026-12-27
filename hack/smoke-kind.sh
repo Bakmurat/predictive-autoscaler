@@ -115,12 +115,12 @@ cleanup() {
 for t in docker "$KIND" kubectl helm openssl; do command -v "$t" >/dev/null || { echo "smoke: $t not found" >&2; exit 2; }; done
 if [ -z "$OPERATOR_IMAGE" ]; then OPERATOR_IMAGE=pa-smoke/operator:dev; docker build -q -t "$OPERATOR_IMAGE" "$ROOT/k8s-operator" >/dev/null; fi
 if [ -z "$FORECASTER_IMAGE" ]; then FORECASTER_IMAGE=pa-smoke/ml-api:dev; docker build -q -t "$FORECASTER_IMAGE" "$ROOT/ml-engine" >/dev/null; fi
-docker pull -q "$VM_IMAGE" >/dev/null
 log "creating kind cluster $CLUSTER (kubeconfig $KCFG)"
 "$KIND" create cluster --name "$CLUSTER" --image "$NODE_IMAGE" --kubeconfig "$KCFG" --wait 120s >/dev/null
 trap cleanup EXIT
 guard
-for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE" "$VM_IMAGE"; do "$KIND" load docker-image --name "$CLUSTER" "$img" >/dev/null; done
+# Only what was built here: "kind load" fails on a pulled multi-platform image with Docker 29 (quickstart/kind.sh).
+for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE"; do "$KIND" load docker-image --name "$CLUSTER" "$img" >/dev/null; done
 pass "cluster up ($(k version -o json | python3 -c 'import json,sys; print(json.load(sys.stdin)["serverVersion"]["gitVersion"])')), images loaded"
 
 # --- metrics backend with a week of labelled synthetic history ----------------------------------------------------
@@ -174,7 +174,7 @@ kind: Service
 metadata: {name: synth, namespace: monitoring}
 spec: {selector: {app: synth}, ports: [{name: http, port: 8000}, {name: https, port: 6443}]}
 EOF
-wait_for 180 "the metrics backend is ready" k -n monitoring rollout status deploy/vm --timeout=5s
+wait_for 300 "the metrics backend is ready" k -n monitoring rollout status deploy/vm --timeout=5s
 wait_for 300 "the synthetic week is backfilled" sh -c "k() { kubectl --kubeconfig '$KCFG' --context 'kind-$CLUSTER' \"\$@\"; }; k -n monitoring logs deploy/synth | grep -q 'backfill done'"
 pass "metrics backend holds a week of labelled synthetic history (not evidence of anything)"
 

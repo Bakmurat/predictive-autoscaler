@@ -420,7 +420,7 @@ func TestCalculateScaleDownTarget_OverrideBypassesStabilization(t *testing.T) {
 	log := logr.Discard()
 	r := &PredictiveAutoscalerReconciler{}
 
-	target := r.calculateScaleDownTarget(log, state, 20, 15)
+	target, _ := r.calculateScaleDownTarget(log, state, 20, 15, 40)
 	if target >= 20 {
 		t.Errorf("expected target < 20 (override bypasses stabilization), got %d", target)
 	}
@@ -436,7 +436,7 @@ func TestCalculateScaleDownTarget_NormalScaleDownRespectsStabilization(t *testin
 	log := logr.Discard()
 	r := &PredictiveAutoscalerReconciler{}
 
-	target := r.calculateScaleDownTarget(log, state, 20, 15)
+	target, _ := r.calculateScaleDownTarget(log, state, 20, 15, 40)
 	if target != 20 {
 		t.Errorf("expected target 20 (blocked by stabilization), got %d", target)
 	}
@@ -453,7 +453,7 @@ func TestCalculateScaleDownTarget_OverrideRespectsCooldown(t *testing.T) {
 	log := logr.Discard()
 	r := &PredictiveAutoscalerReconciler{}
 
-	target := r.calculateScaleDownTarget(log, state, 20, 15)
+	target, _ := r.calculateScaleDownTarget(log, state, 20, 15, 40)
 	if target != 20 {
 		t.Errorf("expected target 20 (blocked by cooldown even with override), got %d", target)
 	}

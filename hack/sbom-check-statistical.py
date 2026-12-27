@@ -28,7 +28,8 @@ BANNED_LIBRARIES = re.compile(r"(libcuda|libcudart|libcudnn|libcublas|libnvinfer
                               r"_pywrap_tensorflow)", re.I)
 PIN = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([0-9][A-Za-z0-9.+!-]*)$")
 ALLOWED_COPIES = {"requirements-statistical.txt", "api/admission.py", "api/auth.py", "api/identity.py", "api/serve.py",
-                  "api/statistical.py", "data/bounded_http.py", "data/history.py", "forecasting/"}
+                  "api/statistical.py", "data/bounded_http.py", "data/history.py", "data/metrics_store.py",
+                  "forecasting/"}
 
 
 def check_requirements(text: str) -> list:

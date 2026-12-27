@@ -7,10 +7,12 @@ import hashlib
 import json
 import math
 import os
+import random
 import shutil
 import sys
 import threading
 import urllib.parse
+from pathlib import Path
 
 import pytest
 
@@ -20,6 +22,7 @@ from api.identity import CONTRACT, LookupFailed  # noqa: E402
 from forecasting import contracts as c  # noqa: E402
 from forecasting.clock import ManualClock  # noqa: E402
 from forecasting.service import ForecastService, ServiceConfig, ServiceError  # noqa: E402
+from forecasting.statistical import RECIPE_NAIVE  # noqa: E402
 
 DAY, DT, LEAD = 86400, 300, 1200
 QUERY = 'sum(rate(istio_requests_total{destination_workload="web",destination_workload_namespace="shop"}[5m]))'
@@ -228,17 +231,19 @@ def test_the_committed_forecast_is_exported_while_untrusted(tmp_path):
 
 
 def held_request(svc, clock, origin, settings=None):
-    """Start a request for `origin` on another thread and hold it while it loads its history; returns (release,
-    errors). Calling release() lets it finish and waits for it."""
+    """Start a request for `origin` on another thread and hold it before it reads its history (reading, it would keep
+    the others for the same history waiting); returns (release, errors). Calling release() lets it finish and waits
+    for it."""
     entered, go, errors = threading.Event(), threading.Event(), []
-    name = f"held-{origin}"
+    name, history = f"held-{origin}", svc._history
 
-    def hook():
+    def hook(bound, token):
         if threading.current_thread().name == name:
             entered.set()
             if not go.wait(15):
                 raise RuntimeError("the held request was never released")
-    svc._test_backend.on_fetch = hook
+        return history(bound, token)
+    svc._history = hook
 
     def work():
         try:
@@ -258,11 +263,9 @@ def held_request(svc, clock, origin, settings=None):
 
 
 def test_a_late_retry_of_an_older_window_never_replaces_the_newest_forecast(tmp_path):
-    backend = Backend()
-    svc, clock = make(tmp_path, backend=backend)
-    svc._test_backend = backend
+    svc, clock = make(tmp_path)
     first = c.response_from_wire(ask(svc, clock, T0))
-    release, errors = held_request(svc, clock, T0)                    # a retry of 00:00, held in its history load
+    release, errors = held_request(svc, clock, T0)                    # a retry of 00:00, held before its history
     newer = c.response_from_wire(ask(svc, clock, T0 + DT))            # 00:05 is issued and published meanwhile
     assert exported(svc)[("latest_window_start_timestamp_seconds", None)] == newer.window_start
     release()                                                         # the old retry finishes last
@@ -356,10 +359,8 @@ def test_a_real_change_of_epoch_takes_the_publication_over(tmp_path):
 
 
 def test_stale_work_of_an_older_epoch_never_restores_its_snapshot(tmp_path):
-    backend = Backend()
     reader = Reader(pa_object(prediction=dict(PREDICTION, updateIntervalSeconds=300)))
-    svc, clock = make(tmp_path, reader=reader, backend=backend)
-    svc._test_backend = backend
+    svc, clock = make(tmp_path, reader=reader)
     old = c.resolve_settings(reader.pa).fingerprint()
     release, errors = held_request(svc, clock, T0, old)               # bound to the old settings, held
     reader.pa = pa_object(prediction=dict(PREDICTION, updateIntervalSeconds=600))
@@ -461,13 +462,14 @@ def test_retention_keeps_the_journal_bounded_without_losing_evidence(tmp_path):
 
 def test_a_late_issuance_is_refused_never_backdated(tmp_path):
     # Codex repro: a backend delayed 310 s still committed a forecast after its first target, stamped with the start time.
+    # (A first read of these two days is two queries: each takes half of the delay.)
     clock = ManualClock(T0 * 1000)
-    svc, _ = make(tmp_path, clock=clock, backend=Backend(on_fetch=lambda: clock.advance(310_000)))
+    svc, _ = make(tmp_path, clock=clock, backend=Backend(on_fetch=lambda: clock.advance(155_000)))
     with pytest.raises(ServiceError) as e:
         ask(svc, clock, T0)
     assert (e.value.status, e.value.reason) == (503, "LeadInsufficient") and svc.store.issuances() == []
     clock2 = ManualClock(T0 * 1000)                       # 100 s late but still before first target - A: issued
-    slow, _ = make(tmp_path / "slow", clock=clock2, backend=Backend(on_fetch=lambda: clock2.advance(100_000)))
+    slow, _ = make(tmp_path / "slow", clock=clock2, backend=Backend(on_fetch=lambda: clock2.advance(50_000)))
     r = c.response_from_wire(ask(slow, clock2, T0))
     assert r.issued_at_ms == (T0 + 110) * 1000 and r.input_received_through_ms == (T0 + 110) * 1000   # actual times
 
@@ -706,7 +708,7 @@ def test_the_challenger_is_selected_only_on_bound_same_policy_costs(tmp_path, mo
     _key, full = svc._costs[("shop", "web-pa")]
     # The controller saw, at each decision, the newest observation its issuance was computed from; the truth only
     # scores. Recompute the replay from the journal with those inputs: the stored costs are exactly that.
-    obs = {ts: v for ts, v, _ in svc.store.observations("signal:" + last["evidence_key"], 0, 10 ** 10)}
+    obs = {ts: v for ts, v, _ in svc.store.observations(observed(svc), 0, 10 ** 10)}
     by_origin = {i.key.decision_origin: i.payload() for i in svc.store.issuances(last["evidence_key"])}
     lo, hi = (w - (last["window_end"] - last["decision_origin"]) for w in full["statistical"]["binding"]["window"])
     controller = {o: obs[b["input_end"]] for o, b in by_origin.items() if lo <= o <= hi}
@@ -937,8 +939,9 @@ def test_a_lab_answer_never_outlives_its_qualification(tmp_path):
 
 
 def test_costs_follow_late_truth_receipts_and_survive_a_restart(tmp_path, monkeypatch):
-    # Codex r2 on #27: the cost cache must be bound to every replay input, not just the pair count and span.
-    pa = policy_pa()
+    # Codex r2 on #27: the cost cache must be bound to every replay input, not just the pair count and span. The truth is what
+    # was observed with this autoscaler's settlement, not with the default one.
+    pa = policy_pa(settlementSeconds=60)
     svc, out = drive(tmp_path, pa, 130, until=lambda b: bool(b["costs"]))
     last = out[-1][1]
     assert last["costs"], "the run reached the cost replay"
@@ -972,3 +975,223 @@ def test_costs_follow_late_truth_receipts_and_survive_a_restart(tmp_path, monkey
                                           store_id="journal-1"), reader=Reader(pa), fetch=Backend(NOISY),
                             clock=ManualClock((o + 40) * 1000))
     assert again._policy_costs(bound, state, o, both) == (sha, after)
+
+
+# --- the recorded demand and the central forecast it would have had (/v2/history) -----------------------------------
+
+def observed(svc):
+    """The journal's one series of observations: these tests have one autoscaler on one grid."""
+    (series,), = svc.store._db.execute("SELECT DISTINCT series FROM observations").fetchall()
+    return series
+
+
+def test_a_lead_that_grows_keeps_one_copy_of_the_observations(tmp_path):
+    # A pod that stays pending raises the lead with every decision, and every lead has evidence of its own. Each used to
+    # journal the whole history again: 1.5 GiB in an hour with eight autoscalers, and then no forecast for any of them.
+    reader = Reader()
+    svc, clock = make(tmp_path, reader=reader)
+    epochs, sizes, days = set(), [], int(PREDICTION["historyDays"])
+    for i in range(9):
+        origin = T0 + i * DT
+        reader.pa["status"]["prediction"]["lead"]["seconds"] = 900 + i * DT
+        clock.set(origin * 1000 + 10_000)
+        epochs.add(c.response_from_wire(svc.predict(body(origin, c.resolve_settings(reader.pa).fingerprint()))).calibration_epoch)
+        sizes.append(len(svc.store.observations(observed(svc), 0, 10 ** 11)))
+    assert len(epochs) == 9 and sizes == [days * 86400 // DT + i for i in range(9)]
+    svc.close()
+
+
+class Settling:
+    """Autoscalers of one query on one grid that differ in settlementSeconds, asked one after the other `after` seconds after
+    every origin. The store shows 1 RPS for the first two minutes after a time and 100 RPS from then on."""
+
+    def __init__(self, path, *settlements, after=10):
+        self.path, self.clock, self.after = path, ManualClock(T0 * 1000), after
+        self.pas = {f"pa-{s}": pa_object(dict(PREDICTION, settlementSeconds=s), uid=f"uid-{s}") for s in settlements}
+        self.start()
+
+    def get(self, path):
+        return self.pas.get(path.rsplit("/", 1)[1], {"metadata": {"uid": "dep-uid"}})
+
+    def start(self):
+        self.store = Backend(value=lambda t: 100.0 if self.clock.now_ms() / 1000 >= t + 120 else 1.0)
+        self.svc, _ = make(self.path, reader=self, clock=self.clock, store_id="journal-1", backend=self.store)
+
+    def run(self, origins):
+        for i in origins:
+            for name, pa in self.pas.items():
+                self.clock.set(max(self.clock.now_ms(), (T0 + i * DT + self.after) * 1000))
+                self.svc.predict(dict(body(T0 + i * DT, c.resolve_settings(pa).fingerprint()), autoscaler_name=name,
+                                      autoscaler_uid=pa["metadata"]["uid"]))
+
+    def truths(self, settlement):
+        """{decision origin: the measured peak its window was scored with, None when it was not} for one of them."""
+        ek = c.bind_request(dict(body(T0, c.resolve_settings(self.pas[f"pa-{settlement}"]).fingerprint()),
+                                 autoscaler_name=f"pa-{settlement}", autoscaler_uid=f"uid-{settlement}"), self,
+                            watch=CLUSTER_WIDE, now_ms=T0 * 1000 + 10_000).evidence_key
+        return {self.svc.store.get_issuance_by_id(o.issuance_id).key.decision_origin: o.payload().get("y_window_max_rps")
+                for o in self.svc.store.outcomes_after(ek, 0)}
+
+
+@pytest.mark.parametrize("after", [10, 40, 100])                         # so each settlement is told from the next one once
+@pytest.mark.parametrize("order", [(0, 30, 60, 120), (120, 60, 30, 0)])
+@pytest.mark.parametrize("restart", [None, 5])
+def test_the_truth_of_one_settlement_is_not_anothers(tmp_path, order, restart, after):
+    """Codex's probe: the autoscaler that takes every sample at once journaled its 1 RPS first, and the one that waits for the
+    settled 100 RPS was scored with it. A sample is final for each at its own time, also in another process."""
+    together = Settling(tmp_path / "together", *order, after=after)
+    alone = {s: Settling(tmp_path / f"alone-{s}", s, after=after) for s in order}
+    for one in (together, *alone.values()):
+        one.run(range(restart or 0))
+        if restart:
+            one.svc.close()
+            one.start()
+        one.run(range(restart or 0, 12))
+    for s in order:
+        got, want = together.truths(s), 1.0 if s <= after else 100.0
+        assert got == alone[s].truths(s) and len(got) >= 7 and set(got.values()) == {want}, (s, got)
+
+
+def test_observations_from_before_the_settlement_was_part_of_their_name_are_not_used(tmp_path, monkeypatch):
+    """They hold what the first of several autoscalers received, whatever its settlement was. So a sample that the store has lost
+    since then is missing, and the one window with it has no truth."""
+    import forecasting.service as service_module
+    run = Settling(tmp_path, 0, 120)
+    with monkeypatch.context() as m:
+        m.setattr(service_module, "observed_series", lambda sig, *_: f"signal:{sig.sha256}:{DT}")
+        run.svc.close()
+        run.start()
+        run.run(range(3))
+        run.svc.close()
+    run.start()                                                          # the new version on the same volume
+    assert {v for _, v, _ in run.svc.store.observations(f"signal:{SHA}:{DT}", T0, 10 ** 11)} == {1.0}
+    run.store.missing = {T0 + DT}
+    run.run(range(3, 12))
+    truths = run.truths(120)
+    assert truths.pop(T0) is None and len(truths) >= 6 and set(truths.values()) == {100.0}, truths
+
+
+def history_pa(dt=300, lead=1200, days=3):
+    pa = pa_object({"horizonMinutes": 60, "sampleIntervalSeconds": dt, "updateIntervalSeconds": dt, "historyDays": days,
+                    "families": ["seasonalNaive"]})
+    pa["status"]["prediction"]["lead"].update(seconds=lead, startupDelaySeconds=90)
+    return pa
+
+
+def history_of(tmp_path, pa, origin, backend=None):
+    """(service, its clock, a request's settings hash, the /v2/history answer) one and a half seconds after `origin`."""
+    svc, clock = make(tmp_path, reader=Reader(pa), backend=backend)
+    clock.set(origin * 1000 + 1500)
+    settings = c.resolve_settings(pa).fingerprint()
+    return svc, clock, settings, svc.history(body(origin, settings))
+
+
+def by_time(answer, key):
+    return {answer["start"] + i * answer["sample_interval_seconds"]: v for i, v in enumerate(answer[key])}
+
+
+def test_history_is_what_predict_answered_at_every_past_origin(tmp_path):
+    """The two agree where the store has gaps too: predict() refuses an origin with a missing lag or too old an input,
+    and history() has no forecast there. The operator takes a history only from the model it hears from live."""
+    pa, end, backend = history_pa(), T0 + 6 * DAY, Backend()
+    outages = [T0 + 4 * DAY + 7 * 3600, T0 + 4 * DAY + 13 * 3600]          # 3 and 5 grid points long
+    backend.missing = {T0 + 4 * DAY + 9000, T0 + 4 * DAY + 60000, T0 + 5 * DAY + 30000} | \
+        {t + k * DT for t, n in zip(outages, (3, 5)) for k in range(n)}
+    svc, _, settings, answer = history_of(tmp_path / "h", pa, end, backend)
+    assert (answer["start"], len(answer["rps"])) == (end - DT - 3 * DAY + DT, 3 * DAY // DT)
+    rates, forecasts = by_time(answer, "rps"), by_time(answer, "base_window_max_rps")
+    assert all(v == (None if t in backend.missing else rps(t)) for t, v in rates.items())
+    origins = {m + k * DT for m in backend.missing for k in range(-1, 5)}                      # an old input
+    origins |= {m + DAY - k * DT for m in backend.missing for k in range(-1, LEAD // DT + 2)}  # a missing lag
+    origins |= {T0 + 4 * DAY + k * 7 * DT for k in range(24)}
+    live, clock = make(tmp_path / "p", reader=Reader(pa), backend=backend)
+    refused = {}
+    for t in sorted(t for t in origins if answer["start"] + DAY <= t < end):
+        clock.set(t * 1000 + 1500)
+        try:
+            issued = live.predict(body(t, settings))
+            assert (forecasts[t], answer["model_recipe"]) == (issued["base_window_max_rps"], issued["model_recipe"]), t
+        except ServiceError as e:
+            refused[e.reason] = refused.get(e.reason, 0) + 1
+            assert forecasts[t] is None, (t, e.reason)
+    assert refused["HistoryInsufficient"] > 10 and refused["DataUnavailable"] >= 4, refused
+    assert all(v is None for t, v in forecasts.items() if t < answer["start"] + DAY - DT)       # no yesterday to read
+    assert sum(v is not None for v in forecasts.values()) > 500
+
+
+def test_history_reads_nothing_later_than_each_origin(tmp_path):
+    pa, end, cut = history_pa(), T0 + 6 * DAY, T0 + 4 * DAY + 43200
+    changed = Backend(value=lambda t: rps(t) + (1000 if t > cut else 0))
+    changed.missing = {cut + 40 * DT + k * DT for k in range(9)}
+    before = by_time(history_of(tmp_path / "a", pa, end)[3], "base_window_max_rps")
+    after = by_time(history_of(tmp_path / "b", pa, end, changed)[3], "base_window_max_rps")
+    assert [after[t] for t in after if t <= cut] == [before[t] for t in before if t <= cut]
+    assert after[cut + DAY] == before[cut + DAY] + 1000                  # a day later those samples are the forecast
+
+
+def test_history_issues_and_journals_nothing(tmp_path):
+    svc, clock = make(tmp_path)
+    ek = c.response_from_wire(run(svc, clock, 20)[-1]).calibration_epoch
+
+    def state():
+        files = {p.name: p.read_bytes() for p in tmp_path.glob("journal.sqlite*") if not p.name.endswith("-shm")}
+        return files, [i.payload() for i in svc.store.issuances()], svc.store.latest_checkpoint(ek).state, exported(svc)
+    before = state()
+    assert len(before[0]) == 2 and len(before[1]) == 20                   # the database and its write-ahead log
+    clock.set((T0 + 20 * DT) * 1000 + 1500)                               # an origin that has no issuance yet
+    answer = svc.history(body(T0 + 20 * DT))
+    assert answer["base_window_max_rps"][-1] is not None
+    assert state() == before
+    assert ask(svc, clock, T0 + 20 * DT)["base_window_max_rps"] > 0       # and the next forecast is issued as ever
+
+
+def test_history_takes_exactly_a_forecast_request(tmp_path):
+    pa = history_pa()
+    svc, clock, settings, answer = history_of(tmp_path / "s", pa, T0)
+    assert {k: v for k, v in answer.items() if not isinstance(v, list)} == {
+        "schema": "central-history/v1", "autoscaler_uid": "pa-uid", "autoscaler_generation": 3, "target_uid": "dep-uid",
+        "metric_query_sha256": SHA, "settings_sha256": settings, "lead_seconds": 1200, "sample_interval_seconds": 300,
+        "model_recipe": RECIPE_NAIVE, "start": T0 - 3 * DAY}
+    good = body(T0, settings)
+    for bad in ({**good, "query": "up"}, {**good, "history_days": 28}, {**good, "autoscaler_uid": "other"},
+                {**good, "settings_sha256": "0" * 64}, body(T0 - DT, settings)):
+        with pytest.raises(ServiceError) as e:
+            svc.history(bad)
+        assert (e.value.status, e.value.reason) == (422, "IdentityMismatch")
+    backend = Backend()
+    down, _ = make(tmp_path / "d", reader=Reader(pa), backend=backend, clock=clock)
+    backend.down = True
+    with pytest.raises(ServiceError) as e:
+        down.history(good)
+    assert (e.value.status, e.value.reason) == (503, "DataUnavailable")
+
+
+def test_a_fortnight_of_minutes_stays_below_a_mebibyte(tmp_path):
+    value = lambda t: 0.0001 * (1 + math.sin(t / 9000) ** 2 / 3)          # noqa: E731 - the longest decimals a rate has
+    answer = history_of(tmp_path, history_pa(60, 3600, 14), T0 + 20 * DAY, Backend(value=value))[3]
+    assert len(answer["rps"]) == 20160 and answer["base_window_max_rps"][1440] is not None
+    assert 800_000 < len(json.dumps(answer, separators=(",", ":"))) < 1 << 20
+
+
+HISTORY_FIXTURE = Path(__file__).parents[2] / "k8s-operator/controllers/testdata/central-history.json"
+
+
+def fixture_demand(t):
+    """Whole requests per second: a daily wave with bursts at fixed times of the day, a little different every day."""
+    day, second = t // DAY, t % DAY
+    wave = 60 + 45 * math.sin(2 * math.pi * second / DAY) + 6 * math.sin(day * 1.7 + second / 5000)
+    return round(wave * (1.9 if second % 10800 < 2400 else 1))
+
+
+def test_the_operators_history_fixture_is_what_the_service_answers(tmp_path):
+    """The operator's tests replay the same file (controllers/central_history_test.go), so neither side can change the
+    answer alone. Regenerate with UPDATE_CENTRAL_HISTORY_FIXTURE=1."""
+    end, backend = T0 + 10 * DAY + 43200, Backend(value=fixture_demand)
+    rng = random.Random(5)
+    backend.missing = {t for t in range(end - 7 * DAY, end, 120) if rng.random() < 0.004}
+    backend.missing |= {T0 + 7 * DAY + 5 * 3600 + 120 * k for k in range(9)}                  # an outage
+    answer = history_of(tmp_path, history_pa(120, 600, 7), end, backend)[3]
+    text = json.dumps(answer, separators=(",", ":")) + "\n"
+    if os.environ.get("UPDATE_CENTRAL_HISTORY_FIXTURE") == "1":
+        HISTORY_FIXTURE.write_text(text)
+    assert HISTORY_FIXTURE.read_text() == text

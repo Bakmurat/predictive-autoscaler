@@ -10,7 +10,9 @@ What it guarantees (design C2, section 6):
     that origin); an outcome is accepted only for one of them, exactly one terminal outcome per issuance and model,
     under the same rules;
   - observations keep their first receipt; a different value for the same event time is kept in a separate
-    corrections table (audit only) and never changes what was scored online;
+    corrections table (audit only) and never changes what was scored online. The newest CORRECTIONS_KEPT stay, as long
+    as their observations: two metrics stores that take turns to answer correct each other without end. A compaction
+    removes at most as many, because what it removes passes through the WAL;
   - UPDATE is refused by triggers on every journal table, and DELETE is refused except below the retention horizon,
     which only moves forward. Bundles carry their sha256 and every read checks it;
   - checkpoints are derived state (counters, levels, last processed outcome) with a checksum. recover() replays the
@@ -68,6 +70,7 @@ WAL_LIMIT_BYTES = 64 << 20
 OBSERVATION_ROW_BYTES = 128               # the quota check's size of a stored sample besides its series name
 RECORD_SLACK_BYTES = 8 << 10              # ... and of any write besides its payload: columns, indexes, page rounding
 CHECKPOINTS_KEPT = 3
+CORRECTIONS_KEPT = 100_000                # about 17 MiB
 OUTCOME_STATUSES = ("scored", "unscorable")
 MAX_MODELS = 3                            # naive, statistical, optional LSTM: one chosen variant per family
 _MODEL = re.compile(r"^[a-z0-9_]{1,32}$")
@@ -837,6 +840,10 @@ class ForecastStore:
                                      (ek, horizon, issued, scored, unscorable, digest))
                 n_obs = self._db.execute("DELETE FROM observations WHERE event_time < ?",
                                          (horizon - self._obs_extra,)).rowcount
+                self._db.execute("DELETE FROM observation_corrections WHERE seq IN (SELECT seq FROM "
+                                 "observation_corrections WHERE event_time < ? OR seq <= (SELECT max(seq) FROM "
+                                 "observation_corrections) - ? ORDER BY seq LIMIT ?)",
+                                 (horizon - self._obs_extra, CORRECTIONS_KEPT, CORRECTIONS_KEPT))
             self._db.execute("PRAGMA incremental_vacuum")
             self._db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             return {"issuances": n_iss, "outcomes": n_out, "observations": n_obs, "kept": kept}

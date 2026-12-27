@@ -1,4 +1,4 @@
-# The light statistical forecaster profile (forecast contract v2, a Recommend-only preview): no trainers, own state.
+# The light statistical forecaster profile (forecast contract v2, a preview): no trainers, own state.
 prometheus:
   url: http://prometheus:9090
 forecaster:

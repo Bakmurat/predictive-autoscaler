@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -38,8 +40,9 @@ var v2Origin = time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 
 // v2Mode is what the stub service answers.
 type v2Mode struct {
-	Kind  string  // eligible, shadow, collecting, status:<code>, limit, malformed, wrong-epoch
-	Upper float64 // upper window max RPS
+	Kind    string  // eligible, shadow, collecting, status:<code>, limit, 503 <error code>, malformed, wrong-epoch
+	Upper   float64 // upper window max RPS
+	Message string  // of a 503 <error code>
 }
 
 type v2Stub struct {
@@ -47,10 +50,11 @@ type v2Stub struct {
 	requests atomic.Int32
 	mu       sync.Mutex
 	last     v2Request
-	after    func() // runs after each answer (a test moving the clock while the request is in flight)
+	after    func()           // runs after each answer (a test moving the clock while the request is in flight)
+	history  http.HandlerFunc // answers /v2/history (nil: no test expects such a request)
 }
 
-func (s *v2Stub) set(kind string, upper float64) { s.mode.Store(v2Mode{kind, upper}) }
+func (s *v2Stub) set(kind string, upper float64) { s.mode.Store(v2Mode{Kind: kind, Upper: upper}) }
 
 // v2Wire builds a coherent v2 answer for a request, the way the service would.
 func v2Wire(req v2Request, pa *autoscalerv1alpha1.PredictiveAutoscaler, mode v2Mode, now time.Time) map[string]interface{} {
@@ -87,7 +91,7 @@ func v2Wire(req v2Request, pa *autoscalerv1alpha1.PredictiveAutoscaler, mode v2M
 		"metric_query_sha256": req.MetricQuerySHA256, "contract": metricContract, "settings_sha256": req.SettingsSHA256,
 		"forecast_contract": forecastContractV2, "unit": v2Unit, "issuance_id": "iss-" + req.DecisionOrigin,
 		"issued_at": ms(nowMs), "input_end": v2FormatTS(origin - dt), "input_received_through": ms(nowMs - 500),
-		"fit_cutoff": v2FormatTS(origin - 3600), "model_family": "seasonal_naive", "model_recipe": "seasonal-naive/daily@1",
+		"fit_cutoff": v2FormatTS(origin - 3600), "model_family": "seasonal_naive", "model_recipe": historyRecipe,
 		"artifact_sha256": nil, "calibration_epoch": epoch, "checkpoint_sha256": nil,
 		"decision_origin": v2FormatTS(origin), "window_start": v2FormatTS(origin), "window_end": v2FormatTS(origin + L),
 		"target_timestamps": targets, "sample_interval_seconds": dt, "lead_seconds": L,
@@ -101,12 +105,19 @@ func v2Wire(req v2Request, pa *autoscalerv1alpha1.PredictiveAutoscaler, mode v2M
 	}
 }
 
-// startV2Stub serves /v2/predict; /predict (the v1 path) fails the test.
+// startV2Stub serves /v2/predict, and /v2/history for a test that sets it; /predict (the v1 path) fails the test.
 func startV2Stub(t *testing.T, reader client.Reader, clock func() time.Time) *v2Stub {
 	t.Helper()
 	stub := &v2Stub{}
 	stub.set("collecting", 0)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		stub.mu.Lock()
+		history := stub.history
+		stub.mu.Unlock()
+		if req.URL.Path == "/v2/history" && history != nil {
+			history(w, req)
+			return
+		}
 		if req.URL.Path != "/v2/predict" {
 			t.Errorf("unexpected request to %s on the v2 path", req.URL.Path)
 			w.WriteHeader(404)
@@ -125,9 +136,10 @@ func startV2Stub(t *testing.T, reader client.Reader, clock func() time.Time) *v2
 		mode := stub.mode.Load().(v2Mode)
 		switch {
 		case strings.HasPrefix(mode.Kind, "status:"):
-			code := 503
-			if mode.Kind == "status:422" {
-				code = 422
+			code, err := strconv.Atoi(strings.TrimPrefix(mode.Kind, "status:"))
+			if err != nil {
+				t.Errorf("stub mode %s: %v", mode.Kind, err)
+				code = 500
 			}
 			w.WriteHeader(code)
 			_, _ = w.Write([]byte(`{"detail":"stub"}`))
@@ -135,6 +147,11 @@ func startV2Stub(t *testing.T, reader client.Reader, clock func() time.Time) *v2
 		case mode.Kind == "limit": // the service's own refusal at its registration limit
 			w.WriteHeader(503)
 			_, _ = w.Write([]byte(`{"detail":{"error":"AutoscalerLimitReached","message":"the service's registration limit is reached"}}`))
+			return
+		case strings.HasPrefix(mode.Kind, "503 "): // the service's own refusal
+			w.WriteHeader(503)
+			_ = json.NewEncoder(w).Encode(map[string]interface{}{"detail": map[string]string{
+				"error": strings.TrimPrefix(mode.Kind, "503 "), "message": mode.Message}})
 			return
 		case mode.Kind == "malformed":
 			_, _ = w.Write([]byte(`{"predictions":[1,2,3]}`))
@@ -275,6 +292,116 @@ func TestV2ForecastOutageStaysReactive(t *testing.T) {
 			}
 		})
 	}
+}
+
+// ForecastAvailable says what went wrong, not only that something did: the text PredictionReady has too.
+func TestV2ForecastAvailableSaysWhatWentWrong(t *testing.T) {
+	for name, c := range map[string]struct {
+		stub   string
+		edit   func(*autoscalerv1alpha1.PredictiveAutoscalerSpec)
+		reason string
+		want   []string
+	}{
+		"an outage":          {"status:503", nil, "Unavailable", []string{"forecast status: unavailable", "status 503", "stub"}},
+		"a refusal":          {"status:422", nil, "Unavailable", []string{"status 422", "stub"}},
+		"a malformed answer": {"malformed", nil, "Rejected", []string{"field autoscaler_namespace is missing"}},
+		"an untrusted bound": {"shadow", nil, "NotTrusted", []string{"ShadowInsufficient"}},
+		"no lead": {"eligible", func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Behavior = nil }, "LeadInsufficient",
+			[]string{"spec.behavior.startup.fallbackDelaySeconds"}},
+		"invalid settings": {"eligible", func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Prediction.HorizonMinutes = 7 }, "SettingsInvalid",
+			[]string{"horizon 7 min"}},
+		"the other engine's service": {"status:404", nil, "Unavailable",
+			[]string{"runs engine legacyLstm", "this autoscaler needs statistical", "forecaster.engine: statistical", `{"detail":"stub"}`}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+			f.stub.set(c.stub, 1000)
+			if c.edit != nil {
+				a := f.pa(t)
+				c.edit(&a.Spec)
+				if err := f.r.Update(context.Background(), a); err != nil {
+					t.Fatal(err)
+				}
+			}
+			f.reconcile(t)
+			got, ready := f.cond(t, "ForecastAvailable"), f.cond(t, "PredictionReady")
+			if got.Status != "False" || got.Reason != c.reason || !strings.HasSuffix(got.Message, ": "+ready.Message) {
+				t.Fatalf("ForecastAvailable %+v, PredictionReady %+v", got, ready)
+			}
+			for _, w := range c.want {
+				if !strings.Contains(got.Message, w) {
+					t.Errorf("%q does not say %q", got.Message, w)
+				}
+			}
+			if c.stub != "status:404" && strings.Contains(got.Message, "forecaster.engine") {
+				t.Errorf("%q blames the engine", got.Message)
+			}
+		})
+	}
+}
+
+// The same on the legacy path, for both ways to select it. A 404 there means that the chart installed the statistical
+// service, which has no /predict.
+func TestLegacyForecastAvailableSaysWhatWentWrong(t *testing.T) {
+	for _, engine := range []string{"", autoscalerv1alpha1.EngineLegacyLSTM} {
+		for code, want := range map[int][]string{
+			422: {"status 422", "no compatible model"},
+			503: {"status 503", "no compatible model"},
+			404: {"runs engine statistical", "this autoscaler needs legacyLstm", "spec.prediction.engine: statistical", "no compatible model"},
+		} {
+			r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+			a := getPA(t, r, req)
+			a.Spec.Prediction.Engine = engine
+			if err := r.Update(context.Background(), a); err != nil {
+				t.Fatal(err)
+			}
+			ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(code)
+				_, _ = w.Write([]byte(`{"detail":"no compatible model"}`))
+			}))
+			t.Cleanup(ml.Close)
+			t.Setenv("ML_API_URL", ml.URL)
+			d := runRPMReconcile(t, r, req, path)
+			c := condition(t, r, req.NamespacedName, "ForecastAvailable")
+			if d.ForecastStatus != "unavailable" || d.AppliedReplicas != 5 || c.Reason != "Unavailable" {
+				t.Fatalf("engine %q, %d: %+v, ForecastAvailable %+v", engine, code, d, c)
+			}
+			for _, w := range append(want, "forecast status: unavailable: ") {
+				if !strings.Contains(c.Message, w) {
+					t.Errorf("engine %q, %d: %q does not say %q", engine, code, c.Message, w)
+				}
+			}
+			if code != 404 && strings.Contains(c.Message, "forecaster.engine") {
+				t.Errorf("engine %q, %d: %q blames the engine", engine, code, c.Message)
+			}
+		}
+	}
+}
+
+// The condition holds the whole error; the event is cut to what the events API accepts (a longer one is lost).
+func TestALongForecastErrorStillFitsAnEvent(t *testing.T) {
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	page := strings.Repeat("überlastet ", 400)
+	ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(502)
+		_, _ = w.Write([]byte(page))
+	}))
+	t.Cleanup(ml.Close)
+	t.Setenv("ML_API_URL", ml.URL)
+	runRPMReconcile(t, r, req, path)
+	if c := condition(t, r, req.NamespacedName, "ForecastAvailable"); !strings.Contains(c.Message, page) {
+		t.Fatalf("the condition lost the error: %q", c.Message)
+	}
+	const prefix = "Warning ForecastUnavailable "
+	for _, e := range drain(rec) {
+		if note, ok := strings.CutPrefix(e, prefix); ok {
+			if len(note) > 1024 || len(note) < 900 || !utf8.ValidString(note) || !strings.Contains(note, "status 502") {
+				t.Fatalf("%d bytes: %q", len(note), note)
+			}
+			return
+		}
+	}
+	t.Fatal("no ForecastUnavailable event")
 }
 
 func TestV2TelemetryOutageHoldsEvenWithAnEligibleForecast(t *testing.T) {
@@ -571,36 +698,113 @@ func testGauge(t *testing.T, g *prometheus.GaugeVec, labels ...string) float64 {
 }
 
 // Codex #26 repro: the forecast's deadline is 12:04:45; the decision is made at 12:04:44, but the scale read finishes
-// at 12:04:46. The write must not happen on the expired forecast: abort, retry soon, decide again without it.
+// at 12:04:46. The write must not happen on the expired forecast: abort, retry soon, decide again without it. So it is when
+// the clock goes back meanwhile.
 func TestV2AnExpiredForecastNeverAuthorizesTheWrite(t *testing.T) {
-	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000") // R = 5, an eligible bound of 1000 rps gives 7
-	f.stub.set("eligible", 1000)
-	f.at(284)
-	wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj client.Object, out client.Object, opts ...client.SubResourceGetOption) error {
-		if sub == "scale" {
-			f.at(286) // the slow read
+	for after, why := range map[time.Duration]string{286 * time.Second: "forecast expired", 283 * time.Second: "clock went back", 283999 * time.Millisecond: "clock went back"} {
+		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000") // R = 5, an eligible bound of 1000 rps gives 7
+		up := time.Duration(0)
+		f.r.Clock = func() time.Time { // like a real one: its monotonic reading goes on, whatever becomes of the clock
+			up += time.Millisecond
+			return withMonotonic(f.now, up)
 		}
-		return c.SubResource(sub).Get(ctx, obj, out, opts...)
-	}})
-	res := reconcileOnce(t, f.r, f.req)
-	d := lastDecision(t, f.path)
-	var dep appsv1.Deployment
-	if err := f.r.Get(context.Background(), f.req.NamespacedName, &dep); err != nil {
+		f.stub.set("eligible", 1000)
+		f.at(284)
+		wrapClient(f.r, interceptor.Funcs{SubResourceGet: func(ctx context.Context, c client.Client, sub string, obj client.Object, out client.Object, opts ...client.SubResourceGetOption) error {
+			if sub == "scale" {
+				f.now = v2Origin.Add(after) // the slow read
+			}
+			return c.SubResource(sub).Get(ctx, obj, out, opts...)
+		}})
+		res := reconcileOnce(t, f.r, f.req)
+		d := lastDecision(t, f.path)
+		var dep appsv1.Deployment
+		if err := f.r.Get(context.Background(), f.req.NamespacedName, &dep); err != nil {
+			t.Fatal(err)
+		}
+		if d.Action != "guard_abort" || *dep.Spec.Replicas != 1 || d.ForecastStatus != "not_eligible" || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" ||
+			res.RequeueAfter != staleDecisionRetry {
+			t.Fatalf("%s, and it was written: %+v / %+v, replicas %d, requeue %v", why, d, d.V2, *dep.Spec.Replicas, res.RequeueAfter)
+		}
+		if c := f.cond(t, "ScalingActive"); c.Reason != "GuardAborted" || !strings.Contains(c.Message, why) {
+			t.Fatalf("ScalingActive, want %q: %+v", why, c)
+		}
+		f.wantNoForecast(t, why)
+		after = 287 * time.Second
+		f.at(287) // the retry: past the deadline, the decision is reactive and is written
+		if d := f.reconcile(t); d.AppliedReplicas != 5 || d.V2.Accepted {
+			t.Fatalf("%s, retry: %+v", why, d)
+		}
+	}
+}
+
+// wantNoForecast: nothing that is published says that the last decision used a forecast.
+func (f *v2Fixture) wantNoForecast(t *testing.T, name string) {
+	t.Helper()
+	if p := f.pa(t).Status.Prediction; p.Eligible || p.PredictiveReplicas != nil || p.CappedReplicas != nil || p.CapBinding {
+		t.Errorf("%s: status.prediction %+v", name, p)
+	}
+	ns, name := f.req.Namespace, f.req.Name
+	if n, e := testGauge(t, predictedReplicasGauge, name, ns), testGauge(t, predictionErrorPercentGauge, name, ns); n != 0 || e != 100 {
+		t.Errorf("%s: predicted_replicas %v, prediction_error_percent %v", name, n, e)
+	}
+	if predictedRpmGauge.DeleteLabelValues(name, ns) || predictiveExtraReplicasGauge.DeleteLabelValues(ns, name) || predictiveCappedGauge.DeleteLabelValues(ns, name) ||
+		usedFamilyGauge.DeletePartialMatch(prometheus.Labels{"namespace": ns, "autoscaler": name}) > 0 {
+		t.Errorf("%s: a metric shows the forecast", name)
+	}
+}
+
+// A decision may be written as long as the clock has not gone back, by however little, and its forecast would still be let in: its window goes on, and the
+// calibration of a bound is not too old, nor has the verdict for a central forecast ended. The time is counted in milliseconds, as in the first verdict.
+func TestV2WhenADecisionHasLapsed(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+	s, err := resolveV2Settings(f.pa(t).Spec)
+	if err != nil {
 		t.Fatal(err)
 	}
-	if d.Action != "guard_abort" || *dep.Spec.Replicas != 1 || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" ||
-		res.RequeueAfter != staleDecisionRetry {
-		t.Fatalf("an expired forecast was written: %+v / %+v, replicas %d, requeue %v", d, d.V2, *dep.Spec.Replicas, res.RequeueAfter)
+	judged := v2Origin.Add(10800 * time.Millisecond)
+	const old = 100 // seconds after which the calibration is too old
+	out := func(old int64) *v2Outcome {
+		r := &v2Response{PredictiveEligible: true, TrustState: "Trusted", Reason: "Ready", UpperWindowMaxRPS: f64(1), CalibrationWindows: 1e6, ProspectiveWindows: 1e6,
+			IssuedAtMs: judged.UnixMilli() + 1800, DecisionOrigin: v2Origin.Unix(), SampleIntervalSeconds: 300, LeadSeconds: 900, StartupDelaySeconds: 120,
+			ActuationAllowanceSeconds: 15, ValidUntil: v2Origin.Unix() + 285}
+		cutoff := v2Origin.Unix() + old - (r.LeadSeconds + s.SettlementSeconds + s.OutcomeGraceSeconds + 2*s.SampleIntervalSeconds)
+		r.EvidenceCutoff = &cutoff
+		return &v2Outcome{Response: r, Settings: s, judged: judged}
 	}
-	if c := f.cond(t, "ScalingActive"); c.Reason != "GuardAborted" || !strings.Contains(c.Message, "forecast expired") {
-		t.Fatalf("ScalingActive: %+v", c)
+	if v := out(old).Response.verdict(s, judged); !v.Eligible {
+		t.Fatalf("setup: %+v", v)
 	}
-	if p := f.pa(t).Status.Prediction; p.Eligible {
-		t.Fatalf("status.prediction still eligible: %+v", p)
+	for _, tc := range []struct {
+		at      time.Duration // after the origin
+		old     int64
+		central bool
+		want    string
+	}{{10800 * time.Millisecond, old, false, ""}, {10799 * time.Millisecond, old, false, "went back"}, {10100 * time.Millisecond, old, true, "went back"},
+		{-time.Hour, old, false, "went back"}, {100 * time.Second, old, false, ""}, {100001 * time.Millisecond, old, false, "no qualifying outcome"},
+		{100001 * time.Millisecond, old, true, ""}, {284999 * time.Millisecond, 1000, false, ""}, {285 * time.Second, 1000, false, "valid until"},
+		{284999 * time.Millisecond, 0, true, ""}, {285 * time.Second, 0, true, "valid until"}} {
+		o := out(tc.old)
+		if tc.central { // it asks for no calibration
+			o.central = &centralOutcome{evidence: &centralEvidence{}, shortageCost: 120}
+			o.central.evidence.know(judged, goodDays(judged, 600, 60000))
+		}
+		if got := o.lapsed(withMonotonic(v2Origin.Add(tc.at), time.Hour)); (got == "") != (tc.want == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("%+v: %q", tc, got)
+		}
 	}
-	f.at(287) // the retry: past the deadline, the decision is reactive and is written
-	if d := f.reconcile(t); d.AppliedReplicas != 5 || d.V2.Accepted {
-		t.Fatalf("retry: %+v", d)
+	// The verdict of the evidence ends with an hour, and the window of this forecast does not.
+	o := out(old)
+	o.central = &centralOutcome{evidence: &centralEvidence{}, shortageCost: 120}
+	to := judged.Add(-24 * time.Hour)
+	o.central.evidence.know(to, goodDays(to, 600, 60000))
+	ends := to.Truncate(24 * time.Hour).Add(centralVerdictHolds)
+	origin := ends.Add(-time.Minute)
+	o.Response.DecisionOrigin, o.Response.ValidUntil, o.Response.IssuedAtMs, o.judged = origin.Unix(), origin.Unix()+285, origin.UnixMilli(), origin
+	for at, want := range map[time.Duration]string{-time.Millisecond: "", 0: "its verdict held until "} {
+		if got := o.lapsed(ends.Add(at)); (got == "") != (want == "") || !strings.Contains(got, want) {
+			t.Errorf("%s after the end of the verdict: %q", at, got)
+		}
 	}
 }
 
@@ -612,6 +816,22 @@ func TestV2VerdictUsesTheTimeAfterTheRequest(t *testing.T) {
 	f.stub.after = func() { f.at(286) }
 	if d := f.reconcile(t); d.AppliedReplicas != 5 || d.V2.Accepted || d.V2.Verdict != "DeadlinePassed" {
 		t.Fatalf("decision: %+v / %+v", d, d.V2)
+	}
+}
+
+// The operator chooses the origin by its own clock. When that goes back while the forecast is on its way, to before the origin, the forecast is for a time that has not
+// come, and is not used, however little the issuance is ahead.
+func TestV2NoForecastIsUsedBeforeItsOrigin(t *testing.T) {
+	for back, verdict := range map[time.Duration]string{0: "Ready", 999 * time.Millisecond: "Ready", time.Second: "Ready", 1001 * time.Millisecond: "IssuedInFuture",
+		1900 * time.Millisecond: "IssuedInFuture"} {
+		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+		f.stub.set("eligible", 1000)
+		f.at(1)
+		f.stub.after = func() { f.now = f.now.Add(-back) }
+		pods := map[bool]int32{true: 7, false: 5}[verdict == "Ready"]
+		if d := f.reconcile(t); d.V2.Verdict != verdict || d.V2.Accepted != (verdict == "Ready") || d.AppliedReplicas != pods {
+			t.Errorf("back by %s: %d pods, %+v", back, d.AppliedReplicas, d.V2)
+		}
 	}
 }
 
@@ -669,6 +889,72 @@ func TestV2SchedulingIsAnchoredToTheDecisionOrigin(t *testing.T) {
 				t.Fatalf("the scheduled decision: requests %d, origin %s", f.stub.requests.Load(), f.stub.last.DecisionOrigin)
 			}
 		})
+	}
+}
+
+// The next decision comes one second after the next grid origin. When this one took longer than that it comes at once (a wait of 0 would mean never), and when the
+// clock went back meanwhile, no later than after a decision at its origin.
+func TestV2TheNextDecisionIsNeverFarAwayAndAlwaysComes(t *testing.T) {
+	for at, want := range map[time.Duration]time.Duration{0: 61 * time.Second, time.Second: time.Minute, 60950 * time.Millisecond: v2MinWait, 61 * time.Second: v2MinWait,
+		time.Hour: v2MinWait, 59500 * time.Millisecond: 1500 * time.Millisecond, -time.Second: 61 * time.Second, -3 * time.Hour: 61 * time.Second} {
+		if got := v2Wait(v2Origin.Add(at), v2Origin.Unix()+60, 60); got != want {
+			t.Errorf("%s after the origin: %s, want %s", at, got, want)
+		}
+	}
+}
+
+// A decision every 120 s on the 60 s grid can start in an odd minute only when it is the first of a process. The next ones are
+// at the multiples of 120 s: a replay of the recorded demand takes the same minutes.
+func TestV2DecisionsFallOnTheMultiplesOfTheInterval(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeRecommend, "3000")
+	setCadence(t, f, 60, 120)
+	for _, c := range []struct {
+		at      int // seconds after 12:00
+		decides bool
+		wait    int // until the next decision
+	}{
+		{70, true, 51}, {100, false, 21}, {121, true, 120}, {181, false, 60}, {241, true, 120}, {365, true, 116}, {425, false, 56}, {481, true, 120},
+		{600, true, 121}, // a decision at its origin does not bring the next one forward
+	} {
+		requests := f.stub.requests.Load()
+		f.at(c.at)
+		res, err := f.r.Reconcile(context.Background(), f.req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if decided := f.stub.requests.Load() > requests; decided != c.decides || res.RequeueAfter != time.Duration(c.wait)*time.Second {
+			t.Errorf("at %d s: decided %v, the next in %s, want %v and %d s", c.at, decided, res.RequeueAfter, c.decides, c.wait)
+		}
+	}
+}
+
+// A node starts with a clock that is an hour ahead and is corrected after the first decision. The next reconcile decides, a
+// scale-up does not wait for the hour, and every grid step has one decision again, on the corrected clock.
+func TestV2AClockThatGoesBackStopsNoDecision(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000") // needs 5
+	run := func() (replicas int32, requests int32) {
+		t.Helper()
+		before := f.stub.requests.Load()
+		if _, err := f.r.Reconcile(context.Background(), f.req); err != nil {
+			t.Fatal(err)
+		}
+		return *targetOf(t, f).Spec.Replicas, f.stub.requests.Load() - before
+	}
+	f.at(3601)
+	run()
+	setReplicas(t, f.r, f.req, 1)
+	for _, c := range []struct {
+		at       int
+		replicas int32
+		requests int32
+	}{
+		{70, 5, 1}, {71, 5, 0}, {290, 5, 0}, // corrected: decided at once, and then not again on the same origin
+		{301, 5, 1}, {330, 5, 0}, {601, 5, 1},
+	} {
+		f.at(c.at)
+		if replicas, requests := run(); replicas != c.replicas || requests != c.requests {
+			t.Fatalf("at %d s: %d replicas and %d decisions, want %d and %d", c.at, replicas, requests, c.replicas, c.requests)
+		}
 	}
 }
 

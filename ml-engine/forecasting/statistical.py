@@ -4,8 +4,11 @@ Deterministic functions of a Series (one signal's RPS on its grid, NaN where not
 admitted cadence Δ: a season has m = 86400/Δ slots, a lag of one day is m slots. No pandas, no TensorFlow; NumPy and
 SciPy only. Nothing here reads a clock, a file or the network.
 
-Daily seasonal-naive (recipe seasonal-naive/daily/v1): x(s - 1 day) for every target s. It needs every lagged slot,
-observed and no later than the input end; otherwise it is unavailable (reason history). No fit, so no artifact.
+Daily seasonal-naive (recipe seasonal-naive/daily/v2): x(s - 1 day) for every target s. A lagged slot missing in a gap
+of at most GAP_SECONDS (its missing slots times Δ) takes the higher of the two observations around the gap: one failed
+scrape yesterday must not cost every forecast whose window contains it. It needs every other lagged slot observed, and
+nothing later than the input end is read; otherwise it is unavailable (reason history). No fit, so no artifact. Only
+this forecast bridges a gap: the series, the journal and E1-product keep it as it is. (Recipe v1 bridged nothing.)
 
 E1-product (recipe e1-product/v1), the benchmark's E1 ensemble (models/seasonal_ensemble.py) generalized, with the
 product's stricter input rules (design C2, section 4):
@@ -39,9 +42,10 @@ import numpy as np
 from scipy.optimize import minimize
 
 DAY = 86400
-RECIPE_NAIVE = "seasonal-naive/daily/v1"
+RECIPE_NAIVE = "seasonal-naive/daily/v2"
 RECIPE_E1 = "e1-product/v1"
 FAILURE_REASONS = ("history", "numeric", "timeout", "resource", "storage")
+GAP_SECONDS = 300                # Prometheus's own staleness time: how long a sample stands for the time after it
 HW_STARTS = ((0.3, 0.1, 0.1), (0.1, 0.01, 0.05), (0.6, 0.05, 0.3))      # E1's starts
 AR_MAX_ROOT = 0.999
 
@@ -140,16 +144,41 @@ class Series:
 
 # --- seasonal-naive -----------------------------------------------------------------------------------------------
 
+def bridged(series: Series, end: int) -> Series:
+    """The series up to `end`; a gap of at most GAP_SECONDS holds the higher of the two observations around it."""
+    v = series.values[:max(0, series.index(end) + 1)].copy()
+    seen = np.flatnonzero(np.isfinite(v))
+    missing = np.diff(seen) - 1
+    for i in np.flatnonzero((missing > 0) & (missing * series.interval <= GAP_SECONDS)):
+        a, b = seen[i], seen[i + 1]
+        v[a + 1:b] = max(v[a], v[b])
+    return Series(series.start, series.interval, v)
+
+
+def _utc(t: int) -> str:
+    return f"{np.datetime64(int(t), 's')}Z"
+
+
 def seasonal_naive(series: Series, input_end: int, targets: Sequence[int], ks: KernelSettings) -> List[float]:
-    """x(s - season) for every target; every lagged slot must be observed and no later than input_end."""
-    out = []
+    """x(s - season) for every target, a short gap bridged; every lagged slot must be known at input_end."""
+    known, out = bridged(series, input_end), []
     for s in targets:
         lag = s - ks.season_seconds
-        v = series.at(lag)
-        if lag > input_end or not math.isfinite(v):
-            raise KernelUnavailable("history", f"seasonal-naive lag {lag} for target {s} is not available")
+        v = known.at(lag)
+        if not math.isfinite(v):
+            raise KernelUnavailable("history", f"the rate at {_utc(lag)}, one season before {_utc(s)}, is not known")
         out.append(v)
     return out
+
+
+def seasonal_naive_peaks(series: Series, lead_seconds: int, ks: KernelSettings) -> np.ndarray:
+    """max(seasonal_naive) over the window (t, t + lead] for every grid time t of the series, NaN where it is
+    unavailable. Nothing later than t is used: the lead is so much shorter than the season (contracts: at most an hour)
+    that whatever closes a gap in the lagged window was observed long before t."""
+    n, steps = len(series.values), lead_seconds // series.interval
+    known = bridged(series, series.end).values
+    points = np.concatenate([np.full(ks.m - 1, np.nan), known])[:n - 1 + steps]     # for start + dt, start + 2 dt, ...
+    return np.lib.stride_tricks.sliding_window_view(points, steps).max(axis=1)
 
 
 # --- Holt-Winters (E1's recursions, generalized) --------------------------------------------------------------------

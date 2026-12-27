@@ -1,0 +1,108 @@
+# The defaults of the chart at f7807fa (its values.yaml without the comments): what helm upgrade --reuse-values renders a
+# newer chart with, so every value added since is missing here. Used by test_chart.py; never add a value.
+images:
+  operator: {repository: ghcr.io/bakmurat/predictive-autoscaler-operator, tag: '', digest: ''}
+  forecaster: {repository: ghcr.io/bakmurat/predictive-autoscaler-ml-api, tag: '', digest: ''}
+  statisticalForecaster: {repository: ghcr.io/bakmurat/predictive-autoscaler-forecaster-statistical, tag: '', digest: ''}
+  pullPolicy: IfNotPresent
+  pullSecrets: []
+prometheus: {url: ''}
+operator:
+  replicas: 1
+  watchNamespaces: []
+  rbac:
+    scaleWrite: true
+    scaleTargets: []
+  writeAllowlist: []
+  useCentralForecast: false
+  forecasterAddress: ''
+  forecastLedger:
+    enabled: false
+    persistence: {existingClaim: ''}
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 256Mi}
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+forecaster:
+  engine: legacyLstm
+  statistical:
+    resources:
+      requests: {cpu: 250m, memory: 256Mi}
+      limits: {cpu: '1', memory: 512Mi}
+    persistence: {existingClaim: '', storageClass: '', size: 2Gi, retain: true}
+    stateQuota: 1536Mi
+    maxAutoscalers: 8
+    autoscalerIdleReleaseHours: 24
+    labQualification: {configMap: '', key: lab-qualification.json}
+    demonstrationQualification: {configMap: '', key: demonstration-qualification.json, contractKey: demonstration-contract.json}
+  auth: {enabled: true, audience: predictive-autoscaler-forecaster}
+  tls:
+    source: selfSigned
+    existingSecret: ''
+    certManager:
+      issuerRef: {name: '', kind: Issuer}
+      duration: 2160h
+      renewBefore: 360h
+    selfSigned: {validityDays: 365}
+    extraDNSNames: []
+  resources:
+    requests: {cpu: 500m, memory: 1Gi}
+    limits: {memory: 4Gi}
+  persistence: {existingClaim: '', storageClass: '', size: 5Gi, accessMode: ReadWriteOnce, retain: true}
+  tmpSizeLimit: 2Gi
+  podLabels: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+training:
+  targets: []
+  hours: 168
+  epochs: null
+  activeDeadlineSeconds: 3600
+  resources:
+    requests: {cpu: 300m, memory: 2Gi}
+    limits: {memory: 6Gi}
+  nodeSelector: {}
+  tolerations: []
+networkPolicy:
+  enabled: true
+  dns:
+    namespaceSelector:
+      matchLabels: {kubernetes.io/metadata.name: kube-system}
+    podSelector:
+      matchLabels: {k8s-app: kube-dns}
+  kubeAPI:
+    cidrs: []
+    ports: [443, 6443]
+    cilium: false
+  prometheus:
+    namespaceSelector: {}
+    podSelector: {}
+    ipBlocks: []
+    ports: [9090]
+  metricsFrom: []
+metrics:
+  serviceMonitor: {enabled: false, interval: 30s}
+  vmServiceScrape: {enabled: false, interval: 30s}
+  alerts:
+    prometheusRule: {enabled: false}
+    vmRule: {enabled: false}
+    labels: {}
+    notReadyFor: 15m
+    telemetryFor: 10m
+    forecastFor: 2h
+    conflictFor: 5m
+    modelStaleHours: 26
+    absentFor: 10m
+    journalFor: 15m
+dashboards:
+  enabled: false
+  labels: {grafana_dashboard: '1'}
+  annotations: {}
+nameOverride: ''
+fullnameOverride: ''

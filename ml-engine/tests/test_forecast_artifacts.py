@@ -298,6 +298,28 @@ def test_a_fit_that_sends_its_result_but_does_not_exit_is_killed_and_not_promote
     assert A.ArtifactStore(str(tmp_path)).current(BINDING) is None
 
 
+@pytest.mark.parametrize("does,reason,deadline_s", [("exit 7", "resource", 30.0), ("exec sleep 60", "timeout", 1.0)])
+def test_a_process_that_never_reads_its_payload_blocks_nobody(tmp_path, monkeypatch, series, does, reason, deadline_s):
+    """Killed at its start (its memory limit, a node under pressure) or stuck there. The payload is larger than a pipe
+    holds. Before, start() wrote it under the worker's lock and waited for a reader for good: every autoscaler got a 503."""
+    from multiprocessing import spawn
+    interpreter = tmp_path / "python"
+    interpreter.write_text(f"#!/bin/sh\n{does}\n")
+    interpreter.chmod(0o755)
+    own = spawn.get_executable()
+    w = worker(tmp_path / "store", deadline_s=deadline_s)
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(spawn, "_python_exe", os.fsencode(interpreter))
+            large = {**payload(series), "values": b"\0" * W.MAX_PAYLOAD_BYTES}
+            r = w.wait(w.submit(BINDING, S.RECIPE_E1, large), timeout=15)
+        assert (r.status, r.reason) == ("failed", reason) and r.finished - r.started < 10 and w._running == {}
+        assert spawn.get_executable() == own
+        assert w.wait(w.submit(binding(2), S.RECIPE_E1, payload(series, bound=binding(2), artifact=b"junk")), 60).reason == "storage"
+    finally:
+        w.close()
+
+
 def paused_close(w, stage):
     """Install a hook that pauses the dispatcher at `stage` until released; returns (entered, release, threading, time)."""
     import threading

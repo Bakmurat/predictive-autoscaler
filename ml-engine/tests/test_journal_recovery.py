@@ -567,8 +567,8 @@ def test_a_full_journal_recovers_in_the_service_when_the_quota_allows_it(tmp_pat
     assert "still at its" in svc.health()["state_problem"]
     svc.store.quota_bytes = 64 << 20                               # (a larger stateQuota; in a pod: with its restart)
     assert tick(svc, clock, BACKOFF[1]) == 1 and svc.ready()
-    origin = clock.now_ms() // 1000 // S.DT * S.DT
-    S.ask(svc, clock, origin)
+    origin = clock.now_ms() // 1000 // S.DT * S.DT + S.DT          # (the failed one may have been issued before the
+    S.ask(svc, clock, origin)                                      # write that did not fit)
     assert len(svc.store.issuances()) == issued + 1
 
 

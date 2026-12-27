@@ -1,5 +1,138 @@
 # Upgrading
 
+## Every upgrade
+
+The sections below say what changed. The steps are always the same:
+
+1. **Build the new checkout's images under a new tag**, and push them. The commit is a good tag. With the tag you
+   already run, Helm reports success and changes nothing: no pod is replaced, and the old version goes on.
+
+   ```sh
+   TAG=$(git rev-parse --short=12 HEAD)
+   docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
+   docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
+     -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
+   docker push <registry>/predictive-autoscaler-operator:$TAG
+   docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
+   echo $TAG
+   ```
+
+   The second image is for `forecaster.engine: statistical`. The default engine uses
+   [another one](getting-started.md#1-prepare-metrics-and-images).
+2. **Write the new tag** into both `tag:` entries of `my-values.yaml`.
+3. **Apply the CRD, then upgrade the release.** Helm never upgrades a CRD, and the new operator waits, unready, for the
+   revision it needs.
+
+   ```sh
+   kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
+   helm --kubeconfig <file> --kube-context <context> upgrade pa charts/predictive-autoscaler \
+     -n predictive-autoscaler -f my-values.yaml --wait --timeout 6m
+   ```
+4. **Check that the pods were replaced.** The operator and the forecasting service must be Ready, and their images must
+   end in the new tag:
+
+   ```sh
+   kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler get pods \
+     -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
+   ```
+
+## Central forecast, preview (CRD revision 10)
+
+Revision 10 adds `spec.behavior.centralForecast` and `status.centralForecast`: a forecast's central value may raise a
+decision, on days for which the operator's own evidence says that it pays
+([configuration.md](configuration.md#central-forecast-preview), step by step in
+[predictive-scaling.md](predictive-scaling.md)). Apply the CRD before the operator, as for every revision: an older one
+would drop these fields, so the operator waits, unready, until revision 10 is installed. Revisions 7 to 9 were previews of
+it: a cluster that ran one of them begins its evidence anew.
+
+Nothing changes for an autoscaler that does not set `behavior.centralForecast`. For one that does:
+
+- **The API server accepts it only** with `prediction.engine: statistical`, and with `prediction.sampleIntervalSeconds` and
+  `prediction.updateIntervalSeconds` of 60 (up to 120 each). Both are 300 when absent, so write them out.
+- **No decision uses it** unless the operator is installed with `operator.useCentralForecast: true`. Without that the
+  evidence is only collected and published.
+- **It can act within minutes.** The demand that your metrics store already holds is the evidence. So with
+  `spec.mode: Active`, `prediction.families: [seasonalNaive]`, four complete UTC days in the store and an operator that is
+  released for it, a central forecast that paid for itself on these days raises the replica count from the decision after
+  the first forecast on, usually the third. The limits are the predictive-extra cap (2 replicas or 50 % by default) and
+  `maxReplicas`. To read the report first, set `spec.mode: Recommend`.
+- **It needs `prediction.families: [seasonalNaive]` and `prediction.historyDays` of 9 or more** (14 when absent). With other
+  values the recorded demand cannot be judged, the forecast is not used, and the message says so.
+- **The forecasting service needs this release too** (`POST /v2/history`). With an older one there is no evidence, and the
+  message says so.
+- **The look-ahead comes back after a slow start.** Without `behavior.centralForecast` it keeps the longest value it ever
+  had, as before.
+- **Check `behavior.startup.fallbackDelaySeconds`** before every upgrade of the operator: the new process has not measured
+  a start yet, so the forecast is judged with this value until it knows 20. It should be [close to what your pods
+  take](predictive-scaling.md#how-long-a-pod-takes-to-start).
+
+## Steps down after a forecast, and the minute of a decision (behaviour change)
+
+- **Pods that a forecast asked for no longer go with the first decision without one.** This holds for every autoscaler,
+  whatever its engine. After a peak, when the count was already above what the forecast asked for, a missing forecast could
+  remove pods that it had wanted a minute before. No step now goes below the highest count that a decision of the last five
+  minutes asked for within the present `maxReplicas`. After that the pods go step by step, so a wrong forecast can cost more
+  than five minutes. And the five minutes for which the need must stay below the count start again after a time without
+  decisions, as with an invalid query or a missing Deployment. The ledger and `predictive_autoscaler_decision_action` have a
+  new action, `hold_recent_decision`, for what was asked for.
+- **Decisions of engine `statistical` now start at the multiples of the decision interval.** With
+  `prediction.updateIntervalSeconds: 120` on a grid of 60 seconds these are the even minutes.
+
+## Statistical engine: the history is read once, short gaps are bridged (no new CRD revision)
+
+This concerns only autoscalers with `engine: statistical`.
+
+- **Much smaller queries.** The forecasting service read the whole history again for every request: 20,160 points a
+  minute with 14 days and a 60-second step. It now keeps the history in memory, reads each day again once a day (every
+  hour while points are missing in it), and otherwise asks only for what is new
+  ([numbers](configuration.md#what-the-statistical-service-reads-from-the-metrics-store)). After the upgrade, and after
+  every restart of the service, the history is loaded once, in one query per day. Until then decisions are reactive and
+  `PredictionReady` says how many days are loaded.
+- **The journal no longer fills up behind two Prometheus replicas.** They answer with slightly different rates, and the
+  service kept every difference for good. It now keeps the newest 100,000 of them. A journal that is full of them gets its
+  room back step by step.
+- **One failed scrape yesterday no longer stops the seasonal-naive forecast.** For a point missing in a gap of at most
+  five minutes the forecast takes the higher of the two measured rates around the gap. A longer gap stops it as before,
+  and with a step of 360 seconds or more one missing point is already longer. The recorded rates are not changed.
+- **The evidence for the seasonal-naive upper bound starts again.** The gap rule can change its values, so the forecast
+  has a new recipe name, `seasonal-naive/daily/v2`, and old results do not count for it. A forecast that was `Trusted`
+  has to earn it again: **about three days with the validated configuration, and decisions are reactive meanwhile**. A
+  trusted statistical (E1) forecast waits with it. The evidence for a [central
+  forecast](configuration.md#central-forecast-preview) is the operator's own and has nothing to do with it.
+- **`PredictionReady` shows the forecasting service's own reason** when the service cannot answer:
+  `HistoryInsufficient`, `StateUnavailable`, `LeadInsufficient` or `IdentityMismatch`. Until now all of them were
+  `DataUnavailable`. If you have alerts or dashboards of your own on
+  `predictive_autoscaler_condition_reason{type="PredictionReady"}`, check them.
+
+**Rolling back** the forecasting service: an older version cannot go on with a journal this one has written to. It still
+answers until the first forecast it made itself has its outcome, which takes the lead and the settlement time (about
+twelve minutes with a lead of ten). After that it answers HTTP 500 and decisions are reactive. Move
+`/state/journal.sqlite*` away on its volume and restart it. It then starts without evidence.
+
+## A target that cannot serve is not scaled down (behaviour change)
+
+In Active mode a scale-down is now held while a quarter of the target's pods or more have lost readiness, and while some
+are not Ready and the Ready ones are no more than the measured rate needs
+([configuration.md](configuration.md#decision-rule)); earlier versions followed the collapsed rate down to `minReplicas`.
+A replica write that fails is decided again after 15 seconds instead of at the next decision. With a demand memory, a gap
+in the measurements starts its time again, as an operator restart does. Metrics queries now also ask Thanos Query to fail
+rather than answer partially. `ScaleDownReadiness` and `ScalingLimited` are new conditions. No CRD change.
+
+## Demand memory for scale-down (CRD revision 6)
+
+Revision 6 adds `spec.behavior.scaleDown.demandMemorySeconds` (default 0, off): a scale-down then respects the highest
+rate measured in the last this many seconds. Apply the CRD before the operator, as for every revision: an older CRD would
+prune the field and silently switch it off, so the operator waits, unready, until revision 6 is installed. Nothing
+changes for an autoscaler that does not set it.
+
+## Access to the metrics store (no new CRD revision)
+
+New values give every component credentials, a private CA and plain headers for the metrics store
+([helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca)). Nothing changes for
+a store that needs none of them. **User information in `prometheus.url` is now refused** (`https://user:password@host`):
+the operator used to send it and the forecasting service did not. Move it to a Secret with the keys `username` and
+`password`, and name it in `prometheus.auth.existingSecret`.
+
 ## Wait allowances for the forecasting service and the metrics backend (behaviour change)
 
 One request to the forecasting service now waits at most 5 s (the client used to wait up to 120 s) and one metrics
@@ -32,12 +165,12 @@ Revision 4 adds the statistical engine's settings (`spec.prediction.engine` and 
 waits, unready, on an older one). Autoscalers without `engine: statistical` behave exactly as before.
 
 An autoscaler switched to `engine: statistical` needs a startup budget for its forecasts to count: set
-`spec.behavior.startup.fallbackDelaySeconds` to a conservative scale-out-to-Ready time, or let the operator measure 20
-starts. It also reads the target's ReplicaSets and pods (`get`/`list`) to measure starts and to report
-`ScaleOutBlocked`. The chart grants these with a new role, `<release>-operator-targets`, bound like the write role (only
-in `operator.watchNamespaces` when set); the plain manifests in `k8s-manifests/` grant them cluster-wide. Where they are
-not granted it reports `PodsUnreadable` and uses only the configured budget. Switching back (`engine: legacyLstm` or no
-engine) returns to the v1 path; `status.prediction` and `PredictionReady` are removed.
+`spec.behavior.startup.fallbackDelaySeconds` to the time from scale-out to Ready that nine of ten of your starts need,
+or let the operator measure 20 starts. It also reads the target's ReplicaSets and pods (`get`/`list`) to measure starts
+and to report `ScaleOutBlocked`. The chart grants these with a new role, `<release>-operator-targets`, bound like the
+write role (only in `operator.watchNamespaces` when set); the plain manifests in `k8s-manifests/` grant them
+cluster-wide. Where they are not granted it reports `PodsUnreadable` and uses only the configured budget. Switching back
+(`engine: legacyLstm` or no engine) returns to the v1 path; `status.prediction` and `PredictionReady` are removed.
 
 ## capacityPerReplica replaces the hidden defaults
 
@@ -70,7 +203,7 @@ is verified, and never hand a capacity-only object back to an old Active operato
    ```
 
    For each one, measure the capacity of one replica with a load test
-   ([configuration.md](configuration.md#measuring-capacitypereplica)) and set `capacityPerReplica`. The old operator
+   ([configuration.md](configuration.md#measuring-capacityperreplica)) and set `capacityPerReplica`. The old operator
    ignores the field and keeps its defaults, which it applied to these objects anyway; the new operator uses it from
    its first reconcile, so they do not start holding. Do not copy the old defaults: 20,000 requests per minute is 333
    requests per second per pod, which is rarely what a pod serves within its SLO, so an Active autoscaler relying on it
@@ -164,7 +297,7 @@ What each step checks:
 - **A capacity is needed on each replacement.** A legacy autoscaler without `targetRPS` ran on the legacy operator's
   hidden defaults; its replacement has no capacity, so the new operator holds and recommends nothing
   (`CapacityConfigured=False`, reason `CapacityMissing`). `prepare` names each such replacement. Measure the capacity
-  ([configuration.md](configuration.md#measuring-capacitypereplica)) and set `capacityPerReplica` on the **new
+  ([configuration.md](configuration.md#measuring-capacityperreplica)) and set `capacityPerReplica` on the **new
   Recommend replacement only** (step 3a). Leave the inventoried legacy object unchanged: an edit gives it a new
   generation, and every later step then stops until `plan` is run again. A replacement may also carry a legacy
   `targetRPS` as the same value in `capacityPerReplica`; verify accepts that as unchanged.

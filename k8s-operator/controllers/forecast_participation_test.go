@@ -27,7 +27,7 @@ func TestClearForecastOverride_HoldsApplyAgain(t *testing.T) {
 				belowCurrentSince:  time.Now().Add(-10 * time.Minute),
 			}
 			// Before clearing, the override bypasses the 5-minute hold after a scale-up.
-			if got := r.calculateScaleDownTarget(logr.Discard(), state, 4, 1); got >= 4 {
+			if got, _ := r.calculateScaleDownTarget(logr.Discard(), state, 4, 1, 12); got >= 4 {
 				t.Fatalf("precondition: override should bypass the hold, got %d", got)
 			}
 			r.clearForecastOverride(logr.Discard(), state, "app", "ns", reason)
@@ -37,7 +37,7 @@ func TestClearForecastOverride_HoldsApplyAgain(t *testing.T) {
 			if !state.lastScaleUp.Equal(scaleUp) {
 				t.Fatalf("lastScaleUp must be preserved")
 			}
-			if got := r.calculateScaleDownTarget(logr.Discard(), state, 4, 1); got != 4 {
+			if got, _ := r.calculateScaleDownTarget(logr.Discard(), state, 4, 1, 12); got != 4 {
 				t.Fatalf("after clearing, the post-scale-up hold must block the scale-down, got %d", got)
 			}
 		})

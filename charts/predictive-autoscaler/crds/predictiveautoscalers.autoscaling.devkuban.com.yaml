@@ -9,7 +9,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
     controller-gen.kubebuilder.io/version: v0.20.1
   labels:
-    autoscaling.devkuban.com/crd-revision: "5"
+    autoscaling.devkuban.com/crd-revision: "10"
   name: predictiveautoscalers.autoscaling.devkuban.com
 spec:
   group: autoscaling.devkuban.com
@@ -79,9 +79,44 @@ spec:
               behavior:
                 description: Behavior tunes how Active mode applies its decisions.
                 properties:
+                  centralForecast:
+                    description: |-
+                      CentralForecast lets the forecast's central value (the window's point peak) raise the decision instead of the
+                      calibrated upper bound, on days for which a replay of the recorded demand says that it pays. It needs prediction.engine
+                      statistical, prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120: the evidence
+                      compares decisions at most 150 seconds apart. Absent: the upper bound and its coverage trust decide, as before.
+                    properties:
+                      shortageCost:
+                        description: |-
+                          ShortageCost is the price of being short: how many replica-minutes of idle capacity one replica-minute of
+                          shortage (demand above ready capacity) is worth. The central forecast is used on a day only when three days of the
+                          week before it are evidence (measured for 90 %, with a forecast for half of the day), when shortageCost x (shortage
+                          saved) exceeds the replica-time it added, over these days and every other one on which it lost, and when yesterday was
+                          measured for 90 % and alone did not lose more than 1 % of the replica-time, nor in the operator's own comparison of that
+                          day. 120 means that being one replica short for a minute is as bad as keeping one spare replica for two hours.
+                        format: int32
+                        maximum: 100000
+                        minimum: 1
+                        type: integer
+                    required:
+                    - shortageCost
+                    type: object
                   scaleDown:
                     description: ScaleDown tunes scale-down.
                     properties:
+                      demandMemorySeconds:
+                        description: |-
+                          DemandMemorySeconds makes a scale-down respect the highest request rate measured in the last this many seconds,
+                          not only the current one: the smallest count it scales down to is the one that would serve that peak (with
+                          headroomPercent of spare capacity). It keeps capacity through short dips of a bursty workload, at the cost of
+                          more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
+                          a start, a leader change, a changed query or a gap in the measurements, nothing is scaled down until it spans the
+                          whole time again.
+                          0, the default, disables it.
+                        format: int32
+                        maximum: 3600
+                        minimum: 0
+                        type: integer
                       headroomPercent:
                         default: 10
                         description: |-
@@ -548,6 +583,17 @@ spec:
             x-kubernetes-validations:
             - message: minReplicas must not exceed maxReplicas
               rule: self.minReplicas <= self.maxReplicas
+            - message: behavior.centralForecast needs prediction.engine statistical
+              rule: '!has(self.behavior) || !has(self.behavior.centralForecast) ||
+                (has(self.prediction) && has(self.prediction.engine) && self.prediction.engine
+                == ''statistical'')'
+            - message: behavior.centralForecast needs prediction.sampleIntervalSeconds
+                60 or 120 and prediction.updateIntervalSeconds at most 120 (both are
+                300 when not set)
+              rule: '!has(self.behavior) || !has(self.behavior.centralForecast) ||
+                (has(self.prediction) && has(self.prediction.sampleIntervalSeconds)
+                && self.prediction.sampleIntervalSeconds <= 120 && has(self.prediction.updateIntervalSeconds)
+                && self.prediction.updateIntervalSeconds <= 120)'
           status:
             description: PredictiveAutoscalerStatus defines the observed state of
               PredictiveAutoscaler
@@ -566,11 +612,303 @@ spec:
                   (0 desired replicas): nothing is wanted of it.
                 format: int32
                 type: integer
+              centralForecast:
+                description: CentralForecast is the evidence for the central forecast
+                  (absent unless spec.behavior.centralForecast is set).
+                properties:
+                  basis:
+                    description: |-
+                      Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy, and the
+                      operator's own scale-down rule). After a change the recorded demand is replayed anew, with the first forecast; a longer lead
+                      changes nothing. Empty before the first usable lead: nothing is replayed yet.
+                    type: string
+                  days:
+                    description: |-
+                      Days are the complete UTC days of the week before the last replay, oldest first, as that replay of the recorded demand shows
+                      them. The verdict is formed from them. Days and history are missing while the operator asks for the recording, for some
+                      seconds a day.
+                    items:
+                      description: |-
+                        CentralForecastDay is one UTC day of the comparison of the policy with the forecast and the one without it, in replica-seconds. A complete
+                        day is evidence when it was measured for at least 90 % of its 86400 seconds and had a forecast for at least half of them. Of every other one
+                        only a loss of the forecast counts.
+                      properties:
+                        date:
+                          type: string
+                        extraReplicaSeconds:
+                          description: ExtraReplicaSeconds is the replica-time with
+                            the forecast minus the replica-time without it.
+                          format: int64
+                          type: integer
+                        forecastSeconds:
+                          description: ForecastSeconds is the part of it that had
+                            a usable forecast.
+                          format: int64
+                          type: integer
+                        measuredSeconds:
+                          description: |-
+                            MeasuredSeconds is the compared time: there is a request rate, and the operator did not see the target in an outage. The last
+                            minute before midnight is left out, because its rate is measured on the next day.
+                          format: int64
+                          type: integer
+                        replicaSeconds:
+                          description: ReplicaSeconds is the replica-time without
+                            the forecast.
+                          format: int64
+                          type: integer
+                        shortageSavedSeconds:
+                          description: 'ShortageSavedSeconds is the shortage without
+                            the forecast minus the shortage with it (negative: it
+                            did worse).'
+                          format: int64
+                          type: integer
+                      required:
+                      - date
+                      - extraReplicaSeconds
+                      - forecastSeconds
+                      - measuredSeconds
+                      - replicaSeconds
+                      - shortageSavedSeconds
+                      type: object
+                    maxItems: 7
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - date
+                    x-kubernetes-list-type: map
+                  history:
+                    description: |-
+                      History is the report of the last replay: what the forecast would have done on the recorded days, used only on those that the
+                      verdict allows. Absent until the first replay, and while the operator asks for the recording.
+                    properties:
+                      days:
+                        description: Days holds the replayed UTC days, oldest first,
+                          up to the current one.
+                        items:
+                          description: CentralForecastHistoryDay is one replayed UTC
+                            day. Shortage is demand above ready capacity.
+                          properties:
+                            date:
+                              type: string
+                            forecastUsedSeconds:
+                              description: ForecastUsedSeconds is the part of it in
+                                which the forecast was allowed and there was one.
+                              format: int64
+                              type: integer
+                            measuredSeconds:
+                              description: 'MeasuredSeconds is the compared time:
+                                a request rate is recorded, and the operator saw no
+                                outage.'
+                              format: int64
+                              type: integer
+                            reason:
+                              description: |-
+                                Reason is the verdict for the day, taken from the week before it: NetBenefit (the forecast was allowed), NoNetBenefit,
+                                or EvidenceCollecting (fewer than three days of that week are evidence, or the day before was not measured for 90 %).
+                              type: string
+                            replicaSeconds:
+                              description: ReplicaSeconds is the replica-time without
+                                a forecast.
+                              format: int64
+                              type: integer
+                            replicaWithForecastSeconds:
+                              description: ReplicaWithForecastSeconds is the replica-time
+                                with the forecast used where it was allowed.
+                              format: int64
+                              type: integer
+                            shortageSeconds:
+                              description: ShortageSeconds is the shortage without
+                                a forecast, in replica-seconds.
+                              format: int64
+                              type: integer
+                            shortageWithForecastSeconds:
+                              description: ShortageWithForecastSeconds is the shortage
+                                with the forecast used where it was allowed.
+                              format: int64
+                              type: integer
+                          required:
+                          - date
+                          - forecastUsedSeconds
+                          - measuredSeconds
+                          - reason
+                          - replicaSeconds
+                          - replicaWithForecastSeconds
+                          - shortageSeconds
+                          - shortageWithForecastSeconds
+                          type: object
+                        maxItems: 28
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - date
+                        x-kubernetes-list-type: map
+                      from:
+                        description: From is the time of the first recorded request
+                          rate.
+                        format: date-time
+                        type: string
+                      shortageCost:
+                        description: ShortageCost is the price the days were judged
+                          at.
+                        format: int32
+                        type: integer
+                      startupDelaySeconds:
+                        description: StartupDelaySeconds is the time a virtual pod
+                          took to become ready.
+                        format: int32
+                        type: integer
+                      summary:
+                        description: |-
+                          Summary adds up the complete days that were judged: on how many the forecast would have been allowed, the shortage
+                          without and with it, the replica-time it would have added, and the shortageCost from which the forecast, used on
+                          every one of them, would have paid.
+                        type: string
+                      to:
+                        description: |-
+                          To is the end of the replay. It is refreshed at the start of every UTC day, for another shortageCost, and after the operator's
+                          clock went back.
+                        format: date-time
+                        type: string
+                    required:
+                    - from
+                    - shortageCost
+                    - startupDelaySeconds
+                    - summary
+                    - to
+                    type: object
+                  inOutage:
+                    description: 'InOutage: the last look found an outage, and the
+                      last of them goes on.'
+                    type: boolean
+                  inUse:
+                    description: 'InUse: the central forecast was the predictive term
+                      of the last decision (in Recommend mode nothing is written).'
+                    type: boolean
+                  lastLook:
+                    description: LastLook is when the operator last looked at the
+                      target, by its own clock. After a restart it goes on from here.
+                    format: date-time
+                    type: string
+                  live:
+                    description: |-
+                      Live are the present UTC day and the one before it as the operator compared them itself, decision by decision, with the
+                      forecasts that came. What it missed is missing here, and after a longer interruption older dates stay until it compares
+                      again. They let no forecast in. But after a day that the operator saw for at least 90 %, and on which the forecast lost more
+                      than 1 % of the replica-time, the forecast stays out for a day.
+                    items:
+                      description: |-
+                        CentralForecastDay is one UTC day of the comparison of the policy with the forecast and the one without it, in replica-seconds. A complete
+                        day is evidence when it was measured for at least 90 % of its 86400 seconds and had a forecast for at least half of them. Of every other one
+                        only a loss of the forecast counts.
+                      properties:
+                        date:
+                          type: string
+                        extraReplicaSeconds:
+                          description: ExtraReplicaSeconds is the replica-time with
+                            the forecast minus the replica-time without it.
+                          format: int64
+                          type: integer
+                        forecastSeconds:
+                          description: ForecastSeconds is the part of it that had
+                            a usable forecast.
+                          format: int64
+                          type: integer
+                        measuredSeconds:
+                          description: |-
+                            MeasuredSeconds is the compared time: there is a request rate, and the operator did not see the target in an outage. The last
+                            minute before midnight is left out, because its rate is measured on the next day.
+                          format: int64
+                          type: integer
+                        replicaSeconds:
+                          description: ReplicaSeconds is the replica-time without
+                            the forecast.
+                          format: int64
+                          type: integer
+                        shortageSavedSeconds:
+                          description: 'ShortageSavedSeconds is the shortage without
+                            the forecast minus the shortage with it (negative: it
+                            did worse).'
+                          format: int64
+                          type: integer
+                      required:
+                      - date
+                      - extraReplicaSeconds
+                      - forecastSeconds
+                      - measuredSeconds
+                      - replicaSeconds
+                      - shortageSavedSeconds
+                      type: object
+                    maxItems: 2
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - date
+                    x-kubernetes-list-type: map
+                  message:
+                    type: string
+                  outages:
+                    description: |-
+                      Outages are the times in which the operator saw the target in an outage: from the look before a quarter of its pods or more
+                      had stopped serving or were gone, to the look that found fewer than that missing. A target at 0 replicas is in one, and one
+                      whose Deployment is gone. They are written down also while there is no lead yet, the query is invalid or forecasting is switched
+                      off, and they stay when the basis changes. The rate that is recorded in them is no measure of the demand. So the recorded demand is
+                      replayed without and with them, and the smaller saving and the larger cost count: what is recorded in an outage can only keep
+                      the forecast out. At most 50; of more the oldest is dropped when it ended more than nine days ago, and otherwise the two oldest
+                      become one, with the time between them.
+                    items:
+                      description: CentralForecastSpan is a time from one look of
+                        the operator to another.
+                      properties:
+                        from:
+                          format: date-time
+                          type: string
+                        until:
+                          format: date-time
+                          type: string
+                      required:
+                      - from
+                      - until
+                      type: object
+                    maxItems: 50
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  publishedBy:
+                    description: |-
+                      PublishedBy is the operator process that has written this last: an id that each process makes for itself when it starts. What a
+                      process remembers beyond this status counts only while this is its own id. Otherwise it goes on from the status.
+                    type: string
+                  reason:
+                    description: |-
+                      Reason is NetBenefit when in use, or why it is not: EvidenceCollecting, NoNetBenefit, NotReleased,
+                      ForecastMissing, RateUnavailable, DeadlinePassed (the forecast expired before the write), CadenceTooSlow (decisions
+                      are too far apart to be judged) or NotEvaluated (the target is paused, not there or in another namespace, there is no lead, the
+                      configuration is incomplete, the query is invalid, or forecasting is switched off). The last two keep the evidence.
+                    type: string
+                  servedReplicas:
+                    description: |-
+                      ServedReplicas is how many pods would be Ready at the last look if none had gone: the most that were Ready at a look, but no more
+                      than the target's count at that look or any since. When fewer are Ready by a quarter of the count, that is an outage. After a
+                      restart it goes on from here.
+                    format: int32
+                    type: integer
+                  virtualReplicas:
+                    description: |-
+                      VirtualReplicas is the pod count that the policy without a forecast has reached in the operator's own comparison (live). After a
+                      restart it goes on from there.
+                    format: int32
+                    type: integer
+                  virtualReplicasWithForecast:
+                    description: VirtualReplicasWithForecast is the same for the policy
+                      that always uses the forecast.
+                    format: int32
+                    type: integer
+                required:
+                - basis
+                - inUse
+                - reason
+                type: object
               conditions:
                 description: |-
                   Conditions represent the latest available observations: Ready, CapacityConfigured, TelemetryAvailable,
-                  ForecastAvailable, ScalingActive, ConflictDetected, VPAInterference, ScaleOutBlocked, ScaleDownHeadroom and,
-                  with engine statistical, PredictionReady. ScalingActive is True with reason Active; when False its reason
+                  ForecastAvailable, ScalingActive, ScalingLimited, ConflictDetected, VPAInterference, ScaleOutBlocked,
+                  ScaleDownHeadroom, ScaleDownReadiness and, with engine statistical, PredictionReady. ScalingActive is True with reason Active; when False its reason
                   names why scaling on demand is off: RecommendMode, TargetPaused (the target Deployment has 0 desired
                   replicas: nothing is written in any mode until its count is positive again; the operator never writes 0),
                   TargetNotAllowed (the operator's write allowlist does not name the target at its current UID), Conflict,
@@ -752,7 +1090,8 @@ spec:
                     description: |-
                       FrozenLeadSeconds is the longest lead selected for LeadBasis. A later selection never goes below it, also after
                       a period without a lead, a rollout or an operator restart. A shorter lead needs a new LeadBasis, that is a
-                      change of one of the fields it fingerprints; there is no other reset.
+                      change of one of the fields it fingerprints; there is no other reset. With spec.behavior.centralForecast nothing is
+                      frozen: the lead follows the startup budget, also when a slow start is over, and this is the last one.
                     format: int32
                     type: integer
                   gateCoverageBps:
@@ -811,8 +1150,8 @@ spec:
                     description: |-
                       LeadBasis fingerprints what the lead was frozen for: the forecast settings (SettingsSHA256),
                       spec.behavior.startup (fallbackDelaySeconds, minimumDelaySeconds, actuationAllowanceSeconds) and the decision
-                      interval (spec.prediction.updateIntervalSeconds on the sample grid). The lead never shrinks automatically while
-                      it is unchanged.
+                      interval (spec.prediction.updateIntervalSeconds on the sample grid). Without spec.behavior.centralForecast the lead
+                      never shrinks automatically while it is unchanged.
                     type: string
                   model:
                     description: Model is the selected model family.

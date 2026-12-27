@@ -36,7 +36,7 @@ from typing import Dict, List, Mapping, Optional, Sequence, Tuple
 
 from forecasting.contracts import canonical_json, sha256_hex
 
-POLICY_SCHEMA = "v2-policy/1"
+POLICY_SCHEMA = "v2-policy/2"           # Go v2PolicySchema: the name of the rule itself, new with every change of it
 COSTS_SCHEMA = "policy-costs/v1"
 SCALE_DOWN_STABILIZATION_S = 300        # Go scaleDownStabilization
 SCALE_DOWN_COOLDOWN_S = 120             # Go scaleDownCooldown
@@ -55,9 +55,14 @@ class PolicyParams:
     max_extra_percent: int
     startup_delay_seconds: int = 0
     decision_interval_seconds: int = 60
+    demand_memory_seconds: int = 0
 
     def fingerprint(self) -> str:
-        return sha256_hex(canonical_json({"schema": POLICY_SCHEMA, **asdict(self)}))
+        """The rule and every input of it. A demand memory is named only when there is one."""
+        d = asdict(self)
+        if not d["demand_memory_seconds"]:
+            del d["demand_memory_seconds"]
+        return sha256_hex(canonical_json({"schema": POLICY_SCHEMA, **d}))
 
 
 @dataclass(frozen=True)
@@ -117,13 +122,40 @@ def headroom_floor(rpm: float, per_pod_rpm: float, headroom_percent: int, max_re
     return min(bounded_replicas(math.ceil(rpm / (per_pod_rpm * (1 - headroom_percent / 100)))), max_replicas)
 
 
+def demand_floor(peak_rpm: float, per_pod_rpm: float, headroom_percent: int, max_replicas: int) -> int:
+    """Go demandFloor: the headroom floor at the remembered peak; with headroom 0, the plain need at that peak."""
+    if headroom_percent > 0:
+        return headroom_floor(peak_rpm, per_pod_rpm, headroom_percent, max_replicas)
+    return min(bounded_replicas(math.ceil(peak_rpm / per_pod_rpm)), max_replicas)
+
+
 class _State:
     def __init__(self, now: int):
         self.last_up, self.last_down, self.below_since = now, now, None    # a fresh Active state
+        self.demand, self.demand_since = [], None
+        self.asked = []                                        # (time, count) of the last SCALE_DOWN_STABILIZATION_S
+
+    def ask(self, now: int, count: int) -> None:
+        """Go scaleState.ask. A time after now is from before the clock was set back."""
+        self.asked = [a for a in self.asked if 0 <= now - a[0] < SCALE_DOWN_STABILIZATION_S] + [(now, count)]
+
+    def remember(self, now: int, rpm: float, memory: int, interval: int) -> Tuple[float, bool]:
+        """Go demandMemory.remember: (the highest measured rate of the last `memory` seconds, the memory spans all of
+        it). After a gap (Go demandGap: more than two and a half decision intervals without a measurement) it has to
+        span its whole time again."""
+        if not self.demand or 2 * (now - self.demand[-1][0]) > 5 * interval:
+            self.demand_since = now
+        while self.demand and (now - self.demand[0][0] >= memory):
+            self.demand.pop(0)
+        while self.demand and self.demand[-1][1] <= rpm:       # a later, higher sample outlives them
+            self.demand.pop()
+        self.demand.append((now, rpm))
+        return self.demand[0][1], now - self.demand_since >= memory
 
 
 def _scale_down_target(state: _State, now: int, current: int, desired: int) -> int:
-    """Go calculateScaleDownTarget (the overestimate override is never active on the v2 path)."""
+    """Go calculateScaleDownTarget. The overestimate override is never active on the v2 path, and maxReplicas does not change
+    within a replay, so what was asked for is within it."""
     if state.last_up is not None and now - state.last_up < SCALE_DOWN_STABILIZATION_S:
         return current
     if state.below_since is None:
@@ -134,7 +166,8 @@ def _scale_down_target(state: _State, now: int, current: int, desired: int) -> i
     if state.last_down is not None and now - state.last_down < SCALE_DOWN_COOLDOWN_S:
         return current
     max_remove = max(int(math.ceil(current * SCALE_DOWN_MAX_PERCENT / 100.0)), SCALE_DOWN_MIN_PODS)
-    return max(current - max_remove, desired, 1)
+    wanted = max([desired] + [n for _, n in state.asked])
+    return max(current - max_remove, min(current, wanted), 1)
 
 
 def replay(params: PolicyParams, steps: Sequence[Step], current: int) -> List[Decision]:
@@ -148,18 +181,27 @@ def replay(params: PolicyParams, steps: Sequence[Step], current: int) -> List[De
         now = s.t
         measured = s.rpm is not None
         reactive = bounded_replicas(math.ceil(s.rpm / p.capacity_rpm)) if measured else 0
+        peak, full = state.remember(now, s.rpm, p.demand_memory_seconds, p.decision_interval_seconds) \
+            if measured and p.demand_memory_seconds > 0 else (s.rpm, True)
         predicted, used, binding, predictive = 0, False, False, None
         if s.upper_rps is not None:
             predicted, binding = predictive_replicas(s.upper_rps, p.capacity_rpm, reactive, p.min_replicas,
                                                      p.max_extra_replicas, p.max_extra_percent)
             used, predictive = True, predicted
         desired = unified_desired(predicted, reactive, p.min_replicas, p.max_replicas, current, used, measured)
+        state.ask(now, desired)
         applied = current
         if desired > current:
             applied = desired
             state.last_up, state.below_since = now, None
         elif desired < current:
-            floor = headroom_floor(s.rpm, p.capacity_rpm, p.headroom_percent, p.max_replicas) if measured else 0
+            floor = 0
+            if measured and p.demand_memory_seconds > 0:
+                # an incomplete memory (a fresh state) cannot rule out a higher recent rate: keep the count
+                floor = demand_floor(peak, p.capacity_rpm, p.headroom_percent, p.max_replicas) if full \
+                    else min(current, p.max_replicas)
+            elif measured:
+                floor = headroom_floor(s.rpm, p.capacity_rpm, p.headroom_percent, p.max_replicas)
             eventual = max(desired, floor)
             if eventual >= current:                       # Go headroomEventual: the floor holds it
                 state.below_since = None
@@ -177,6 +219,7 @@ def replay(params: PolicyParams, steps: Sequence[Step], current: int) -> List[De
 # --- the policy of a live autoscaler ------------------------------------------------------------------------------
 
 DEFAULT_HEADROOM_PERCENT = 10            # Go DefaultScaleDownHeadroomPercent
+MAX_DEMAND_MEMORY_S = 3600               # the CRD's maximum of demandMemorySeconds
 DEFAULT_RECONCILE_S, MIN_RECONCILE_S = 60, 30
 MAX_CAPACITY_RPS = 1e6
 _QUANTITY_SUFFIX = {"m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9, "Ki": 1024.0, "Mi": 1024.0 ** 2, "Gi": 1024.0 ** 3}
@@ -240,7 +283,12 @@ def resolve_policy(spec: Mapping, settings, lead) -> Tuple[Optional[PolicyParams
     headroom = DEFAULT_HEADROOM_PERCENT if headroom is None else headroom
     if not isinstance(headroom, int) or isinstance(headroom, bool) or not 0 <= headroom <= 99:
         return None, "malformed spec.behavior.scaleDown.headroomPercent"
+    memory = scale_down.get("demandMemorySeconds")
+    memory = 0 if memory is None else memory
+    if not isinstance(memory, int) or isinstance(memory, bool) or not 0 <= memory <= MAX_DEMAND_MEMORY_S:
+        return None, "malformed spec.behavior.scaleDown.demandMemorySeconds"
     return PolicyParams(min_replicas=lo, max_replicas=hi, capacity_rpm=cap, headroom_percent=headroom,
+                        demand_memory_seconds=memory,
                         max_extra_replicas=settings.predictive_extra.max_replicas,
                         max_extra_percent=settings.predictive_extra.max_percent,
                         startup_delay_seconds=lead.startup_delay_seconds,
