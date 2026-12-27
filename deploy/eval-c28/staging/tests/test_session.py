@@ -427,6 +427,20 @@ def test_watchdog_stops_on_a_manifest_stop(world):
     assert X.last(X.receipts(record, "session"), "session-stopped")["data"]["reason"].startswith("watchdog: ")
 
 
+@pytest.mark.parametrize("who", ["the watchdog", "a person"])
+def test_the_load_is_stopped_while_a_command_of_active_py_holds_the_flock(world, who):
+    """The watchdog ends when its stop is refused, and `active.py back` can take half an hour."""
+    record = session_record(world)
+    c, digest, started = start_session(world, record)
+    fd = C.host_lock(lock_path(record))
+    if who == "a person":
+        assert stop_session(c)["data"]["resolved"] is True
+    else:
+        assert S.watch(c, digest, fetch=steal(c.clock, "9.0"), max_checks=3)["ended"] == "stopped"
+    assert world["api"].obj("Job", "c28-gen-s-0001", "demo") is None and not os.path.exists(lock_path(record))
+    os.close(fd)
+
+
 @pytest.mark.parametrize("bad, why", [
     ({"nodes": ("worker-w", "worker-x")}, "no steal series for the support node"),
     ({"value": "NaN"}, "finite samples"),

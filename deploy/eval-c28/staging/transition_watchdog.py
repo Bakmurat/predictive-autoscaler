@@ -39,6 +39,9 @@ Rules this file enforces (each has a test in tests/test_transition_watchdog.py):
   after a look that found none, too), timed on this process's own monotonic clock (no comparison of two hosts' clocks).
   A changed resourceVersion alone, an unparseable renewTime or one that went backwards is no heartbeat. A heartbeat that
   resumes after a trigger is ignored.
+- An interval that has expired stays expired, whatever pass it is noticed in: the elapsed time is judged BEFORE anything
+  that a pass has read is accepted, a heartbeat or the trigger Lease, and before the Lease is renewed. One that can be
+  read again a second after the limit comes too late, and so does a process that stood still for so long.
 - Revocation mode has no successful end. The process keeps deleting a binding that reappears and reports "absent" as an
   observation. Only `active.py back` removes the watchdog.
 """
@@ -364,31 +367,36 @@ class Watchdog:
     def _monitor(self):
         if self.expired():
             return self._revoke("deadline")
+        began = self.mono()                          # what this pass reads counts from here, wherever the process stands still
         lease, problem = self._read_trigger()
         if lease is None and not problem.startswith("unreadable"):
             return self._revoke("trigger-state-changed")             # missing, replaced, unexpected, another activation
+        holder = lease and lease["spec"]["holderIdentity"]
         if lease is None:
             self.log({"event": "trigger-unreadable", "problem": problem})
-        else:
-            self.trigger_read, holder = self.mono(), lease["spec"]["holderIdentity"]
-            if holder != f"armed:{self.nonce}":      # triggered by another process, or armed by one: not mine any more
-                return self._revoke(holder.split(":", 1)[1] if holder.startswith("triggered:") else "watchdog-overlap")
+        elif holder != f"armed:{self.nonce}":        # triggered by another process, or armed by one: not mine any more
+            return self._revoke(holder.split(":", 1)[1] if holder.startswith("triggered:") else "watchdog-overlap")
+        stamp = None
+        try:
+            stamp = renew_stamp(self.api.get_lease(self.lease_ns, self.heartbeat_lease)) or NEVER
+        except ApiError as e:
+            self.log({"event": "heartbeat-unreadable", "problem": str(e)})   # counts as no heartbeat
+        # The elapsed time comes first, and only then what was read is accepted: an interval that expired stays expired.
+        limit = self.stale_intervals * self.interval
+        if self.mono() - self.heartbeat_changed > limit:
+            return self._revoke("stale-heartbeat")
+        if self.mono() - self.trigger_read > limit:
+            return self._revoke("trigger-state-unreadable")
+        if stamp is not None:
+            if self.heartbeat_seen is not None and stamp > self.heartbeat_seen:
+                self.heartbeat_changed = began       # only an ADVANCE of renewTime this process saw counts
+            self.heartbeat_seen = max(stamp, self.heartbeat_seen or stamp)
+        if lease is not None:
+            self.trigger_read = began
             try:
                 self._write_holder(lease, holder)    # the renewal: same holder, conditional
             except ApiError as e:
                 self.log({"event": "renewal-failed", "problem": str(e)})   # read again on the next pass
-        try:
-            stamp = renew_stamp(self.api.get_lease(self.lease_ns, self.heartbeat_lease)) or NEVER
-            if self.heartbeat_seen is not None and stamp > self.heartbeat_seen:
-                self.heartbeat_changed = self.mono()   # only an ADVANCE of renewTime this process saw counts
-            self.heartbeat_seen = max(stamp, self.heartbeat_seen or stamp)
-        except ApiError as e:
-            self.log({"event": "heartbeat-unreadable", "problem": str(e)})   # counts as no heartbeat
-        limit = self.stale_intervals * self.interval
-        if self.mono() - self.trigger_read > limit:
-            return self._revoke("trigger-state-unreadable")
-        if self.mono() - self.heartbeat_changed > limit:
-            return self._revoke("stale-heartbeat")
         return self.mode
 
     def _revoke(self, reason):

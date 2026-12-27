@@ -19,6 +19,7 @@ Every helper (inventory, archive, sanitize-render, legacy; reserve, prepare, fre
     scope, lock_sha256) (exclusive, owner proven terminated) and writes reconciled-<n> only for outcomes it can
     decide; anything else stays unresolved and keeps the lock. recovery_guard.release_stale() refuses while ANY
     journal of the owning record (unresolved_intents: every tool that wrote under the lock) has an unresolved intent.
+    host_lock() is the flock under which the evaluation scope's lock file comes and goes, and which active.py takes too.
   * SANITIZING: sanitize_object() turns any API object into a reviewable record: no Secret data (Secrets are reduced
     to a stub), no ConfigMap contents (per-key sha256 only), no managedFields, no last-applied configuration, no
     literal credential env values or credential flags, no URL user-info. assert_clean() is the last guard on every
@@ -437,6 +438,24 @@ def lock_path(rec: Mapping, scope: str) -> str:
     if not isinstance(root, str) or not os.path.isabs(root):
         raise StagingError("the record needs lock_dir: the absolute, shared mutation-lock directory")
     return os.path.join(root, f"{rec['cluster_uid']}-{scope}.lock")
+
+
+def host_lock(lock_file: str) -> Optional[int]:
+    """The one exclusion of this host between the helpers of the evaluation scope (execlib.alone) and active.py's arm,
+    grant, activate and back: an flock on the DIRECTORY of the evaluation lock file, never waited for. Returns the
+    descriptor that holds it, or None while another one does, be it this process's own. There is nothing to create and
+    nothing that could be left behind: it is free when the last process with this descriptor is gone, and a child has it
+    only when it is handed over. The legacy scope's lock file lies in the same directory and has nothing to do with it."""
+    fd = os.open(os.path.dirname(lock_file), os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        return None
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _boot_id() -> str:
@@ -1010,7 +1029,7 @@ def api_for(rec: Mapping, run: Callable = subprocess.run) -> KubectlApi:
 
 
 __all__ = ["exclusive_lock", "lock_path", "mutation_step", "unresolved_intents", "owner_terminated", "process_start",
-           "recovery_guard",
+           "host_lock", "recovery_guard",
            "ApiError", "KINDS", "KubectlApi", "NotFound", "StagingError",
            "add_common_args",
            "api_for",

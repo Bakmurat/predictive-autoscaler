@@ -764,24 +764,33 @@ clean executing checkout.
   is not ours, a missing or replaced storage Secret, a group not proven empty or a failed read all keep the lock.
   Nothing is retried, and the same operation identifier is never submitted twice. A command whose gate was never
   opened certainly did not execute and may be planned again.
-- **Rollback** is `helm rollback` to the installed revision: a NEW revision that restores the installed chart and values.
-  After an applied upgrade it is an ordinary reviewed operation. For a failed or pending upgrade it runs under the
-  recovery guard, with the dead executor's lock retained and only that upgrade's intent open. Helm does not mark a
-  rollback as ours, so it counts only when our own Helm process ended cleanly and the expected revision appeared as
-  a rollback to the destination. If the helper is interrupted after the rollback's `applied` receipt, the next
-  `plan-rollback` is a `finalize` plan: it records the reconciliation and releases the lock without running Helm.
+- **Rollback** is `helm rollback` to the installed revision: a NEW revision that restores the installed chart and
+  values. After an applied upgrade it is an ordinary reviewed operation. For a failed or pending upgrade it runs under
+  the recovery guard, with the dead executor's lock retained and only that upgrade's intent open. What Helm does
+  depends on two storage Secrets, the installed revision's and the upgrade's, and nothing here reads them. So the plan
+  binds both by name and UID, and both are looked at again when Helm has ended (replaced: `foreign`; gone: `unknown`).
+  The first must be the one that the upgrade recorded before it ran, the second the one that was there when its outcome
+  was first read. Helm prunes old revisions (`--history-max`): nobody returns to one that is gone, and the plan says
+  so. Helm does not mark a rollback as ours, so it counts only when our own Helm process ended cleanly and the expected
+  revision appeared as a rollback to the destination. If the helper is interrupted after the rollback's `applied`
+  receipt, the next `plan-rollback` is a `finalize` plan: it records the reconciliation and releases the lock without
+  running Helm.
 - **Recovery** decides only what is proven: an intent without a launch receipt never executed; a released upgrade
   is done only when its own revision is deployed and its process group is gone; everything else stays unresolved.
 - **Disposition.** An interrupted rollback whose revision exists is settled by a reviewed disposition, which runs no
   Helm and changes nothing in the cluster. `plan-dispose` gathers the evidence and refuses unless all of it holds:
   only this helper's intents are open and each one's process group is gone; every released command's revision is in
-  the history; the newest revision is the one deployed revision; and the release is in exactly
-  one of two states, shown by the live forecaster equalling the installed or the new rendering in every field
-  together with the matching revision. `dispose` recomputes the plan (the state must not have moved during the
-  review), enters the recovery guard, journals the disposition and releases the lock. A release in neither state is
-  brought into one by hand first. NOT disposable: a released command WITHOUT revision evidence. A request the API
-  server accepted can still commit after the client is gone, and neither two equal observations nor a waiting time
-  shows that it will not; in version 1 that case stays unresolved, with the lock held.
+  the history; the newest revision is the one deployed revision, and its storage Secret the one that the helper saw
+  first, if it saw one; and the release is in exactly one of two states, shown by the live forecaster equalling the
+  installed or the new rendering in every field together with the matching revision (and, when that is a rollback, the
+  storage Secret it returned to being still the one that the upgrade recorded). `dispose` recomputes the plan (the state
+  must not have moved during the review), enters the recovery guard, journals the disposition and releases the lock. A
+  release in neither state is brought into one by hand first. When the storage Secret that a rollback returned to was
+  replaced or is gone, every plan refuses for good, because nothing here can say what Helm has restored: a person compares
+  the live objects with the installed chart's rendering, brings the release into that state, and moves the journals and the
+  lock file into the evidence before a new record begins. NOT disposable: a released command WITHOUT revision
+  evidence. A request the API server accepted can still commit after the client is gone, and neither two equal
+  observations nor a waiting time shows that it will not; in version 1 that case stays unresolved, with the lock held.
 
 `applied` means that Helm recorded our revision as deployed. The application read-back (pods, certificate,
 PredictiveAutoscalers, ledger, permissions) is a separate reviewed step. The helper is run directly: starting it
@@ -859,9 +868,15 @@ problem and not followed; only a path that does not exist at all counts as never
 `clear` means no lock, no recovery guard, nothing unexpected and nothing unreadable. It says nothing about open
 intents or obligations: those are each helper's own `status`.
 
-[staging/active.py](staging/active.py) leaves nothing here. Its `arm`, `grant`, `activate` and `back` hold a flock on the
-directory itself, which ends with them. The first three do not start while a mutation lock exists; the way back (`stop`,
-`back`) never waits for one.
+Beside these entries there is one flock on the directory itself, which leaves nothing here and ends with the process that
+holds it: `clear` does not speak about it. The helpers of the evaluation scope take it before their lock file and keep it
+until that file is dealt with; `arm`, `grant`, `activate` and `back` of [staging/active.py](staging/active.py) hold it too.
+So Helm and an `arm` never run beside each other: whoever comes second is refused and has done nothing, and
+`fuser -v <lock_dir>` shows the PID of the first. Nobody waits for it, and `stop` and `watch` never ask for it. A helper
+that stops a load (`session.py`, `bounded.py`, `calibrate.py`) takes only its lock file, because `back` can hold the flock
+for half an hour and a load must not run on for that. Only `bounded.py restore`, which brings the target back as well, takes
+it like the others. Two clusters whose records name the same `lock_dir` exclude each other too. A crashed helper leaves its lock file: `arm`, `grant` and `activate`
+refuse while it is there, and `back` goes past it. The legacy scope, whose readers work for hours, does not take the flock.
 
 ## Restore to the common starting count
 

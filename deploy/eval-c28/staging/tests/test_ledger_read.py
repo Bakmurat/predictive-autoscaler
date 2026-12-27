@@ -90,7 +90,7 @@ def test_a_concurrent_append_never_yields_a_torn_line(tmp_path):
 
 
 @pytest.mark.parametrize("mangle, text", [
-    (lambda raw: raw[:len(raw) // 2], "interrupted"),
+    (lambda raw: raw[:raw.index(b"\n") + 1], "interrupted"),
     (lambda raw: raw[:-1], "trailer"),
     (lambda raw: raw.replace(b'"at": 3', b'"at": 4'), "disagree"),
     (lambda raw: raw + b"extra\n", "trailer"),

@@ -765,7 +765,8 @@ def void(c: Ctx, reviewed: Dict, reviewed_digest: str) -> Dict:
     if live["problems"]:
         raise X.StagingError("; ".join(live["problems"]))
     done = []
-    with C.recovery_guard(c.record.doc, X.LOCK_SCOPE, live["lock_sha256"]):   # the previous executor is proven gone
+    # the previous executor is proven gone, and nobody else is at work on this host
+    with X.alone(c.record), C.recovery_guard(c.record.doc, X.LOCK_SCOPE, live["lock_sha256"]):
         holder = type("Held", (), {"safe": True})()            # the stale lock stays in place; recover releases it
         c.kube.journal = X.Journal(c.record, HELPER, holder, {"transition": live["id"]})
         try:

@@ -8,15 +8,21 @@ import hashlib
 import json
 import os
 import shutil
+import threading
+import time
 
 import pytest
 import yaml
 
+import active as A
+import active_world as AW
 import common_records as C
 import execlib as X
 import part2_fixtures as PF
 import procgroup as P
 import release as R
+import transition_objects as T
+from test_active import once
 from test_imageroll import PASS, W, served
 from test_prepare_demo import build_world, demo_params
 
@@ -619,6 +625,57 @@ def test_a_rollback_plan_refuses_a_revision_or_a_forecaster_that_is_not_this_rec
                for p in w.plan(R.plan_rollback, "plan-rollback")[0]["problems"])
 
 
+TO = "the storage Secret of revision 1, to which the rollback returns, was "
+GONE, REPLACED = f"{TO}not found as Helm's object for this release", f"{TO}replaced since this operation's upgrade recorded it"
+# what may have become of the storage Secret of the revision that a rollback returns to
+DESTINATION = {
+    "replaced": (lambda w: w.helm.revisions[0].update(uid="storage-uid-somebodys"), REPLACED),
+    "gone": (lambda w: w.helm.revisions[0].update(gone=True), GONE),
+    "not Helm's": (lambda w: w.helm.revisions[0]["labels"].update(owner="someone"), GONE),
+    "pruned by Helm (--history-max)": (lambda w: w.helm.revisions.pop(0), GONE)}
+# and of that of the newest revision, which it leaves
+STORED = {**DESTINATION, "the newest one replaced": (
+    lambda w: w.helm.revisions[-1].update(uid="storage-uid-somebodys"),
+    "the newest revision's storage Secret is not the one that this helper saw first")}
+
+
+@pytest.mark.parametrize("what", STORED)
+def test_a_rollback_knows_both_storage_objects_from_the_upgrade(w, what):
+    """What Helm does is in these two, and nothing here reads them. Somebody replaced one after the review: planning again
+    said [], and applying the reviewed plan (of the destination) or the new one said `applied`."""
+    change, text = STORED[what]
+    w.upgrade()
+    plan, reviewed = w.plan(R.plan_rollback, "plan-rollback")
+    assert plan["problems"] == [] and plan["destination"] == {
+        "revision": 1, "name": f"sh.helm.release.v1.{w.release}.v1", "uid": "storage-uid-1"}
+    change(w)
+    again, now = w.plan(R.plan_rollback, "plan-rollback")
+    assert any(text in p for p in again["problems"]), again["problems"]
+    for saved, why in ((reviewed, "no longer produces the reviewed plan"), (now, "has problems")):
+        with pytest.raises(X.StagingError, match=why):
+            R.apply_rollback(w.ctx(), X.load_plan(saved["plan"]), saved["plan_digest"])
+    assert len(w.helm.mutating()) == 1 and w.events()[-1] == "step-1" and not w.lock()
+
+
+@pytest.mark.parametrize("mode", ["ok", "fail", "pending"])
+@pytest.mark.parametrize("what,classification", [("replaced", "foreign"), ("gone", "unknown")])
+@pytest.mark.parametrize("revision", [1, 2])
+def test_both_storage_objects_are_looked_at_again_whatever_helm_says_of_its_rollback(w, revision, what, classification, mode):
+    """One of them changed after the last look and before Helm read it."""
+    w.upgrade()
+    change = {"replaced": {"uid": "storage-uid-somebodys"}, "gone": {"gone": True}}[what]
+    w.helm.mode, w.helm.at_launch = mode, lambda: w.helm.revisions[revision - 1].update(change)
+    with pytest.raises(X.StagingError, match=f"is {classification} .the storage Secret of revision {revision} "):
+        w.rollback()
+    assert w.lock() and len(w.helm.mutating()) == 2 and w.events()[-1] == "helm-outcome"
+
+
+def test_the_rollbacks_intent_names_both_storage_objects(w):
+    w.upgrade()
+    assert w.rollback()["data"]["pre"] == {"revision": 2, "storage_uid": "storage-uid-2",
+                                           "destination": 1, "destination_uid": "storage-uid-1"}
+
+
 # --- recovery ---------------------------------------------------------------------------------------------------------
 
 class Died(BaseException):
@@ -774,6 +831,48 @@ def test_a_failed_or_pending_upgrade_is_rolled_back_under_the_retained_lock(rec,
     assert e["observed"] == "rolled-back" and e["by"] == "step-2"
     assert X.last(X.receipts(w.ctx().record, "recover"), "lock-recovered")["data"]["by"] == "release rollback"
     assert C.unresolved_intents(w.ctx().record.doc) == {}
+
+
+def test_an_upgrade_whose_outcome_nobody_read_can_be_rolled_back(rec):
+    """Its helper was killed while Helm ran: the journal knows no storage object of the new revision, and only the label
+    says whose it is."""
+    w = rec
+    die_after(w, "pending")
+    w.helm.mode = "ok"
+    PF.crash_owner(w.ctx().record)
+    plan, _saved = w.plan(R.plan_rollback, "plan-rollback")
+    assert (plan["form"], plan["problems"]) == ("unresolved", []) and "helm-storage" not in w.events()
+    assert w.rollback()["data"]["result"] == "applied" and not w.lock()
+
+
+@pytest.mark.parametrize("what", STORED)
+def test_a_guarded_rollback_knows_both_storage_objects_from_the_upgrade(rec, what):
+    w, (change, text) = rec, STORED[what]
+    w.helm.mode = "fail"
+    with pytest.raises(X.StagingError):
+        w.upgrade()
+    PF.crash_owner(w.ctx().record)
+    _plan, reviewed = w.plan(R.plan_rollback, "plan-rollback")
+    change(w)
+    again, now = w.plan(R.plan_rollback, "plan-rollback")
+    assert again["form"] == "unresolved" and any(text in p for p in again["problems"]), again["problems"]
+    for saved, why in ((reviewed, "no longer produces the reviewed plan"), (now, "has problems")):
+        with pytest.raises(X.StagingError, match=why):
+            R.apply_rollback(w.ctx(), X.load_plan(saved["plan"]), saved["plan_digest"])
+    assert len(w.helm.mutating()) == 1 and w.lock() and not os.path.exists(PF.lock_file(w.ctx().record) + ".recovery")
+
+
+@pytest.mark.parametrize("what,classification", [("replaced", "foreign"), ("gone", "unknown")])
+def test_a_destination_that_changes_while_the_guarded_rollback_runs_is_not_applied(rec, what, classification):
+    w = rec
+    w.helm.mode = "pending"
+    with pytest.raises(X.StagingError):
+        w.upgrade()
+    PF.crash_owner(w.ctx().record)
+    w.helm.mode, w.helm.at_launch = "ok", lambda: DESTINATION[what][0](w)
+    with pytest.raises(X.StagingError, match=f"is {classification}"):
+        w.rollback()
+    assert w.lock() and C.unresolved_intents(w.ctx().record.doc) == {"release": ["1", "2"]}
 
 
 def test_a_guarded_rollback_that_is_not_proven_keeps_the_lock_and_needs_a_person(rec):
@@ -1252,6 +1351,26 @@ def test_an_interruption_after_the_rollbacks_applied_receipt_is_finished_without
     assert C.unresolved_intents(w.ctx().record.doc) == {}
 
 
+def test_finishing_asks_nothing_more_about_the_revision_that_was_returned_to(rec, monkeypatch):
+    """The rollback is applied and receipted, and its destination was looked at then: what becomes of that object now
+    changes nothing in the release. Helm may prune it."""
+    w, real = rec, X.receipt
+    w.helm.mode = "fail"
+    with pytest.raises(X.StagingError):
+        w.upgrade()
+    w.helm.mode = "ok"
+    PF.crash_owner(w.ctx().record)
+    monkeypatch.setattr(X, "receipt", lambda record, helper, event, data, clock=None: (_ for _ in ()).throw(Died())
+                        if event.startswith("reconciled-") else real(record, helper, event, data, clock))
+    with pytest.raises(Died):
+        w.rollback()
+    monkeypatch.setattr(X, "receipt", real)
+    w.helm.revisions.pop(0)
+    plan, _saved = w.plan(R.plan_rollback, "plan-rollback")
+    assert (plan["form"], plan["problems"]) == ("finalize", [])
+    assert w.rollback()["event"] == "reconciled-1" and not w.lock() and len(w.helm.mutating()) == 2
+
+
 def test_finishing_is_refused_when_the_release_is_no_longer_the_applied_rollback(rec, monkeypatch):
     w, real = rec, X.receipt
     w.helm.mode = "pending"
@@ -1376,6 +1495,7 @@ def test_an_applied_upgrade_can_also_be_disposed_as_upgraded(rec):
     (lambda w: w.helm.revisions[-1].update(status="failed"), "not the one deployed revision"),
     (lambda w: w.helm.revisions[-1].update(description="Upgrade complete"), "is in neither reviewed state"),
     (lambda w: w.helm.revisions[-1].update(gone=True), "was not found as Helm's object"),
+    *DESTINATION.values(),                                 # what the interrupted rollback restored came from there
     (lambda w: X.receipt(w.ctx().record, "bounded", "intent-9", {"op": "create", "kind": "Job", "namespace": "demo",
                                                                   "name": "x", "context": {}}),
      "only this helper's Helm intents may be open"),
@@ -1386,6 +1506,22 @@ def test_a_disposition_is_refused_unless_every_piece_of_evidence_holds(rec, dama
     interrupted_rollback(w)
     PF.crash_owner(w.ctx().record)
     damage(w)
+    plan, saved = w.plan(R.plan_dispose, "plan-dispose")
+    assert any(text in p for p in plan["problems"]), plan["problems"]
+    with pytest.raises(X.StagingError, match="problems"):
+        R.dispose(w.ctx(), X.load_plan(saved["plan"]), saved["plan_digest"])
+    assert w.lock() and "disposition" not in w.events()
+
+
+def test_a_disposition_knows_the_storage_object_of_the_rollbacks_own_revision_once_it_was_seen(rec):
+    w, (change, text) = rec, STORED["the newest one replaced"]
+    w.upgrade()
+    w.helm.mode = "pending"                                # the revision is written and read, and Helm did not end cleanly
+    with pytest.raises(X.StagingError, match="its provenance is ambiguous"):
+        w.rollback()
+    PF.crash_owner(w.ctx().record)
+    assert w.plan(R.plan_dispose, "plan-dispose")[0]["problems"] == []
+    change(w)
     plan, saved = w.plan(R.plan_dispose, "plan-dispose")
     assert any(text in p for p in plan["problems"]), plan["problems"]
     with pytest.raises(X.StagingError, match="problems"):
@@ -1409,3 +1545,187 @@ def test_there_is_nothing_to_dispose_of_without_an_open_intent(rec):
     w.upgrade()
     plan, saved = w.plan(R.plan_dispose, "plan-dispose")
     assert any("there is nothing to dispose of" in p for p in plan["problems"])
+
+
+# --- one host: Helm and an Active period exclude each other -------------------------------------------------------------
+
+@pytest.fixture
+def period(rec, tmp_path, monkeypatch):
+    """active.py on the same host, for the same cluster: its record names this release's lock file. With the REAL flock
+    instead of active_world's."""
+    monkeypatch.setattr(AW.Process, "_flock", lambda p: A.Active.flock(p.active))
+    monkeypatch.setattr(AW.Process, "_release", lambda _p, fd: os.close(fd))
+    path, doc = AW.record(str(tmp_path / "period"), evaluation_lock=PF.lock_file(rec.ctx().record))
+    world = AW.World(path, doc)
+    world.quick, world.late = True, 0
+    yield world
+    world.close()
+
+
+def left(w):
+    """What a helper that was refused may not have changed: the journals, Helm's calls and the lock directory."""
+    return (tree_digest(os.path.join(w.ctx().record.evidence_dir, "receipts")), len(w.helm.mutating()),
+            {n: open(os.path.join(os.path.dirname(PF.lock_file(w.ctx().record)), n)).read()
+             for n in os.listdir(os.path.dirname(PF.lock_file(w.ctx().record)))})
+
+
+def saved_plan(w, way):
+    fn, name = {"upgrade": (R.plan_upgrade, "plan-upgrade"), "rollback": (R.plan_rollback, "plan-rollback"),
+                "dispose": (R.plan_dispose, "plan-dispose")}[way]
+    return w.plan(fn, name)[1]
+
+
+def applied(w, way, saved):
+    fn = {"upgrade": R.apply_upgrade, "rollback": R.apply_rollback, "dispose": R.dispose}[way]
+    return fn(w.ctx(), X.load_plan(saved["plan"]), saved["plan_digest"])["data"]
+
+
+@pytest.mark.parametrize("way", ["upgrade", "rollback"])
+def test_helm_and_arm_are_never_both_let_through(rec, period, way):
+    """`arm` had looked, then a helper took its lock file and looked as well, and both went on: `arm` succeeded while the
+    evaluation lock existed, and Helm said `applied` although the trigger had appeared during the helper's last check."""
+    w = rec
+    w.upgrade() if way == "rollback" else None
+    saved, before, outcome = saved_plan(w, way), left(w), []
+    last_check, armed = threading.Event(), threading.Event()
+
+    def permission_check(_n):
+        last_check.set()
+        assert armed.wait(60)
+        if period.trigger:
+            w.api.put(AW.clone(period.trigger))
+        return PASS
+
+    def helper():
+        try:
+            outcome.append(applied(w, way, saved)["result"])
+        except X.StagingError as e:
+            outcome.append(str(e))
+    thread = threading.Thread(target=helper)
+
+    def typed(_p):                                         # after the checks of `arm`, before its first write
+        w.perm = permission_check
+        thread.start()
+        while thread.is_alive() and not last_check.is_set():
+            time.sleep(0.01)
+    once(period, "kubectl", "auth", typed)
+    arm = period.run("arm")
+    armed.set()
+    thread.join(60)
+    assert (arm.code, period.armed) == (0, True) and outcome != ["applied"], (arm.said, outcome)
+    assert "arm, grant, activate or back" in outcome[0] and left(w) == before          # refused before anything was made
+
+
+def before_its_lock(_w, typed, monkeypatch):
+    for lock in (C.exclusive_lock, C.recovery_guard):      # the second one goes on under a crashed upgrade's lock file
+        monkeypatch.setattr(lock, "__enter__", lambda self, real=lock.__enter__: (typed(), real(self))[1])
+
+
+def after_its_lock_file(w, typed, monkeypatch):
+    path, real = PF.lock_file(w.ctx().record), os.unlink
+    monkeypatch.setattr(os, "unlink", lambda p, **kw: (real(p, **kw), typed() if p == path else None)[0])
+
+
+POINTS = {
+    "before it has its lock": before_its_lock,
+    "in its last check": lambda w, typed, _mp: setattr(w, "perm", lambda _n: (typed(), PASS)[1]),
+    "while Helm runs": lambda w, typed, _mp: setattr(w.helm, "at_launch", typed),
+    "while the outcome is read": lambda _w, typed, mp: mp.setattr(
+        R, "_first_seen", lambda *a, real=R._first_seen: (typed(), real(*a))[1]),
+    "after its lock file is gone": after_its_lock_file}
+
+
+@pytest.mark.parametrize("way", ["upgrade", "rollback", "guarded rollback"])
+@pytest.mark.parametrize("point", POINTS)
+def test_no_command_begins_while_a_helper_is_on_its_way_to_helm_and_back(rec, period, monkeypatch, point, way):
+    """From before its lock file until after it. `stop` and `watch` are for everybody at any time."""
+    w, seen = rec, {}
+    saved = ready_for(w, way)
+
+    def typed():
+        if not seen:
+            seen["now"], t = None, period.t
+            seen.update({c: period.run(c) for c in ("arm", "grant", "activate", "back")})
+            seen["now"] = period.t - t                       # a refused command has asked the cluster nothing
+            seen.update({c: period.run(c) for c in ("watch", "stop")})
+    POINTS[point](w, typed, monkeypatch)
+    assert applied(w, way.split()[-1], saved)["result"] == "applied" and not w.lock()
+    assert seen.pop("now") == 0 and {c: p.code for c, p in seen.items()} == {
+        "arm": 1, "grant": 1, "activate": 1, "back": 1, "watch": 0, "stop": 0}, {c: p.said for c, p in seen.items()}
+    assert all("REFUSED, nothing was changed" in seen[c].said[-1] and "or a helper of the evaluation lock" in seen[c].said[-1]
+               for c in ("arm", "grant", "activate", "back")) and period.requests == []
+    assert period.run("arm").code == 0                       # and now it is free
+
+
+def ready_for(w, way):
+    """Everything up to the reviewed plan of that way to Helm, or past it."""
+    if way in ("rollback", "dispose"):
+        w.upgrade() if way == "rollback" else interrupted_rollback(w)
+    if way == "guarded rollback":
+        w.helm.mode = "fail"
+        with pytest.raises(X.StagingError):
+            w.upgrade()
+        w.helm.mode = "ok"
+    if way == "recover":
+        die_after(w)
+    if w.lock():
+        PF.crash_owner(w.ctx().record)
+    return X.save_plan(w.ctx().record, "recover", recover_plan(w), "recover-plan") if way == "recover" else \
+        saved_plan(w, way.split()[-1])
+
+
+@pytest.mark.parametrize("way, command", [
+    ("upgrade", "arm"), ("upgrade", "grant"), ("upgrade", "activate"), ("upgrade", "back"), ("rollback", "arm"),
+    ("rollback", "back"), ("guarded rollback", "back"), ("dispose", "back"), ("recover", "back")])
+def test_no_helper_begins_while_a_command_is_at_work(rec, period, way, command):
+    """Beside a lock file that a crash has left only `back` can be at work: the others refuse that file."""
+    w, steps, refused = rec, ("arm", "watch", "grant", "activate"), []
+    if command in steps[1:]:
+        period.there(*steps[:steps.index(command)])
+    saved = ready_for(w, way)
+    before = left(w)
+
+    def go():
+        if way == "recover":
+            return X.recover(w.ctx().record, w.ctx().kube, X.load_plan(saved["plan"]), saved["plan_digest"])
+        return applied(w, way.split()[-1], saved)
+
+    def typed(_p):
+        with pytest.raises(X.StagingError, match="nothing was done: another helper is at work on this host, or an arm, grant, "
+                                                 "activate or back"):
+            go()
+        refused.append(left(w) == before)
+    once(period, "kubectl", "auth", typed, command=command)
+    p = period.run(command)
+    assert p.code == 0 and refused == [True], p.said
+    go()                                                     # the command has ended: the same reviewed plan goes through
+    assert left(w) != before and not w.lock()
+
+
+def test_a_crashed_helper_holds_up_what_gives_and_not_the_way_back(rec, period):
+    """Its flock ended with it, its lock file is there."""
+    period.there("arm", "watch", "grant")
+    die_after(rec)
+    for command in ("arm", "grant", "activate"):
+        p = period.run(command)
+        assert p.code == 1 and "the evaluation lock is taken: another helper is at work, or was interrupted" in p.said[-1]
+    assert period.armed and period.binding and period.pa["spec"]["mode"] == "Recommend"
+    assert period.run("back").code == 0 and period.shadow() == [] and rec.lock()
+    period.sleep(60)                                         # the old `watch` has ended as well
+    assert period.run("arm").code == 1
+    recover(rec)
+    assert not rec.lock() and period.run("arm").code == 0
+
+
+@pytest.mark.parametrize("way", ["upgrade", "rollback"])
+def test_a_period_that_was_opened_elsewhere_during_the_last_proof_is_seen(rec, period, way):
+    """No flock reaches another host. The proofs take minutes, so the look at the period comes after them."""
+    w = rec
+    w.upgrade() if way == "rollback" else None
+    saved, before = saved_plan(w, way), left(w)
+    w.perm = lambda _n: (w.api.put({"kind": "Lease", "metadata": {
+        "name": f"{T.PREFIX}-trigger-act1", "namespace": w.control_ns, "labels": {T.ROLE_LABEL: T.WATCHDOG}}}), PASS)[1]
+    with pytest.raises(X.StagingError, match="no longer produces the reviewed plan"):
+        applied(w, way, saved)
+    assert left(w) == before
+    assert any("an Active period is open" in p for p in w.plan()[0]["problems"])

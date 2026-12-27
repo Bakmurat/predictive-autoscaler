@@ -25,7 +25,8 @@ timeout.
   reviewed record carries an attestation of that binary's default (seconds, version, reference). A version read from
   an image tag is not evidence about a binary. Some with and some without, or different values: unverified.
 
-An unverified interval never holds the deletion up: the caller then waits ten minutes instead.
+An unverified interval never holds the deletion up, and it never proves anything: the caller then goes on looking for ten
+minutes and does not say "revoked".
 """
 import math
 import os

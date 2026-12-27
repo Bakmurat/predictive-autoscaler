@@ -2,6 +2,7 @@
 hash-chained receipt log and the sanitizer."""
 
 import json
+import os
 
 import pytest
 
@@ -167,6 +168,27 @@ def test_the_exclusive_lock_survives_an_in_flight_mutation(tmp_path):
         with C.exclusive_lock(rec, "legacy"):
             pass
 
+
+def test_the_host_lock_is_one_descriptor_on_a_directory_that_is_there(tmp_path, monkeypatch):
+    lock = str(tmp_path / "locks" / "x-evaluation.lock")
+    with pytest.raises(FileNotFoundError):                   # nobody makes it here: a mistyped path would be free for ever
+        C.host_lock(lock)
+    (tmp_path / "locks").mkdir()
+    fd, real = C.host_lock(lock), C.fcntl.flock
+    open_files = len(os.listdir("/proc/self/fd"))
+    assert not os.get_inheritable(fd) and C.host_lock(lock) is None and C.host_lock(lock) is None
+    os.close(fd)                                             # the refused attempts did not free it
+
+    def flock(fd, op):
+        real(fd, op)
+        raise KeyboardInterrupt                              # taken, and interrupted before anybody knows of it
+    monkeypatch.setattr(C.fcntl, "flock", flock)
+    with pytest.raises(KeyboardInterrupt):
+        C.host_lock(lock)
+    monkeypatch.undo()
+    assert len(os.listdir("/proc/self/fd")) == open_files - 1       # and none of the three has left a descriptor open
+    os.close(C.host_lock(lock))
+    assert os.listdir(tmp_path / "locks") == []
 
 
 # --- C2.8f: the helper's own exclude_secrets switch ---------------------------------------------------------------

@@ -289,6 +289,91 @@ def test_a_stale_heartbeat_triggers_and_a_resumed_one_does_not_clear_it():
     assert api.holder() == "triggered:stale-heartbeat"
 
 
+def watching():
+    """A watchdog that has just seen a heartbeat advance and read its Lease: every silence begins now."""
+    api, clock = FakeApi(), Clock()
+    w = dog(api, clock)
+    w.step()
+    w.step()                                                              # the first look at the heartbeat only remembers it
+    clock.advance(5)
+    api.beat()
+    assert w.step() == W.MONITORING and w.heartbeat_changed == w.trigger_read == clock.t
+    return api, clock, w
+
+
+def quiet(api, what):
+    """From now on this process learns nothing new of the one, and all of the other. Returns what `watch` does meanwhile."""
+    if what == "the heartbeat":
+        return lambda: None
+    api.fail["get_lease"] = lambda _api, name: deny(_api) if name == TRIGGER else None
+    return api.beat
+
+
+@pytest.mark.parametrize("what, reason", [("the heartbeat", "stale-heartbeat"),
+                                          ("the trigger Lease", "trigger-state-unreadable")])
+def test_an_interval_that_has_expired_stays_expired_whatever_pass_it_is_noticed_in(what, reason):
+    # Review P8, finding 5: passes five seconds apart, a heartbeat that resumed after 184 s. At 185 s the watchdog took it,
+    # looked at the elapsed time only then, and went on with the binding in place. A readable Lease did the same.
+    api, clock, w = watching()
+    each = quiet(api, what)
+    for _ in range(36):                                                   # 180 s: exactly the limit
+        clock.advance(5)
+        each()
+        assert w.step() == W.MONITORING
+    clock.advance(4)
+    api.beat()                                                            # 184 s: everything can be read again, and is fresh
+    api.fail.clear()
+    clock.advance(1)
+    api.calls.clear()
+    assert w.step() == W.REVOCATION and w.reason == reason and w.recorded
+    assert api.binding is None and api.holder() == f"triggered:{reason}"
+    assert ("update_lease", "armed:n1") not in api.calls                  # `grant` would take that for a sign of life
+
+
+@pytest.mark.parametrize("what, reason", [("the heartbeat", "stale-heartbeat"),
+                                          ("the trigger Lease", "trigger-state-unreadable")])
+def test_an_answer_that_comes_after_the_limit_comes_too_late(what, reason):
+    # One step later: the pass begins in time, and the interval ends while the API server answers.
+    for seconds, mode in ((1, W.MONITORING), (2, W.REVOCATION)):
+        api, clock, w = watching()
+        each = quiet(api, what)
+        for _ in range(35):
+            clock.advance(5)
+            each()
+            assert w.step() == W.MONITORING
+        clock.advance(4)                                                  # 179 s
+        api.beat()
+        api.fail["get_lease"] = lambda _api, name: clock.advance(seconds) if (name == HEARTBEAT) == ("beat" in what) else None
+        assert w.step() == mode, seconds
+        assert (api.binding is None) == (mode == W.REVOCATION) and w.reason in (None, reason)
+
+
+@pytest.mark.parametrize("what, reason", [("the heartbeat", "stale-heartbeat"),
+                                          ("the trigger Lease", "trigger-state-unreadable")])
+def test_a_sign_is_as_old_as_the_pass_that_read_it(what, reason):
+    # The process stands still between the answer and its use: what it read may have ended long before it goes on.
+    api, clock, w = watching()
+    clock.advance(5)
+    api.beat()
+    api.fail["get_lease"] = lambda _api, name: clock.advance(170) if (name == HEARTBEAT) == ("beat" in what) else None
+    assert w.step() == W.MONITORING                                       # 175 s since the one before: in time
+    api.fail.clear()
+    each = quiet(api, what)
+    for seconds, mode in ((10, W.MONITORING), (1, W.REVOCATION)):         # 180 s and 181 s since that pass began
+        clock.advance(seconds)
+        each()
+        assert w.step() == mode
+    assert w.reason == reason and api.binding is None
+
+
+def test_a_process_that_stood_still_for_longer_than_the_limit_never_goes_on():
+    # Its node was frozen, and `watch` beat all the time: for ten minutes nobody would have taken the permission away.
+    api, clock, w = watching()
+    clock.advance(600)
+    api.beat()
+    assert w.step() == W.REVOCATION and w.reason == "stale-heartbeat" and api.binding is None
+
+
 def test_the_first_heartbeat_counts_when_it_comes_after_a_look_that_found_none():
     # `active.py arm` makes the Lease without a renewTime. Its page gives a person two minutes to start `watch`, whose
     # first proof can take another one: a first heartbeat that is only remembered ended the period before it began.
@@ -305,6 +390,21 @@ def test_the_first_heartbeat_counts_when_it_comes_after_a_look_that_found_none()
         assert w.step() == W.MONITORING                                   # 185 s: seen 5 s after it was written
     clock.advance(5)
     assert w.step() == W.REVOCATION and w.reason == "stale-heartbeat"
+
+
+def test_a_heartbeat_that_could_not_be_read_at_first_is_only_remembered_when_it_can():
+    # It may be as old as the arming: nobody saw it advance. Only a look that found none makes the first one a sign.
+    api, clock = FakeApi(), Clock()
+    w = dog(api, clock)
+    w.step()
+    api.fail["get_lease"] = lambda _api, name: deny(_api) if name == HEARTBEAT else None
+    clock.advance(5)
+    assert w.step() == W.MONITORING
+    api.fail.clear()
+    clock.advance(170)
+    assert w.step() == W.MONITORING
+    clock.advance(6)
+    assert w.step() == W.REVOCATION and w.reason == "stale-heartbeat"     # 181 s after the arming
 
 
 def test_a_heartbeat_that_is_present_but_never_changes_is_stale():

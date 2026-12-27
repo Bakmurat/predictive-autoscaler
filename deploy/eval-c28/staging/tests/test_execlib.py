@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 
 import pytest
 
@@ -212,3 +214,166 @@ def test_a_lease_has_a_namespaced_path_in_the_coordination_group():
         X.path("Lease", None, "c28-transition-trigger-reh1")              # a Lease is namespaced
     assert X.path("RoleBinding", "demo", "pa-demo-active") == (
         "/apis/rbac.authorization.k8s.io/v1/namespaces/demo/rolebindings/pa-demo-active")
+
+
+# --- the flock of this host (active.py takes the same one: test_release.py, test_active.py) ------------------------------
+
+def free(record):
+    """Whether nobody holds it now."""
+    fd = C.host_lock(X.lock_file(record))
+    os.close(fd) if fd is not None else None
+    return fd is not None
+
+
+def in_its_body(what):
+    def go(record, k, _monkeypatch):
+        with X.mutating(record, k, "prepare") as lock:
+            assert not free(record)
+            what(record, lock)
+    return go
+
+
+def before_its_lock_file(what):
+    def go(record, k, monkeypatch):
+        def enter(_self):
+            assert not free(record)
+            raise what
+        monkeypatch.setattr(C.exclusive_lock, "__enter__", enter)
+        with X.mutating(record, k, "prepare"):
+            raise AssertionError("entered")
+    return go
+
+
+def raises(e):
+    raise e
+
+
+def tampered(record, _lock):
+    for n in (1, 2):
+        X.receipt(record, "prepare", "note", {"n": n})
+    path = C.receipts_path(record.doc, "prepare")
+    with open(path) as fh:
+        text = fh.read()
+    with open(path, "w") as fh:
+        fh.write(text.replace('"n": 1', '"n": 9'))
+
+
+def already_there(record, k, _monkeypatch):
+    C.exclusive_lock(record.doc, X.LOCK_SCOPE).__enter__()
+    with X.mutating(record, k, "prepare"):
+        raise AssertionError("entered")
+
+
+def fenced(record, k, _monkeypatch):
+    X.receipt(record, "imageroll", "transition-prepared", {"id": "ir-1-aaaaaaaaaaaa"})
+    with X.mutating(record, k, "prepare"):
+        raise AssertionError("entered")
+
+
+# how a helper ends: (what happens, the exception, whether its lock file stays)
+ENDS = {
+    "well": (in_its_body(lambda *_a: None), None, False),
+    "with a refusal": (in_its_body(lambda *_a: raises(X.StagingError("no"))), X.StagingError, False),
+    "interrupted, its outcome unknown": (
+        in_its_body(lambda _r, lock: (setattr(lock, "safe", False), raises(KeyboardInterrupt()))), KeyboardInterrupt, True),
+    "and its journal cannot be read any more": (in_its_body(tampered), X.StagingError, True),
+    "at a lock file that is there": (already_there, X.StagingError, True),
+    "at an open image transition": (fenced, X.StagingError, False),
+    "interrupted before its lock file": (before_its_lock_file(KeyboardInterrupt()), KeyboardInterrupt, False),
+    "without a place for its lock file": (before_its_lock_file(OSError(28, "No space left on device")), OSError, False)}
+
+
+@pytest.mark.parametrize("how", ENDS)
+def test_however_a_helper_ends_the_flock_is_free(api, make_record, monkeypatch, how):
+    record = X.load_record(make_record())
+    go, error, stays = ENDS[how]
+    assert not os.path.exists(record.doc["lock_dir"])        # the first helper on this host makes the directory
+    if error:
+        with pytest.raises(error):
+            go(record, record.kube(api), monkeypatch)
+    else:
+        go(record, record.kube(api), monkeypatch)
+    assert free(record) and os.path.exists(X.lock_file(record)) == stays
+
+
+def test_a_second_helper_is_refused_in_the_same_process_too_and_takes_nothing_from_the_first(api, make_record):
+    """flock belongs to the open file, not to the process: a second one waits for nobody and frees nobody's."""
+    record = X.load_record(make_record())
+    k = record.kube(api)
+    with X.mutating(record, k, "prepare"):
+        with open(X.lock_file(record)) as fh:
+            mine = fh.read()
+        for _ in range(2):
+            with pytest.raises(X.StagingError, match="nothing was done: another helper is at work .*`fuser -v .*shared-locks`"):
+                X.mutating(record, record.kube(api), "session").__enter__()
+            with open(X.lock_file(record)) as fh:
+                assert fh.read() == mine and not free(record)
+        k.create({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c", "namespace": "demo"}})
+    assert free(record) and os.listdir(record.doc["lock_dir"]) == []
+
+
+def test_who_stops_a_load_goes_past_the_flock_and_not_past_the_lock_file(api, make_record):
+    """`active.py back` can hold the flock for half an hour, and a watcher whose stop is refused gives up."""
+    record = X.load_record(make_record())
+    k = record.kube(api)
+    with X.mutating(record, k, "prepare"):                   # as release.py while Helm runs
+        with pytest.raises(X.StagingError, match="exists: another execution is running or crashed"):
+            X.mutating(record, record.kube(api), "session", {"phase": "stop"}).__enter__()
+    fd = C.host_lock(X.lock_file(record))
+    for helper, context in (("session", {"session": "s-1", "phase": "stop"}), ("bounded", {"run": "r-1", "step": "stop"})):
+        with X.mutating(record, k, helper, context):
+            assert os.path.exists(X.lock_file(record))
+        assert not free(record) and os.listdir(record.doc["lock_dir"]) == []
+    for context in (None, {"session": "s-1", "phase": "start"}, {"session": "stop", "phase": "start"}):
+        with pytest.raises(X.StagingError, match="nothing was done"):
+            X.mutating(record, k, "session", context).__enter__()
+    os.close(fd)
+
+
+def test_no_command_that_a_helper_starts_has_a_share_in_the_flock(api, make_record):
+    """A Helm that outlives its helper would hold up `active.py back`."""
+    record = X.load_record(make_record())
+    m = X.mutating(record, record.kube(api), "release")
+    with m:
+        out = subprocess.run([sys.executable, "-c", f"import os; os.fstat({m.alone.fd})"], capture_output=True, text=True,
+                             close_fds=False)
+        assert out.returncode != 0 and "Bad file descriptor" in out.stderr
+
+
+def crashed(record, k, api):
+    """A create whose answer was lost, and then its helper is gone. Returns the reviewed recovery."""
+    real = lost_response(api, "create")
+    with pytest.raises(C.ApiError), X.mutating(record, k, "prepare"):
+        k.create({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "c28-x", "namespace": "demo"}})
+    api.create = real
+    PF.crash_owner(record)
+    saved = X.save_plan(record, "recover", X.recover_plan(record, k), "recover-plan")
+    return X.load_plan(saved["plan"]), saved["plan_digest"]
+
+
+def test_a_recovery_holds_the_flock_and_waits_for_nobody_either(api, make_record):
+    record, seen = X.load_record(make_record()), []
+    k = record.kube(api)
+    plan = crashed(record, k, api)
+    fd = C.host_lock(X.lock_file(record))                    # an `active.py back` is at work
+    with pytest.raises(X.StagingError, match="nothing was done"):
+        X.recover(record, k, *plan)
+    assert [e["event"] for e in X.receipts(record, "prepare")] == ["intent-1"] and X.receipts(record, "recover") == []
+    assert os.listdir(record.doc["lock_dir"]) == [os.path.basename(X.lock_file(record))]
+    os.close(fd)
+    with pytest.raises(KeyboardInterrupt):
+        X.recover(record, k, *plan, follow_up=lambda _a: (seen.append(free(record)), raises(KeyboardInterrupt())))
+    assert seen == [False] and free(record) and os.path.exists(X.lock_file(record))
+    PF.recover(record, k)
+    assert free(record) and not os.path.exists(X.lock_file(record))
+
+
+def test_the_legacy_scope_lies_in_the_same_directory_and_has_nothing_to_do_with_the_flock(api, make_record):
+    """Its readers work for hours. They hold up no helper and no `arm`, and nobody holds them up."""
+    record = X.load_record(make_record())
+    with C.exclusive_lock(record.doc, "legacy"):
+        with X.mutating(record, record.kube(api), "prepare"):
+            pass
+        assert free(record)
+    with X.mutating(record, record.kube(api), "prepare"), C.exclusive_lock(record.doc, "legacy"):
+        assert not free(record)

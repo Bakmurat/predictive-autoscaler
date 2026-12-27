@@ -27,7 +27,9 @@ An upgrade is ONE declared change set (release_upgrade.change); every other diff
 The plan renders the installed chart tree with the installed values and the new chart tree with the new values,
 offline, and refuses any other difference (an added or removed object, a Role, a NetworkPolicy, a ConfigMap, another
 field). No rendering may hold a role that writes replicas: that permission is active.py's alone, so that no revision of
-this release can ever bring it back. While it exists, or its watchdog is there, Helm does not run.
+this release can ever bring it back. While it exists, or its watchdog is there, Helm does not run. From the first check
+until the outcome is known this helper holds the flock of active.py's arm, grant, activate and back (execlib.alone): of
+the two sides only one is ever at work on this host.
 
 What the plan binds: the record and its commit, the release's history (revision, status, chart, the CLASS of each
 description and its sha256, never its text), the storage Secret of the current revision by UID (metadata only, through
@@ -54,9 +56,13 @@ command that was never released (the identity could not be recorded) certainly d
 Rollback (`helm rollback <release> <from revision>`, a NEW revision that restores what the change set replaced; the
 write gate stays closed after it) has two forms. After an applied upgrade it is an ordinary reviewed operation. For a
 failed or pending upgrade it runs under the recovery guard, with the stale lock retained and only that upgrade's own
-intent open. Helm copies the destination's labels and writes a generic description, so a rollback is ours only when our
-own Helm process ended cleanly AND the expected revision number appeared as "Rollback to <n>", `deployed`; an
-interrupted rollback stays unresolved.
+intent open. What Helm does depends on two storage Secrets, that of the revision it returns to and that of the revision it
+leaves, and nothing here reads them. So the plan binds both by name and UID, and both are looked at again when Helm has
+ended: replaced is foreign, gone is unknown. The first must be the one that this operation's upgrade recorded before it
+ran, the second the one that was there when the upgrade's outcome was first read (while nobody has read it, only its label
+says whose it is). A destination that Helm has pruned (--history-max) refuses the plan. Helm copies the destination's
+labels and writes a generic description, so a rollback is ours only when our own Helm process ended cleanly AND the
+expected revision number appeared as "Rollback to <n>", `deployed`; an interrupted rollback stays unresolved.
 
 The application read-back (pods, certificate, PredictiveAutoscalers, ledger, permissions) is a separate reviewed step:
 `applied` means "Helm recorded our revision as deployed", nothing about the application."""
@@ -748,9 +754,6 @@ def safety_problems(c: Ctx, admit: Optional[Dict[str, List[str]]] = None) -> Lis
     left = C.unresolved_intents(c.record.doc)
     if left != (admit or {}):
         out.append(f"intents with unknown outcomes {left}: recover first")
-    if c.kube.get("RoleBinding", transition_objects.PERMISSION, c.ns) is not None or \
-            c.kube.list("Lease", c.control_ns, {transition_objects.ROLE_LABEL: transition_objects.WATCHDOG}, strict=True):
-        out.append("an Active period is open: its permission or its watchdog is there (active.py status, then back)")
     out += prepare.verify(c.record, c.kube, at_rest=True)["problems"]      # a stopped load is no reason to keep a bad release
     out += prepare.demonstration_gate(c.record, c.kube, c.params, c.s, prepare.split(c.params, "demonstration"))[1]
     perms = c.permission_check()
@@ -758,6 +761,10 @@ def safety_problems(c: Ctx, admit: Optional[Dict[str, List[str]]] = None) -> Lis
         p = perms.get(role) or {}
         if p.get("verdict") != "pass" or p.get("write_grants"):
             out.append(f"the {role}'s replica-write permission is not proven absent (verdict {p.get('verdict')})")
+    # Last, because the proofs take minutes: an `arm` of this host is held off meanwhile (X.alone), one of another is not.
+    if c.kube.get("RoleBinding", transition_objects.PERMISSION, c.ns) is not None or \
+            c.kube.list("Lease", c.control_ns, {transition_objects.ROLE_LABEL: transition_objects.WATCHDOG}, strict=True):
+        out.append("an Active period is open: its permission or its watchdog is there (active.py status, then back)")
     return out
 
 
@@ -893,13 +900,18 @@ def plan_upgrade(c: Ctx) -> Dict:
 
 # --- the journalled Helm call -----------------------------------------------------------------------------------------
 
-def _first_seen(c: Ctx, revision: int, uid: str) -> Optional[str]:
-    """The storage UID recorded at the first observation of a revision; None when this is the first."""
+def _seen(c: Ctx, revision: int) -> Optional[str]:
+    """The storage UID recorded at the first observation of a revision, if there was one."""
     e = X.last(X.receipts(c.record, HELPER), "helm-storage", revision=revision)
-    if e is None:
+    return e["data"]["uid"] if e else None
+
+
+def _first_seen(c: Ctx, revision: int, uid: str) -> Optional[str]:
+    """The same, for an observation: None when this is the first, which is recorded."""
+    seen = _seen(c, revision)
+    if seen is None:
         X.receipt(c.record, HELPER, "helm-storage", {"revision": revision, "uid": uid})
-        return None
-    return e["data"]["uid"]
+    return seen
 
 
 def observe_upgrade(c: Ctx, from_revision: int, from_uid: str, op: str) -> Dict:
@@ -938,7 +950,10 @@ def observe_upgrade(c: Ctx, from_revision: int, from_uid: str, op: str) -> Dict:
         return {"classification": "unknown", "why": str(e)}
 
 
-def observe_rollback(c: Ctx, before: int, destination: int, clean: bool) -> Dict:
+def observe_rollback(c: Ctx, pre: Dict, clean: bool) -> Dict:
+    """The outcome of a released rollback, against what its intent recorded: the two revisions whose storage Secrets Helm
+    read for it, the one it left and the one it returned to."""
+    before, destination = pre["revision"], pre["destination"]
     try:
         hist = history(c)
         newest, want = hist[-1], before + 1
@@ -949,6 +964,12 @@ def observe_rollback(c: Ctx, before: int, destination: int, clean: bool) -> Dict
             return {**base, "classification": "foreign", "why": "the history is not the previous revision plus one"}
         if newest["description_class"] != f"Rollback to {destination}":
             return {**base, "classification": "foreign", "why": "the new revision is not a rollback to the destination"}
+        for revision, uid in ((before, pre["storage_uid"]), (destination, pre["destination_uid"])):
+            old, what = storage(c, revision), f"the storage Secret of revision {revision}"
+            if not old["helm_object"]:                     # missing evidence is not continuity
+                return {**base, "classification": "unknown", "why": f"{what} is missing or is not Helm's object"}
+            if old["uid"] != uid:
+                return {**base, "classification": "foreign", "why": f"{what} was replaced"}
         st = storage(c, want)
         if not st["helm_object"]:
             return {**base, "classification": "unknown", "why": "the new revision's storage Secret was not found"}
@@ -1041,6 +1062,22 @@ def _launch(c: Ctx, step: str) -> Optional[Dict]:
     return e["data"]["identity"] if e else None
 
 
+ANOTHER = "the newest revision's storage Secret is not the one that this helper saw first"
+
+
+def returned_to(c: Ctx, revision: int, op: str) -> Tuple[Dict, List[str]]:
+    """The storage Secret of the revision that a rollback returns to, and why Helm may not return to it. Helm restores what
+    that object HOLDS, and nothing here reads it (both renderings are the charts', not the revision's): it must still be the
+    very object that this operation's upgrade recorded before it ran."""
+    st, ran = storage(c, revision), _submitted(c, op)
+    what, problems = f"the storage Secret of revision {revision}, to which the rollback returns,", []
+    if not st["helm_object"]:
+        problems.append(f"{what} was not found as Helm's object for this release: deleted, or pruned by Helm (--history-max)")
+    elif ran and st["uid"] != X._steps(X.receipts(c.record, HELPER))[ran[-1]]["intent"]["pre"]["storage_uid"]:
+        problems.append(f"{what} was replaced since this operation's upgrade recorded it")
+    return {"revision": revision, "name": st["name"], "uid": st["uid"]}, problems
+
+
 def plan_rollback(c: Ctx) -> Dict:
     for tool in (c.cfg["helm"]["binary"], c.cfg["metadata_reader"]["binary"]):
         require_tool(c, tool)
@@ -1058,6 +1095,10 @@ def plan_rollback(c: Ctx) -> Dict:
     st = storage(c, dest + 1)
     if not st["helm_object"] or st["operation"] != op:
         problems.append("the newest revision's storage Secret does not carry this record's operation identifier")
+    if _seen(c, dest + 1) not in (None, st["uid"]):
+        problems.append(ANOTHER)
+    to, tp = returned_to(c, dest, op)
+    problems += tp
     open_, admit, form, lock_sha = _open(c), None, "applied", ""
     if open_:
         form, lock_sha = "unresolved", _lock_sha(c)
@@ -1090,7 +1131,7 @@ def plan_rollback(c: Ctx) -> Dict:
     action = {"op": ROLLBACK_OP, "argv": argv, "deadline_s": _timeout_s(timeout) + MARGIN_S,
               "from_revision": cur["revision"], "expected_revision": cur["revision"] + 1, "destination": dest}
     return X.new_plan(HELPER, c.record, [action], kind="rollback", form=form, operation=op, history=hist,
-                      storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]}, **live,
+                      storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]}, destination=to, **live,
                       lock_sha256=lock_sha, pods=release_pods(c),
                       notes=["a rollback is a NEW revision that restores " + RESTORES[c.change],
                              "the Active / write-grant gate stays closed after a rollback",
@@ -1105,10 +1146,9 @@ def apply_rollback(c: Ctx, reviewed: Dict, reviewed_digest: str) -> Dict:
         X.require_live(reviewed, reviewed_digest, HELPER, c.record, live)
         if live.get("kind") != "rollback" or live["problems"]:
             raise X.StagingError(f"the rollback plan has problems: {live['problems']}")
-        a = live["actions"][0]
-        return live, _submit(c, lock, live, reviewed_digest,
-                             {"revision": a["from_revision"], "destination": a["destination"]},
-                             lambda res: observe_rollback(c, a["from_revision"], a["destination"], clean(res)))
+        pre = {"revision": live["storage"]["revision"], "storage_uid": live["storage"]["uid"],
+               "destination": live["destination"]["revision"], "destination_uid": live["destination"]["uid"]}
+        return live, _submit(c, lock, live, reviewed_digest, pre, lambda res: observe_rollback(c, pre, clean(res)))
     if reviewed.get("form") == "applied":
         with X.mutating(c.record, c.kube, HELPER, {"operation": ROLLBACK_OP}) as lock:
             return go(lock)[1]
@@ -1131,9 +1171,9 @@ def apply_rollback(c: Ctx, reviewed: Dict, reviewed_digest: str) -> Dict:
 
 @contextlib.contextmanager
 def _guard(c: Ctx, reviewed: Dict):
-    """The recovery guard on the lock the reviewed plan bound (its executor proven gone, one recoverer), with the
-    cluster and the image fence checked inside."""
-    with C.recovery_guard(c.record.doc, X.LOCK_SCOPE, reviewed.get("lock_sha256", "")) as guard:
+    """The flock of this host, and the recovery guard on the lock the reviewed plan bound (its executor proven gone, one
+    recoverer), with the cluster and the image fence checked inside."""
+    with X.alone(c.record), C.recovery_guard(c.record.doc, X.LOCK_SCOPE, reviewed.get("lock_sha256", "")) as guard:
         C.require_cluster(c.kube.api, c.record.cluster_uid)
         fence = X.image_fence(c.record)
         if fence:
@@ -1172,7 +1212,8 @@ def _applied_rollback(c: Ctx, op: str, after: str) -> Optional[Tuple[str, Dict]]
 def _finalize_plan(c: Ctx) -> Optional[Dict]:
     """The state an interruption leaves between a rollback's durable `applied` receipt and the reconciliation of the
     upgrade it rolled back: the upgrade's intent is the one open intent and the lock is still held. Finishing it
-    needs no Helm: the plan binds the evidence that the applied rollback is still the release's state."""
+    needs no Helm: the plan binds the evidence that the applied rollback is still the release's state. The revision that it
+    returned to is not looked at again: that was done before the receipt, and what becomes of it now changes nothing."""
     open_ = _open(c)
     if len(open_) != 1 or open_[0]["data"]["op"] != UPGRADE_OP:
         return None
@@ -1215,9 +1256,11 @@ def plan_dispose(c: Ctx) -> Dict:
       - every intent whose command was released has its revision in the history. An intent WITHOUT revision evidence
         is not disposable: a request the API server accepted can still commit after the client is gone, and neither
         two equal observations nor a waiting time shows that it will not. That case stays unresolved in version 1;
-      - the newest revision is the one `deployed` revision, without a gap;
+      - the newest revision is the one `deployed` revision, without a gap, and its storage Secret is the one that this
+        helper saw first, if it has seen one;
       - installed: the live forecaster equals the installed rendering in every field, and the newest revision is
-        the record's installed revision (its bound storage UID) or a "Rollback to <it>";
+        the record's installed revision (its bound storage UID) or a "Rollback to <it>", which is then still the storage
+        object that the upgrade recorded (returned_to);
         upgraded:  the live forecaster equals the new rendering in every field, and the newest revision is installed+1
         with this operation's identifier on its storage Secret;
       - the plan is recomputed at `dispose` and must be identical: the state did not move during the review.
@@ -1253,11 +1296,15 @@ def plan_dispose(c: Ctx) -> Dict:
     st = storage(c, cur["revision"])
     if not st["helm_object"]:
         problems.append("the newest revision's storage Secret was not found as Helm's object")
+    if _seen(c, cur["revision"]) not in (None, st["uid"]):
+        problems.append(ANOTHER)
     bound_uid = next((it["data"]["pre"].get("storage_uid") for it in open_ if it["data"]["op"] == UPGRADE_OP), None)
     live_from, d_from = live_release(c, frm_r["raw"])
     _live_to, d_to = live_release(c, to_r["raw"])
-    installed_rev = (cur["revision"] == frm_rev and (bound_uid is None or st["uid"] == bound_uid)) or \
-        cur["description_class"] == f"Rollback to {frm_rev}"
+    back = cur["description_class"] == f"Rollback to {frm_rev}"
+    to, tp = returned_to(c, frm_rev, op) if back else (None, [])
+    problems += tp
+    installed_rev = (cur["revision"] == frm_rev and (bound_uid is None or st["uid"] == bound_uid)) or back
     upgraded_rev = cur["revision"] == frm_rev + 1 and st["operation"] == op
     state = "installed" if not d_from and installed_rev else "upgraded" if not d_to and upgraded_rev else None
     if state is None:
@@ -1271,7 +1318,7 @@ def plan_dispose(c: Ctx) -> Dict:
             problems.append(f"the {role}'s replica-write permission is not proven absent (verdict {p.get('verdict')})")
     actions = [{"op": "dispose", "step": it["step"], "intent_op": it["data"]["op"], "state": state} for it in open_]
     return X.new_plan(HELPER, c.record, actions, kind="dispose", operation=op, state=state, history=hist,
-                      storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]},
+                      storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]}, destination=to,
                       **live_from, groups=groups, lock_sha256=lock_sha, pods=release_pods(c),
                       evidence={"differs_from_installed": len(d_from), "differs_from_new": len(d_to)},
                       notes=["a disposition is a reviewed statement that the release is in the named state; it runs "

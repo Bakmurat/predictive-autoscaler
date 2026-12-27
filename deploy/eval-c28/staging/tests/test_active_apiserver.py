@@ -328,6 +328,25 @@ def test_the_whole_period_gives_exactly_one_right_and_takes_it_back(cluster):
     assert "nothing. A new period begins with" in c.run("status")
 
 
+def test_the_guard_is_whole_with_all_that_the_server_filled_in_and_what_is_wrong_is_seen(cluster):
+    """What `watch` compares twice in every interval, and `grant` before it writes."""
+    c, watchdog = cluster, f"{T.PREFIX}-watchdog-act1"
+    c.run("arm")
+    a = A.Active(c.doc, A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw)), "x")
+    s = a.look()
+    assert (s["unread"], s["others"], a.not_the_guard(s), len(s)) == ([], [], [], 18)
+    bindings = f"{RBAC}/{NS}/rolebindings"
+    c.post(bindings, {"metadata": {"name": "somebody"}, "subjects": [
+        {"kind": "ServiceAccount", "name": "somebody", "namespace": "other"}], "roleRef": {
+            "apiGroup": AW.RBAC, "kind": "Role", "name": T.PERMISSION}})              # of a Role that is not there yet
+    assert f"RoleBinding/{NS}/somebody names Role/{T.PERMISSION} as well" in c.run("grant", code=1)
+    assert c.admin.call("DELETE", f"{bindings}/somebody")[0] == c.admin.call("DELETE", f"{bindings}/{watchdog}")[0] == 200
+    out = c.run("grant", code=1)
+    assert "REFUSED, nothing was changed" in out and "names Role" not in out, out
+    assert f"RoleBinding/{watchdog} in {NS} is not the reviewed one: it differs at everything: it is not there" in out
+    assert c.get(BINDING) is None and c.get(f"{RBAC}/{NS}/roles/{T.PERMISSION}") is None
+
+
 def test_a_right_of_another_session_holds_up_only_the_last_step(cluster):
     """Every ServiceAccount of the cluster may create events: nobody can write a count with that. Then the tool is
     uninstalled, but for its binding: the authorizer's "no" has an explanation behind it from then on."""

@@ -4,8 +4,9 @@ dies before or after a write, an answer is lost, a request lands a minute later,
 server is away, the host restarts, the watchdog's pod dies or finds no node, and other people change the same objects.
 Three things hold in every run (the first two are checked by active_world.py at every request and every write):
 
-  1. no write of the mode or of the permission without a fresh, armed watchdog read immediately before it, and no
-     permission without its watchdog;
+  1. no write of the mode or of the permission without a fresh, armed watchdog read immediately before it, whose objects
+     and right were looked at again since the proof and found whole, and beside no other binding of the permission's Role;
+     no permission without its watchdog, and no watchdog that goes on after an interval without a sign;
   2. after "PERMISSION REVOKED" nothing older brings the permission back for longer than the watchdog needs, no write of
      the operator lands, and at that moment nothing lets the operator write;
   3. once `stop` was typed and the trouble is over: the permission is gone and the target at rest (Recommend, 12 pods)
@@ -134,6 +135,45 @@ def guard_object_deleted(w, r):
         del w.objects[r.choice(ours)]
 
 
+def guard_object_changed(w, r):
+    """Somebody edits one: it may do less, or more, or nothing runs."""
+    ours = [o for k, o in w.objects.items() if k[2].startswith(T.PREFIX) and k[0] != "Pod"]
+    if ours:
+        w.robbed, o = True, r.choice(ours)
+        more = [*o.get("rules", []), {"apiGroups": ["*"], "resources": ["*"], "verbs": ["*"]}]
+        {"Role": lambda: o.update(rules=r.choice(([], more))), "RoleBinding": lambda: o.update(subjects=[]),
+         "ConfigMap": lambda: o.update(data={}), "Deployment": lambda: o["spec"].update(replicas=0)}.get(
+             o["kind"], lambda: o["metadata"].update(labels={}))()
+        w.touch(o)
+
+
+def role_named_as_well(w, r):
+    """Somebody else's binding of the permission's Role, for an account of somebody else, or for the operator."""
+    w.put({"kind": "RoleBinding", "metadata": {"name": "somebody", "namespace": NS},
+           "roleRef": {"apiGroup": AW.RBAC, "kind": "Role", "name": T.PERMISSION}, "subjects": [
+               {"kind": "ServiceAccount", "name": r.choice(("somebody", AW.OP)), "namespace": CTL}]})
+
+
+def pod_stands_still(w, r):
+    """The watchdog's node is frozen; then its process goes on, and does not know it."""
+    w.frozen_until = w.t + r.choice((20, 170, 190, 900))
+
+
+def server_replaced(w, r):
+    """The new one keeps a request for a minute, or for a quarter of an hour."""
+    w.new_server(r.choice((60, 900)))
+
+
+def facts_changed(w, r):
+    """The control-plane node is another one than the reviewed: nothing says how long an API server keeps a request."""
+    w.obj("Node", "cp-1", None)["metadata"]["uid"] = AW.uid(8)
+    w.at(r.choice((30, 300, 1500)), lambda: facts_again(w))
+
+
+def facts_again(w):
+    w.obj("Node", "cp-1", None)["metadata"]["uid"] = AW.uid(9)
+
+
 def lease_scribbled(w, r):
     if w.trigger:
         w.trigger["spec"]["holderIdentity"] = r.choice(("me", "unarmed:act1", "armed:somebody"))
@@ -168,7 +208,8 @@ def operator_down(w, r):
 
 
 EVENTS = (api_away, kill, reboot, pod_dies, no_node, binding_deleted, binding_by_hand, role_widened, foreign_binding,
-          harmless_right, clock_set, target_replaced, object_deleted, settings_changed, guard_object_deleted, lease_scribbled,
+          harmless_right, clock_set, target_replaced, object_deleted, settings_changed, guard_object_deleted,
+          guard_object_changed, role_named_as_well, pod_stands_still, server_replaced, facts_changed, lease_scribbled,
           scaled_by_hand, pods_not_ready, lock_taken, operator_down)
 
 
@@ -178,16 +219,22 @@ def explore(path, doc, seed):
     """One run; what happened in it, counted. An invariant that does not hold raises."""
     w = AW.World(path, doc, seed)
     w.keep, w.quick = lambda *_a: None, True
-    r, saw = w.random, collections.Counter()
+    r, saw, over = w.random, collections.Counter(), []
     rate, trouble = r.choice((0, 0, 0.001, 0.004, 0.02)), r.choice((0, 0.1, 0.4))
     w.pod_faults, w.late, w.demand = r.choice((0, 0, 0.05, 0.3)), 0.3, lambda: r.randint(1, 12)
     aim = [r.choice((*CRITICAL, *CRITICAL, None, None, None, None, None, None, None, None, None, None)), r.choice((1, 1, 2))]
     if r.random() < 0.15:
         w.at(r.uniform(10, 200), lambda: happens(no_node))
+    if r.random() < 0.15:                                       # in the seconds in which `grant` and `activate` prove and write
+        w.at(r.uniform(25, 50), lambda: happens(r.choice((role_named_as_well, guard_object_changed, guard_object_deleted))))
+    if r.random() < 0.15:                                       # and while `stop` waits for what was let in
+        for _ in range(3):
+            w.at(r.uniform(0, 2500), lambda: happens(r.choice((server_replaced, facts_changed))))
 
     def happens(event):
-        saw[event.__name__] += 1
-        event(w, r)
+        if not over:
+            saw[event.__name__] += 1
+            event(w, r)
 
     def fault(_p, verb, path):
         if rate and r.random() < rate / 2:
@@ -226,9 +273,11 @@ def explore(path, doc, seed):
             w.sleep(r.choice((0, 1, 10)))
         saw["was granted"] += w.binding is not None
         p = type_("stop", r.choice((None, 5, 60)))
+        over.append(True)
         w.fault, w.pod_faults, w.away_until, w.no_pods, w.ready_limit = \
             lambda *_a: None, 0, min(w.away_until, w.t + 400), False, None
         free(w)
+        facts_again(w)
         for _ in range(3):
             p = type_("stop")
             assert w.binding is None and (w.pa is None or w.pa["spec"]["mode"] == "Recommend"), ("not at rest", p.said[-4:])
@@ -236,15 +285,18 @@ def explore(path, doc, seed):
                 w.target["spec"]["replicas"] == 12, ("not at rest", p.said[-4:])
             if p.code == 0:
                 break
-            for name in ("helper", "other-tool"):               # it is named: a person removes it
-                if f"Binding/{'demo/' * (name == 'helper')}{name}" in "".join(p.said):
+            for name in ("helper", "somebody", "other-tool"):   # it is named: a person removes it
+                if f"Binding/{'demo/' * (name != 'other-tool')}{name}" in "".join(p.said):
                     w.objects.pop(("RoleBinding", NS, name), None)
                     w.objects.pop(("ClusterRoleBinding", None, name), None)
         assert p.code == 0, ("stop does not succeed", p.said[-4:])
         for _ in range(60):
             command, shown = w.next()
-            if command is None:
+            if command is None and w.shadow() == []:
                 break
+            if command is None:                                 # somebody did something while `status` read: it sees that now
+                w.sleep(1)
+                continue
             if command in ("watch", "grant"):                   # an old `arm` woke up; nobody wants its period any more
                 saw["an old arm opened a period"] += 1
                 command = "stop"

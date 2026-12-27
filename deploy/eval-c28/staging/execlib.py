@@ -20,10 +20,11 @@ legacy_allowlist names the legacy API group. This module only adds what part 2 n
   * writer_inventory: every replica writer of the fixture targets, as FULL identities (kind, namespace, name, UID),
     across HPA, KEDA (an HPA collapses into its ScaledObject only when the live ScaledObject's UID matches) and BOTH
     PredictiveAutoscaler API groups, with optional APIs skipped only when discovery shows them absent.
-  * Durable intents on common_records' protocol: mutating() holds the ONE shared lock of the evaluation scope
-    (exclusive_lock(rec, "evaluation") in the record's lock_dir) for reserve, prepare, session and calibrate; every
+  * Durable intents on common_records' protocol: mutating() holds the flock of this host, which active.py takes as well
+    (alone), and under it the ONE shared lock of the evaluation scope (exclusive_lock(rec, "evaluation") in the record's
+    lock_dir) for reserve, prepare, session and calibrate; every
     create, replace and delete goes through mutation_step (intent-<n> with the validated pre-state BEFORE the call, step-<n>
-    after); an unknown outcome keeps the lock; recover() takes recovery_guard (owner proven terminated), writes
+    after); an unknown outcome keeps the lock; recover() takes the flock and recovery_guard (owner proven terminated), writes
     reconciled-<n> for what it can decide from the live objects, and releases the stale lock only when nothing stays
     unresolved. What a helper owns is derived from this journal.
   * Helper-defined steps: Kube.step journals an operation the helper composes itself (session.py's restore: a
@@ -34,6 +35,7 @@ legacy_allowlist names the legacy API group. This module only adds what part 2 n
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import importlib
@@ -199,6 +201,31 @@ IMAGEROLL = "imageroll"                   # the image-transition helper: its jou
 
 def lock_file(record: "Record") -> str:
     return C.lock_path(record.doc, LOCK_SCOPE)
+
+
+class alone:
+    """The one exclusion of this host, which active.py's arm, grant, activate and back take as well (common_records.host_lock).
+    A helper holds it from before it creates or judges anything until its outcome is known and its lock file is dealt with;
+    only who stops a load goes past it (mutating). The second of two is refused, and has done nothing. After a crash it is
+    free, and the lock FILE is what is left: no command that a helper starts inherits it, so a Helm that outlives its helper
+    holds up nothing that the file does not."""
+
+    def __init__(self, record: "Record"):
+        self.path = lock_file(record)
+
+    def __enter__(self):
+        folder = os.path.dirname(self.path)
+        os.makedirs(folder, exist_ok=True)
+        self.fd = C.host_lock(self.path)
+        if self.fd is None:
+            raise StagingError("nothing was done: another helper is at work on this host, or an arm, grant, activate or back "
+                               "of active.py, or a kubectl that outlived one of these (half a minute at most): "
+                               f"`fuser -v {folder}` shows its PID")
+        return self
+
+    def __exit__(self, *_exc):
+        os.close(self.fd)
+        return False
 
 
 def _steps(entries: List[Dict]) -> Dict[str, Dict]:
@@ -415,11 +442,12 @@ def recover_plan(record: "Record", kube: "Kube") -> Dict:
 def recover(record: "Record", kube: "Kube", reviewed: Dict, reviewed_digest: str,
             follow_up: Optional[Callable[[List[Dict]], None]] = None, *,
             image_transition: Optional[str] = None) -> Dict:
-    """common_records.recovery_guard (one recoverer, the lock's executor proven terminated), then reconciled-<n> for
-    every decided outcome; the stale lock is released only when nothing stays unresolved."""
+    """The flock of this host (alone) and common_records.recovery_guard (one recoverer, the lock's executor proven
+    terminated), then reconciled-<n> for every decided outcome; the stale lock is released only when nothing stays
+    unresolved."""
     live = recover_plan(record, kube)
     require_live(reviewed, reviewed_digest, "recover", record, live)
-    with C.recovery_guard(record.doc, LOCK_SCOPE, live["lock_sha256"]) as guard:
+    with alone(record), C.recovery_guard(record.doc, LOCK_SCOPE, live["lock_sha256"]) as guard:
         C.require_cluster(kube.api, record.cluster_uid)
         # An open image transition fences recovery's follow-up too (it acts on the installation): only the recovery
         # of THAT transition (image_transition: its id, passed by imageroll) may run one. Reconciling intents and
@@ -647,20 +675,29 @@ class Kube:
 
 
 class mutating:
-    """`with X.mutating(record, kube, helper, context) as lock:` holds the run's shared evaluation lock
-    (common_records.exclusive_lock) and journals every call through mutation_step. The lock is released only when
-    every call's outcome is known (lock.safe), even if a caller swallowed the exception of an unknown outcome."""
+    """`with X.mutating(record, kube, helper, context) as lock:` holds the flock of this host (alone) and the run's shared
+    evaluation lock (common_records.exclusive_lock), and journals every call through mutation_step. The lock is released
+    only when every call's outcome is known (lock.safe), even if a caller swallowed the exception of an unknown outcome."""
 
     def __init__(self, record: "Record", kube: Kube, helper: str, context: Optional[Dict] = None):
         self.record, self.kube, self.helper, self.context = record, kube, helper, context
         self.lock = C.exclusive_lock(record.doc, LOCK_SCOPE, holder=helper)
+        # Who stops a load goes past the flock: `active.py back` can hold it for half an hour, and a watcher whose stop is
+        # refused gives up. Beside such a command a stop does no harm, and beside Helm the lock file refuses it.
+        stops = "stop" in ((context or {}).get("phase"), (context or {}).get("step"))
+        self.alone = contextlib.nullcontext() if stops else alone(record)
 
     def __enter__(self):
-        self.lock.__enter__()
+        self.alone.__enter__()                 # first: whoever is at work now may be about to change what is judged below
         try:
-            self._image_fence()
+            self.lock.__enter__()
+            try:
+                self._image_fence()
+            except BaseException:
+                os.unlink(self.lock.path)      # nothing was journalled under this lock: it is released at once
+                raise
         except BaseException:
-            os.unlink(self.lock.path)          # nothing was journalled under this lock: it is released at once
+            self.alone.__exit__()
             raise
         self.kube.journal = Journal(self.record, self.helper, self.lock, self.context)
         return self.lock
@@ -678,10 +715,13 @@ class mutating:
     def __exit__(self, exc_type, exc, tb):
         """Release only when EVERY intent of the part-2 journals is resolved (an outcome or a reconciliation), not
         merely the last call: a later successful step must never clear an earlier unknown outcome."""
-        self.kube.journal = None
-        unresolved = [(h, it["step"]) for h in PART2_HELPERS for it in open_intents(receipts(self.record, h))]
-        if self.lock.safe and not unresolved and os.path.exists(self.lock.path):
-            os.unlink(self.lock.path)
+        try:
+            self.kube.journal = None
+            unresolved = [(h, it["step"]) for h in PART2_HELPERS for it in open_intents(receipts(self.record, h))]
+            if self.lock.safe and not unresolved and os.path.exists(self.lock.path):
+                os.unlink(self.lock.path)
+        finally:
+            self.alone.__exit__()              # last: the lock file is gone, or it stays for `recover`
         return False
 
 
