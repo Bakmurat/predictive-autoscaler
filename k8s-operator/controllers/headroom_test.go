@@ -73,7 +73,7 @@ func headroomHarness(t *testing.T, replicas int32, rpm string, headroom *int32) 
 	setReplicas(t, r, req, replicas)
 	if headroom != nil {
 		a := getPA(t, r, req)
-		a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{HeadroomPercent: headroom}}
+		a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{ScaleDown: byTheRate(headroom)}
 		if err := r.Update(context.Background(), a); err != nil {
 			t.Fatal(err)
 		}

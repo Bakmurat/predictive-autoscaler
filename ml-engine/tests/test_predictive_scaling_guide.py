@@ -1049,7 +1049,7 @@ def test_the_upgrade_note_of_revision_10_says_what_the_defaults_change():
                        (ROOT / "k8s-operator/api/v1alpha1/predictiveautoscaler_types.go").read_text(), re.M)[1]
     guide = paragraph(note, "**One with the values that the guide's example had**")
     assert all(f in guide for f in (families, lead, f"`sampleIntervalSeconds: {s.sample_interval_seconds}`", f"`updateIntervalSeconds: {s.update_interval_seconds}`"))
-    assert f"Keep the example's `behavior.scaleDown.demandMemorySeconds: 600`: its default is still {memory}." in guide
+    assert f"So can the example's `behavior.scaleDown.demandMemorySeconds: {memory}`, which is the default now, too." in guide
     # The evidence can be there again at once, and in Active mode it counts: also where the forecast was out until now.
     named = paragraph(note, "**One that already names `engine: statistical`**")
     assert "in Active mode the forecast may then act" in named and "set `mode: Recommend` before you upgrade" in named

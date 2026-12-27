@@ -51,6 +51,12 @@ func observedPredictedRPM(t *testing.T, app, namespace string) (float64, bool) {
 	return 0, false
 }
 
+// byTheRate is a scale-down that goes by the present rate alone. The tests of the other rules begin with it: what the demand memory
+// holds back, ten minutes unless it is written, would hide what they look at.
+func byTheRate(headroom *int32) *autoscalerv1alpha1.ScaleDownBehavior {
+	return &autoscalerv1alpha1.ScaleDownBehavior{HeadroomPercent: headroom, DemandMemorySeconds: int32Ptr(0)}
+}
+
 func rpmGaugeReconciler(t *testing.T) (*PredictiveAutoscalerReconciler, *autoscalerv1alpha1.PredictiveAutoscaler, ctrl.Request, string) {
 	t.Helper()
 	scheme := runtime.NewScheme()
@@ -72,6 +78,7 @@ func rpmGaugeReconciler(t *testing.T) (*PredictiveAutoscalerReconciler, *autosca
 			Mode:       autoscalerv1alpha1.ModeActive, // these tests exercise scaling (Recommend is the default)
 			Metrics:    autoscalerv1alpha1.MetricsConfig{Requests: &autoscalerv1alpha1.RequestsMetric{TargetRPS: 10}},
 			Prediction: legacyPrediction(),
+			Behavior:   &autoscalerv1alpha1.BehaviorConfig{ScaleDown: byTheRate(nil)},
 		},
 	}
 	replicas := int32(1)

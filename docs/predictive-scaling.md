@@ -202,9 +202,8 @@ traffic needs, the forecast adds nothing.
 
 - `minReplicas` and `maxReplicas` bound every decision. Choose a `maxReplicas` that your cluster can run and that your
   database can take.
-- `behavior.scaleDown.demandMemorySeconds: 600` keeps the pods for the highest rate of the last ten minutes, so a short
-  dip removes nothing. It is off when you leave it out, because the pods also stay longer after every peak. Set it for
-  traffic that comes in bursts.
+- `behavior.scaleDown.demandMemorySeconds` keeps the pods for the highest rate of the last ten minutes (600, the default), so a
+  short dip removes nothing. The pods also stay that much longer after every peak. `0` switches it off.
 
 ## 4. Install and create the autoscaler
 
@@ -309,7 +308,7 @@ spec:
 | `prediction.sampleIntervalSeconds` | `60` | One value a minute in the forecast. **Every decision is made on this grid**: with 300 the operator decides every five minutes, whatever the line above says, and also without a forecast. `status.prediction.decisionIntervalSeconds` shows what you have. With `centralForecast` both may be 120 at most. |
 | `prediction.families` | `[seasonalNaive]` | The forecast is yesterday's traffic at the same time, which you can check by eye. Only this one can be recomputed for the recorded days: with other values there is no evidence, and the forecast is not used. |
 | `prediction.minLeadSeconds` | `600` | Look at least ten minutes ahead ([section 3](#how-far-to-look-ahead)). |
-| `behavior.scaleDown.demandMemorySeconds` | `0`, off | `600` removes no pods in a short dip ([section 3](#the-other-limits)). |
+| `behavior.scaleDown.demandMemorySeconds` | `600` | A short dip removes no pods ([section 3](#the-other-limits)). |
 
 ```sh
 kubectl --kubeconfig <file> --context <context> apply -f web-pa.yaml

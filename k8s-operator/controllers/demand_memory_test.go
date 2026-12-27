@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"testing"
 	"time"
 
@@ -138,14 +139,59 @@ func TestScaleDownFloor(t *testing.T) {
 	}
 }
 
-func TestDemandMemoryDefaultsToOff(t *testing.T) {
-	var s autoscalerv1alpha1.PredictiveAutoscalerSpec
-	if s.ScaleDownDemandMemorySeconds() != 0 {
-		t.Fatal("the demand memory must be opt-in")
+// Ten minutes when nothing is said, at whatever level it is not said; what is written wins, 0 too.
+func TestTheDemandMemoryIsTenMinutesUnlessWritten(t *testing.T) {
+	zero, five := int32(0), int32(300)
+	for i, c := range []struct {
+		behavior *autoscalerv1alpha1.BehaviorConfig
+		want     int32
+	}{
+		{nil, 600}, {&autoscalerv1alpha1.BehaviorConfig{}, 600}, {&autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{}}, 600},
+		{&autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{DemandMemorySeconds: &zero}}, 0},
+		{&autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{DemandMemorySeconds: &five}}, 300},
+	} {
+		if got := (autoscalerv1alpha1.PredictiveAutoscalerSpec{Behavior: c.behavior}).ScaleDownDemandMemorySeconds(); got != c.want {
+			t.Errorf("%d: %d seconds, want %d", i, got, c.want)
+		}
 	}
-	s.Behavior = &autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{}}
-	if s.ScaleDownDemandMemorySeconds() != 0 {
-		t.Fatal("an absent field must be off")
+}
+
+// The same dip for an autoscaler that says nothing about the memory, for one that writes ten minutes, and for one that writes 0.
+func TestAShortDipRemovesNoPodsUnlessTheMemoryIsOff(t *testing.T) {
+	for name, c := range map[string]struct {
+		written *int32
+		want    []int32 // the count after each minute of low demand: the high rate is forgotten in the tenth, and five more have to pass
+	}{
+		"nothing is written": {nil, []int32{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 8, 8}},
+		"600 is written":     {int32Ptr(600), []int32{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 8, 8}},
+		"0 is written":       {int32Ptr(0), []int32{10, 10, 10, 10, 10, 8, 8, 6, 6, 4, 4, 2, 2, 2, 2, 2}},
+	} {
+		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "6000")
+		setCadence(t, f, 60, 60)
+		a := f.pa(t)
+		a.Spec.Behavior.ScaleDown = &autoscalerv1alpha1.ScaleDownBehavior{DemandMemorySeconds: c.written}
+		if err := f.r.Update(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+		minute := 0
+		run := func() int32 {
+			f.at(10 + 60*minute)
+			minute++
+			return f.reconcile(t).AppliedReplicas
+		}
+		for minute < 20 { // the waits of a fresh start are over, and the memory spans its ten minutes
+			if got := run(); got != 10 {
+				t.Fatalf("%s: setup, minute %d: %d replicas", name, minute, got)
+			}
+		}
+		vmServer(t, rateBody(t, "600"), 200)
+		var got []int32
+		for range c.want {
+			got = append(got, run())
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v after each minute, want %v", name, got, c.want)
+		}
 	}
 }
 

@@ -45,7 +45,7 @@ results.
 | `behavior.startup.actuationAllowanceSeconds` | int 0–300 | no | 15 | yes | Time for the forecast request and the `/scale` write. |
 | `behavior.centralForecast.shortageCost` | int 1–100000 | yes, when `centralForecast` is set | none | evidence only, unless the operator releases it | Preview. Uses the forecast's central value instead of its upper bound, on days it paid for itself ([below](#central-forecast-preview)). Replica-minutes of idle capacity that one replica-minute of shortage is worth. The defaults of `prediction` fit it. The API server refuses it with `prediction.engine: legacyLstm`, and with a `sampleIntervalSeconds` or `updateIntervalSeconds` above 120. It is used only with `prediction.families: [seasonalNaive]` and `prediction.historyDays` of 9 or more, which are the defaults too. |
 | `behavior.scaleDown.headroomPercent` | int 0–99 | no | 10 | yes | Spare request capacity a scale-down must leave in the resulting fleet at the measured rate (see the decision rule). `0` disables it. |
-| `behavior.scaleDown.demandMemorySeconds` | int 0–3600 | no | 0 (off) | yes | A scale-down respects the highest rate measured in the last this many seconds instead of the current one. Keeps capacity through short dips of bursty traffic for more replica-time. |
+| `behavior.scaleDown.demandMemorySeconds` | int 0–3600 | no | 600 | yes | A scale-down respects the highest rate measured in the last this many seconds instead of the current one. Keeps capacity through short dips of bursty traffic; pods stay that much longer after every peak. `0` switches it off. |
 | `resources.*` | — | no | 100 m / 128 MB / 10,000 rpm | **no** | Accepted, ignored. |
 
 ## status
@@ -101,10 +101,10 @@ Scale-up is applied at once. Scale-down never goes below the **headroom floor**:
 `ceil(rate / (capacity per replica × (1 − headroom/100)))`, capped at `maxReplicas`. For example, at 798 rpm and 2 requests/s per pod
 (120 rpm) seven pods would run at 95 % of capacity, so eight are kept; seven are allowed from 756 rpm down. While the
 floor holds the count (ledger action `hold_headroom`, condition `ScaleDownHeadroom=True`), the scale-down window starts
-again. With `behavior.scaleDown.demandMemorySeconds` above 0 the floor is taken at the highest rate measured in that time
-(also with headroom 0; the ledger shows it as `scale_down_demand_peak_rpm`). The memory is in the operator's process:
-after a start, a leader change or a changed metric query nothing is scaled down below `maxReplicas` until it spans the
-whole time again. The same applies after a gap in the measurements of more than two and a half decision intervals (150
+again. The floor is taken at the highest rate measured in the last `behavior.scaleDown.demandMemorySeconds` (default 600; `0`
+takes the present rate), also with headroom 0. The ledger shows that rate as `scale_down_demand_peak_rpm`. The memory is in the
+operator's process: after a start, a leader change or a changed metric query nothing is scaled down below `maxReplicas` until
+it spans the whole time again. The same applies after a gap in the measurements of more than two and a half decision intervals (150
 seconds when decisions are one minute apart, 750 when they are five), because the rate inside it is not known; a peak
 inside a shorter gap is not remembered.
 The floor uses the measured rate only, never the forecast. It is applied after the forecast adjustments (the

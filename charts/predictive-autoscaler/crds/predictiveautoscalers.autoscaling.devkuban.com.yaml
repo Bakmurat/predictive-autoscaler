@@ -113,7 +113,7 @@ spec:
                           more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
                           a start, a leader change, a changed query or a gap in the measurements, nothing is scaled down until it spans the
                           whole time again.
-                          0 disables it. Default 0.
+                          0 disables it. Default 600.
                         format: int32
                         maximum: 3600
                         minimum: 0

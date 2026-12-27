@@ -238,7 +238,7 @@ type ScaleDownBehavior struct {
 	// more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
 	// a start, a leader change, a changed query or a gap in the measurements, nothing is scaled down until it spans the
 	// whole time again.
-	// 0 disables it. Default 0.
+	// 0 disables it. Default 600.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=3600
 	// +optional
@@ -248,8 +248,8 @@ type ScaleDownBehavior struct {
 const (
 	// DefaultScaleDownHeadroomPercent applies when spec.behavior.scaleDown.headroomPercent is absent.
 	DefaultScaleDownHeadroomPercent int32 = 10
-	// DefaultScaleDownDemandMemorySeconds applies when spec.behavior.scaleDown.demandMemorySeconds is absent (0: off).
-	DefaultScaleDownDemandMemorySeconds int32 = 0
+	// DefaultScaleDownDemandMemorySeconds applies when spec.behavior.scaleDown.demandMemorySeconds is absent.
+	DefaultScaleDownDemandMemorySeconds int32 = 600
 )
 
 // ScaleDownHeadroomPercent is the effective scale-down headroom (the default when the field or a parent is absent).

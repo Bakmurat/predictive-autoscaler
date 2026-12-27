@@ -218,8 +218,8 @@ The fields that matter:
   that far ahead, and never less than ten minutes (`prediction.minLeadSeconds`).
 - **`behavior.scaleDown.headroomPercent`**: spare capacity a scale-down must leave (default 10; see
   [section 9](#9-scale-down-behaviour-and-headroom)).
-- **`behavior.scaleDown.demandMemorySeconds`**: how long a scale-down remembers the highest measured rate (default 0,
-  off; `600` is a reasonable start for bursty traffic).
+- **`behavior.scaleDown.demandMemorySeconds`**: how long a scale-down remembers the highest measured rate (default 600, ten
+  minutes; `0` switches it off).
 - **`behavior.centralForecast.shortageCost`** (preview): lets the forecast raise the decision on days it recently paid
   for itself ([configuration.md](configuration.md#central-forecast-preview)): how many minutes of one idle pod you would
   pay to avoid one minute with a pod too few. Without the block the forecast is only published. Not used for decisions with
@@ -407,8 +407,9 @@ Scaling down is deliberately slow and bounded; scaling up is immediate.
   10 %) spare capacity at the measured rate. Example: at 798 requests per minute and 2 requests/s (120 rpm) per pod,
   seven pods would run at 95 % of capacity, so eight are kept. While the floor holds, `ScaleDownHeadroom=True`
   (`Holding`). The floor uses the measured rate only, never the forecast. `0` switches it off.
-- **Demand memory (optional):** with `behavior.scaleDown.demandMemorySeconds: 600` the floor is taken at the highest rate
-  of the last ten minutes, so a short dip between bursts removes nothing. It costs replica-time after every peak. After an
+- **Demand memory:** the floor is taken at the highest rate of the last ten minutes, so a short dip between bursts removes
+  nothing. It costs replica-time after every peak. `behavior.scaleDown.demandMemorySeconds` changes the time, and `0` takes the
+  present rate. After an
   operator restart, or a gap in the measurements (more than 150 seconds when decisions are one minute apart), nothing is
   scaled down until the memory spans its whole time again.
 - **A target that is not ready:** no pod is removed while a quarter of the pods or more have lost readiness, or while some

@@ -50,6 +50,13 @@ The steps are always the same:
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
 
+## A scale-down remembers ten minutes (the CRD stays the same)
+
+`behavior.scaleDown.demandMemorySeconds` is 600 where an autoscaler does not name it, with either engine; it was 0. A scale-down
+respects the highest rate of the last ten minutes. Short dips remove no pods any more, and after every peak the pods stay ten
+minutes longer. For the former behaviour write `demandMemorySeconds: 0`. The evidence for a forecast belongs to these settings, so
+it is collected anew once, from the days that your metrics store has.
+
 ## The statistical engine is the default (CRD revision 11)
 
 An autoscaler without `prediction.engine` and a chart without `forecaster.engine` now use `statistical`, which needs no
@@ -137,8 +144,8 @@ kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler delete 
   read the evidence first, set `mode: Recommend` before you upgrade.
 - **One with the values that the guide's example had** (`families: [seasonalNaive]`, `sampleIntervalSeconds: 60`,
   `updateIntervalSeconds: 60` and `minLeadSeconds: 600`) has exactly the new defaults. It keeps its evidence, and these
-  four lines and `engine: statistical` can go. Keep the example's `behavior.scaleDown.demandMemorySeconds: 600`: its
-  default is still 0.
+  four lines and `engine: statistical` can go. So can the example's `behavior.scaleDown.demandMemorySeconds: 600`, which is
+  the default now, too.
 - **The statistical engine takes fewer settings.** `historyDays: 1` or a `horizonMinutes` above 60, which the older
   engine accepts, stop its forecasts: `PredictionReady` says `SettingsInvalid`, and the reactive rule goes on.
 - **`status.prediction.decisionIntervalSeconds`** is new. It says how often the autoscaler decides.
@@ -238,7 +245,7 @@ rather than answer partially. `ScaleDownReadiness` and `ScalingLimited` are new 
 
 ## Demand memory for scale-down (CRD revision 6)
 
-Revision 6 adds `spec.behavior.scaleDown.demandMemorySeconds` (default 0, off): a scale-down then respects the highest
+Revision 6 adds `spec.behavior.scaleDown.demandMemorySeconds` (off by default at first): a scale-down then respects the highest
 rate measured in the last this many seconds. Apply the CRD before the operator, as for every revision: an older CRD would
 prune the field and silently switch it off, so the operator waits, unready, until revision 6 is installed. Nothing
 changes for an autoscaler that does not set it.

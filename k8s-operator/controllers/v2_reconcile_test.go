@@ -213,7 +213,7 @@ func v2Harness(t *testing.T, mode, rpm string) *v2Fixture {
 	a.Spec.Metrics.Requests = &autoscalerv1alpha1.RequestsMetric{Enabled: true, CapacityPerReplica: &capacity}
 	a.Spec.Prediction.ForecastV2Settings = fiveMinuteSettings()
 	fallback := int32(120)
-	a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{Startup: &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: &fallback}}
+	a.Spec.Behavior.Startup = &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: &fallback}
 	if err := r.Update(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}

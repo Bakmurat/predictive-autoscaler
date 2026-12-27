@@ -26,7 +26,7 @@ spec:
     predictiveExtra: {maxReplicas: 6, maxPercent: 600}
   behavior:
     startup: {fallbackDelaySeconds: 60}      # how long a new pod needs until it is Ready, until enough starts are measured
-    scaleDown: {headroomPercent: 10}
+    scaleDown: {headroomPercent: 10, demandMemorySeconds: 0}      # the waves here follow one another in half an hour
     centralForecast: {shortageCost: 120}     # one missing pod for a minute costs as much as one idle pod for two hours
 ---
 apiVersion: autoscaling.devkuban.com/v1alpha1
@@ -51,4 +51,4 @@ spec:
     predictiveExtra: {maxReplicas: 6, maxPercent: 600}
   behavior:
     startup: {fallbackDelaySeconds: 60}
-    scaleDown: {headroomPercent: 10}
+    scaleDown: {headroomPercent: 10, demandMemorySeconds: 0}      # the waves here follow one another in half an hour
