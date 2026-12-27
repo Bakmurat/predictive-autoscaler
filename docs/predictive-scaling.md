@@ -441,7 +441,8 @@ another time, or raise `minReplicas`. This compares pod counts. It does not meas
   demand for it, and can make the forecast look better than it is.
 
 **When there is no line at all**, your recorded days cannot be replayed, or not yet: the message says why, what to change, and
-when the next try is due. When you change the settings, all days are replayed with the new ones, usually within a minute.
+when the next try is due. There is none for some seconds a day, too, while the operator asks for the recording: look again.
+When you change the settings, all days are replayed with the new ones, usually within a minute.
 What each field means: [configuration.md](configuration.md#the-evidence-in-the-status).
 
 ## 6. Switch to Active
@@ -499,7 +500,7 @@ The alerts named here are the ones from section 6.
 | The Deployment's pods lose readiness | No pod is removed while a quarter of them or more are out, or while the ready ones are no more than the measured rate needs (`ScaleDownReadiness=True`): the low rate then does not mean low demand. While a quarter or more are out, nothing is compared, and your store records low demand. What is recorded then can only count against the forecast: one that only just pays may stay out for up to a week, and after more than about two hours it stays out on the next day. When it happens on every day at the time of the rise, the forecast stays out for good ([section 5](#5-read-the-status)). |
 | New pods cannot be scheduled, or a quota is reached | `ScaleOutBlocked=True`, and an alert after ten minutes. |
 | The traffic needs more than `maxReplicas` | The count stays at `maxReplicas`. `ScalingLimited=True`, and an alert after ten minutes. |
-| The operator is down or restarts | Nothing is scaled until it is back, and no pod is removed in the first ten minutes. The evidence is in the status and comes from your store, so nothing is missing in it, unless an outage of the pods stands at one end of that time: then all of it counts as one. An outage that began and ended meanwhile looks like low demand. The start times of your pods are measured anew: `fallbackDelaySeconds` applies until 20 of them are known, so keep it close to what they take. |
+| The operator is down or restarts | Nothing is scaled until it is back, and no pod is removed in the first ten minutes. The evidence is in the status and comes from your store, so nothing is missing in it, unless an outage of the pods stands at one end of that time: then all of it counts as one. When the operator ended while it asked for the recording, for some seconds a day, the next one asks again, and uses no forecast until it has the answer. An outage that began and ended meanwhile looks like low demand. The start times of your pods are measured anew: `fallbackDelaySeconds` applies until 20 of them are known, so keep it close to what they take. |
 | Someone creates an HPA for the same Deployment | The operator stops writing and names it in `status.conflicts`. `ConflictDetected=True`, and an alert after five minutes. |
 
 ## 8. Coming from an HPA or KEDA

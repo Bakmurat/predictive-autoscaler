@@ -24,8 +24,9 @@ import (
 // replica-time it added. On a day the forecast may raise the decision only if, over the complete days of the week before it,
 // shortageCost x (shortage saved) exceeds the extra replica-time, and yesterday is known and alone did not lose.
 // The recording is the only source of this. So the evidence is the same whether or not the forecast is in use, in Recommend
-// mode too, and an operator that was away, restarted or on a wrong clock has the evidence of one that was not. What the
-// recording does not know the operator adds: the times in which it saw the target in an outage (look).
+// mode too, and an operator that was away or restarted has the evidence of one that was not. (One whose clock shows a time
+// before the end of the last recording has none until the next replay.) What the recording does not know the operator adds:
+// the times in which it saw the target in an outage (look).
 // The operator compares two such fleets live as well, with the forecasts that it really got (step). The two comparisons are
 // never mixed. The live one cannot let a forecast in: it only keeps it out on the day after one that it saw and that lost.
 //
@@ -285,9 +286,11 @@ type centralEvidence struct {
 	outages timeSpans                                  // the times in which it saw the target in one, at most centralMaxOutages: the rate in them is no measure of the demand
 	asked   time.Time                                  // the last request for the recording
 	retry   time.Duration                              // how long to wait after it when it was a failure (centralHistoryRetry)
+	again   bool                                       // the clock was set since the last replay, so that is made once more
 	note    string                                     // why there is no replay, or when it comes ("" when none is due)
 	fleets  shadowPair                                 // the live ones
 	last    time.Time                                  // the previous look (zero: none yet)
+	stored  time.Time                                  // the look that the status was of before that (knowsEvidence)
 	clock   time.Time                                  // the time of this process's previous look, with its monotonic reading (zero: none yet)
 	served  int32                                      // the pods that would be Ready at it if none had gone: the most that were at one, but no more than the count
 	outage  bool                                       // the target was in an outage at it
@@ -335,8 +338,9 @@ func (p podCount) outage(before bool, served int32) bool {
 // An outage is written down from the look before it to the look after it, whoever looked. After an absence that may be too much, but what is
 // recorded in an outage can only keep the forecast out (replay). Of more than centralMaxOutages the two oldest become one, so what was seen in the
 // last days stays as it was.
-// A replay whose recording ends after now is forgotten: it was made on a clock that was ahead. Its verdict may be for a day that has not begun, and when
-// that day comes it would pass for the replay that is due then. The next forecast brings another one.
+// After somebody set the clock the replay is made once more, for on the clock from before it may have taken a day that was not over for a complete one.
+// One whose recording ends after now is forgotten at once: the clock was ahead then, or is behind now, and nobody knows which. Its verdict may be for a day
+// that has not begun, and when that day comes it would pass for the replay that is due then. The next forecast brings another one, whatever failed before.
 func (e *centralEvidence) look(clock time.Time, pods podCount, decides bool) (now, from time.Time) {
 	now = wallClock(clock)
 	// Somebody set the clock when it went on by another time than the monotonic reading beside it.
@@ -359,11 +363,13 @@ func (e *centralEvidence) look(clock time.Time, pods podCount, decides bool) (no
 	}
 	if set || now.Before(last) { // what the virtual pods and the holds wait for is dated on the clock from before, and so is the next request
 		e.fleets = shadowPair{without: newShadowFleet(now, e.fleets.without.count), with: newShadowFleet(now, e.fleets.with.count)}
-		e.asked = earlier(e.asked, now)
+		e.asked, e.again = earlier(e.asked, now), true
 		counts = false
 	}
 	if e.report != nil && now.Before(e.report.To.Time) {
-		e.report, e.days, e.asked = nil, nil, time.Time{}
+		e.note = fmt.Sprintf("the last replay ended at %s, which is later than the operator's clock shows now: the clock was wrong then or is wrong now, "+
+			"so that replay is forgotten, and the recorded demand is asked for again with the next forecast", e.report.To.UTC().Format("2006-01-02 15:04 UTC"))
+		e.report, e.days, e.asked, e.retry = nil, nil, time.Time{}, 0
 	}
 	if !counts || now.Sub(last) > centralMaxStep {
 		return now, now
@@ -599,7 +605,8 @@ type centralOutcome struct {
 }
 
 // status is what status.centralForecast publishes of it (nil without spec.behavior.centralForecast). While the recorded demand is asked for, there
-// are no days in it and no report. So whatever becomes of this process then, no other one goes on with a verdict that the answer has replaced.
+// are no days in it and no report: only they carry the verdict, and all else stays. So whatever becomes of this process then, no other one goes on with
+// a verdict that the answer has replaced.
 func (c *centralOutcome) status() *autoscalerv1alpha1.CentralForecastStatus {
 	if c == nil {
 		return nil
@@ -657,28 +664,44 @@ func centralGap(out *v2Outcome, configured, paused bool) (reason, detail string)
 	return "", ""
 }
 
-// evidenceOf is the evidence of an autoscaler: in memory or, after a restart, as published. When there is neither, it begins
+// storedLook is the look that the status is of (zero: none).
+func storedLook(a *autoscalerv1alpha1.PredictiveAutoscaler) time.Time {
+	if st := a.Status.CentralForecast; st != nil && st.LastLook != nil {
+		return st.LastLook.Time
+	}
+	return time.Time{}
+}
+
+// knowsEvidence says whether what this process has in memory goes on from the status: that is of its own last look or, when it could not be published, still
+// of the one before. Otherwise the process has just begun, another one has looked since, or the cache is behind.
+func (r *PredictiveAutoscalerReconciler) knowsEvidence(key string, a *autoscalerv1alpha1.PredictiveAutoscaler) bool {
+	e, look := r.central[key], storedLook(a)
+	return e != nil && e.uid == a.UID && (look.Equal(e.last) || look.Equal(e.stored))
+}
+
+// evidenceOf is the evidence of an autoscaler: in memory or, when that does not go on from the status, as published. When there is neither, it begins
 // now, without a basis: an outage is written down from the first look on, whatever is still missing for a replay. The
 // evidence of another object of the same name, which was deleted and created again while nobody looked, is forgotten whole.
 func (r *PredictiveAutoscalerReconciler) evidenceOf(key string, a *autoscalerv1alpha1.PredictiveAutoscaler) *centralEvidence {
 	if r.central == nil {
 		r.central = map[string]*centralEvidence{}
 	}
-	e := r.central[key]
-	if e == nil || e.uid != a.UID {
-		e = &centralEvidence{}
-		if st := a.Status.CentralForecast; st != nil && st.LastLook != nil {
-			e = publishedEvidence(st, wallClock(r.now()))
+	if !r.knowsEvidence(key, a) {
+		e := &centralEvidence{}
+		if !storedLook(a).IsZero() {
+			e = publishedEvidence(a.Status.CentralForecast, wallClock(r.now()))
 		}
 		e.uid, r.central[key] = a.UID, e
 	}
+	e := r.central[key]
+	e.stored = storedLook(a)
 	return e
 }
 
 // startAgain is the evidence for another basis, or for the first one: the replay is to fill the days. The outages stay, also those of
 // another target or query. Nobody compares which recording they are in: they can only keep the forecast out (replay).
 func (old *centralEvidence) startAgain(basis string, now time.Time) *centralEvidence {
-	e := &centralEvidence{uid: old.uid, basis: basis, last: old.last, served: old.served, outage: old.outage, outages: old.outages}
+	e := &centralEvidence{uid: old.uid, basis: basis, last: old.last, stored: old.stored, served: old.served, outage: old.outage, outages: old.outages}
 	// The replay for the old basis does not delay this one. Only a request that failed is not repeated sooner.
 	if old.retry > 0 && now.Sub(old.asked) < old.retry {
 		e.asked, e.retry = old.asked, old.retry
@@ -720,9 +743,6 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	if e.fleets.without.count == 0 { // new: the virtual fleets start at the target's count
 		e.fleets.without, e.fleets.with = newShadowFleet(now, pods.current), newShadowFleet(now, pods.current)
 	}
-	c := &centralOutcome{evidence: e, policy: &p}
-	base, why := usableCentral(out, now)
-	e.step(r, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, pods, rpm, base)
 	cost, refusal := a.Spec.Behavior.CentralForecast.ShortageCost, replayRefusal(out.Settings, a.Status.MetricSource.Query)
 	switch {
 	case refusal != "":
@@ -733,6 +753,9 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	default:
 		e.note = "the recorded demand is replayed with the next forecast"
 	}
+	c := &centralOutcome{evidence: e, policy: &p}
+	base, why := usableCentral(out, now)
+	e.step(r, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, pods, rpm, base)
 	c.Use, c.Reason, c.Detail = e.verdict(now, cost)
 	switch {
 	case !c.Use:

@@ -267,7 +267,7 @@ func historySummary(days []judgedDay, known int, window int64) string {
 func (e *centralEvidence) takeReplay(days []centralDay, report *autoscalerv1alpha1.CentralForecastHistory) {
 	to := report.To.UTC()
 	today, week := utcDate(to), utcDate(to.AddDate(0, 0, -centralWindowDays))
-	e.report = report
+	e.report, e.again = report, false
 	e.days = slices.DeleteFunc(slices.Clone(days), func(d centralDay) bool { return d.date < week || d.date >= today })
 }
 
@@ -406,11 +406,11 @@ func nextHistoryTry(asked time.Time, retry time.Duration) string {
 }
 
 // replayDue says whether the recorded demand is asked for after this decision: for new evidence, once every UTC day (from 00:05 on with the default
-// settlement: a recorded day is complete then) and for a new shortageCost, when there is a forecast.
+// settlement: a recorded day is complete then), for a new shortageCost and after somebody set the clock, when there is a forecast.
 func (r *PredictiveAutoscalerReconciler) replayDue(e *centralEvidence, out *v2Outcome, cost int32) bool {
 	now := r.now()
 	fresh := false
-	if e.report != nil && e.report.ShortageCost == cost {
+	if e.report != nil && e.report.ShortageCost == cost && !e.again {
 		to := utcDate(e.report.To.Time)
 		fresh = to == utcDate(now) || to == utcDate(now.Add(-time.Duration(out.Settings.SettlementSeconds)*time.Second-centralHistoryMargin))
 	}
@@ -430,13 +430,18 @@ func (r *PredictiveAutoscalerReconciler) replayDue(e *centralEvidence, out *v2Ou
 // either. Whatever fails changes only the message, as long as the last verdict holds.
 //
 // The status that was published before has no days (centralOutcome.status). They come back here, the new ones or, without an answer, the old ones,
-// beside the reason and the message of the last decision. The error is the one of this write. A process that is told to stop makes it, too.
+// beside the reason and the message of the last decision. The error is the one of this write, when it has something new. A process that is told to stop
+// still publishes an answer that it has. One that ends while it asks leaves no days, however it ends, and the next process has no verdict until its own
+// replay.
 func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome) error {
 	if out == nil || out.central == nil || !out.central.asking {
 		return nil
 	}
 	s, e, now := out.Settings, out.central.evidence, r.now()
 	h, err := r.fetchCentralHistory(ctx, key, *out.Binding, out.Response.ModelRecipe)
+	if err != nil && ctx.Err() != nil {
+		return nil // told to stop: nobody knows what the service would have said
+	}
 	again := "the next decision tries again" // nothing was sent
 	switch {
 	case err == nil:
@@ -449,7 +454,6 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 		e.note = centralNoReplay + historyProblem(err) + "; " + again
 		r.Log.Info("No replay of the recorded demand", "predictiveautoscaler", key, "error", conditionMessage(err.Error()))
 	} else {
-		e.outages = slices.DeleteFunc(e.outages, func(t timeSpan) bool { return t.until.Before(time.Unix(h.Start, 0)) })
 		e.takeReplay(h.replay(centralRun{p: *out.central.policy, startup: time.Duration(out.Binding.Lead.StartupDelaySeconds) * time.Second,
 			period: v2DecisionInterval(time.Duration(s.UpdateIntervalSeconds)*time.Second, s.SampleIntervalSeconds), outages: e.outages},
 			a.Spec.Behavior.CentralForecast.ShortageCost))
@@ -459,7 +463,10 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 	a.Status.CentralForecast = out.central.status()
 	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scaleWriteTimeout)
 	defer cancel()
-	return r.Status().Update(wctx, a)
+	if refused := r.Status().Update(wctx, a); err == nil {
+		return refused
+	}
+	return nil // the next decision publishes the old days, and that has time
 }
 
 func (r *PredictiveAutoscalerReconciler) fetchCentralHistory(ctx context.Context, key string, b v2Binding, recipe string) (*centralHistory, error) {

@@ -271,8 +271,8 @@ current generation, and a calculated replica count. The Deployment does not chan
   for yesterday and today as the operator compared them itself: they can keep a forecast out, never let one in. `outages` says
   when the operator saw a quarter of the pods or more out of service. `centralForecast.history.summary` says in one sentence
   what the forecast would have done on all recorded days: on how many it would have been allowed, the shortage without and
-  with it, the replica-time it would have added, and from which `shortageCost` it would have paid. It appears one decision
-  after the first forecast, also in Recommend mode, and is renewed once a day: with
+  with it, the replica-time it would have added, and from which `shortageCost` it would have paid. It appears right after the
+  decision with the first forecast, also in Recommend mode, and is renewed once a day: with
   `behavior.startup.fallbackDelaySeconds` set, about two minutes after you create the autoscaler
   ([what it needs and what it assumes](configuration.md#evidence-from-the-recorded-demand)):
   `kubectl -n shop get pa web-pa -o jsonpath='{.status.centralForecast.history.summary}'`

@@ -8,10 +8,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
 
 // What the operator sees itself: the forecasts that really came, in its own comparison, which can only keep the forecast out, and the outages of the
-// target. And that a restart or a wrong clock changes no verdict.
+// target. And that a restart changes no verdict, and a wrong clock only one whose recording ends after the time that it shows.
 
 // verdictClock lets a minute go by, in which somebody sets the clock by so much. The monotonic reading of the clock knows nothing of that.
 func verdictClock(v *evidenceRun, by time.Duration) {
@@ -394,7 +396,7 @@ func TestRestartsDoNotMakeTheForecastLookCheaper(t *testing.T) {
 // clock is right again the verdict is the one from before, for another process, too. It is otherwise when the clock shows a time before the end of the
 // last recording. Then either that replay was made on a wrong clock or this look is, and nobody knows which. So there is no verdict, and the replay is
 // forgotten for good. The recording is asked for with the next forecast.
-func TestAWrongClockTakesNothingFromTheVerdict(t *testing.T) {
+func TestAWrongClockTakesTheVerdictOnlyBeforeTheEndOfItsRecording(t *testing.T) {
 	const hour, benefit, collecting = time.Hour, "NetBenefit", "EvidenceCollecting"
 	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	recorded := noon.Add(3*time.Minute - 12*hour) // the end of the recording: the first look is at 12:02
@@ -437,6 +439,38 @@ func TestAWrongClockTakesNothingFromTheVerdict(t *testing.T) {
 					!reflect.DeepEqual(after.History, want.History) || !reflect.DeepEqual(after.Outages, want.Outages) {
 					t.Errorf("after %d looks on a clock that was wrong by %s, restart %v: %+v, before %+v", looks, by, restart, after, before)
 				}
+			}
+		}
+	}
+}
+
+// The API server refuses the status of some looks in a row, whatever they were about. What the operator found at them is in the next status all the same, as
+// if all of them had been published.
+func TestAStatusThatWasRefusedLosesNothing(t *testing.T) {
+	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	run := func(from, until int) (looks int, last *autoscalerv1alpha1.CentralForecastStatus) {
+		v := newEvidenceRun(noon, 120)
+		decide := func(outage bool) func() { return func() { v.decide(f64(1200), f64(50), outage) } }
+		for i, look := range []func(){decide(false), func() { v.evidence().know(noon, goodDays(noon, 600, 60000)); decide(false)() }, decide(true), decide(false),
+			func() { v.query += "_again"; decide(true)() }, decide(false), func() { v.idle(true) }, func() { v.idle(false) },
+			func() { v.p.Max++; decide(false)() }, decide(true), decide(false), decide(false)} {
+			before := v.a.Status.CentralForecast
+			if look(); i >= from && i < until {
+				v.a.Status.CentralForecast = before
+			}
+			v.now = v.now.Add(time.Minute)
+			looks = i + 1
+		}
+		return looks, v.a.Status.CentralForecast
+	}
+	looks, want := run(0, 0)
+	if len(want.Outages) != 2 || len(want.Live) != 1 || want.Live[0].MeasuredSeconds != 60 {
+		t.Fatalf("setup: %+v", want)
+	}
+	for from := range looks - 1 {
+		for until := from + 1; until < looks; until++ {
+			if _, got := run(from, until); !reflect.DeepEqual(got, want) {
+				t.Errorf("the status of the looks %d to %d was refused: %+v, want %+v", from, until-1, got, want)
 			}
 		}
 	}

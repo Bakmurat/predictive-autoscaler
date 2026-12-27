@@ -419,7 +419,7 @@ func (f *v2Fixture) minute(t *testing.T, m int) *autoscalerv1alpha1.CentralForec
 }
 
 // evidenceRun decides as Reconcile does with the central forecast, without a cluster: every decision publishes the evidence,
-// and a restart keeps only what was published.
+// and a restart keeps only what was published. The recording is never answered when it is asked for: a test gives the evidence its days.
 type evidenceRun struct {
 	r             *PredictiveAutoscalerReconciler
 	a             *autoscalerv1alpha1.PredictiveAutoscaler
@@ -442,8 +442,14 @@ func newEvidenceRun(now time.Time, cost int32) *evidenceRun {
 func (v *evidenceRun) evidence() *centralEvidence { return v.r.central["shop/web"] }
 
 func (v *evidenceRun) publish(c *centralOutcome) *centralOutcome {
-	v.a.Status.CentralForecast = c.evidence.status(c.Use, c.Reason, c.Detail)
+	v.a.Status.CentralForecast = c.status()
 	return c
+}
+
+// noAnswer is what follows a decision when the recording was asked for (or not) and there is no answer: the days are back in the status.
+func (v *evidenceRun) noAnswer(c *centralOutcome) *centralOutcome {
+	c.asking = false
+	return v.publish(c)
 }
 
 // pods are the target's, all of them Ready, or in an outage half of them.
@@ -466,7 +472,7 @@ func (v *evidenceRun) decide(rpm, central *float64, outage bool) *centralOutcome
 		out.Err = errNoYesterday
 	}
 	v.a.Status.MetricSource = &autoscalerv1alpha1.MetricSourceStatus{TargetUID: v.target, SHA256: v.query, Query: v.query}
-	return v.publish(v.r.runCentral("shop/web", v.a, out, v.target, v.p, v.pods(outage), rpm))
+	return v.noAnswer(v.publish(v.r.runCentral("shop/web", v.a, out, v.target, v.p, v.pods(outage), rpm)))
 }
 
 // errNoYesterday is what the forecasting service answers for a minute of which the day before has no data. When these data come later, the

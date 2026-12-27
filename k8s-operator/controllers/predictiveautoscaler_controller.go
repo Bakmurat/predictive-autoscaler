@@ -211,6 +211,14 @@ func (r *PredictiveAutoscalerReconciler) reader() client.Reader {
 	return r.Client
 }
 
+// stored is the autoscaler as the API server has it. It is read into an empty one: a client leaves in the object what the answer does not name.
+func (r *PredictiveAutoscalerReconciler) stored(ctx context.Context, key client.ObjectKey) (a autoscalerv1alpha1.PredictiveAutoscaler, err error) {
+	ctx, cancel := context.WithTimeout(ctx, identityGuardTimeout)
+	defer cancel()
+	err = r.reader().Get(ctx, key, &a)
+	return a, err
+}
+
 // identityGuard re-reads, uncached, the autoscaler and its target immediately before a write: the write is refused
 // when the autoscaler was deleted or changed (UID, generation, mode no longer Active) or the target was replaced.
 func (r *PredictiveAutoscalerReconciler) identityGuard(ctx context.Context, pa *autoscalerv1alpha1.PredictiveAutoscaler, dep *appsv1.Deployment) string {
@@ -355,8 +363,16 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, err
 	}
 
-	// Throttle reconciliation to prevent tight loops from status updates
 	key := req.NamespacedName.String()
+	// The evidence for the central forecast goes on from the status, and the cache may be behind that (knowsEvidence).
+	if autoscaler.Spec.CentralForecast() != nil && !r.knowsEvidence(key, &autoscaler) {
+		var err error
+		if autoscaler, err = r.stored(ctx, req.NamespacedName); err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+	}
+
+	// Throttle reconciliation to prevent tight loops from status updates
 	// A failed /scale write comes first: nothing runs before its retry is due, also not the reconcile that the failure's
 	// own status update triggers, and the retry does not wait for the next interval or grid origin.
 	if due, failed := r.writeRetryAt[key]; failed {
@@ -1808,7 +1824,8 @@ const failedWriteRetry = 15 * time.Second
 var errWriteNotAllowed = stderrors.New("write not allowed")
 
 // scaleWriteTimeout bounds the fresh Scale read, the final authorization and the /scale update together, and after them the status
-// write of a failed reconcile: there is one for every retry, and one worker for all autoscalers.
+// write of a failed reconcile, for there is one for every retry, and the one after the recorded demand (seedCentral): there is one
+// worker for all autoscalers.
 var scaleWriteTimeout = 10 * time.Second
 
 // freshScale reads the Deployment's /scale subresource and accepts it only for the same object (UID) at the replica

@@ -483,7 +483,8 @@ minute) when a v2 forecast was used.
 interval, starting one second after its origin, however long the one before took. Only an operator process's first
 decision for an autoscaler can start in the middle of an interval. With `C` = 120 on the 60-second grid that may be an
 odd minute; all later decisions are in even ones. A reconcile triggered in between (a status update, a watch event)
-decides nothing and keeps that start. Only a write that failed, or that a last check stopped, is decided again sooner.
+decides nothing and keeps that start. Only a write that failed, or that a last check stopped, is decided again sooner, and
+so is a decision after which the replayed evidence could not be published.
 When the operator's clock is set back, the next reconcile decides at once: it does not wait until the old time is
 reached again.
 
@@ -543,12 +544,13 @@ coverage trust does not apply to the central value. It has evidence of its own:
 - **The evidence is in the status**, so it survives a restart of the operator, a pause of the target, a time without a
   lead, an invalid query and `prediction.enabled: false`. No restart brings back a verdict that a replay has replaced:
   the old days leave the status before the operator asks for the recording, and the new ones are there right after the
-  answer. A change of the target, the query, the forecast settings, `behavior.startup`, the decision interval or any
-  policy field drops the days, and the recorded demand is replayed for the new settings with the next forecast. Only the
-  outages stay. A lead that grows with a slow start and comes back drops nothing, and neither does a change of
-  `shortageCost`: the same days are judged at the new price. When `behavior.centralForecast` is removed, everything is
-  forgotten, the outages too. So it is when the autoscaler is deleted and created again under its name, unless a backup
-  restores its status with it.
+  answer. An operator that ends in the seconds between the two leaves none: the next one asks for the recording with its
+  first forecast, and uses no forecast until it has the answer. A change of the target, the query, the forecast
+  settings, `behavior.startup`, the decision interval or any policy field drops the days, and the recorded demand is
+  replayed for the new settings with the next forecast. Only the outages stay. A lead that grows with a slow start and
+  comes back drops nothing, and neither does a change of `shortageCost`: the same days are judged at the new price. When
+  `behavior.centralForecast` is removed, everything is forgotten, the outages too. So it is when the autoscaler is
+  deleted and created again under its name, unless a backup restores its status with it.
 - **The measured start times do not survive a restart.** A new operator process, and a new pod template, use
   `behavior.startup.fallbackDelaySeconds` until 20 starts were measured within seven days, for the lead and for the virtual
   pods of all days that are replayed meanwhile. So keep it close to what your pods take. The longer the virtual pods take,
@@ -572,8 +574,8 @@ service returns the recorded rates and, for every past grid step, the central fo
 past forecast reads a later sample, and time without a recorded rate is not compared.
 
 Four complete UTC days before today are enough: three days of evidence and the day before them, because the first day has
-no yesterday to forecast from. With eight or more the whole week counts. The evidence is there one decision after the first
-forecast arrived.
+no yesterday to forecast from. With eight or more the whole week counts. The evidence is there right after the decision with
+the first forecast, and the next decision goes by it.
 
 **Every replay begins anew.** It goes through the last `prediction.historyDays` days, from the first midnight UTC in them,
 with forecasts from the second one on. Its seven complete days before today are the evidence. Nothing is kept from the
@@ -613,15 +615,19 @@ forecast cost in that time is known only as far as the low rate shows it. For yo
   than about sixteen a day that is less than three days, and there is no evidence any more.
 
 **When it asks.** With the first forecast, after a change of the settings, once every UTC day (from 00:05 on, later with a
-longer `prediction.settlementSeconds`) and for a new `shortageCost`. It asks after a decision was applied and published, or
-its write has failed, so that decision never waits for it, and within a
+longer `prediction.settlementSeconds`), for a new `shortageCost`, and after somebody set the operator's clock. It asks after
+a decision was applied and published, or its write has failed, so that decision never waits for it, and within a
 [wait allowance](#waiting-for-the-forecasting-service-and-the-metrics-backend) of its own, so it uses up no time that
 forecasts need. After a failure it asks again ten minutes later, after further failures 20, 40 and 80 minutes later, and
 then every two hours. It waits while a pod has been starting for longer than the startup budget: the lead then plans with
-the age of that pod, which says nothing about the past days. When a clock that was ahead is put back to a time before the
-end of the last replay, that replay is forgotten, for it may be about a day that has not begun, and the operator asks again
-at once. The metrics store does not notice a replay: the service has these days
-[in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
+the age of that pod, which says nothing about the past days. The metrics store does not notice a replay: the service has
+these days [in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
+
+**After a wrong clock.** A replay on a clock that was ahead may have taken a day for complete that was not over. So it is
+made once more after somebody set the clock, and until then its verdict holds. But when the operator's clock shows a time
+before the end of the last replay, because it was ahead then or is behind now, that replay is forgotten at once, for it may
+be about a day that has not begun. The operator asks again with the next forecast, whatever failed before, and until it has
+the answer the reason is `EvidenceCollecting` and the message names the clock.
 
 **What stays unknown, and what this cannot see:**
 
@@ -639,6 +645,12 @@ at once. The metrics store does not notice a replay: the service has these days
   out on the next day.
 - **What the operator watched itself is forgotten** with other settings, and can be when its clock shows another date for
   two decisions in a row. A forecast that only this kept out is in again then.
+- **While the clocks of the whole cluster and of the metrics store are wrong together, the store records the demand at wrong
+  times**, and nothing in it shows that. A day can then lack some of its hours, or have hours of another one, and count all
+  the same. An operator that is started only after the clocks were put right, or restarted before it has asked again, may not
+  notice that they were wrong: a replay that was made on them then stays until the next one is due.
+- **An outage that the operator sees while its clock is days ahead** is listed up to that date, for eight days at most. When
+  these days come they are not known, and the forecast stays out.
 
 **What it needs.**
 

@@ -625,7 +625,8 @@ spec:
                   days:
                     description: |-
                       Days are the complete UTC days of the week before the last replay, oldest first, as that replay of the recorded demand shows
-                      them. The verdict is formed from them.
+                      them. The verdict is formed from them. Days and history are missing while the operator asks for the recording, for some
+                      seconds a day.
                     items:
                       description: |-
                         CentralForecastDay is one UTC day of the comparison of the policy with the forecast and the one without it, in replica-seconds. A complete
@@ -677,7 +678,7 @@ spec:
                   history:
                     description: |-
                       History is the report of the last replay: what the forecast would have done on the recorded days, used only on those that the
-                      verdict allows. Absent until the first replay.
+                      verdict allows. Absent until the first replay, and whenever days is.
                     properties:
                       days:
                         description: Days holds the replayed UTC days, oldest first,

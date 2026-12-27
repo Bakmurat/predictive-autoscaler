@@ -91,7 +91,8 @@ type CentralForecastStatus struct {
 	// changes nothing. Empty before the first usable lead: nothing is replayed yet.
 	Basis string `json:"basis"`
 	// Days are the complete UTC days of the week before the last replay, oldest first, as that replay of the recorded demand shows
-	// them. The verdict is formed from them.
+	// them. The verdict is formed from them. Days and history are missing while the operator asks for the recording, for some
+	// seconds a day.
 	// +optional
 	// +listType=map
 	// +listMapKey=date
@@ -135,7 +136,7 @@ type CentralForecastStatus struct {
 	// +optional
 	VirtualReplicasWithForecast int32 `json:"virtualReplicasWithForecast,omitempty"`
 	// History is the report of the last replay: what the forecast would have done on the recorded days, used only on those that the
-	// verdict allows. Absent until the first replay.
+	// verdict allows. Absent until the first replay, and whenever days is.
 	// +optional
 	History *CentralForecastHistory `json:"history,omitempty"`
 }
