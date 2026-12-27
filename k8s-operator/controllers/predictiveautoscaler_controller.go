@@ -1041,9 +1041,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		notAllowed: notAllowed,
 	}); err != nil {
 		log.Error(err, "Failed to update status")
+	} else if err := r.seedCentral(ctx, key, &autoscaler, v2out); err != nil {
+		log.Error(err, "Failed to publish the evidence for the central forecast; the next decision comes soon and publishes it")
+		retrySoon = true
 	}
-
-	r.seedCentral(ctx, key, &autoscaler, v2out)
 
 	if retrySoon {
 		delete(r.lastReconcileMap, key)
@@ -1796,7 +1797,7 @@ func (r *PredictiveAutoscalerReconciler) getPredictionObserved(
 // from.
 var errStaleDecision = stderrors.New("stale decision")
 
-// staleDecisionRetry is how soon a reconcile follows a write aborted by a stale decision.
+// staleDecisionRetry is how soon a reconcile follows a write aborted by a stale decision, or a replay that was not published.
 const staleDecisionRetry = 5 * time.Second
 
 // failedWriteRetry is the time between a failed /scale write and the reconcile that decides again and may write: soon,
@@ -2270,7 +2271,9 @@ func (r *PredictiveAutoscalerReconciler) retryFailedWrite(ctx context.Context, k
 	}
 	r.writeRetryAt[key] = r.now().Add(failedWriteRetry)
 	res, err := r.updateStatusWithError(ctx, a, "ScalingError", writeErr.Error(), central)
-	r.seedCentral(ctx, key, a, v2)
+	if err == nil {
+		err = r.seedCentral(ctx, key, a, v2)
+	}
 	if err == nil {
 		res.RequeueAfter = failedWriteRetry
 	}

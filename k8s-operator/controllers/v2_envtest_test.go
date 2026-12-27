@@ -242,7 +242,7 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	now = time.Date(2026, 12, 25, 0, 1, 0, 0, time.UTC)
 	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
 	e := &centralEvidence{basis: "b", fleets: shadowPair{without: newShadowFleet(now, 1), with: newShadowFleet(now, 2)}}
-	e.know(now, goodDays(now, 1, 1))
+	e.know(now.Add(-time.Hour), goodDays(now, 1, 1))
 	step := func(minutes int, pods podCount) {
 		now = now.Add(time.Duration(minutes) * time.Minute)
 		e.step(r, policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, pods, f64(1200), f64(20))

@@ -540,13 +540,15 @@ coverage trust does not apply to the central value. It has evidence of its own:
   is invalid, or forecasting is switched off) and `CadenceTooSlow` (decisions more than 150 seconds apart). The ledger has `v2.central`.
   While evidence is collected, the message lists how much of each of the last three days was measured and which of them
   lacked forecasts. It also says when only yesterday is not known, or when it was yesterday alone that lost.
-- **The evidence is in the status**, so it survives a restart of the operator, a pause of the target, a time without a lead,
-  an invalid query and `prediction.enabled: false`. A change of the target, the query, the forecast settings,
-  `behavior.startup`, the decision interval or any policy field drops the days, and the recorded demand is replayed for the
-  new settings with the next forecast. Only the outages stay. A lead that grows with a slow start and comes back drops
-  nothing, and neither does a change of `shortageCost`: the same days are judged at the new price. When
-  `behavior.centralForecast` is removed, everything is forgotten, the outages too. So it is when the autoscaler is deleted
-  and created again under its name, unless a backup restores its status with it.
+- **The evidence is in the status**, so it survives a restart of the operator, a pause of the target, a time without a
+  lead, an invalid query and `prediction.enabled: false`. No restart brings back a verdict that a replay has replaced:
+  the old days leave the status before the operator asks for the recording, and the new ones are there right after the
+  answer. A change of the target, the query, the forecast settings, `behavior.startup`, the decision interval or any
+  policy field drops the days, and the recorded demand is replayed for the new settings with the next forecast. Only the
+  outages stay. A lead that grows with a slow start and comes back drops nothing, and neither does a change of
+  `shortageCost`: the same days are judged at the new price. When `behavior.centralForecast` is removed, everything is
+  forgotten, the outages too. So it is when the autoscaler is deleted and created again under its name, unless a backup
+  restores its status with it.
 - **The measured start times do not survive a restart.** A new operator process, and a new pod template, use
   `behavior.startup.fallbackDelaySeconds` until 20 starts were measured within seven days, for the lead and for the virtual
   pods of all days that are replayed meanwhile. So keep it close to what your pods take. The longer the virtual pods take,
@@ -616,8 +618,10 @@ its write has failed, so that decision never waits for it, and within a
 [wait allowance](#waiting-for-the-forecasting-service-and-the-metrics-backend) of its own, so it uses up no time that
 forecasts need. After a failure it asks again ten minutes later, after further failures 20, 40 and 80 minutes later, and
 then every two hours. It waits while a pod has been starting for longer than the startup budget: the lead then plans with
-the age of that pod, which says nothing about the past days. The metrics store does not notice a replay: the service has
-these days [in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
+the age of that pod, which says nothing about the past days. When a clock that was ahead is put back to a time before the
+end of the last replay, that replay is forgotten, for it may be about a day that has not begun, and the operator asks again
+at once. The metrics store does not notice a replay: the service has these days
+[in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
 
 **What stays unknown, and what this cannot see:**
 
@@ -709,7 +713,9 @@ centralForecast:
 - **`days[]`** is what the verdict is formed from: `shortageSavedSeconds` (negative: the forecast's fleet was short of
   more), `extraReplicaSeconds` (negative: it needed less), `measuredSeconds`, `forecastSeconds` (the part of them with a
   forecast) and `replicaSeconds` (the replica-time without the forecast), in whole numbers that are rounded against the
-  forecast.
+  forecast. While the operator asks for the recording, for some seconds a day, `days` and `history` are missing. Then the
+  new ones are there, or the old ones again when no answer came. Until the next decision `inUse`, `reason` and `message`
+  still speak of the days before.
 - **`live[]`** is the present day and the one before it, as the operator compared them itself. What it missed is missing
   there, and after a longer interruption older dates stay until it compares again. It lets no forecast in; it only keeps
   one out on the day after a day that lost.

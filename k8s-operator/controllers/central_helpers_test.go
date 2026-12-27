@@ -459,7 +459,7 @@ func (v *evidenceRun) pods(outage bool) podCount {
 
 func (v *evidenceRun) decide(rpm, central *float64, outage bool) *centralOutcome {
 	out := &v2Outcome{published: autoscalerv1alpha1.PredictionStatus{Lead: &autoscalerv1alpha1.PredictionLead{StartupDelaySeconds: v.startup}},
-		Settings: v2Settings{Families: []string{"seasonalNaive"}, HistoryDays: 14}}
+		Settings: v2Settings{Families: []string{"seasonalNaive"}, HistoryDays: 14}, startup: &autoscalerv1alpha1.StartupStatus{}}
 	if central != nil {
 		out.Response = &v2Response{BaseWindowMaxRPS: *central, DecisionOrigin: v.now.Unix(), SampleIntervalSeconds: 3600, LeadSeconds: 1e6}
 	} else {

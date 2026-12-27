@@ -391,18 +391,22 @@ func TestRestartsDoNotMakeTheForecastLookCheaper(t *testing.T) {
 
 // For a while the clock is wrong, by an hour, a day or a year, for one decision, for some, or for half an hour with an invalid query. What the last
 // replay showed stays as it was, and so does an outage from before. A clock that is ahead by so much that the verdict has ended has none. When the
-// clock is right again the verdict is the one from before, for another process, too.
+// clock is right again the verdict is the one from before, for another process, too. It is otherwise when the clock shows a time before the end of the
+// last recording. Then either that replay was made on a wrong clock or this look is, and nobody knows which. So there is no verdict, and the replay is
+// forgotten for good. The recording is asked for with the next forecast.
 func TestAWrongClockTakesNothingFromTheVerdict(t *testing.T) {
 	const hour, benefit, collecting = time.Hour, "NetBenefit", "EvidenceCollecting"
 	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-	for by, wrong := range map[time.Duration]string{-365 * 24 * hour: benefit, -49 * hour: benefit, -hour: benefit, 12 * hour: benefit,
-		13 * hour: collecting, 24 * hour: collecting, 365 * 24 * hour: collecting} {
+	recorded := noon.Add(3*time.Minute - 12*hour) // the end of the recording: the first look is at 12:02
+	for by, wrong := range map[time.Duration]string{-365 * 24 * hour: collecting, -49 * hour: collecting, -12 * hour: collecting,
+		-12*hour + time.Minute: benefit, -hour: benefit, 12 * hour: benefit, 13 * hour: collecting, 24 * hour: collecting, 365 * 24 * hour: collecting} {
 		for _, looks := range []int{0, 1, 5} { // decisions on that clock; 0: thirty reconciles with an invalid query
 			for _, restart := range []bool{false, true} {
 				v := newEvidenceRun(withMonotonic(noon, 0), 120)
 				decide := func() { v.decide(f64(1200), f64(50), false) }
 				decide()
-				v.evidence().know(v.now, goodDays(v.now, 600, 60000))
+				v.evidence().know(recorded, goodDays(v.now, 600, 60000))
+				v.evidence().asked = noon.Add(5*time.Minute - 12*hour)
 				v.evidence().outages = timeSpans{{noon.Add(-20 * hour), noon.Add(-19 * hour)}}
 				v.now = v.now.Add(time.Minute)
 				decide()
@@ -423,8 +427,14 @@ func TestAWrongClockTakesNothingFromTheVerdict(t *testing.T) {
 				}
 				verdictClock(v, -by)
 				decide()
-				if after := v.a.Status.CentralForecast; !after.InUse || !reflect.DeepEqual(after.Days, before.Days) ||
-					!reflect.DeepEqual(after.History, before.History) || !reflect.DeepEqual(after.Outages, before.Outages) {
+				want := *before
+				if by <= -12*hour {
+					if want.InUse, want.Days, want.History = false, nil, nil; !v.evidence().asked.IsZero() {
+						t.Errorf("after %d looks on a clock that was wrong by %s, restart %v: the next request waits", looks, by, restart)
+					}
+				}
+				if after := v.a.Status.CentralForecast; after.InUse != want.InUse || !reflect.DeepEqual(after.Days, want.Days) ||
+					!reflect.DeepEqual(after.History, want.History) || !reflect.DeepEqual(after.Outages, want.Outages) {
 					t.Errorf("after %d looks on a clock that was wrong by %s, restart %v: %+v, before %+v", looks, by, restart, after, before)
 				}
 			}
