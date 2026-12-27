@@ -42,7 +42,10 @@ gives the same state before and after compaction; per-epoch aggregate counts and
 are kept. Uncovered or still-open old issuances stay. Keys below the retention horizon are retired: committing one is
 refused (RetiredKey, and a trigger), so a removed issuance ID can never be reissued with other bytes.
 
-One writer process per file (Recreate, one replica): two independent writers sharing a volume are not supported.
+One writer process per file (Recreate, one replica): two independent writers sharing a volume are not supported. So what
+a request asks for every minute is not looked for in the whole retention: the store remembers where the open issuances of
+an epoch begin (_settled) and which one is its newest (_newest). Otherwise a request would cost more every day until the
+retention is full. Both are only in memory, and found again by one look at the whole epoch.
 """
 
 from __future__ import annotations
@@ -70,6 +73,7 @@ WAL_LIMIT_BYTES = 64 << 20
 OBSERVATION_ROW_BYTES = 128               # the quota check's size of a stored sample besides its series name
 RECORD_SLACK_BYTES = 8 << 10              # ... and of any write besides its payload: columns, indexes, page rounding
 CHECKPOINTS_KEPT = 3
+FEW_ISSUANCES = 1000                      # so many of the newest issuances of all epochs are read faster than one epoch's index
 CORRECTIONS_KEPT = 100_000                # about 17 MiB
 OUTCOME_STATUSES = ("scored", "unscorable")
 MAX_MODELS = 3                            # naive, statistical, optional LSTM: one chosen variant per family
@@ -300,6 +304,8 @@ class ForecastStore:
             raise StoreUnavailable(f"cannot open the journal: {e}") from e
 
     def _open(self, store_id: Optional[str], create: bool = True) -> None:
+        self._settled: Dict[Tuple[str, str], int] = {}       # (epoch, model): every issuance whose window ended by then has its outcome
+        self._newest: Dict[str, Tuple[int, int]] = {}        # epoch: (decision origin, seq) of the issuance with the newest origin
         with self._guard("open"):
             db = self._db
             fresh = db.execute("SELECT count(*) FROM sqlite_master").fetchone()[0] == 0
@@ -545,13 +551,18 @@ class ForecastStore:
             self._refuse_retired(key)
             self._check_quota(len(bundle) + RECORD_SLACK_BYTES)
             now = self.clock.now_ms()
+            for m in expected:                             # a window that ended long ago is open again, if this one is late
+                epoch = (key.evidence_key, m)
+                self._settled[epoch] = min(self._settled.get(epoch, -1), key.window_end - 1)
             with self._tx():
-                self._db.execute(
+                seq = self._db.execute(
                     "INSERT INTO issuances (issuance_id, key_sha256, evidence_key, decision_origin, window_start, "
                     "window_end, settings_sha256, bundle, bundle_sha256, models, committed_at_ms) "
                     "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                     (iid, key.sha256, key.evidence_key, key.decision_origin, key.window_start, key.window_end,
-                     key.settings_sha256, bundle, sha256_hex(bundle), canonical_json(list(expected)).decode(), now))
+                     key.settings_sha256, bundle, sha256_hex(bundle), canonical_json(list(expected)).decode(), now)).lastrowid
+            if key.evidence_key in self._newest:
+                self._newest[key.evidence_key] = max(self._newest[key.evidence_key], (key.decision_origin, seq))
             return self.get_issuance(key), True
 
     def get_or_issue(self, key: IssuanceKey, build: Callable[[str], Mapping], *, models) -> Tuple[Issuance, bool]:
@@ -597,26 +608,39 @@ class ForecastStore:
         """Issuances of an epoch with no terminal outcome for `model` whose window ended by the given time,
         in window-end order (the order outcomes are processed in)."""
         with self._lock, self._guard("read open issuances"):
+            settled = self._settled.get((evidence_key, model), -1)
             rows = self._db.execute(
                 f"SELECT {', '.join('i.' + c.strip() for c in self._ISSUANCE_COLS.split(','))} FROM issuances i "
-                "WHERE i.evidence_key = ? AND i.window_end <= ? AND NOT EXISTS "
+                "WHERE i.evidence_key = ? AND i.window_end > ? AND i.window_end <= ? AND instr(i.models, ?) AND NOT EXISTS "
                 "(SELECT 1 FROM outcomes o WHERE o.issuance_id = i.issuance_id AND o.model = ?) "
-                "ORDER BY i.window_end, i.seq", (evidence_key, window_end_at_most, model)).fetchall()
-            return [i for i in map(self._row_to_issuance, rows) if model in i.models]
+                "ORDER BY i.window_end, i.seq",
+                (evidence_key, settled, window_end_at_most, json.dumps(model), model)).fetchall()
+            found = [self._row_to_issuance(r) for r in rows]
+            self._settled[(evidence_key, model)] = found[0].key.window_end - 1 if found else window_end_at_most
+            return found
 
     def latest_issuance(self, evidence_key: str) -> Optional[Issuance]:
         """The epoch's committed issuance with the newest decision origin: its newest forecast, whichever request
         committed it and in whatever order requests finish."""
         with self._lock, self._guard("read issuance"):
-            row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE evidence_key = ? "
-                                   "ORDER BY decision_origin DESC, seq DESC LIMIT 1", (evidence_key,)).fetchone()
-        return None if row is None else self._row_to_issuance(row)
+            _, seq = self._newest.get(evidence_key, (0, 0))
+            row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE seq = ?", (seq,)).fetchone()
+            if row is None:                                # not looked for yet, or retired
+                row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE evidence_key = ? "
+                                       "ORDER BY decision_origin DESC, seq DESC LIMIT 1", (evidence_key,)).fetchone()
+            if row is None:
+                return None
+            newest = self._row_to_issuance(row)
+            self._newest[evidence_key] = (newest.key.decision_origin, newest.seq)
+        return newest
 
     def issuances_after(self, evidence_key: str, after_seq: int) -> List[Issuance]:
         """An epoch's issuances committed after `after_seq`, in commit order (for exactly-once folding)."""
         with self._lock, self._guard("read issuances"):
-            rows = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE evidence_key = ? AND seq > ? "
-                                    "ORDER BY seq", (evidence_key, after_seq)).fetchall()
+            newest = self._db.execute("SELECT max(seq) FROM issuances").fetchone()[0] or 0
+            by_seq = "+" if newest - after_seq <= FEW_ISSUANCES else ""        # the + keeps SQLite from the epoch's index
+            rows = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE {by_seq}evidence_key = ? AND "
+                                    "seq > ? ORDER BY seq", (evidence_key, after_seq)).fetchall()
             return [self._row_to_issuance(r) for r in rows]
 
     def issuance_seqs(self, evidence_key: str, origin_lo: int, origin_hi: int) -> Dict[int, int]:
@@ -805,8 +829,10 @@ class ForecastStore:
             with self._tx():
                 # Raise the horizon first: the delete triggers admit only rows below it, and keys below it are retired.
                 self._db.execute("UPDATE meta SET value = ? WHERE key = 'retention_horizon'", (str(horizon),))
-                gone = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE window_end < ? "
-                                        "ORDER BY seq", (horizon,)).fetchall()
+                # Epoch by epoch, series by series: by the index, or every compaction would read the whole journal.
+                gone = [row for ek in covered for row in self._db.execute(
+                    f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE evidence_key = ? AND window_end < ? ORDER BY seq",
+                    (ek, horizon)).fetchall()]
                 epochs: Dict[str, List] = {}
                 kept = 0
                 for row in gone:
@@ -838,8 +864,12 @@ class ForecastStore:
                     self._db.execute("INSERT OR REPLACE INTO retention (evidence_key, through_window_end, issued, "
                                      "scored, unscorable, digest) VALUES (?,?,?,?,?,?)",
                                      (ek, horizon, issued, scored, unscorable, digest))
-                n_obs = self._db.execute("DELETE FROM observations WHERE event_time < ?",
-                                         (horizon - self._obs_extra,)).rowcount
+                n_obs, series = 0, self._db.execute("SELECT min(series) FROM observations").fetchone()[0]
+                while series is not None:
+                    n_obs += self._db.execute("DELETE FROM observations WHERE series = ? AND event_time < ?",
+                                              (series, horizon - self._obs_extra)).rowcount
+                    series = self._db.execute("SELECT min(series) FROM observations WHERE series > ?",
+                                              (series,)).fetchone()[0]
                 self._db.execute("DELETE FROM observation_corrections WHERE seq IN (SELECT seq FROM "
                                  "observation_corrections WHERE event_time < ? OR seq <= (SELECT max(seq) FROM "
                                  "observation_corrections) - ? ORDER BY seq LIMIT ?)",
