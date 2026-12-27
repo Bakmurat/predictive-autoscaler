@@ -239,7 +239,7 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		t.Fatalf("status.centralForecast without a lead: %+v", st)
 	}
 
-	now = time.Date(2026, 12, 25, 0, 1, 0, 0, time.UTC)
+	now = time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
 	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
 	e := &centralEvidence{basis: "b", fleets: shadowPair{without: newShadowFleet(now, 1), with: newShadowFleet(now, 2)}}
 	e.know(now.Add(-time.Hour), goodDays(now, 1, 1))
@@ -247,7 +247,7 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		now = now.Add(time.Duration(minutes) * time.Minute)
 		e.step(r, policyParams{Min: 1, Max: 12, CapacityRPM: 600}, 0, pods, f64(1200), f64(20))
 	}
-	for _, minutes := range []int{0, 1, 1, -5, 1, 1, 1, 1, 1, 1, 1} {
+	for _, minutes := range []int{0, 1, -3, 1, 1, 1, 1, 1, 1, 1} { // so little back does not take the replay along
 		step(minutes, podCount{ready: 2, current: 2})
 	}
 	step(1, podCount{ready: 1, lost: 1, current: 2})

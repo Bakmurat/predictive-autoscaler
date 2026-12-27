@@ -271,8 +271,8 @@ current generation, and a calculated replica count. The Deployment does not chan
   for yesterday and today as the operator compared them itself: they can keep a forecast out, never let one in. `outages` says
   when the operator saw a quarter of the pods or more out of service. `centralForecast.history.summary` says in one sentence
   what the forecast would have done on all recorded days: on how many it would have been allowed, the shortage without and
-  with it, the replica-time it would have added, and from which `shortageCost` it would have paid. It appears one decision
-  after the first forecast, also in Recommend mode, and is renewed once a day: with
+  with it, the replica-time it would have added, and from which `shortageCost` it would have paid. It appears right after the
+  decision with the first forecast, also in Recommend mode, and is renewed once a day: with
   `behavior.startup.fallbackDelaySeconds` set, about two minutes after you create the autoscaler
   ([what it needs and what it assumes](configuration.md#evidence-from-the-recorded-demand)):
   `kubectl -n shop get pa web-pa -o jsonpath='{.status.centralForecast.history.summary}'`
@@ -834,7 +834,7 @@ The rows about models and trainings are for the default engine. For the `statist
 | `ScalingActive=False`, `Conflict` | An HPA, an unpaused KEDA ScaledObject or another Active autoscaler targets the Deployment. | Remove or pause it (see `status.conflicts`). |
 | `ScalingActive=False`, `CheckFailed` | The coexistence check failed: permissions, API discovery, a timeout. | Read the condition message and the operator log; check the operator's RBAC. |
 | `ScalingActive=False`, `TargetNotAllowed` | The install limits replica writes to reviewed Deployments (`operator.writeAllowlist`), and this target is not listed or was deleted and created again (its UID changed). The message says which. | Decisions are still computed and published; nothing is written. Review the Deployment, then set its current UID in `operator.writeAllowlist` and upgrade the release. See [helm.md](helm.md). |
-| `ScalingActive=False`, `GuardAborted` now and then | The autoscaler or the Deployment changed between the decision and the write. | Normal; a fresh reconcile follows within seconds. Frequent aborts mean another writer is changing the replica count. |
+| `ScalingActive=False`, `GuardAborted` now and then | The autoscaler or the Deployment changed between the decision and the write. | Normal; it is decided again within seconds, or with the next decision when the autoscaler or the Deployment itself was changed. Frequent aborts mean another writer is changing the replica count. |
 | `ScalingActive=False`, `CapacityMissing` | No per-replica capacity is configured, so the count is held. | Set `capacityPerReplica` (see above). |
 | `ScalingActive=False`, `TelemetryHold` | The request rate cannot be measured, so the count is held. | Fix the telemetry (see above). |
 | `ScalingActive=False`, `BoundsEnforced` | Nothing could be measured or calculated, and the replica count was outside `[minReplicas, maxReplicas]`: it was raised to `minReplicas`, or is being lowered to `maxReplicas` through the scale-down holds. | Fix the telemetry or the capacity; the message says whether a write happened. |

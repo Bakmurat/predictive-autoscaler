@@ -47,8 +47,9 @@ sync and the workload flaps between their answers.
   hand-over, step by step: [Coming from an HPA or KEDA](predictive-scaling.md#8-coming-from-an-hpa-or-keda).
 - **Last-moment guard:** immediately before a write, the operator re-reads the PredictiveAutoscaler and the Deployment
   (uncached). It aborts the write if the PredictiveAutoscaler was deleted, re-created, edited (a new generation) or
-  switched out of `Active`, or if the Deployment was replaced. The abort is recorded as `action: guard_abort` and shown as
-  `ScalingActive=False` with reason `GuardAborted`.
+  switched out of `Active`, if another operator process has decided for it meanwhile (noticed with
+  `behavior.centralForecast`), or if the Deployment was replaced. The abort is recorded as `action: guard_abort` and shown
+  as `ScalingActive=False` with reason `GuardAborted`.
 - **Same namespace only:** `targetDeployment.namespace` must equal the PredictiveAutoscaler's namespace. Otherwise the
   status shows `Ready=False` with reason `CrossNamespaceTarget`, and nothing is written.
 - **Limits:**

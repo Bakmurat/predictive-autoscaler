@@ -211,8 +211,17 @@ func (r *PredictiveAutoscalerReconciler) reader() client.Reader {
 	return r.Client
 }
 
+// stored is the autoscaler as the API server has it. It is read into an empty one: a client leaves in the object what the answer does not name.
+func (r *PredictiveAutoscalerReconciler) stored(ctx context.Context, key client.ObjectKey) (a autoscalerv1alpha1.PredictiveAutoscaler, err error) {
+	ctx, cancel := context.WithTimeout(ctx, identityGuardTimeout)
+	defer cancel()
+	err = r.reader().Get(ctx, key, &a)
+	return a, err
+}
+
 // identityGuard re-reads, uncached, the autoscaler and its target immediately before a write: the write is refused
-// when the autoscaler was deleted or changed (UID, generation, mode no longer Active) or the target was replaced.
+// when the autoscaler was deleted or changed (UID, generation, mode no longer Active), when the published evidence for the
+// central forecast is not the one that this decision goes on from (knowsEvidence), or when the target was replaced.
 func (r *PredictiveAutoscalerReconciler) identityGuard(ctx context.Context, pa *autoscalerv1alpha1.PredictiveAutoscaler, dep *appsv1.Deployment) string {
 	ctx, cancel := context.WithTimeout(ctx, identityGuardTimeout)
 	defer cancel()
@@ -222,6 +231,9 @@ func (r *PredictiveAutoscalerReconciler) identityGuard(ctx context.Context, pa *
 	}
 	if fresh.UID != pa.UID || fresh.Generation != pa.Generation || fresh.Spec.EffectiveMode() != autoscalerv1alpha1.ModeActive {
 		return "the autoscaler changed during the reconcile"
+	}
+	if key := client.ObjectKeyFromObject(pa).String(); r.central[key] != nil && !r.knowsEvidence(key, &fresh) {
+		return "the evidence in the status changed during the reconcile"
 	}
 	var target appsv1.Deployment
 	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &target); err != nil {
@@ -355,8 +367,19 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		return ctrl.Result{}, err
 	}
 
-	// Throttle reconciliation to prevent tight loops from status updates
 	key := req.NamespacedName.String()
+	// The evidence for the central forecast goes on from the status (knowsEvidence), so nothing is decided by a cache that is behind.
+	if autoscaler.Spec.CentralForecast() != nil {
+		var err error
+		if autoscaler, err = r.stored(ctx, req.NamespacedName); errors.IsNotFound(err) {
+			return ctrl.Result{}, nil
+		} else if err != nil { // the queue's own back-off would grow for as long as this fails, and hold the decisions for as long after it
+			log.Error(err, "Failed to read the autoscaler past the cache; nothing is decided before that")
+			return ctrl.Result{RequeueAfter: staleDecisionRetry}, nil
+		}
+	}
+
+	// Throttle reconciliation to prevent tight loops from status updates
 	// A failed /scale write comes first: nothing runs before its retry is due, also not the reconcile that the failure's
 	// own status update triggers, and the retry does not wait for the next interval or grid origin.
 	if due, failed := r.writeRetryAt[key]; failed {
@@ -493,7 +516,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		ObservedGeneration: autoscaler.Generation, TargetUID: string(deployment.UID), Contract: metricContract}
 	if old := autoscaler.Status.MetricSource; old == nil || *old != *wantSource {
 		autoscaler.Status.MetricSource = wantSource
-		if err := r.Status().Update(ctx, &autoscaler); err != nil {
+		if err := r.writeStatus(ctx, &autoscaler, nil); err != nil {
 			log.Error(err, "Failed to publish the compiled metric query; not forecasting before it is published")
 			delete(r.lastReconcileMap, key)
 			return ctrl.Result{}, err
@@ -1797,7 +1820,8 @@ func (r *PredictiveAutoscalerReconciler) getPredictionObserved(
 // from.
 var errStaleDecision = stderrors.New("stale decision")
 
-// staleDecisionRetry is how soon a reconcile follows a write aborted by a stale decision, or a replay that was not published.
+// staleDecisionRetry is how soon a reconcile follows a write aborted by a stale decision, a replay that was not published, or an
+// autoscaler that could not be read past the cache.
 const staleDecisionRetry = 5 * time.Second
 
 // failedWriteRetry is the time between a failed /scale write and the reconcile that decides again and may write: soon,
@@ -1807,9 +1831,21 @@ const failedWriteRetry = 15 * time.Second
 // errWriteNotAllowed marks a write refused by the write allowlist at the write itself.
 var errWriteNotAllowed = stderrors.New("write not allowed")
 
-// scaleWriteTimeout bounds the fresh Scale read, the final authorization and the /scale update together, and after them the status
-// write of a failed reconcile: there is one for every retry, and one worker for all autoscalers.
+// scaleWriteTimeout bounds the fresh Scale read, the final authorization and the /scale update together, and every status write:
+// there is one worker for all autoscalers.
 var scaleWriteTimeout = 10 * time.Second
+
+// writeStatus publishes the status, within scaleWriteTimeout. The evidence in it (nil: as it was read) notes that, also when only the answer is lost.
+func (r *PredictiveAutoscalerReconciler) writeStatus(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, central *centralOutcome) error {
+	ctx, cancel := context.WithTimeout(ctx, scaleWriteTimeout)
+	defer cancel()
+	central.sends(a.Status.CentralForecast)
+	err := r.Status().Update(ctx, a)
+	if err == nil {
+		central.published(a.Status.CentralForecast)
+	}
+	return err
+}
 
 // freshScale reads the Deployment's /scale subresource and accepts it only for the same object (UID) at the replica
 // count the decision was computed from (from), with a resourceVersion to make the update conditional.
@@ -2077,7 +2113,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		recordConditionMetrics(autoscaler.Namespace, autoscaler.Name, autoscaler.Spec.EffectiveMode(), predictionEnabled(autoscaler), st.Conditions)
 		return nil
 	}
-	if err := r.Status().Update(ctx, autoscaler); err != nil {
+	if err := r.writeStatus(ctx, autoscaler, in.central); err != nil {
 		return err
 	}
 	recordConditionMetrics(autoscaler.Namespace, autoscaler.Name, autoscaler.Spec.EffectiveMode(), predictionEnabled(autoscaler), st.Conditions) // the persisted conditions only
@@ -2251,9 +2287,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 		set("ForecastAvailable", ready, why, detail)
 	}
 	if !statusEqual(before, &autoscaler.Status) {
-		wctx, cancel := context.WithTimeout(ctx, scaleWriteTimeout)
-		defer cancel()
-		if err := r.Status().Update(wctx, autoscaler); err != nil {
+		if err := r.writeStatus(ctx, autoscaler, central); err != nil {
 			return ctrl.Result{}, err
 		}
 		r.transitionEvents(autoscaler, before.Conditions, autoscaler.Status.Conditions)

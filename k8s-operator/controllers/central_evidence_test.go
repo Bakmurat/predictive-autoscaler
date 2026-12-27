@@ -8,15 +8,17 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
 
 // What the operator sees itself: the forecasts that really came, in its own comparison, which can only keep the forecast out, and the outages of the
-// target. And that a restart or a wrong clock changes no verdict.
+// target. And that a restart changes no verdict, and a wrong clock takes one only when it goes back, or when it shows a time at which the verdict has ended.
 
 // verdictClock lets a minute go by, in which somebody sets the clock by so much. The monotonic reading of the clock knows nothing of that.
 func verdictClock(v *evidenceRun, by time.Duration) {
 	next := v.now.Add(time.Minute)
-	v.now = withMonotonic(next.Add(by), next.Sub(withMonotonic(next, 0))).In(v.now.Location())
+	v.now = withMonotonic(next.Add(by), next.Sub(withMonotonic(next, 0))) // in local time: In and UTC would drop the reading
 }
 
 // Only the time between two decisions of one process counts, at the rate of the later one: when they are at most 150 seconds apart, both have a lead,
@@ -389,24 +391,32 @@ func TestRestartsDoNotMakeTheForecastLookCheaper(t *testing.T) {
 	}
 }
 
-// For a while the clock is wrong, by an hour, a day or a year, for one decision, for some, or for half an hour with an invalid query. What the last
-// replay showed stays as it was, and so does an outage from before. A clock that is ahead by so much that the verdict has ended has none. When the
-// clock is right again the verdict is the one from before, for another process, too. It is otherwise when the clock shows a time before the end of the
-// last recording. Then either that replay was made on a wrong clock or this look is, and nobody knows which. So there is no verdict, and the replay is
-// forgotten for good. The recording is asked for with the next forecast.
-func TestAWrongClockTakesNothingFromTheVerdict(t *testing.T) {
+// The clock of the operator is wrong for a while: ahead, or behind. A clock that goes back by more than three minutes takes the last replay along, for it was
+// wrong before or is wrong now, and so does one that shows a time before the end of that replay, by however little it went back. So a replay that was made on a
+// wrong clock does not outlive that clock. It is so for every reconcile, and for another process, and the next forecast asks for the recording at once. Seconds
+// change nothing. A clock that is so far ahead that the verdict has ended keeps the forecast out meanwhile. The outages stay in every case.
+func TestAClockThatGoesBackTakesTheReplay(t *testing.T) {
 	const hour, benefit, collecting = time.Hour, "NetBenefit", "EvidenceCollecting"
 	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
-	recorded := noon.Add(3*time.Minute - 12*hour) // the end of the recording: the first look is at 12:02
-	for by, wrong := range map[time.Duration]string{-365 * 24 * hour: collecting, -49 * hour: collecting, -12 * hour: collecting,
-		-12*hour + time.Minute: benefit, -hour: benefit, 12 * hour: benefit, 13 * hour: collecting, 24 * hour: collecting, 365 * 24 * hour: collecting} {
+	for _, tc := range []struct {
+		ended, by time.Duration // the replay ended so long before the last look on the right clock, and the next one is on a clock that is wrong by so much
+		wrong     string        // the verdict meanwhile
+		forgotten bool          // when the clock is right again
+	}{
+		{12 * hour, -365 * 24 * hour, collecting, true}, {12 * hour, -49 * hour, collecting, true}, {12 * hour, -hour, collecting, true},
+		{12 * hour, -4*time.Minute - time.Second, collecting, true}, {12 * hour, -3 * time.Minute, benefit, false}, {12 * hour, -2 * time.Second, benefit, false},
+		{2 * time.Minute, -3 * time.Minute, benefit, false}, {119 * time.Second, -3 * time.Minute, collecting, true},
+		{12 * hour, 2 * time.Second, benefit, false}, {12 * hour, 3 * time.Minute, benefit, false}, {12 * hour, 5 * time.Minute, benefit, true},
+		{12 * hour, 6 * time.Minute, benefit, true},
+		{12 * hour, 12 * hour, benefit, true}, {12 * hour, 13 * hour, collecting, true}, {12 * hour, 365 * 24 * hour, collecting, true},
+	} {
 		for _, looks := range []int{0, 1, 5} { // decisions on that clock; 0: thirty reconciles with an invalid query
-			for _, restart := range []bool{false, true} {
+			for restart := range 3 { // never, before the first look on the wrong clock, before the first one on the right clock
 				v := newEvidenceRun(withMonotonic(noon, 0), 120)
 				decide := func() { v.decide(f64(1200), f64(50), false) }
 				decide()
-				v.evidence().know(recorded, goodDays(v.now, 600, 60000))
-				v.evidence().asked = noon.Add(5*time.Minute - 12*hour)
+				v.evidence().know(noon.Add(time.Minute-tc.ended), goodDays(v.now, 600, 60000))
+				v.evidence().asked = noon.Add(-10 * time.Second)
 				v.evidence().outages = timeSpans{{noon.Add(-20 * hour), noon.Add(-19 * hour)}}
 				v.now = v.now.Add(time.Minute)
 				decide()
@@ -414,28 +424,65 @@ func TestAWrongClockTakesNothingFromTheVerdict(t *testing.T) {
 				if !before.InUse || len(before.Days) != 3 || len(before.Outages) != 1 {
 					t.Fatalf("setup: %+v", before)
 				}
-				if verdictClock(v, by); looks == 0 {
+				if verdictClock(v, tc.by); restart == 1 {
+					v.restart()
+				}
+				if looks == 0 {
 					v.every(time.Minute, v.now.Add(30*time.Minute), func() { v.idle(false) })
 				} else {
 					v.every(time.Minute, v.now.Add(time.Duration(looks)*time.Minute), decide)
 				}
-				if reason := v.verdict(); reason != wrong {
-					t.Errorf("%d looks on a clock that is wrong by %s: %s, want %s", looks, by, reason, wrong)
+				if reason := v.verdict(); reason != tc.wrong {
+					t.Errorf("%+v, restart %d, after %d looks on the wrong clock: %s", tc, restart, looks, reason)
 				}
-				if restart {
+				if restart == 2 {
 					v.restart()
 				}
-				verdictClock(v, -by)
+				verdictClock(v, -tc.by)
 				decide()
 				want := *before
-				if by <= -12*hour {
+				// Two minutes have passed between the two looks, so a process that has just begun sees only three of the five.
+				if tc.forgotten && (tc.by != 5*time.Minute || restart < 2) {
 					if want.InUse, want.Days, want.History = false, nil, nil; !v.evidence().asked.IsZero() {
-						t.Errorf("after %d looks on a clock that was wrong by %s, restart %v: the next request waits", looks, by, restart)
+						t.Errorf("%+v, restart %d, after %d looks on the wrong clock: the next request waits", tc, restart, looks)
 					}
 				}
 				if after := v.a.Status.CentralForecast; after.InUse != want.InUse || !reflect.DeepEqual(after.Days, want.Days) ||
 					!reflect.DeepEqual(after.History, want.History) || !reflect.DeepEqual(after.Outages, want.Outages) {
-					t.Errorf("after %d looks on a clock that was wrong by %s, restart %v: %+v, before %+v", looks, by, restart, after, before)
+					t.Errorf("%+v, restart %d, after %d looks on the wrong clock: %+v, before %+v", tc, restart, looks, after, before)
+				}
+			}
+		}
+	}
+}
+
+// The API server refuses the status of some looks in a row, whatever they were about, or takes them and its answers are lost. What the operator found at them is
+// in the next status all the same, as if nothing had happened.
+func TestAStatusThatWasRefusedLosesNothing(t *testing.T) {
+	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
+	run := func(from, until int, refused bool) (looks int, last *autoscalerv1alpha1.CentralForecastStatus) {
+		v := newEvidenceRun(noon, 120)
+		decide := func(outage bool) func() { return func() { v.decide(f64(1200), f64(50), outage) } }
+		for i, look := range []func(){decide(false), func() { v.evidence().know(noon, goodDays(noon, 600, 60000)); decide(false)() }, decide(true), decide(false),
+			func() { v.query += "_again"; decide(true)() }, decide(false), func() { v.idle(true) }, func() { v.idle(false) },
+			func() { v.p.Max++; decide(false)() }, decide(true), decide(false), decide(false)} {
+			fails := i >= from && i < until
+			v.refused, v.unanswered = fails && refused, fails && !refused
+			look()
+			v.now = v.now.Add(time.Minute)
+			looks = i + 1
+		}
+		return looks, v.a.Status.CentralForecast
+	}
+	looks, want := run(0, 0, true)
+	if len(want.Outages) != 2 || len(want.Live) != 1 || want.Live[0].MeasuredSeconds != 60 {
+		t.Fatalf("setup: %+v", want)
+	}
+	for from := range looks - 1 {
+		for until := from + 1; until < looks; until++ {
+			for _, refused := range []bool{true, false} {
+				if _, got := run(from, until, refused); !reflect.DeepEqual(got, want) {
+					t.Errorf("the status of the looks %d to %d, refused %v: %+v, want %+v", from, until-1, refused, got, want)
 				}
 			}
 		}

@@ -38,7 +38,8 @@ import (
 // conflict (Codex task-08 r05: a 404 alone is no proof of absence). The checks are not atomic across resources; they
 // run again before every write, within coexistenceTimeout.
 
-// coexistenceTimeout bounds the whole check (and identityGuardTimeout the guard): a stalled API request becomes a hold.
+// coexistenceTimeout bounds the whole check (and identityGuardTimeout the guard): a stalled API request becomes a hold. The
+// latter also bounds the read of an autoscaler past the cache (stored), without which there is no decision.
 var (
 	coexistenceTimeout   = 10 * time.Second
 	identityGuardTimeout = 5 * time.Second
