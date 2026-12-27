@@ -151,7 +151,7 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 		!leadEqual(prev.Lead, want.Lead) {
 		next := want.DeepCopy()
 		a.Status.Prediction = next
-		if err := r.Status().Update(ctx, a); err != nil {
+		if err := r.writeStatus(ctx, a, nil); err != nil {
 			return nil, err
 		}
 	}

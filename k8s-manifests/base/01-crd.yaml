@@ -678,7 +678,7 @@ spec:
                   history:
                     description: |-
                       History is the report of the last replay: what the forecast would have done on the recorded days, used only on those that the
-                      verdict allows. Absent until the first replay, and whenever days is.
+                      verdict allows. Absent until the first replay, and while the operator asks for the recording.
                     properties:
                       days:
                         description: Days holds the replayed UTC days, oldest first,
@@ -762,8 +762,9 @@ spec:
                           every one of them, would have paid.
                         type: string
                       to:
-                        description: To is the end of the replay. It is refreshed
-                          at the start of every UTC day, and for another shortageCost.
+                        description: |-
+                          To is the end of the replay. It is refreshed at the start of every UTC day, for another shortageCost, and after the operator's
+                          clock went back.
                         format: date-time
                         type: string
                     required:
@@ -849,7 +850,8 @@ spec:
                       whose Deployment is gone. They are written down also while there is no lead yet, the query is invalid or forecasting is switched
                       off, and they stay when the basis changes. The rate that is recorded in them is no measure of the demand. So the recorded demand is
                       replayed without and with them, and the smaller saving and the larger cost count: what is recorded in an outage can only keep
-                      the forecast out. At most 50; of more the two oldest become one, with the time between them.
+                      the forecast out. At most 50; of more the oldest is dropped when it ended more than nine days ago, and otherwise the two oldest
+                      become one, with the time between them.
                     items:
                       description: CentralForecastSpan is a time from one look of
                         the operator to another.

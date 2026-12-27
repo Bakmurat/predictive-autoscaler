@@ -646,7 +646,9 @@ def test_the_reference_gives_the_verdict_with_the_operators_numbers():
     assert "It can only keep a forecast out, never let one in." in text and CENTRAL["live"]["maxItems"] == 2
     status = said(DOCS / "configuration.md", "#### The evidence in the status")
     assert CENTRAL["outages"]["maxItems"] == constant("centralMaxOutages") == 50
-    assert "at most 50. Of more, the two oldest become one" in status and "**`live[]`** is the present day and the one before it" in status
+    assert constant("centralWindowDays") + 2 == 9
+    assert "at most 50. Of more, the oldest is dropped when it ended more than nine days ago. Otherwise the two oldest become one" in status
+    assert "**`live[]`** is the present day and the one before it" in status
     assert f"decisions more than {constant('centralMaxStep')} seconds apart" in text
     assert f"A decision at least every {constant('centralMaxStep')} seconds" in text
     assert constant("centralMaxGap") == 300 and "After more than five minutes without a recorded rate" in text
@@ -688,7 +690,8 @@ def test_the_pages_say_where_the_evidence_is_blind():
     # So many outages a day fill the list in the three days that a verdict needs.
     assert constant("centralMaxOutages") // 3 == 16
     assert "With more than about sixteen a day that is less than three days" in reference
-    assert f"of more, the last {constant('centralMaxOutages') - 1} stay as they are, and all before them become one" in reference
+    assert ("Of more, the oldest is dropped when it ended more than nine days ago; otherwise the last "
+            f"{constant('centralMaxOutages') - 1} stay as they are, and all before them become one") in reference
     assert "With more than about sixteen outages a day fewer than three days are left as evidence" in limits
     starts = constant("startupMinSamples", "startup.go")
     rules = said(DOCS / "configuration.md", "### Central forecast (preview)")

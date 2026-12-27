@@ -428,6 +428,8 @@ type evidenceRun struct {
 	startup       int32     // seconds
 	current       int32     // the target's count, at least 2
 	podsNow       *podCount // the target's pods, when they are neither all Ready nor half of them
+	refused       bool      // the API server takes no status
+	unanswered    bool      // it takes it, and its answer is lost
 	now           time.Time
 }
 
@@ -441,8 +443,15 @@ func newEvidenceRun(now time.Time, cost int32) *evidenceRun {
 
 func (v *evidenceRun) evidence() *centralEvidence { return v.r.central["shop/web"] }
 
+// publish writes the status, as writeStatus does.
 func (v *evidenceRun) publish(c *centralOutcome) *centralOutcome {
-	v.a.Status.CentralForecast = c.status()
+	st := c.status()
+	if c.sends(st); !v.refused {
+		v.a.Status.CentralForecast = st
+	}
+	if !v.refused && !v.unanswered {
+		c.published(st)
+	}
 	return c
 }
 

@@ -870,7 +870,8 @@ func TestAReportWithoutARateHasABeginning(t *testing.T) {
 }
 
 // Of more than fifty outages the two oldest become one, with the time between them. The others stay as they were seen: with an outage every few hours a
-// full list would otherwise hide a part of every day, and no day would be known any more.
+// full list would otherwise hide a part of every day, and no day would be known any more. But one that ended more than nine days ago is dropped. With the
+// time after it, it would hide the whole week.
 func TestTheListOfOutagesIsFull(t *testing.T) {
 	v := newEvidenceRun(replayAt(0), 100)
 	decide := func(outage bool) time.Time { // the time of the look
@@ -893,6 +894,21 @@ func TestTheListOfOutagesIsFull(t *testing.T) {
 	want := append(timeSpans{{all[0].from, all[centralMaxOutages].until}}, all[centralMaxOutages+1:]...)
 	if got := v.evidence().outages; len(got) != centralMaxOutages || !slices.Equal(got, want) {
 		t.Errorf("listed\n%v\nwant\n%v", got, want)
+	}
+	for ended, dropped := range map[time.Duration]bool{9*24*time.Hour + time.Second: true, 9 * 24 * time.Hour: false} {
+		at := decide(false).Add(time.Minute) // the look that finds the next one
+		full := slices.Clone(want)
+		full[0] = timeSpan{at.Add(-ended - time.Minute), at.Add(-ended)}
+		v.evidence().outages = full
+		decide(true)
+		next := append(full[1:], timeSpan{at.Add(-time.Minute), at})
+		if !dropped {
+			next = append(timeSpans{{full[0].from, full[1].until}}, next[1:]...)
+		}
+		if got := v.evidence().outages; len(got) != centralMaxOutages || !slices.Equal(got, next) {
+			t.Errorf("the oldest ended %s before: listed\n%v\nwant\n%v", ended, got, next)
+		}
+		decide(false)
 	}
 }
 

@@ -244,10 +244,10 @@ it is neither cached nor used.
 supported limit and not a cadence guarantee. With more autoscalers, or with answers slower than that, some requests of
 a round are not sent: the bound is kept at the price of forecasts (reactive decisions) or measurements (holds) for
 those autoscalers in that round. The bound covers these two services only. A reconcile also waits for the Kubernetes
-API, bounded per reconcile and not across the fleet: reading the target's ReplicaSets and pods (3 s each), the
-coexistence check (10 s), the identity guard before a write (5 s), the scale write (10 s) and the status update after a
-failed one (10 s), besides the other status updates. A slow API server therefore still delays a round by up to those
-figures per autoscaler.
+API, bounded per reconcile and not across the fleet: reading the autoscaler itself past the operator's cache (5 s, with
+`behavior.centralForecast`), reading the target's ReplicaSets and pods (3 s each), the coexistence check (10 s), the
+identity guard before a write (5 s), the scale write (10 s) and every status update (10 s each). A slow API server
+therefore still delays a round by up to those figures per autoscaler.
 
 **Compatibility.** The 5-second request deadline replaces a 120-second client timeout for the forecasting service
 (both engines) and a 10-second one for the metrics query. A forecast, also a valid one, that takes longer than its
@@ -483,8 +483,9 @@ minute) when a v2 forecast was used.
 interval, starting one second after its origin, however long the one before took. Only an operator process's first
 decision for an autoscaler can start in the middle of an interval. With `C` = 120 on the 60-second grid that may be an
 odd minute; all later decisions are in even ones. A reconcile triggered in between (a status update, a watch event)
-decides nothing and keeps that start. Only a write that failed, or that a last check stopped, is decided again sooner, and
-so is a decision after which the replayed evidence could not be published.
+decides nothing and keeps that start. Only a write that failed, or that was stopped because the count had changed or the
+forecast had expired, is decided again sooner, and so is a decision after which the replayed evidence could not be
+published.
 When the operator's clock is set back, the next reconcile decides at once: it does not wait until the old time is
 reached again.
 
@@ -611,23 +612,24 @@ forecast cost in that time is known only as far as the low rate shows it. For yo
   rise, the forecast stays out for good. The message of `NoNetBenefit` says how many minutes of the week are listed as
   outages. Release at another time, or raise `minReplicas` so that the pods hold until the new ones are ready.
 - Outages stay in the status when you change the settings, the target or the query, for they may be in the new recording
-  too. The list has at most fifty entries: of more, the last 49 stay as they are, and all before them become one. With more
-  than about sixteen a day that is less than three days, and there is no evidence any more.
+  too. The list has at most fifty entries. Of more, the oldest is dropped when it ended more than nine days ago; otherwise
+  the last 49 stay as they are, and all before them become one. With more than about sixteen a day that is less than three
+  days, and there is no evidence any more.
 
 **When it asks.** With the first forecast, after a change of the settings, once every UTC day (from 00:05 on, later with a
-longer `prediction.settlementSeconds`), for a new `shortageCost`, and after somebody set the operator's clock. It asks after
-a decision was applied and published, or its write has failed, so that decision never waits for it, and within a
+longer `prediction.settlementSeconds`) and for a new `shortageCost`. It asks after a decision was applied and published, or
+its write has failed, so that decision never waits for it, and within a
 [wait allowance](#waiting-for-the-forecasting-service-and-the-metrics-backend) of its own, so it uses up no time that
 forecasts need. After a failure it asks again ten minutes later, after further failures 20, 40 and 80 minutes later, and
 then every two hours. It waits while a pod has been starting for longer than the startup budget: the lead then plans with
 the age of that pod, which says nothing about the past days. The metrics store does not notice a replay: the service has
 these days [in memory](#what-the-statistical-service-reads-from-the-metrics-store) for its forecasts.
 
-**After a wrong clock.** A replay on a clock that was ahead may have taken a day for complete that was not over. So it is
-made once more after somebody set the clock, and until then its verdict holds. But when the operator's clock shows a time
-before the end of the last replay, because it was ahead then or is behind now, that replay is forgotten at once, for it may
-be about a day that has not begun. The operator asks again with the next forecast, whatever failed before, and until it has
-the answer the reason is `EvidenceCollecting` and the message names the clock.
+**After a wrong clock.** When the operator's clock goes back by more than three minutes, or to a time before the end of the
+last replay, it was wrong before or is wrong now, and nobody can tell which. On a clock that was ahead, a replay may take a
+day for complete that is not over, or be about a day that has not begun. So the last replay is forgotten, and the operator
+asks again with the next forecast, whatever failed before. Until it has the answer the reason is `EvidenceCollecting`. The
+message names the clock, and after a failed request why it failed and when the next try is due.
 
 **What stays unknown, and what this cannot see:**
 
@@ -647,8 +649,8 @@ the answer the reason is `EvidenceCollecting` and the message names the clock.
   two decisions in a row. A forecast that only this kept out is in again then.
 - **While the clocks of the whole cluster and of the metrics store are wrong together, the store records the demand at wrong
   times**, and nothing in it shows that. A day can then lack some of its hours, or have hours of another one, and count all
-  the same. An operator that is started only after the clocks were put right, or restarted before it has asked again, may not
-  notice that they were wrong: a replay that was made on them then stays until the next one is due.
+  the same. An operator that is started only after the clocks were put right may not notice that they were wrong: a replay
+  that was made on them then stays until the next one is due.
 - **An outage that the operator sees while its clock is days ahead** is listed up to that date, for eight days at most. When
   these days come they are not known, and the forecast stays out.
 
@@ -731,9 +733,9 @@ centralForecast:
 - **`live[]`** is the present day and the one before it, as the operator compared them itself. What it missed is missing
   there, and after a longer interruption older dates stay until it compares again. It lets no forecast in; it only keeps
   one out on the day after a day that lost.
-- **`outages[]`** are the times in which it saw the target in an outage, at most 50. Of more, the two oldest become one, with
-  the time between them, so the first entry can be much longer than any outage was. `inOutage: true` means that the last one
-  goes on.
+- **`outages[]`** are the times in which it saw the target in an outage, at most 50. Of more, the oldest is dropped when it
+  ended more than nine days ago. Otherwise the two oldest become one, with the time between them, so the first entry can be
+  much longer than any outage was. `inOutage: true` means that the last one goes on.
 - `lastLook` is the operator's last look at the target, whatever it decided then. `servedReplicas` is how many pods would be
   Ready then if none had gone (the most that were, but no more than the count then or since): so pods that are gone are
   found. `virtualReplicas` and `virtualReplicasWithForecast` are the counts of the two fleets beside your Deployment. After

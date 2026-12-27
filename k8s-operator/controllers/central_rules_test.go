@@ -168,7 +168,6 @@ type ruledEvidence struct {
 	replayed int64                 // the last decision in it; 0: there was no replay
 	startup  int64                 // its pod start time
 	price    int32                 // the shortageCost that it was made for
-	again    bool                  // this process knows that somebody has set the clock since
 	live     map[int64]ruledRecord // what the operator compared itself
 	outages  ruledTimes
 	inOutage bool
@@ -199,7 +198,8 @@ type ruledLook struct {
 	pods          podCount
 	decision      bool
 	rpm, forecast *float64
-	set           bool // somebody has set the clock since the look before, which was the same process's
+	set           bool  // somebody has set the clock since the look before, which was the same process's
+	back          int64 // by so many seconds back (negative: ahead)
 	p             policyParams
 	startup       int64 // the pod start time of now
 }
@@ -207,10 +207,17 @@ type ruledLook struct {
 func (s *ruledEvidence) look(r *PredictiveAutoscalerReconciler, l ruledLook) {
 	now, t, before := r.now(), r.now().Unix(), s.inOutage
 
-	// Rule 4. No replay ends in the future. One that seems to was made on another clock, and is forgotten.
-	if s.replayed > t {
+	// Rule 4. No replay ends in the future, and none outlives a clock that goes back by more than three minutes: it may have been made on a wrong one.
+	switch future, back := s.replayed > t, l.back > 180 || s.last-t > 180; {
+	case s.replayed == 0:
+	case future:
 		s.seen[fmt.Sprintf("a replay that ends in the future, of another day %v", s.replayed/ruledDaySeconds > t/ruledDaySeconds)]++
 		s.days, s.replayed = map[int64]ruledRecord{}, 0
+	case back:
+		s.seen[fmt.Sprintf("a clock that goes back behind a replay, seen by the same process %v", l.back > 180)]++
+		s.days, s.replayed = map[int64]ruledRecord{}, 0
+	case l.set || t < s.last:
+		s.seen["a clock that is set, and the replay stays"]++
 	}
 
 	// Rule 2. An outage begins when a quarter of the count or more were Ready and are not now, or are gone, and lasts until fewer are missing.
@@ -244,7 +251,12 @@ func (s *ruledEvidence) look(r *PredictiveAutoscalerReconciler, l ruledLook) {
 			s.seen["an absence that began in an outage"]++
 		}
 		s.outages = s.outages.with(max(from, t-8*ruledDaySeconds), t)
-		if len(s.outages) > ruledListed { // the two oldest become one
+		switch {
+		case len(s.outages) <= ruledListed:
+		case s.outages[0][1] < t-9*ruledDaySeconds: // the oldest is dropped
+			s.outages = s.outages[1:]
+			s.seen["more than fifty outages, one of them old"]++
+		default: // the two oldest become one
 			s.outages = append(ruledTimes{{s.outages[0][0], s.outages[1][1]}}, s.outages[2:]...)
 			s.seen["more than fifty outages"]++
 		}
@@ -258,7 +270,6 @@ func (s *ruledEvidence) look(r *PredictiveAutoscalerReconciler, l ruledLook) {
 
 	// Rule 5. The operator lets two fleets decide beside the target. They begin at its count, and like in a replay they get no rate in an outage.
 	today, set := t/ruledDaySeconds, l.set || t < s.last
-	s.again = s.again || set
 	if set || s.another { // nobody knows which of the pods were starting
 		s.fleets.start(now, len(s.fleets.pods[0]), len(s.fleets.pods[1]))
 		s.another = false
@@ -306,16 +317,12 @@ func (s *ruledEvidence) restart() {
 	for n, d := range s.live {
 		s.live[n] = d.whole()
 	}
-	s.another, s.tookPart, s.again = true, false, false
+	s.another, s.tookPart = true, false
 }
 
 // due is rule 1c: whether the recording is asked for after a decision, when nobody has asked for it in the ten minutes before.
 func (s *ruledEvidence) due(at int64, price int32, forecast bool) bool {
-	otherwise := s.replayed == 0 || s.price != price || s.replayed/ruledDaySeconds < (at-180)/ruledDaySeconds
-	if forecast && s.again && !otherwise {
-		s.seen["a replay that is due only because the clock was set"]++
-	}
-	return forecast && (otherwise || s.again)
+	return forecast && (s.replayed == 0 || s.price != price || s.replayed/ruledDaySeconds < (at-180)/ruledDaySeconds)
 }
 
 // endsWhileItAsks is rule 6: while the recording is asked for, neither the days nor the replay are published. So the next process has no verdict until
@@ -374,7 +381,7 @@ func (s *ruledEvidence) ruledDays(h *centralHistory, p policyParams, startup, pe
 // the worse of two numbers counts, without the rates of the outages and with them.
 func (s *ruledEvidence) replay(h *centralHistory, p policyParams, startup, period int64, price int32) {
 	before, end := s.days, h.Start+int64(len(h.RPS)-1)*h.Interval
-	s.price, s.again = price, false
+	s.price = price
 	s.days, s.startup, s.replayed = map[int64]ruledRecord{}, startup, end-end%period
 	with := s.ruledDays(h, p, startup, period, nil)
 	without := with
@@ -823,6 +830,9 @@ func (u *ruledRun) look(ts int64) bool {
 	w, quarter, same := u.w, (u.current+3)/4, u.evidence() != nil && u.evidence().uid == u.a.UID // the look before was of the same process and autoscaler
 	l := ruledLook{pods: podCount{ready: u.current, current: u.current}, decision: !w.is("an invalid query", ts) && !w.is("a pause", ts),
 		p: u.p, startup: int64(u.startup), set: max(u.ahead-u.looked, u.looked-u.ahead) > 1 && same}
+	if same {
+		l.back = u.looked - u.ahead
+	}
 	u.looked = u.ahead
 	switch {
 	case w.is("a pause", ts) && w.is("to zero", ts):
@@ -1155,7 +1165,7 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 		"a verdict that does not hold any more", "a replay while all clocks are wrong", "a replay that ends in the future, of another day true",
 		"a replay that ends in the future, of another day false", "a forgotten replay that would let the forecast in",
 		"an evening on which all clocks go ahead over midnight", "an operator that ends while it asks",
-		"a replay that is due only because the clock was set",
+		"a clock that goes back behind a replay, seen by the same process true", "a clock that is set, and the replay stays",
 		"the operator's own comparison keeps the forecast out, the replay says NetBenefit",
 		"the operator's own comparison keeps the forecast out, the replay says NoNetBenefit",
 		"the operator's own comparison keeps the forecast out, the replay says EvidenceCollecting", "a replay", "a late replay", "a failed replay",

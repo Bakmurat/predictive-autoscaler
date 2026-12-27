@@ -115,7 +115,8 @@ type CentralForecastStatus struct {
 	// whose Deployment is gone. They are written down also while there is no lead yet, the query is invalid or forecasting is switched
 	// off, and they stay when the basis changes. The rate that is recorded in them is no measure of the demand. So the recorded demand is
 	// replayed without and with them, and the smaller saving and the larger cost count: what is recorded in an outage can only keep
-	// the forecast out. At most 50; of more the two oldest become one, with the time between them.
+	// the forecast out. At most 50; of more the oldest is dropped when it ended more than nine days ago, and otherwise the two oldest
+	// become one, with the time between them.
 	// +optional
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=50
@@ -136,7 +137,7 @@ type CentralForecastStatus struct {
 	// +optional
 	VirtualReplicasWithForecast int32 `json:"virtualReplicasWithForecast,omitempty"`
 	// History is the report of the last replay: what the forecast would have done on the recorded days, used only on those that the
-	// verdict allows. Absent until the first replay, and whenever days is.
+	// verdict allows. Absent until the first replay, and while the operator asks for the recording.
 	// +optional
 	History *CentralForecastHistory `json:"history,omitempty"`
 }
@@ -149,7 +150,8 @@ type CentralForecastStatus struct {
 type CentralForecastHistory struct {
 	// From is the time of the first recorded request rate.
 	From metav1.Time `json:"from"`
-	// To is the end of the replay. It is refreshed at the start of every UTC day, and for another shortageCost.
+	// To is the end of the replay. It is refreshed at the start of every UTC day, for another shortageCost, and after the operator's
+	// clock went back.
 	To metav1.Time `json:"to"`
 	// ShortageCost is the price the days were judged at.
 	ShortageCost int32 `json:"shortageCost"`

@@ -267,7 +267,7 @@ func historySummary(days []judgedDay, known int, window int64) string {
 func (e *centralEvidence) takeReplay(days []centralDay, report *autoscalerv1alpha1.CentralForecastHistory) {
 	to := report.To.UTC()
 	today, week := utcDate(to), utcDate(to.AddDate(0, 0, -centralWindowDays))
-	e.report, e.again = report, false
+	e.report = report
 	e.days = slices.DeleteFunc(slices.Clone(days), func(d centralDay) bool { return d.date < week || d.date >= today })
 }
 
@@ -406,11 +406,11 @@ func nextHistoryTry(asked time.Time, retry time.Duration) string {
 }
 
 // replayDue says whether the recorded demand is asked for after this decision: for new evidence, once every UTC day (from 00:05 on with the default
-// settlement: a recorded day is complete then), for a new shortageCost and after somebody set the clock, when there is a forecast.
+// settlement: a recorded day is complete then) and for a new shortageCost, when there is a forecast.
 func (r *PredictiveAutoscalerReconciler) replayDue(e *centralEvidence, out *v2Outcome, cost int32) bool {
 	now := r.now()
 	fresh := false
-	if e.report != nil && e.report.ShortageCost == cost && !e.again {
+	if e.report != nil && e.report.ShortageCost == cost {
 		to := utcDate(e.report.To.Time)
 		fresh = to == utcDate(now) || to == utcDate(now.Add(-time.Duration(out.Settings.SettlementSeconds)*time.Second-centralHistoryMargin))
 	}
@@ -426,8 +426,8 @@ func (r *PredictiveAutoscalerReconciler) replayDue(e *centralEvidence, out *v2Ou
 }
 
 // seedCentral asks for the recorded demand when it is due (replayDue) and replays it. It runs after the decision was applied, or its write has
-// failed, and published, so that decision does not wait for it, and it draws on a wait allowance of its own, so no other autoscaler's forecast does
-// either. Whatever fails changes only the message, as long as the last verdict holds.
+// failed, and published, so that decision does not wait for it, and it draws on a wait allowance of its own, so it takes nothing from the one for
+// forecasts. (The autoscalers behind it in the queue wait until it ends.) Whatever fails changes only the message, as long as the last verdict holds.
 //
 // The status that was published before has no days (centralOutcome.status). They come back here, the new ones or, without an answer, the old ones,
 // beside the reason and the message of the last decision. The error is the one of this write, when it has something new. A process that is told to stop
@@ -461,9 +461,7 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 	}
 	out.central.asking = false
 	a.Status.CentralForecast = out.central.status()
-	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scaleWriteTimeout)
-	defer cancel()
-	if refused := r.Status().Update(wctx, a); err == nil {
+	if refused := r.writeStatus(context.WithoutCancel(ctx), a, out.central); err == nil {
 		return refused
 	}
 	return nil // the next decision publishes the old days, and that has time
