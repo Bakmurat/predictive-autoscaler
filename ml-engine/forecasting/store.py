@@ -39,8 +39,10 @@ retention is ever removed to make room. Retention removes an issuance whose wind
 ago only together with its
 outcomes, and only when EVERY expected model has a terminal outcome covered by the epoch's latest verified checkpoint, so recover()
 gives the same state before and after compaction; per-epoch aggregate counts and a digest chain over what was removed
-are kept. Uncovered or still-open old issuances stay. Keys below the retention horizon are retired: committing one is
-refused (RetiredKey, and a trigger), so a removed issuance ID can never be reissued with other bytes.
+are kept. Uncovered or still-open old issuances stay. The checkpoints of an epoch without any issuance go when they are as
+old as the observations that go: its autoscaler was deleted or changed, or it was at rest all that time. Keys below the
+retention horizon are retired: committing one is refused (RetiredKey, and a trigger), so a removed issuance ID can never be
+reissued with other bytes.
 
 One writer process per file (Recreate, one replica): two independent writers sharing a volume are not supported. So what
 a request asks for every minute is not looked for in the whole retention: the store remembers where the open issuances of
@@ -907,6 +909,13 @@ class ForecastStore:
                                               (series, horizon - self._obs_extra)).rowcount
                     series = self._db.execute("SELECT min(series) FROM observations WHERE series > ?",
                                               (series,)).fetchone()[0]
+                ek = self._db.execute("SELECT min(evidence_key) FROM checkpoints").fetchone()[0]
+                while ek is not None:
+                    if ek not in present:
+                        self._db.execute("DELETE FROM checkpoints WHERE evidence_key = ? AND created_at_ms < ?",
+                                         (ek, (horizon - self._obs_extra) * 1000))
+                    ek = self._db.execute("SELECT min(evidence_key) FROM checkpoints WHERE evidence_key > ?",
+                                          (ek,)).fetchone()[0]
                 self._db.execute("DELETE FROM observation_corrections WHERE seq IN (SELECT seq FROM "
                                  "observation_corrections WHERE event_time < ? OR seq <= (SELECT max(seq) FROM "
                                  "observation_corrections) - ? ORDER BY seq LIMIT ?)",

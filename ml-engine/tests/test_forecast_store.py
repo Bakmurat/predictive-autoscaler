@@ -356,6 +356,23 @@ def test_only_the_latest_checkpoints_are_kept(store):
     assert rows == 3 and store.latest_checkpoint(EK).state == {"k": 5}
 
 
+def test_the_checkpoints_of_an_epoch_that_is_gone_go_when_its_observations_go(tmp_path):
+    clock, day, other = ManualClock((T0 + 1200) * 1000), 86400, "f" * 64
+    s = open_store(tmp_path / "j.sqlite", clock=clock, retention_seconds=day, observation_retention_seconds=4 * day)
+    for ek in (EK, other):
+        i, _ = s.commit_issuance(key(ek=ek), bundle(), models=MODELS)
+        s.commit_outcome(i.issuance_id, "m", "scored", {"y": 1.0})
+        s.write_checkpoint(ek, {"n": 1}, s.outcomes_after(ek, 0)[-1].seq)
+    for days in range(1, 8):
+        now = T0 + days * day
+        clock.set(now * 1000)
+        s.commit_issuance(key(now), bundle(now), models=MODELS)                  # the first one goes on, with the checkpoint that it has
+        s.compact(now)
+        assert s.latest_checkpoint(EK) is not None and (s.latest_checkpoint(other) is None) == (days > 4), days
+    assert [i for i in s.issuances(other)] == [] and s.retention_summary(other)["issued"] == 1      # what is known of it: how many there were
+    s.close()
+
+
 def test_a_tampered_checkpoint_is_corrupt(store, tmp_path):
     store.write_checkpoint(EK, {"n": 1}, 0)
     raw = sqlite3.connect(str(tmp_path / "j.sqlite"))

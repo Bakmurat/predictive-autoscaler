@@ -556,6 +556,7 @@ class ForecastService:
         store.write_checkpoint(ek, state, state["last_outcome_seq"])
         if self._compacted_s is None or now_s - self._compacted_s >= self.config.compact_every_seconds:
             store.compact(now_s)          # only checkpoint-covered, fully matured windows leave the journal
+            self.artifacts.tidy()
             self._compacted_s = now_s
         self._export(bound, state, grid, now_s, token, current)
         return self._response(bound, iss.payload())

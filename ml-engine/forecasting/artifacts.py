@@ -14,7 +14,8 @@ the Holt-Winters/AR parameters. An artifact is refused (ArtifactRefused, with a 
   - incompatible: fitted for another cadence, seasonality or kernel settings;
   - stale:        its cutoff is after the input end (from the future) or older than the maximum fit age.
 ArtifactStore keeps content-addressed files and one pointer per signal, each written to a temporary file, fsynced and
-renamed (atomic promotion); a promotion never replaces a newer cutoff with an older one.
+renamed (atomic promotion); a promotion never replaces a newer cutoff with an older one. The file before it goes with the
+promotion, and tidy() removes what was not renewed for so long that no request takes it: the files of signals that are gone.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ import io
 import json
 import os
 import threading
+import time
 import zipfile
 from dataclasses import asdict, dataclass
 from typing import Dict, Optional, Tuple
@@ -169,10 +171,21 @@ class ArtifactStore:
     def __init__(self, directory: str):
         self.directory = directory
         os.makedirs(directory, exist_ok=True)
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()              # a pointer and its file are read, replaced and removed together
 
     def _path(self, name: str) -> str:
         return os.path.join(self.directory, name)
+
+    def tidy(self) -> int:
+        """Remove every file that is older than twice the maximum fit age, and say how many. A fit of that age is refused as stale, and a
+        signal that is still asked for gets a new one long before."""
+        gone = 0
+        with self._lock, os.scandir(self.directory) as files:
+            for f in files:
+                if f.is_file(follow_symlinks=False) and time.time() - f.stat(follow_symlinks=False).st_mtime > 2 * MAX_FIT_AGE_SECONDS:
+                    os.unlink(f.path)
+                    gone += 1
+        return gone
 
     def _write_atomic(self, name: str, data: bytes) -> None:
         tmp = self._path(f".{name}.tmp")
@@ -190,10 +203,11 @@ class ArtifactStore:
     def current(self, binding: Binding) -> Optional[Tuple[str, int, bytes]]:
         """(sha256, cutoff, bytes) of the promoted artifact, or None. The bytes are checked against the pointer."""
         try:
-            with open(self._path(f"{binding.key()}.json"), "rb") as fh:
-                ptr = json.loads(fh.read())
-            with open(self._path(f"{ptr['sha256']}.zip"), "rb") as fh:
-                data = fh.read(MAX_ARTIFACT_BYTES + 1)
+            with self._lock:
+                with open(self._path(f"{binding.key()}.json"), "rb") as fh:
+                    ptr = json.loads(fh.read())
+                with open(self._path(f"{ptr['sha256']}.zip"), "rb") as fh:
+                    data = fh.read(MAX_ARTIFACT_BYTES + 1)
         except FileNotFoundError:
             return None
         except (OSError, ValueError, KeyError) as e:
@@ -212,6 +226,8 @@ class ArtifactStore:
                 return cur[0], False
             self._write_atomic(f"{sha}.zip", data)
             self._write_atomic(f"{binding.key()}.json", canonical_json({"sha256": sha, "fit_cutoff": fit.cutoff}))
+            if cur is not None and cur[0] != sha:
+                os.unlink(self._path(f"{cur[0]}.zip"))      # it names its binding: no other pointer leads to it
             return sha, True
 
     def load_snapshot(self, binding: Binding, ks: KernelSettings, *, input_end: int) -> Optional[Tuple[str, E1Fit]]:

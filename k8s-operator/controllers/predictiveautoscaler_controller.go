@@ -332,6 +332,20 @@ type VMInstantQueryResponse struct {
 //+kubebuilder:rbac:groups=autoscaler.example.com,resources=predictiveautoscalers,verbs=get;list;watch
 //+kubebuilder:rbac:groups=apiextensions.k8s.io,resources=customresourcedefinitions,resourceNames=predictiveautoscalers.autoscaling.devkuban.com,verbs=get
 
+// forget drops what is remembered of an autoscaler that is gone: every map of the reconciler that has the autoscalers as its keys. Where they come and go,
+// with a preview environment for each branch, what stays of each would add up.
+func (r *PredictiveAutoscalerReconciler) forget(key string) {
+	delete(r.lastReconcileMap, key)
+	delete(r.predictionCache, key)
+	delete(r.scaleStates, key)
+	delete(r.v2Cache, key)
+	delete(r.v2LastOrigin, key)
+	delete(r.startupTrackers, key)
+	delete(r.writeRetryAt, key)
+	delete(r.limitedEventAt, key)
+	delete(r.central, key)
+}
+
 // Reconcile is the unified scaling loop. On every cycle (default 60s):
 // 1. Get ML predictions (cached 5 min) → predicted replicas within lead-time window
 // 2. Query VictoriaMetrics for current RPM → reactive replicas
@@ -360,10 +374,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if errors.IsNotFound(err) {
 			log.Info("PredictiveAutoscaler resource not found, ignoring")
 			forgetConditionMetrics(req.Namespace, req.Name)
-			delete(r.central, req.NamespacedName.String())
-			delete(r.scaleStates, req.NamespacedName.String())
-			delete(r.writeRetryAt, req.NamespacedName.String())
-			delete(r.limitedEventAt, req.NamespacedName.String())
+			r.forget(req.NamespacedName.String())
 			return ctrl.Result{}, nil
 		}
 		log.Error(err, "Failed to get PredictiveAutoscaler")

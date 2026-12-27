@@ -449,6 +449,9 @@ def test_a_fresh_fit_adds_the_statistical_candidate(tmp_path):
 
 def test_retention_keeps_the_journal_bounded_without_losing_evidence(tmp_path):
     svc, clock = make(tmp_path, retention_seconds=2 * 3600, compact_every_seconds=1800)
+    old = tmp_path / "artifacts" / "old.zip"
+    old.write_bytes(b"of a signal that is gone")
+    os.utime(old, (0, 0))
     out = [c.response_from_wire(w) for w in run(svc, clock, 72)]          # 6 hours with a 2-hour retention
     ek = out[-1].calibration_epoch
     origins = [i.key.decision_origin for i in svc.store.issuances(ek)]
@@ -456,6 +459,7 @@ def test_retention_keeps_the_journal_bounded_without_losing_evidence(tmp_path):
     summary = svc.store.retention_summary(ek)
     assert summary["issued"] + len(origins) == 72                          # every issuance counted, kept or retired
     assert out[-1].calibration_windows == max(r.calibration_windows for r in out)   # calibration lost nothing
+    assert not old.exists()
 
 
 # --- Codex review on #25: timing, durable trust, one artifact read, atomic registration, readiness, maximum state ---
