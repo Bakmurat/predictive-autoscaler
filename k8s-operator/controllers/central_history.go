@@ -405,33 +405,37 @@ func nextHistoryTry(asked time.Time, retry time.Duration) string {
 	return asked.Add(retry).UTC().Format("15:04") + " UTC"
 }
 
-// seedCentral asks for the recorded demand and replays it: for new evidence, once every UTC day (from 00:05 on with the default
-// settlement: a recorded day is complete then) and for a new shortageCost. It runs after the decision was applied, or its
-// write has failed, and published, so that decision does not wait for it, and it draws on a wait allowance of its own, so no
-// other autoscaler's forecast does either. Whatever fails changes only the message, as long as the last verdict holds.
-func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome) {
-	if out == nil || out.central == nil || out.central.policy == nil || out.Response == nil {
-		return
-	}
-	s, e := out.Settings, out.central.evidence
-	if replayRefusal(s, a.Status.MetricSource.Query) != "" {
-		return // runCentral says why
-	}
-	period := v2DecisionInterval(time.Duration(s.UpdateIntervalSeconds)*time.Second, s.SampleIntervalSeconds)
-	now, cost := r.now(), a.Spec.Behavior.CentralForecast.ShortageCost
+// replayDue says whether the recorded demand is asked for after this decision: for new evidence, once every UTC day (from 00:05 on with the default
+// settlement: a recorded day is complete then) and for a new shortageCost, when there is a forecast.
+func (r *PredictiveAutoscalerReconciler) replayDue(e *centralEvidence, out *v2Outcome, cost int32) bool {
+	now := r.now()
 	fresh := false
 	if e.report != nil && e.report.ShortageCost == cost {
 		to := utcDate(e.report.To.Time)
-		fresh = to == utcDate(now) || to == utcDate(now.Add(-time.Duration(s.SettlementSeconds)*time.Second-centralHistoryMargin))
+		fresh = to == utcDate(now) || to == utcDate(now.Add(-time.Duration(out.Settings.SettlementSeconds)*time.Second-centralHistoryMargin))
 	}
-	if fresh || now.Sub(e.asked) < max(e.retry, centralHistoryRetry) {
-		return
+	if fresh || out.Response == nil || now.Sub(e.asked) < max(e.retry, centralHistoryRetry) {
+		return false
 	}
 	if p := out.startup.PendingSeconds; p != nil && *p >= out.Binding.Lead.StartupDelaySeconds {
 		// The startup budget is the age of one slow start. It is no measure for the past days.
 		e.note = fmt.Sprintf("the recorded demand is replayed when the pod that has been starting for %d s is Ready or gone", *p)
-		return
+		return false
 	}
+	return true
+}
+
+// seedCentral asks for the recorded demand when it is due (replayDue) and replays it. It runs after the decision was applied, or its write has
+// failed, and published, so that decision does not wait for it, and it draws on a wait allowance of its own, so no other autoscaler's forecast does
+// either. Whatever fails changes only the message, as long as the last verdict holds.
+//
+// The status that was published before has no days (centralOutcome.status). They come back here, the new ones or, without an answer, the old ones,
+// beside the reason and the message of the last decision. The error is the one of this write. A process that is told to stop makes it, too.
+func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler, out *v2Outcome) error {
+	if out == nil || out.central == nil || !out.central.asking {
+		return nil
+	}
+	s, e, now := out.Settings, out.central.evidence, r.now()
 	h, err := r.fetchCentralHistory(ctx, key, *out.Binding, out.Response.ModelRecipe)
 	again := "the next decision tries again" // nothing was sent
 	switch {
@@ -444,12 +448,18 @@ func (r *PredictiveAutoscalerReconciler) seedCentral(ctx context.Context, key st
 	if err != nil {
 		e.note = centralNoReplay + historyProblem(err) + "; " + again
 		r.Log.Info("No replay of the recorded demand", "predictiveautoscaler", key, "error", conditionMessage(err.Error()))
-		return
+	} else {
+		e.outages = slices.DeleteFunc(e.outages, func(t timeSpan) bool { return t.until.Before(time.Unix(h.Start, 0)) })
+		e.takeReplay(h.replay(centralRun{p: *out.central.policy, startup: time.Duration(out.Binding.Lead.StartupDelaySeconds) * time.Second,
+			period: v2DecisionInterval(time.Duration(s.UpdateIntervalSeconds)*time.Second, s.SampleIntervalSeconds), outages: e.outages},
+			a.Spec.Behavior.CentralForecast.ShortageCost))
+		e.note = ""
 	}
-	e.outages = slices.DeleteFunc(e.outages, func(t timeSpan) bool { return t.until.Before(time.Unix(h.Start, 0)) })
-	e.takeReplay(h.replay(centralRun{p: *out.central.policy, startup: time.Duration(out.Binding.Lead.StartupDelaySeconds) * time.Second,
-		period: period, outages: e.outages}, cost))
-	e.note = ""
+	out.central.asking = false
+	a.Status.CentralForecast = out.central.status()
+	wctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), scaleWriteTimeout)
+	defer cancel()
+	return r.Status().Update(wctx, a)
 }
 
 func (r *PredictiveAutoscalerReconciler) fetchCentralHistory(ctx context.Context, key string, b v2Binding, recipe string) (*centralHistory, error) {

@@ -165,7 +165,7 @@ func (f *ruledFleets) decide(r *PredictiveAutoscalerReconciler, p policyParams, 
 // ruledEvidence is what the operator should know.
 type ruledEvidence struct {
 	days     map[int64]ruledRecord // what the last replay shows, by the number of the day since 1970
-	replayed int64                 // the end of its recording; 0: there was no replay
+	replayed int64                 // the last decision in it; 0: there was no replay
 	startup  int64                 // its pod start time
 	live     map[int64]ruledRecord // what the operator compared itself
 	outages  ruledTimes
@@ -204,6 +204,12 @@ type ruledLook struct {
 
 func (s *ruledEvidence) look(r *PredictiveAutoscalerReconciler, l ruledLook) {
 	now, t, before := r.now(), r.now().Unix(), s.inOutage
+
+	// Rule 4. No replay ends in the future. One that seems to was made on another clock, and is forgotten.
+	if s.replayed > t {
+		s.seen[fmt.Sprintf("a replay that ends in the future, of another day %v", s.replayed/ruledDaySeconds > t/ruledDaySeconds)]++
+		s.days, s.replayed = map[int64]ruledRecord{}, 0
+	}
 
 	// Rule 2. An outage begins when a quarter of the count or more were Ready and are not now, or are gone, and lasts until fewer are missing.
 	// A target without pods is in one, too, but not when only its name is wrong from the beginning.
@@ -348,8 +354,8 @@ func (s *ruledEvidence) ruledDays(h *centralHistory, p policyParams, startup, pe
 // replay is what is known after one: the complete days of the week before the end of its recording, and nothing of the replay before. By rule 2
 // the worse of two numbers counts, without the rates of the outages and with them.
 func (s *ruledEvidence) replay(h *centralHistory, p policyParams, startup, period int64) {
-	before := s.days
-	s.days, s.startup, s.replayed = map[int64]ruledRecord{}, startup, h.Start+int64(len(h.RPS)-1)*h.Interval
+	before, end := s.days, h.Start+int64(len(h.RPS)-1)*h.Interval
+	s.days, s.startup, s.replayed = map[int64]ruledRecord{}, startup, end-end%period
 	with := s.ruledDays(h, p, startup, period, nil)
 	without := with
 	if len(s.outages) > 0 {
@@ -395,8 +401,6 @@ func (s *ruledEvidence) verdict(at int64, price float64) string {
 		return "EvidenceCollecting"
 	case at >= (day+1)*ruledDaySeconds:
 		s.seen["a verdict of the day before"]++
-	case at < day*ruledDaySeconds:
-		s.seen["a verdict on a clock that is days behind"]++
 	}
 	var evidence, others float64 // what was lost on the days of evidence, and on every other day on which something was
 	days, unforeseen, yesterday := 0, 0, s.days[day-1]
@@ -517,6 +521,7 @@ func newRuledWorld(seed int64) *ruledWorld {
 		}
 		w.what[name] = on
 	}
+	flaps := []float64{0.2, 0.2, 0.2, 1}[seed%4]
 	some("an invalid query", 0.5, 1, 5, 60, 400)
 	some("a pause", 0.5, 1, 5, 90, 400)
 	some("an absence", 0.8, 1, 2, 4, 30, 300, 1500, 2880)
@@ -530,7 +535,7 @@ func newRuledWorld(seed int64) *ruledWorld {
 	some("a gap", 1, 1, 2, 5, 90)       // of the recording
 	some("a restart", 4, 1)             // before the look of this minute
 	some("flaky", 0.15, 130, 300)       // the rate of every second decision is missing
-	some("flapping", 0.2, 200, 500)     // an outage every eight minutes
+	some("flapping", flaps, 200, 500)   // an outage every eight minutes
 	some("to zero", 3, 400)             // a target that is paused has no pods
 	some("no Deployment", 2, 700)       // it is not even there
 	some("unforeseen", 0.3, 1000, 2900) // there is no forecast, neither now nor in the recording
@@ -657,6 +662,7 @@ type ruledRun struct {
 	seed   int64
 	period int64
 	ahead  int64 // the operator's clock
+	all    bool  // so are the service's and the store's
 	looked int64 // the same at the look before
 	judged int64 // the last day that was judged at many prices
 	trace  []string
@@ -689,8 +695,16 @@ func (u *ruledRun) agree(e *centralEvidence, when string) {
 	if got := [2]int{int(e.fleets.without.count), int(e.fleets.with.count)}; got != counts {
 		u.differ(when, "virtual replicas", got, counts)
 	}
+	replayed := int64(0)
+	if e.report != nil {
+		replayed = e.report.To.Unix()
+	}
+	if replayed != u.s.replayed {
+		u.differ(when, "the end of the last replay", time.Unix(replayed, 0).UTC(), time.Unix(u.s.replayed, 0).UTC())
+	}
 	u.agreeOnDays(when, "days", e.days, u.s.days)
-	at, today := u.now.Unix(), u.now.Unix()/ruledDaySeconds
+	// What is published can be of a clock that was ahead. The next look forgets it.
+	at, today := max(u.now.Unix(), replayed), u.now.Unix()/ruledDaySeconds
 	if len(e.live) > 2 { // the API server refuses it
 		u.differ(when, "the operator's own comparison", e.live, u.s.live)
 	}
@@ -843,7 +857,7 @@ func (u *ruledRun) look(ts int64) bool {
 	case w.is("a pause", ts):
 		u.publish(u.r.skipCentral("shop/web", u.a, "NotEvaluated", "", l.pods))
 	default:
-		out := &v2Outcome{Settings: v2Settings{Families: []string{"seasonalNaive"}, HistoryDays: 14}}
+		out := &v2Outcome{Settings: v2Settings{Families: []string{"seasonalNaive"}, HistoryDays: 14}, startup: &autoscalerv1alpha1.StartupStatus{}}
 		out.published.Lead = &autoscalerv1alpha1.PredictionLead{StartupDelaySeconds: u.startup}
 		if l.forecast != nil {
 			out.Response = &v2Response{BaseWindowMaxRPS: *l.forecast, DecisionOrigin: u.now.Unix(), SampleIntervalSeconds: 3600, LeadSeconds: 1e6}
@@ -1013,8 +1027,15 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 					seen["another target, another query or other settings"]++
 					u.trace = append(u.trace, "another target, another query or other settings")
 				}
-				// The service answers when its clock and the operator's agree. It may fail, and then it is asked again.
-				if decided := u.look(ts); decided && ts >= due && max(u.ahead, -u.ahead) <= 40 {
+				// A replay that was forgotten because of the clock is due again at once.
+				had := u.s.replayed > 0
+				decided := u.look(ts)
+				if had && u.s.replayed == 0 {
+					due = ts
+				}
+				// The service answers when its clock and the operator's agree, for a time that this world has. It may fail, and then it is asked again.
+				at, end := ts+u.ahead, w.h.Start+int64(len(w.h.RPS))*w.h.Interval
+				if agree := max(u.ahead, -u.ahead) <= 40 || u.all && at > w.h.Start+3*ruledDaySeconds && at < end; decided && ts >= due && agree {
 					if ts-due > 3600 {
 						seen["a late replay"]++
 					}
@@ -1023,7 +1044,9 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 					} else {
 						u.replay(ts)
 						due = ts - ts%ruledDaySeconds + ruledDaySeconds + 300 + w.rng.Int63n(300)
-						seen["a replay"]++
+						if seen["a replay"]++; max(u.ahead, -u.ahead) > 40 {
+							seen["a replay while all clocks are wrong"]++
+						}
 					}
 				}
 			}
@@ -1034,11 +1057,16 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 			wrong := 1.5
 			if u.ahead > 0 && w.is("no rate", ts) { // a gap that began on this clock goes on after it
 				wrong = 400
+			} else if u.all { // for some hours
+				wrong = 6
 			}
 			if ts = max(ts, next); w.chance(wrong) {
 				before := u.ahead
 				if u.ahead = 0; before == 0 || w.rng.Intn(4) == 0 {
 					u.ahead = w.one(-1, 1) * w.one(1, 2, 40, 100, 200, 300, 1800, 3000, 3600, 3700, 7200, 40000, 86400, 200000, 900000)
+				}
+				if u.all = u.ahead != 0 && w.rng.Intn(2) == 0; u.all { // and a replay is due by it, or somebody has changed the price
+					due = ts
 				}
 				switch by := u.ahead - before; {
 				case by > 60:
@@ -1060,7 +1088,8 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 	least := map[string]int{}
 	for _, what := range []string{"NetBenefit", "NoNetBenefit", "EvidenceCollecting", "a yesterday that is not known", "a yesterday that alone lost",
 		"too few days with a forecast", "a draw", "a loss on a day that is no evidence", "a verdict of the day before",
-		"a verdict that does not hold any more", "a verdict on a clock that is days behind",
+		"a verdict that does not hold any more", "a replay while all clocks are wrong", "a replay that ends in the future, of another day true",
+		"a replay that ends in the future, of another day false",
 		"the operator's own comparison keeps the forecast out, the replay says NetBenefit",
 		"the operator's own comparison keeps the forecast out, the replay says NoNetBenefit",
 		"the operator's own comparison keeps the forecast out, the replay says EvidenceCollecting", "a replay", "a late replay", "a failed replay",

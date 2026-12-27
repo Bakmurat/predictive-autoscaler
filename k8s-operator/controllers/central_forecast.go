@@ -335,6 +335,8 @@ func (p podCount) outage(before bool, served int32) bool {
 // An outage is written down from the look before it to the look after it, whoever looked. After an absence that may be too much, but what is
 // recorded in an outage can only keep the forecast out (replay). Of more than centralMaxOutages the two oldest become one, so what was seen in the
 // last days stays as it was.
+// A replay whose recording ends after now is forgotten: it was made on a clock that was ahead. Its verdict may be for a day that has not begun, and when
+// that day comes it would pass for the replay that is due then. The next forecast brings another one.
 func (e *centralEvidence) look(clock time.Time, pods podCount, decides bool) (now, from time.Time) {
 	now = wallClock(clock)
 	// Somebody set the clock when it went on by another time than the monotonic reading beside it.
@@ -359,6 +361,9 @@ func (e *centralEvidence) look(clock time.Time, pods podCount, decides bool) (no
 		e.fleets = shadowPair{without: newShadowFleet(now, e.fleets.without.count), with: newShadowFleet(now, e.fleets.with.count)}
 		e.asked = earlier(e.asked, now)
 		counts = false
+	}
+	if e.report != nil && now.Before(e.report.To.Time) {
+		e.report, e.days, e.asked = nil, nil, time.Time{}
 	}
 	if !counts || now.Sub(last) > centralMaxStep {
 		return now, now
@@ -464,8 +469,9 @@ func (e *centralEvidence) outageTime(at time.Time) (sum time.Duration) {
 }
 
 // verdict says whether the central forecast may be used now. It is the one of the last replay, for the UTC day in which its recording ends, at
-// the present price. It holds until the next replay, but no longer than an hour into the next day. And it does not hold when the operator itself
-// saw the forecast lose yesterday, with the forecasts that it really got, on the rates as they were then: the recording may look better.
+// the present price. It holds from that end on (look) until the next replay, but no longer than an hour into the next day. And it does not hold when
+// the operator itself saw the forecast lose yesterday, with the forecasts that it really got, on the rates as they were then: the recording may look
+// better.
 func (e *centralEvidence) verdict(now time.Time, shortageCost int32) (use bool, reason, detail string) {
 	if e.report == nil {
 		return false, "EvidenceCollecting", "there is no evidence yet"
@@ -588,15 +594,21 @@ type centralOutcome struct {
 	Reason, Detail string
 	BaseRPS        *float64         // the usable central forecast of this decision
 	evidence       *centralEvidence // never nil
-	policy         *policyParams    // what the recorded demand is to be replayed with (nil: this reconcile takes no part)
+	policy         *policyParams    // what the recorded demand is to be replayed with
+	asking         bool             // it is asked for as soon as this decision is published (seedCentral)
 }
 
-// status is what status.centralForecast publishes of it (nil without spec.behavior.centralForecast).
+// status is what status.centralForecast publishes of it (nil without spec.behavior.centralForecast). While the recorded demand is asked for, there
+// are no days in it and no report. So whatever becomes of this process then, no other one goes on with a verdict that the answer has replaced.
 func (c *centralOutcome) status() *autoscalerv1alpha1.CentralForecastStatus {
 	if c == nil {
 		return nil
 	}
-	return c.evidence.status(c.Use, c.Reason, c.Detail)
+	st := c.evidence.status(c.Use, c.Reason, c.Detail)
+	if c.asking {
+		st.Days, st.History = nil, nil
+	}
+	return st
 }
 
 // readiness is the PredictionReady condition with spec.behavior.centralForecast, when nothing else stands in the way of a forecast.
@@ -708,19 +720,20 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	if e.fleets.without.count == 0 { // new: the virtual fleets start at the target's count
 		e.fleets.without, e.fleets.with = newShadowFleet(now, pods.current), newShadowFleet(now, pods.current)
 	}
-	switch why := replayRefusal(out.Settings, a.Status.MetricSource.Query); {
-	case why != "":
-		e.note = centralNoReplay + why
+	c := &centralOutcome{evidence: e, policy: &p}
+	base, why := usableCentral(out, now)
+	e.step(r, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, pods, rpm, base)
+	cost, refusal := a.Spec.Behavior.CentralForecast.ShortageCost, replayRefusal(out.Settings, a.Status.MetricSource.Query)
+	switch {
+	case refusal != "":
+		e.note = centralNoReplay + refusal
 	case e.report != nil || e.note != "":
 	case e.retry > 0:
 		e.note = "the recorded demand is replayed after " + nextHistoryTry(e.asked, e.retry)
 	default:
 		e.note = "the recorded demand is replayed with the next forecast"
 	}
-	c := &centralOutcome{evidence: e, policy: &p}
-	base, why := usableCentral(out, now)
-	e.step(r, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, pods, rpm, base)
-	c.Use, c.Reason, c.Detail = e.verdict(now, a.Spec.Behavior.CentralForecast.ShortageCost)
+	c.Use, c.Reason, c.Detail = e.verdict(now, cost)
 	switch {
 	case !c.Use:
 	case !r.CentralForecastUse:
@@ -737,5 +750,6 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	if c.Use {
 		c.BaseRPS = base
 	}
+	c.asking = refusal == "" && r.replayDue(e, out, cost)
 	return c
 }
