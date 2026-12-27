@@ -130,6 +130,15 @@ class Series:
         i = (t - self.start) // self.interval
         return float(self.values[i]) if (t - self.start) % self.interval == 0 and 0 <= i < len(self.values) else math.nan
 
+    def on(self, lo: int, hi: int) -> np.ndarray:
+        """The values at lo..hi, both on the grid; NaN outside of the series."""
+        n, at = len(self.values), self.index(lo)
+        out = np.full((hi - lo) // self.interval + 1, np.nan)
+        a, b = max(0, at), min(n, at + len(out))
+        if a < b:
+            out[a - at:b - at] = self.values[a:b]
+        return out
+
     def latest_observed(self) -> Optional[int]:
         idx = np.flatnonzero(np.isfinite(self.values))
         return int(self.start + idx[-1] * self.interval) if idx.size else None

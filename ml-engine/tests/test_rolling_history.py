@@ -2,6 +2,7 @@
 over gaps, late samples, backfills, outages, pauses, refusals and concurrent requests; and what the service does with
 it. The fake store answers what it holds at the wall time it is asked, and records every query."""
 
+import collections
 import hashlib
 import json
 import os
@@ -815,6 +816,7 @@ from forecasting import contracts as c  # noqa: E402
 from forecasting import service as service_module  # noqa: E402
 from forecasting import statistical as S  # noqa: E402
 from forecasting.service import ServiceError  # noqa: E402
+from forecasting.store import StoreError  # noqa: E402
 from tests import test_statistical_service as t  # noqa: E402
 from tests.test_forecaster_slots import Cluster  # noqa: E402
 
@@ -873,7 +875,7 @@ def test_a_released_or_replaced_registration_takes_its_history_with_it(tmp_path)
     ask("pa-0", "uid-0", 1)
     ask("pa-1", "uid-1", 1)
     first = dict(svc._histories)
-    assert set(first) == {("shop", "pa-0"), ("shop", "pa-1")}
+    assert set(first) == set(svc._recorded) == {("shop", "pa-0"), ("shop", "pa-1")}
     ask("pa-0", "uid-0", 2)
     assert svc._histories == first
     cluster.live["pa-0"] = "uid-0b"                                      # deleted and created again
@@ -885,7 +887,7 @@ def test_a_released_or_replaced_registration_takes_its_history_with_it(tmp_path)
     assert set(svc._histories) == {("shop", "pa-1")}
     cluster.live["pa-0"] = "uid-0c"
     ask("pa-0", "uid-0c", 20)                                            # pa-1 has been idle for an hour and a half
-    assert set(svc._histories) == {("shop", "pa-0")}
+    assert set(svc._histories) == set(svc._recorded) == {("shop", "pa-0")}
     svc.close()
 
 
@@ -1197,6 +1199,94 @@ def test_the_journal_gets_each_point_once_and_a_correction_once(tmp_path, monkey
         svc.maintain()
     assert [ts for rows in handed for ts, _ in rows if ts == older] == [older]
     assert svc.store.corrections(series)[1:] == [(older, 77.0, svc.store.corrections(series)[1][2])]
+    svc.close()
+
+
+def journal(svc):
+    """All that a request leaves in the journal; a correction counts once, however often it was noted."""
+    store, series = svc.store, t.observed(svc)
+    issued = [(i.key, i.payload()) for i in store.issuances()]
+    outcomes = [(o.window_end, o.model, o.status, o.payload()) for ek in dict.fromkeys(k.evidence_key for k, _ in issued)
+                for o in store.outcomes_after(ek, 0)]
+    return store.observations(series, 0, 10 ** 11), list(dict.fromkeys(store.corrections(series))), issued, outcomes
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_the_journal_is_that_of_a_service_that_compares_everything_every_time(tmp_path, seed):
+    """A request looks only for what is not as in the request before. Late samples, corrections, gaps, outages of the store,
+    days that are read again and restarts: nothing that a comparison with the whole journal finds may be missed."""
+    rng, prom, changed, late = random.Random(700 + seed), Prom(), {}, {}
+    prom.value = lambda ts: changed.get(ts, t.rps(ts))
+
+    def start(name, clock=None):
+        svc, clock = t.make(tmp_path / name, backend=prom, clock=clock, store_id="the same")
+        if name == "all":                                                # every read of the journal gives this one all of it
+            svc.store.observations = lambda series, _lo, _hi, read=svc.store.observations: read(series, 0, 10 ** 11)
+        return svc, clock
+
+    services, happened = [start("one"), start("all")], collections.Counter()
+    for i in range(150):
+        now, x = t.T0 + i * t.DT, rng.random()
+        for ts in [ts for ts, due in late.items() if due <= i]:
+            del late[ts]
+        if x < 0.25:                                                     # a new point comes later, or never
+            late[now - t.DT] = i + rng.choice((1, 2, 5, 40, 1000))
+        elif x < 0.4:                                                    # an old one, or one of just now, is another one now
+            changed[now - rng.choice((1, 2, 3, 200, 400)) * t.DT] = float(rng.randrange(50, 99))
+        elif x < 0.45:                                                   # ... and is what it was before
+            changed.pop(rng.choice([*changed, None]), None)
+        elif x < 0.5:
+            services = [(svc.close(), start(name, clock))[1] for name, (svc, clock) in zip(("one", "all"), services)]
+        prom.missing, prom.down = set(late), rng.random() < 0.05 and i > 0
+        services[1][0]._recorded.clear()                                 # ... and it compares all of it with its history
+        said = []
+        for svc, clock in services:
+            clock.set(now * 1000 + 10_000)
+            try:
+                said.append(svc.predict(t.body(now))["point_rps"])
+            except ServiceError as e:
+                said.append(e.message)
+            if i % 7 == 0:
+                all_due(svc)
+            clock.advance(5000)
+            svc.maintain()
+        assert said[0] == said[1]
+        one, everything = (journal(svc) for svc, _ in services)
+        for a, b, what in zip(one, everything, ("observations", "corrections", "issuances", "outcomes")):
+            assert a == b, (i, what)
+        happened.update(refused=isinstance(said[0], str), late=bool(late), corrections=bool(one[1]), outcomes=bool(one[3]))
+    assert all(happened[k] > 3 for k in ("refused", "late", "corrections", "outcomes")), happened
+    for svc, _ in services:
+        svc.close()
+
+
+def test_a_forecast_reads_the_last_minutes_of_the_journal_only(tmp_path, monkeypatch):
+    svc, clock = t.make(tmp_path, backend=Prom())
+    read, real = [], svc.store.observations
+    monkeypatch.setattr(svc.store, "observations", lambda series, lo, hi: (read.append((hi - lo) // t.DT + 1), real(series, lo, hi))[1])
+    t.ask(svc, clock, t.T0)
+    assert max(read) == 2 * DAY // t.DT                                  # the first request compares all of it
+    for i in range(1, 30):
+        read.clear()
+        t.ask(svc, clock, t.T0 + i * t.DT)
+        assert sum(read) <= 1 + 2 * (t.LEAD // t.DT + 1)                 # the new point, and the window that has ended, for each model
+    svc.close()
+
+
+def test_what_the_journal_did_not_take_is_offered_again(tmp_path, monkeypatch):
+    svc, clock = t.make(tmp_path, backend=Prom())
+    t.ask(svc, clock, t.T0)
+    record = svc.store.record_observations
+
+    def full(*_):
+        raise StoreError("the journal is full")
+
+    monkeypatch.setattr(svc.store, "record_observations", full)
+    for i in (1, 2):
+        assert "the journal is full" in refused(lambda: t.ask(svc, clock, t.T0 + i * t.DT)).message
+    monkeypatch.setattr(svc.store, "record_observations", record)
+    t.ask(svc, clock, t.T0 + 3 * t.DT)
+    assert [ts for ts, _, _ in svc.store.observations(t.observed(svc), t.T0 - t.DT, 10 ** 11)] == [t.T0 + k * t.DT for k in range(-1, 3)]
     svc.close()
 
 

@@ -1,5 +1,6 @@
 """C2.2: the forecast journal (SQLite WAL): immutability, retries, crashes, disk full, corruption, recovery, retention."""
 
+import collections
 import json
 import os
 import random
@@ -190,11 +191,11 @@ def test_open_issuances_are_in_window_end_order(store):
 def test_what_a_request_asks_for_is_what_the_whole_journal_says(tmp_path, seed):
     """Issuances of several epochs, late ones and ones that end at the same time, outcomes in any order and some never, retention, and a
     store that is opened again, with the note of the one before and without: the answers from what the store remembers are those of a
-    look at everything."""
+    look at everything. Only after an end without a note an issuance is forgotten that was still open a day after a newer one ended."""
     rng = random.Random(seed)
     path, epochs = tmp_path / "j.sqlite", [c * 64 for c in "abc"]
     s = open_store(path, retention_seconds=7200, observation_retention_seconds=7200)
-    now, answers = T0, {"open": 0, "after": 0, "newest": 0}
+    now, answers, forgotten = T0, {"open": 0, "after": 0, "newest": 0, "forgotten": 0}, {}
     for step in range(700):
         now += rng.choice((0, 60, 60, 60, 600))
         s.clock.set(now * 1000)
@@ -210,11 +211,15 @@ def test_what_a_request_asks_for_is_what_the_whole_journal_says(tmp_path, seed):
             until = now - rng.choice((0, 60, 900))
             want = sorted((i for i in everything if model in i.models and i.key.window_end <= until and (i.issuance_id, model) not in done),
                           key=lambda i: (i.key.window_end, i.seq))
+            if (ek, model) not in forgotten:                             # the first look of this store at this epoch
+                forgotten[ek, model] = min(max((i.key.window_end for i in everything), default=0), until) - 86400
+                answers["forgotten"] += sum(i.key.window_end <= forgotten[ek, model] for i in want)
+            want = [i for i in want if i.key.window_end > forgotten[ek, model]]
             got = s.open_issuances(ek, model, until)
             assert got == want, (step, model)
             answers["open"] += len(got)
             for i in got:
-                if rng.random() < 0.6:
+                if i.seq % 19 and rng.random() < 0.6:                    # one of nineteen never gets one
                     s.commit_outcome(i.issuance_id, model, "scored", {"y": 1.0})
         after = rng.choice((0, max((i.seq for i in everything), default=0) - rng.randrange(4)))
         assert s.issuances_after(ek, after) == [i for i in everything if i.seq > after]
@@ -228,9 +233,10 @@ def test_what_a_request_asks_for_is_what_the_whole_journal_says(tmp_path, seed):
             s.close()
             if rng.random() < 0.5:
                 os.unlink(f"{path}.closed")
+                forgotten.clear()
             s = open_store(path, clock=ManualClock(now * 1000), retention_seconds=7200, observation_retention_seconds=7200)
             answers["newest"] += 1
-    assert answers["open"] > 300 and answers["after"] > 100 and answers["newest"] > 5, answers
+    assert answers["open"] > 300 and answers["after"] > 100 and answers["newest"] > 5 and answers["forgotten"] > 0, answers
     s.verify()
     s.close()
 
@@ -246,6 +252,32 @@ def test_the_newest_issuance_is_another_one_when_it_was_retired(tmp_path):
     assert s.compact(T0 + 86400 + 1000)["issuances"] == 1 and s.latest_issuance(EK) == longer
     assert s.compact(T0 + 86400 + 2000)["issuances"] == 1 and s.latest_issuance(EK) is None
     assert s.compact(T0 + 86400 + 3000)["issuances"] == 0 and not s._newest and not s._settled        # and of an epoch that is gone nothing stays
+
+
+def test_the_first_look_after_a_crash_reads_one_day_and_not_the_week(tmp_path):
+    """The issuances that SQLite steps through, for an epoch with one every ten minutes for a week. Beside other epochs each is a page
+    of the disk."""
+    s = open_store(tmp_path / "j.sqlite")
+    for n in range(7 * 144):
+        origin = T0 + 600 * n
+        s.clock.set((origin + 1000) * 1000)
+        i, _ = s.commit_issuance(key(origin, lead=600), bundle(origin), models=TWO[:1])
+        if n not in (7 * 144 - 100, 7 * 144 - 200):                       # two that never got their outcome, one within the last day
+            s.commit_outcome(i.issuance_id, TWO[0], "scored", {"y": 1.0})
+    s.close()
+    os.unlink(tmp_path / "j.sqlite.closed")
+    s = open_store(tmp_path / "j.sqlite", clock=s.clock)
+    read = []
+    s._db.create_function("instr", 2, lambda models, model: read.append(models) or model in models)      # once for each row that is looked at
+    found = s.open_issuances(EK, TWO[0], origin + 1000)
+    assert [i.key.decision_origin for i in found] == [T0 + 600 * (7 * 144 - 100)] and len(read) == 144
+    assert s.open_issuances(EK, TWO[1], origin + 1000) == [] and len(read) == 2 * 144
+    steps = []
+    s._db.set_progress_handler(lambda: steps.append(1) or 0, 1)
+    assert s.latest_issuance(EK).key.decision_origin == origin
+    s._db.set_progress_handler(None, 1)
+    assert len(steps) < 144 * 30, len(steps)                             # for the whole epoch it is 24,000
+    s.close()
 
 
 def test_what_a_request_asks_for_costs_the_same_after_a_week(store, monkeypatch):
@@ -311,6 +343,26 @@ def test_the_first_receipt_is_kept_and_corrections_are_audit_only(store):
                 [(T0, True, 1)], [(T0, 1.0, -1)], [(T0, 1.0, 1.5)]):
         with pytest.raises(StoreError):
             store.record_observations("s", bad, SRC)
+
+
+def test_a_batch_is_recorded_like_one_sample_after_the_other(store):
+    """In any order, with an event time twice in one batch, with several series, and an empty one."""
+    rng, first, corrections = random.Random(9), {}, {"a": [], "b": []}
+    for _ in range(80):
+        series, want = rng.choice("ab"), collections.Counter()
+        batch = [(T0 + DT * rng.randrange(60), float(rng.randrange(3)), rng.randrange(10 ** 6)) for _ in range(rng.randrange(12))]
+        for ts, v, at in batch:
+            kind = "new" if (series, ts) not in first else "duplicate" if first[series, ts][0] == v else "corrected"
+            want[kind] += 1
+            if kind == "new":
+                first[series, ts] = v, at
+            elif kind == "corrected":
+                corrections[series].append((ts, v, at))
+        got = store.record_observations(series, batch, SRC)
+        assert (got.new, got.duplicate, got.corrected) == (want["new"], want["duplicate"], want["corrected"])
+    for series in "ab":
+        assert store.observations(series, 0, 10 ** 11) == sorted((ts, *seen) for (of, ts), seen in first.items() if of == series)
+        assert store.corrections(series) == corrections[series] != []
 
 
 # --- checkpoints and exactly-once recovery ----------------------------------------------------------------------

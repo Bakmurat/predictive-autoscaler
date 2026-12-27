@@ -47,7 +47,9 @@ reissued with other bytes.
 One writer process per file (Recreate, one replica): two independent writers sharing a volume are not supported. So what
 a request asks for every minute is not looked for in the whole retention: the store remembers where the open issuances of
 an epoch begin (_settled) and which one is its newest (_newest). Otherwise a request would cost more every day until the
-retention is full. Both are only in memory, and found again by one look at the whole epoch.
+retention is full. Both are only in memory, and found again by one look at the epoch's last day (LOOK_BACK_SECONDS): after a
+crash every epoch needs that look, and a whole epoch is 40 MiB of a journal that no page of is in memory then. An issuance
+that is still open a day after a newer one ended counts for nothing any more: the evidence forgets it too (trust._prune).
 
 A start reads the whole file only when it has to: SQLite's quick_check, and those looks, take minutes for some gigabytes on
 a slow volume. A store that is closed while it is healthy leaves a note with the size and the time of change of its file and
@@ -81,6 +83,7 @@ WAL_LIMIT_BYTES = 64 << 20
 OBSERVATION_ROW_BYTES = 128               # the quota check's size of a stored sample besides its series name
 RECORD_SLACK_BYTES = 8 << 10              # ... and of any write besides its payload: columns, indexes, page rounding
 CHECKPOINTS_KEPT = 3
+LOOK_BACK_SECONDS = 86400                 # how far behind an epoch's newest window the first look for open issuances goes
 FEW_ISSUANCES = 1000                      # so many of the newest issuances of all epochs are read faster than one epoch's index
 CORRECTIONS_KEPT = 100_000                # about 17 MiB
 OUTCOME_STATUSES = ("scored", "unscorable")
@@ -315,7 +318,7 @@ class ForecastStore:
             raise StoreUnavailable(f"cannot open the journal: {e}") from e
 
     def _open(self, store_id: Optional[str], create: bool = True, check: bool = True) -> None:
-        self._settled: Dict[Tuple[str, str], int] = {}       # (epoch, model): every issuance whose window ended by then has its outcome
+        self._settled: Dict[Tuple[str, str], int] = {}       # (epoch, model): no issuance whose window ended by then is looked at again
         self._newest: Dict[str, Tuple[int, int]] = {}        # epoch: (decision origin, seq) of the issuance with the newest origin
         with self._guard("open"):
             db = self._db
@@ -585,7 +588,8 @@ class ForecastStore:
             now = self.clock.now_ms()
             for m in expected:                             # a window that ended long ago is open again, if this one is late
                 epoch = (key.evidence_key, m)
-                self._settled[epoch] = min(self._settled.get(epoch, -1), key.window_end - 1)
+                if epoch in self._settled:
+                    self._settled[epoch] = min(self._settled[epoch], key.window_end - 1)
             with self._tx():
                 seq = self._db.execute(
                     "INSERT INTO issuances (issuance_id, key_sha256, evidence_key, decision_origin, window_start, "
@@ -640,7 +644,9 @@ class ForecastStore:
         """Issuances of an epoch with no terminal outcome for `model` whose window ended by the given time,
         in window-end order (the order outcomes are processed in)."""
         with self._lock, self._guard("read open issuances"):
-            settled = self._settled.get((evidence_key, model), -1)
+            settled = self._settled.get((evidence_key, model))
+            if settled is None:                            # the clock may have gone back, too: then not a day before the newest
+                settled = min(self._last_day(evidence_key), window_end_at_most - LOOK_BACK_SECONDS)
             rows = self._db.execute(
                 f"SELECT {', '.join('i.' + c.strip() for c in self._ISSUANCE_COLS.split(','))} FROM issuances i "
                 "WHERE i.evidence_key = ? AND i.window_end > ? AND i.window_end <= ? AND instr(i.models, ?) AND NOT EXISTS "
@@ -651,6 +657,11 @@ class ForecastStore:
             self._settled[(evidence_key, model)] = found[0].key.window_end - 1 if found else window_end_at_most
             return found
 
+    def _last_day(self, evidence_key: str) -> int:
+        """Where the look at an epoch begins of which nothing is remembered. (By the index: no issuance is read for it.)"""
+        newest = self._db.execute("SELECT max(window_end) FROM issuances WHERE evidence_key = ?", (evidence_key,)).fetchone()[0]
+        return -1 if newest is None else newest - LOOK_BACK_SECONDS
+
     def latest_issuance(self, evidence_key: str) -> Optional[Issuance]:
         """The epoch's committed issuance with the newest decision origin: its newest forecast, whichever request
         committed it and in whatever order requests finish."""
@@ -658,8 +669,9 @@ class ForecastStore:
             _, seq = self._newest.get(evidence_key, (0, 0))
             row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE seq = ?", (seq,)).fetchone()
             if row is None:                                # not looked for yet, or retired
-                row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE evidence_key = ? "
-                                       "ORDER BY decision_origin DESC, seq DESC LIMIT 1", (evidence_key,)).fetchone()
+                row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE evidence_key = ? AND window_end >= ? "
+                                       "ORDER BY decision_origin DESC, seq DESC LIMIT 1",       # a window is an hour long at most
+                                       (evidence_key, self._last_day(evidence_key))).fetchone()
             if row is None:
                 return None
             newest = self._row_to_issuance(row)
@@ -758,27 +770,25 @@ class ForecastStore:
                     isinstance(at, bool) or at < 0:
                 raise StoreError(f"invalid observation ({ts!r}, {v!r}, {at!r})")
             rows.append((ts, float(v), at))
-        new = dup = corrected = 0
+        first, corrections = [], []
         with self._lock, self._guard("record observations"):
             self._require_healthy()
             self._check_quota((len(series.encode()) + OBSERVATION_ROW_BYTES) * len(rows) + RECORD_SLACK_BYTES)
             with self._tx():
+                have = dict(self._db.execute("SELECT event_time, value FROM observations WHERE series = ? AND event_time BETWEEN ? AND ?",
+                                             (series, min(rows)[0], max(rows)[0]))) if rows else {}
                 for ts, v, received_ms in rows:
-                    have = self._db.execute("SELECT value FROM observations WHERE series = ? AND event_time = ?",
-                                            (series, ts)).fetchone()
-                    if have is None:
-                        self._db.execute("INSERT INTO observations (series, event_time, value, first_received_ms, "
-                                         "source_sha256) VALUES (?,?,?,?,?)", (series, ts, v, received_ms,
-                                                                               source_sha256))
-                        new += 1
-                    elif have[0] == v:
-                        dup += 1
-                    else:
-                        self._db.execute("INSERT INTO observation_corrections (series, event_time, value, "
-                                         "received_ms, source_sha256) VALUES (?,?,?,?,?)",
-                                         (series, ts, v, received_ms, source_sha256))
-                        corrected += 1
-        return ObservationReceipt(new, dup, corrected)
+                    row = (series, ts, v, received_ms, source_sha256)
+                    if ts not in have:
+                        have[ts] = v
+                        first.append(row)
+                    elif have[ts] != v:
+                        corrections.append(row)
+                self._db.executemany("INSERT INTO observations (series, event_time, value, first_received_ms, source_sha256) "
+                                     "VALUES (?,?,?,?,?)", first)
+                self._db.executemany("INSERT INTO observation_corrections (series, event_time, value, received_ms, source_sha256) "
+                                     "VALUES (?,?,?,?,?)", corrections)
+        return ObservationReceipt(len(first), len(rows) - len(first) - len(corrections), len(corrections))
 
     def observations(self, series: str, lo: int, hi: int) -> List[Tuple[int, float, int]]:
         """[(event_time, value, first_received_ms)] for lo <= event_time <= hi, first receipts only."""
