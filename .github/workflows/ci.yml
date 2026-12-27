@@ -27,7 +27,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v7.0.0
         with:
-          go-version: "1.25.x"            # the operator image's builder (k8s-operator/Dockerfile)
+          go-version: "1.27.x"            # the operator image's builder (k8s-operator/Dockerfile)
           cache-dependency-path: k8s-operator/go.sum
       - name: verify (Go)
         run: LOG=/dev/null scripts/verify.sh --go-only
@@ -42,7 +42,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v7.0.0
         with:
-          go-version: "1.25.x"
+          go-version: "1.27.x"
           cache-dependency-path: k8s-operator/go.sum
       - name: envtest
         run: make envtest
@@ -71,7 +71,7 @@ jobs:
             ml-engine/requirements-dev.txt
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e   # v7.0.0
         with:
-          go-version: "1.25.x"            # the staging suite's cold-install test builds the C2.8 fixture
+          go-version: "1.27.x"            # the staging suite's cold-install test builds the C2.8 fixture
           cache-dependency-path: k8s-operator/go.sum
       - name: install
         run: python -m pip install -r ml-engine/requirements.txt -r ml-engine/requirements-dev.txt

@@ -33,8 +33,15 @@ Each run uploads a `release-inventory-X.Y.Z` artifact (version, source commit, i
    same change: a newcomer reads the pages at the tag. The first section of `docs/upgrading.md` builds images as well.
 2. Optional dry run: run the `release` workflow by hand with `version: X.Y.Z`. It runs the gate, builds the three images
    and checks the packaged chart, and pushes nothing.
-3. Tag and push: `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
-4. If a release fails half-way (for example one image pushed), that version is **abandoned**: never delete its packages
+3. Look for known vulnerabilities in what the images contain. The Go of `k8s-operator/Dockerfile` has to be a version that still
+   gets security fixes (the two newest minor versions do), and the same one as in `.github/workflows/ci.yml`:
+
+   ```bash
+   (cd k8s-operator && go run golang.org/x/vuln/cmd/govulncheck@latest .)
+   pipx run pip-audit --no-deps -r ml-engine/requirements-statistical.txt
+   ```
+4. Tag and push: `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
+5. If a release fails half-way (for example one image pushed), that version is **abandoned**: never delete its packages
    to reuse the number, and never rerun it (the preflight refuses). Fix the cause and release the next patch version.
 
 ## Installing a release
