@@ -10,8 +10,8 @@ production-ready. Known limits, most important first:
    [guard](configuration.md#the-request-rate-query). The guard does not notice a store that is less than two scrape
    intervals behind, or scrapes that fail for many pods for a long time: the rate then reads too low, and pods are
    removed.
-2. **Only known scalers are detected.** In `Active` mode the operator refuses to scale while one of these targets the
-   Deployment: an HPA, an unpaused KEDA ScaledObject, or another Active PredictiveAutoscaler. It does not detect other
+2. **Only known scalers are detected.** In `Active` mode the operator refuses to scale while one of these has the same
+   target: an HPA, an unpaused KEDA ScaledObject, or another Active PredictiveAutoscaler. It does not detect other
    writers (CI jobs, `kubectl scale`, GitOps applying `replicas`), and the check is not atomic. A write is refused if
    the replica count changed after the decision (see coexistence.md).
 3. **One request-rate series per workload.** The `istio` preset needs Istio sidecars. Other sources need a `prometheus`
@@ -23,7 +23,23 @@ production-ready. Known limits, most important first:
 4. **No cloud request signing for the metrics store.** A bearer token, basic authentication, plain headers and a
    private CA work (helm.md). Amazon, Google and Azure managed Prometheus sign requests or use short-lived cloud
    credentials: they need a signing proxy in front. Client certificates (mutual TLS) are not supported.
-5. **Deployments only.** StatefulSets and other kinds with a scale subresource are not supported.
+5. **Deployments and Argo Rollouts only.** StatefulSets and other kinds with a scale subresource are not supported. A
+   Rollout has limits of its own ([all differences](configuration.md#an-argo-rollout)):
+   - No pod start is measured in the middle of a release, and a finished one begins the measurements anew. A workload that is
+     released often seldom has 20 of them, and then the configured `fallbackDelaySeconds` applies.
+   - While a canary is halted, or a version that was given up still gets requests, the count stays as it is
+     (`ReleaseHold`): Argo's controller could not end the release with a new one. Nothing stops an HPA from writing one.
+   - While the count rises faster than the pods start, a release does not get through, and neither does the way back to an
+     older version. Argo's controller forgets a promotion of a blue-green release that comes while its preview gets pods.
+   - After the abort of a blue-green release the failed version keeps the service until every pod of its own is Ready. With
+     `abortScaleDownDelaySeconds` above 0, as by default, Argo's controller can remove these pods before that, and then nobody
+     is behind the service. With 0 they stay, but the service goes back for certain only when you put the stable pod template
+     back. The operator reports it in Active mode only, and does nothing about it.
+   - It was tried with the controller of Argo Rollouts v1.10.1 on a test cluster (kind, Kubernetes 1.35) and with waves of
+     generated requests: canaries without a router and with the one for NGINX Ingress, blue-green releases, an HPA beside
+     it, and the move from a Deployment. A test client divided the requests as the Ingress of the canary says. Not tried:
+     NGINX or any other router itself, Istio's subsets, the `istio` preset and mirrored requests with a Rollout, the alerts
+     about one, KEDA on a Rollout, other versions of Argo Rollouts, and a real application.
 6. **The forecast knows a daily pattern only** (it raises a decision only with `behavior.centralForecast`; a preview,
    off by default). It is yesterday's traffic at the same time: Monday is predicted from Sunday and Saturday from
    Friday. With quiet weekends it adds nothing on Monday, and on Saturday it can add pods nobody needs. Holidays, trends

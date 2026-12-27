@@ -27,7 +27,7 @@ const (
 	// CRDRevisionLabel is the label on the CRD that numbers its schema revision (a kubebuilder marker on the type).
 	CRDRevisionLabel = "autoscaling.devkuban.com/crd-revision"
 	// RequiredCRDRevision is the lowest CRD revision this operator works with.
-	RequiredCRDRevision = 11 // 2: spec.behavior.scaleDown.headroomPercent; 3: spec.metrics.requests.capacityPerReplica;
+	RequiredCRDRevision = 12 // 2: spec.behavior.scaleDown.headroomPercent; 3: spec.metrics.requests.capacityPerReplica;
 	// 4: the forecast contract v2 settings (spec.prediction), spec.behavior.startup and status.prediction;
 	// 5: spec.prediction.families (an older CRD would prune it, silently widening a naive-only autoscaler);
 	// 6: spec.behavior.scaleDown.demandMemorySeconds (an older CRD would prune it, silently switching it off);
@@ -36,7 +36,8 @@ const (
 	// 11: the default engine is statistical, and one decision every 60 s on a grid of 60 s (an older CRD writes 300 s into
 	// every new autoscaler and refuses spec.behavior.centralForecast without the fields that now have defaults), and
 	// status.prediction.decisionIntervalSeconds, and startup.replicaSetUID and starts in it (an older CRD would prune them, and a
-	// restart would forget the measured starts)
+	// restart would forget the measured starts);
+	// 12: spec.scaleTargetRef, status.targetKind and status.targetName (an older CRD refuses an autoscaler that names its target there)
 )
 
 // applyCRD is what to do about an older CRD. --force-conflicts, because Helm created the CRD as another field manager:

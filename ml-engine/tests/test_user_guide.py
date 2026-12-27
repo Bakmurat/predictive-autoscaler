@@ -201,6 +201,13 @@ def documented_condition_terms():
     return sorted(terms)
 
 
+def test_every_condition_reason_the_operator_sets_is_documented():
+    listed = re.search(r"conditionReasons = \[\]string\{(.*?)\n\t\}", STAGE_METRICS_GO.read_text(), re.S).group(1)
+    reasons = set(re.findall(r'"([A-Za-z]+)"', listed))
+    assert {"ReconcileCompleted", "RolloutUnreadable", "CadenceTooSlow"} <= reasons
+    assert not reasons - set(documented_condition_terms())
+
+
 @pytest.mark.parametrize("term", documented_condition_terms())
 def test_every_documented_condition_type_and_reason_is_in_the_guide(term):
     assert re.search(rf"\b{term}\b", GUIDE.read_text()), term
@@ -243,6 +250,39 @@ def test_the_guide_and_the_dashboard_cover_every_forecast_quality_metric(dashboa
     assert not forecaster_metric_names() & operator_metric_names()        # never a reused operator name or meaning
     text = help_text(dashboard)
     assert "not** forecast accuracy" in text and "Recommend still makes no writes" in text
+
+
+def test_a_deployment_becomes_a_rollout_in_an_order_that_keeps_the_pods():
+    (part,) = re.findall(r"^#### A Deployment that becomes a Rollout\n(.*?)^## ", GUIDE.read_text(), re.M | re.S)
+    steps = re.findall(r"^\d\. (.*(?:\n   .*)*)", part, re.M)
+    order = ["Allow Rollouts", "Create the Rollout beside the Deployment, **with the same name**", "Wait until the pods of the Rollout are Ready",
+             "Name the Rollout in the autoscaler", "Wait until `Ready` is at least `Calculated` in `kubectl get pa`, for the Rollout", "Only now delete the Deployment"]
+    assert [s[:len(o)] for s, o in zip(steps, order)] == order and len(steps) == len(order), steps
+
+
+@pytest.mark.parametrize("page,said", [
+    ("configuration.md", ["set `mode: Recommend` until the good one serves", "Set `abortScaleDownDelaySeconds: 0` in a blue-green Rollout with a `postPromotionAnalysis`",
+                          "With any other value (30 by default) Argo's controller removes the pods of the aborted version", "until every pod of its own is Ready",
+                          "undo web --to-revision=<n>`", "except a canary whose size a step `setCanaryScale` fixes", "`ControllerBehind`: the controller has not taken note",
+                          "abort it, and then take the pause away as well", "Another writer is not held back", "`maxUnavailable: 0` avoids that",
+                          "it follows no new count until the pause is gone", "A canary without a router is scaled on after an abort", "[tried](limitations.md) with the controller of v1.10.1",
+                          "**Promote a blue-green release when all pods of its preview are Ready.**",
+                          "**After an abort, put the stable pod template back**", "`canaryService` to the stable pods"]),
+    ("user-guide.md", ["`rollout` in place of `deployment` or `deploy`", "(`scale rollout web`)", "or `rollouts/scale` for a Rollout",
+                       "from a router or as the active one of a blue-green release", "or that of the next peak if the demand is about to rise",
+                       "`scaleDown: progressively` starts pods of the Deployment again for a while at each scale-out",
+                       "**Promote a blue-green release when all pods of its preview are Ready.**",
+                       "**After an abort, put the last good version back**", "`abortScaleDownDelaySeconds` to 0. With any other value", "--to-revision=<n>`"]),
+    ("helm.md", ["(`rollouts.argoproj.io/<rollout>` in place of `deployments.apps/<deployment>`)", "ask the same for `rollouts.argoproj.io/web`"]),
+    ("predictive-scaling.md", ["On an Argo Rollout an HPA does not wait for a release", "`abortScaleDownDelaySeconds: 0`: with any other value"]),
+    ("limitations.md", ["While the count rises faster than the pods start, a release does not get through", "tried with the controller of Argo Rollouts v1.10.1 on a test cluster",
+                        "forgets a promotion of a blue-green release", "NGINX or any other router itself", "The operator reports it in Active mode only"]),
+    ("upgrading.md", ["Three alerts have other words"]),
+    ("legacy-engine.md", ["There is one model for each name of a target"]),
+])
+def test_the_guides_say_what_an_argo_rollout_asks_of_its_user(page, said):
+    text = " ".join((ROOT / "docs" / page).read_text().split())
+    assert not [words for words in said if words not in text]
 
 
 def test_the_guide_keeps_the_status_statement_and_its_links_resolve():

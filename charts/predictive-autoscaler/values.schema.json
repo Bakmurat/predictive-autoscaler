@@ -127,9 +127,13 @@
           "additionalProperties": false,
           "properties": {
             "scaleWrite": {"type": "boolean"},
+            "argoRollouts": {
+              "type": "boolean",
+              "description": "Whether an Argo Rollout may be a target: the operator and the forecasting service may read rollouts, and with scaleWrite the operator may write rollouts/scale."
+            },
             "scaleTargets": {
               "type": "array",
-              "description": "Deployment names the operator may write through deployments/scale (needs scaleWrite true); empty: every Deployment where the write role is bound.",
+              "description": "Names of the targets the operator may write through deployments/scale, and rollouts/scale with argoRollouts (needs scaleWrite true); empty: every one where the write role is bound.",
               "uniqueItems": true,
               "maxItems": 64,
               "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", "minLength": 1, "maxLength": 253}
@@ -138,7 +142,7 @@
         },
         "writeAllowlist": {
           "type": "array",
-          "description": "Reviewed Deployments the operator may scale, each at one UID (a restriction, never a grant: with rbac.scaleWrite false nothing is written); empty: no restriction by UID.",
+          "description": "Reviewed targets the operator may scale, each at one UID (a restriction, never a grant: with rbac.scaleWrite false nothing is written); empty: no restriction by UID.",
           "maxItems": 64,
           "items": {
             "type": "object",

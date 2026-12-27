@@ -25,7 +25,7 @@ func TestWriteAllowlistParsing(t *testing.T) {
 	if err != nil || w.Len() != 2 {
 		t.Fatalf("a well-formed list must parse: %v, %d entries", err, w.Len())
 	}
-	if why := w.refusal("demo", "web", "11111111-2222-3333-4444-555555555555"); why != "" {
+	if why := w.refusal("Deployment", "demo", "web", "11111111-2222-3333-4444-555555555555"); why != "" {
 		t.Fatalf("the listed object must be allowed: %s", why)
 	}
 	for _, c := range []struct{ namespace, name, uid, want string }{
@@ -34,12 +34,12 @@ func TestWriteAllowlistParsing(t *testing.T) {
 		{"demo", "web", "99999999-2222-3333-4444-555555555555", "was replaced after it was reviewed"},
 		{"demo", "web", "", "was replaced after it was reviewed"},
 	} {
-		if why := w.refusal(c.namespace, c.name, types.UID(c.uid)); !strings.Contains(why, c.want) {
+		if why := w.refusal("Deployment", c.namespace, c.name, types.UID(c.uid)); !strings.Contains(why, c.want) {
 			t.Errorf("%s/%s uid %q: got %q, want %q", c.namespace, c.name, c.uid, why, c.want)
 		}
 	}
 	var none *WriteAllowlist
-	if none.Len() != 0 || none.refusal("any", "thing", "") != "" {
+	if none.Len() != 0 || none.refusal("Deployment", "any", "thing", "") != "" {
 		t.Fatal("no allowlist must restrict nothing")
 	}
 	long := make([]string, maxWriteAllowlist+1)
@@ -47,19 +47,18 @@ func TestWriteAllowlistParsing(t *testing.T) {
 		long[i] = fmt.Sprintf("demo/web-%d=uid-%d", i, i)
 	}
 	for raw, want := range map[string]string{
-		"":                            "the list is empty",
-		"  ":                          "the list is empty",
-		"demo/web":                    "is not namespace/name=uid",
-		"web=abc":                     "is not namespace/name=uid",
-		"Demo/web=abc":                "is not a namespace name",
-		"demo/Web=abc":                "is not a Deployment name",
-		"demo/web=":                   "is not a UID",
-		"demo/web=a b":                "is not a UID",
-		"demo/web=abc=def":            "is not a UID",
-		"demo/web=abc,":               "is not namespace/name=uid",
-		"demo/web=abc,demo/web=abc":   "listed more than once",
-		"demo/web=abc,demo/web=other": "listed more than once",
-		strings.Join(long, ","):       "at most 64 are allowed",
+		"":                          "the list is empty",
+		"  ":                        "the list is empty",
+		"demo/web":                  "is not namespace/name=uid",
+		"web=abc":                   "is not namespace/name=uid",
+		"Demo/web=abc":              "is not a namespace name",
+		"demo/Web=abc":              "is not a target's name",
+		"demo/web=":                 "is not a UID",
+		"demo/web=a b":              "is not a UID",
+		"demo/web=abc=def":          "is not a UID",
+		"demo/web=abc,":             "is not namespace/name=uid",
+		"demo/web=abc,demo/web=abc": "listed more than once",
+		strings.Join(long, ","):     "at most 64 are allowed",
 	} {
 		if w, err := ParseWriteAllowlist(raw); err == nil || w != nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%.40q: got (%v, %v), want an error containing %q", raw, w, err, want)

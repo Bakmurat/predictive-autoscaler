@@ -24,6 +24,11 @@ rules:
   - apiGroups: ["apps"]
     resources: ["deployments"]
     verbs: ["get"]
+  {{- if eq (toString $.Values.operator.rbac.argoRollouts) "true" }}
+  - apiGroups: ["argoproj.io"]
+    resources: ["rollouts"]
+    verbs: ["get"]
+  {{- end }}
   {{- if and (eq $component "forecaster") $.Values.forecaster.auth.enabled }}
   - apiGroups: ["authentication.k8s.io"]
     resources: ["tokenreviews"]

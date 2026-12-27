@@ -50,6 +50,25 @@ The steps are always the same:
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
 
+## An Argo Rollout as the target (CRD revision 12)
+
+An autoscaler can now name its target in `spec.scaleTargetRef`, as an HPA does: a Deployment, or
+[an Argo Rollout](configuration.md#an-argo-rollout). `status.targetKind` and `status.targetName` say which one it is.
+
+**Your autoscalers stay as they are**, and nothing has to be done before you apply the new CRD. `spec.targetDeployment`
+goes on meaning the same. The chart grants nothing new until you set `operator.rbac.argoRollouts: true`.
+
+- **Do you read `.spec.targetDeployment` in a script?** An autoscaler with a `scaleTargetRef` does not have it. The column
+  `Target` of `kubectl get pa` shows the name from either field.
+- **Three alerts have other words.** `PredictiveAutoscalerConflict` says "another replica writer has the same target".
+  `PredictiveAutoscalerNotScaling` and `PredictiveAutoscalerScaleOutBlocked` also name what stops a Rollout. Their
+  expressions and labels are the same.
+- **Does a Deployment with an autoscaler become a Rollout?** [In this order](user-guide.md#a-deployment-that-becomes-a-rollout)
+  there are enough pods all the time.
+- **Before you go back to an older version**, write `targetDeployment` into every autoscaler that has a `scaleTargetRef`, or
+  delete it. The old CRD drops the field, and with the next status update the autoscaler is stored without any target. Such
+  an autoscaler scales nothing, and applying the new CRD again does not bring the field back.
+
 ## The pods of a forecast leave with it (the CRD stays the same)
 
 This is about `operator.useCentralForecast: true`. While the evidence keeps the forecast out, the scale-down headroom keeps no pod

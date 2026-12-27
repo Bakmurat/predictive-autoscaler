@@ -7,14 +7,11 @@ import (
 	"math"
 	"slices"
 	"sort"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -22,8 +19,8 @@ import (
 )
 
 // Startup delay (plan item 4, minimum version; design C2 section 5): how long a scale-out takes to become usable, per
-// target. The operator resolves the target's current ReplicaSet (owned by the Deployment, at the Deployment's revision,
-// with the Deployment's pod template) and reads, uncached, only the pods that ReplicaSet controls. Once per pod it
+// target. The operator resolves the target's current ReplicaSet (controlled by the target and the one of its present pod
+// template, workload.IsCurrent) and reads, uncached, only the pods that ReplicaSet controls. Once per pod it
 // records pod creation to Ready for pods it watched start: pods it saw while they had not been Ready yet and then saw
 // Ready, without a restart. A pod that is already Ready when it is first seen (after an operator restart, or because
 // it started between two reconciles) gives no sample, because its Ready condition keeps only its latest transition,
@@ -37,13 +34,15 @@ import (
 // A pod that was Ready and is not Ready now (a failed readiness probe, a crashed container), a terminal pod (Failed,
 // Succeeded: an evicted pod stays listed until pod garbage collection) and a terminating pod are not starts and leave
 // the budget alone (classifyNotReady). A new current ReplicaSet (a rollout, a rollback) discards the samples. When the
-// current ReplicaSet cannot be identified with certainty, nothing is measured and nothing is attributed: the configured
-// budget applies. The samples are published, and another operator process goes on from them: a restart changes no budget, and
-// so neither a lead nor the evidence for the central forecast, whose virtual pods take this long to start.
+// current ReplicaSet cannot be identified with certainty, or while a release may still go either way
+// (workload.Releasing), nothing is measured and nothing is attributed: the configured budget applies. The samples are
+// published, and another operator process goes on from them: a restart changes no budget, and so neither a lead nor the
+// evidence for the central forecast, whose virtual pods take this long to start.
 //
-// The same observation surfaces scale-outs that cannot complete: pods of the current ReplicaSet the scheduler cannot
-// place (Unschedulable) and pods the ReplicaSet cannot create (the Deployment's ReplicaFailure condition, for example an
-// exceeded quota). And it counts the target's pods that lost readiness, for the scale-down hold (scale_down_readiness.go).
+// The same observation surfaces scale-outs that cannot complete: pods of the current ReplicaSet (in a release, of every
+// one that serves) the scheduler cannot place (Unschedulable) and pods the ReplicaSet cannot create (the target's
+// ReplicaFailure condition, for example an exceeded quota). And it counts the target's pods that are Ready and serve, and
+// those that lost readiness, for the scale-down hold (scale_down_readiness.go).
 
 const (
 	startupMinSamples    = 20
@@ -51,8 +50,6 @@ const (
 	startupMaxSamples    = 40 // of status.prediction.startup.starts (its MaxItems)
 	startupPercentile    = 90
 	startupMarginPercent = 25
-	podTemplateHashLabel = "pod-template-hash"
-	revisionAnnotation   = "deployment.kubernetes.io/revision"
 )
 
 // startupListTimeout bounds each read: a stalled API server must not stall the decision.
@@ -92,16 +89,18 @@ type startupObservation struct {
 	Observable  bool   // the current ReplicaSet was identified and its pods read
 	ReadError   string // why not
 	Unresolved  bool   // the reads worked, but the current ReplicaSet could not be identified with certainty
+	Releasing   bool   // the reads worked, but a release is not finished: there is no one template whose pods start
 	SampleCount int
 	Starts      []autoscalerv1alpha1.PodStart // the samples of ReplicaSet, oldest first, also while it cannot be identified
 	ReplicaSet  types.UID
-	Lost        int32  // the target's pods that were Ready and are not now (lostReadiness)
+	Ready       int32  // the target's Ready pods that serve (workload.Serves)
+	Lost        int32  // those that were Ready and are not now (lostReadiness)
 	P90         *int64 // seconds, with at least startupMinSamples samples
 	Pending     *int64 // age of the oldest pod of the current ReplicaSet that has never been Ready, seconds
 	// PendingEvidence says how that pod was classified: pendingNeverReady or pendingUncertain ("" without one).
 	PendingEvidence string
 	PendingPod      string // its name (for the log)
-	Blocked         string // Unschedulable, QuotaExceeded, FailedCreate or ""
+	Blocked         string // Unschedulable, or what the workload says (workload.Blocked)
 	BlockedMsg      string
 }
 
@@ -206,44 +205,34 @@ func controlledBy(obj metav1.Object, uid types.UID) bool {
 	return ref != nil && ref.UID == uid
 }
 
-// sameTemplate compares a ReplicaSet's pod template with the Deployment's, ignoring the pod-template-hash label the
-// Deployment controller adds to the ReplicaSet's copy.
-func sameTemplate(rs *appsv1.ReplicaSet, dep *appsv1.Deployment) bool {
-	t := rs.Spec.Template.DeepCopy()
-	delete(t.Labels, podTemplateHashLabel)
-	if len(t.Labels) == 0 {
-		t.Labels = nil
-	}
-	d := dep.Spec.Template.DeepCopy()
-	if len(d.Labels) == 0 {
-		d.Labels = nil
-	}
-	return apiequality.Semantic.DeepEqual(*t, *d)
-}
-
-// currentReplicaSet is the Deployment's ReplicaSet for its current template: controlled by the Deployment, at the
-// Deployment's revision (when it records one) and with the Deployment's pod template. Exactly one must match; otherwise
-// it is nil (uncertain). owned holds the UIDs of all the Deployment's ReplicaSets, whatever matches.
-func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, dep *appsv1.Deployment, sel labels.Selector) (found *appsv1.ReplicaSet, owned map[types.UID]bool, err error) {
+// currentReplicaSet is the target's ReplicaSet for its present pod template (workload.IsCurrent). Exactly one must match;
+// otherwise it is nil (uncertain). serving holds the UIDs of all the target's ReplicaSets whose pods users reach, whatever
+// matches, and ready is how many of these pods are Ready, of each ReplicaSet no more than it needs (workload.Serves): what one
+// of them lacks is missing, however many idle pods another one has.
+func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, target *workload) (found *appsv1.ReplicaSet, serving map[types.UID]bool, ready int32, err error) {
 	var list appsv1.ReplicaSetList
 	lctx, cancel := context.WithTimeout(ctx, startupListTimeout)
-	err = r.reader().List(lctx, &list, client.InNamespace(dep.Namespace), client.MatchingLabelsSelector{Selector: sel})
+	err = r.reader().List(lctx, &list, client.InNamespace(target.Namespace), client.MatchingLabelsSelector{Selector: target.Selector})
 	cancel()
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, 0, err
 	}
-	revision, fits := dep.Annotations[revisionAnnotation], 0
-	owned = map[types.UID]bool{}
+	fits, serves := 0, 0.0
+	serving = map[types.UID]bool{}
 	for i := range list.Items {
 		rs := &list.Items[i]
-		if !controlledBy(rs, dep.UID) {
+		if !controlledBy(rs, target.UID) {
 			continue
 		}
-		owned[rs.UID] = true
-		if rs.DeletionTimestamp != nil || !sameTemplate(rs, dep) {
-			continue
+		needs := math.Inf(1)
+		if target.Serves != nil {
+			needs = target.Serves(rs)
 		}
-		if revision != "" && rs.Annotations[revisionAnnotation] != revision {
+		if needs > 0 {
+			serving[rs.UID] = true
+			serves += min(float64(rs.Status.ReadyReplicas), needs)
+		}
+		if rs.DeletionTimestamp != nil || !target.IsCurrent(rs) {
 			continue
 		}
 		fits++
@@ -252,21 +241,21 @@ func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, 
 	if fits != 1 { // none, or two candidates: uncertain
 		found = nil
 	}
-	return found, owned, nil
+	return found, serving, int32(serves), nil // whole pods
 }
 
-// observeStartup updates the target's samples from its current ReplicaSet's pods and reports the startup budget inputs
+// observePods updates the target's samples from its current ReplicaSet's pods and reports the startup budget inputs
 // and blockers.
 // published is what was published last: a new process goes on from the samples in it. They belong to one ReplicaSet, and with another
 // current one they are dropped below like those in memory.
-func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key string, dep *appsv1.Deployment,
+func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key string, target *workload,
 	published *autoscalerv1alpha1.PredictionStatus, now time.Time) startupObservation {
 	if r.startupTrackers == nil {
 		r.startupTrackers = map[string]*startupTracker{}
 	}
 	tr := r.startupTrackers[key]
-	if tr == nil || tr.targetUID != dep.UID {
-		tr = &startupTracker{targetUID: dep.UID, samples: map[types.UID]startupSample{}}
+	if tr == nil || tr.targetUID != target.UID {
+		tr = &startupTracker{targetUID: target.UID, samples: map[types.UID]startupSample{}}
 		if published != nil && published.Startup != nil {
 			tr.rsUID = published.Startup.ReplicaSetUID
 			for i, s := range published.Startup.Starts {
@@ -275,34 +264,27 @@ func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key
 		}
 		r.startupTrackers[key] = tr
 	}
-	var obs startupObservation
-	for _, c := range dep.Status.Conditions {
-		if c.Type == appsv1.DeploymentReplicaFailure && c.Status == corev1.ConditionTrue {
-			obs.Blocked, obs.BlockedMsg = "FailedCreate", c.Message
-			if strings.Contains(c.Message, "exceeded quota") || strings.Contains(strings.ToLower(c.Reason), "quota") {
-				obs.Blocked = "QuotaExceeded"
-			}
+	obs := startupObservation{Ready: target.Ready, Blocked: target.Blocked, BlockedMsg: target.BlockedMsg}
+	err := target.SelectorErr
+	var rs *appsv1.ReplicaSet
+	var serving map[types.UID]bool
+	if err == nil {
+		var ready int32
+		rs, serving, ready, err = r.currentReplicaSet(ctx, target)
+		if err == nil && target.Serves != nil { // its status may count the pods of a preview too, and it stands still when its controller does
+			obs.Ready = ready
 		}
 	}
-	sel, err := metav1.LabelSelectorAsSelector(dep.Spec.Selector)
-	if err == nil && sel.Empty() {
-		err = fmt.Errorf("the Deployment has an empty selector")
-	}
-	var rs *appsv1.ReplicaSet
-	var owned map[types.UID]bool
-	if err == nil {
-		rs, owned, err = r.currentReplicaSet(ctx, dep, sel)
-	}
 	var pods corev1.PodList
-	if err == nil && len(owned) > 0 {
+	if err == nil && len(serving) > 0 {
 		lctx, cancel := context.WithTimeout(ctx, startupListTimeout)
-		err = r.reader().List(lctx, &pods, client.InNamespace(dep.Namespace), client.MatchingLabelsSelector{Selector: sel})
+		err = r.reader().List(lctx, &pods, client.InNamespace(target.Namespace), client.MatchingLabelsSelector{Selector: target.Selector})
 		cancel()
 	}
 	// The pods that stopped serving are looked for by their owner alone: between a change of the template and its ReplicaSet no
 	// start can be attributed, but an outage does not end there.
 	if err == nil {
-		tr.lost, tr.served = lostReadiness(pods.Items, owned, tr.served)
+		tr.lost, tr.served = lostReadiness(pods.Items, serving, tr.served)
 		tr.lostAt = now
 	}
 	if now.Sub(tr.lostAt) <= lostReadinessMemory {
@@ -311,9 +293,17 @@ func (r *PredictiveAutoscalerReconciler) observeStartup(ctx context.Context, key
 	switch {
 	case err != nil:
 		obs.ReadError = err.Error()
+	case target.Releasing:
+		obs.Releasing = true
+		tr.starting = nil // nobody watches these pods until the release is over
+		for i := range pods.Items {
+			if owner := metav1.GetControllerOf(&pods.Items[i]); owner != nil && serving[owner.UID] {
+				obs.unschedulable(&pods.Items[i])
+			}
+		}
 	case rs == nil:
 		obs.Unresolved = true
-		obs.ReadError = "the Deployment's current ReplicaSet could not be identified (none or several at its revision and template)"
+		obs.ReadError = "the " + target.Kind + "'s current ReplicaSet could not be identified (none or several at its revision and template)"
 	default:
 		obs.Observable = true
 		if tr.rsUID != rs.UID { // a rollout or rollback: per-replica startup may have changed with the template
@@ -409,12 +399,16 @@ func (r *PredictiveAutoscalerReconciler) recordStartups(tr *startupTracker, rsUI
 				obs.PendingEvidence = pendingUncertain
 			}
 		}
-		if sc := podCondition(p, corev1.PodScheduled); sc != nil && sc.Status == corev1.ConditionFalse &&
-			sc.Reason == corev1.PodReasonUnschedulable {
-			obs.Blocked, obs.BlockedMsg = "Unschedulable", fmt.Sprintf("pod %s: %s", p.Name, sc.Message)
-		}
+		obs.unschedulable(p)
 	}
 	tr.seenReady, tr.starting = seenReady, starting
+}
+
+// unschedulable notes a pod that the scheduler cannot place: the scale-out that it belongs to is blocked.
+func (obs *startupObservation) unschedulable(p *corev1.Pod) {
+	if sc := podCondition(p, corev1.PodScheduled); sc != nil && sc.Status == corev1.ConditionFalse && sc.Reason == corev1.PodReasonUnschedulable {
+		obs.Blocked, obs.BlockedMsg = "Unschedulable", fmt.Sprintf("pod %s: %s", p.Name, sc.Message)
+	}
 }
 
 // startupConfig is spec.behavior.startup with its defaults.

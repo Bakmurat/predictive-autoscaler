@@ -319,7 +319,8 @@ type StartupStatus struct {
 	// +optional
 	PendingEvidence string `json:"pendingEvidence,omitempty"`
 	// Observable is false when the operator could not read the target's ReplicaSets and pods, or could not identify the
-	// current ReplicaSet with certainty (the configured budget then applies).
+	// current ReplicaSet with certainty, and while a release of an Argo Rollout is not finished (the configured budget then
+	// applies).
 	Observable bool `json:"observable"`
 }
 

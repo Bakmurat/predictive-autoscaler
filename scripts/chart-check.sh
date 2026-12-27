@@ -18,7 +18,7 @@ W="$(mktemp -d)"
 trap 'rm -r "$W"' EXIT
 # Each schema is downloaded once. A download that failed is tried again, until one fails for good; a failed validation
 # is not.
-TRIES=3
+TRIES=5
 conform() {
   local try
   for try in $(seq "$TRIES"); do
@@ -28,7 +28,7 @@ conform() {
       cat "$W/said.txt"; return 0
     fi
     grep -q "failed downloading schema" "$W/said.txt" || break
-    [ "$try" -lt "$TRIES" ] && sleep $((5 * try)) || TRIES=1
+    [ "$try" -lt "$TRIES" ] && sleep $((10 * try)) || TRIES=1
   done
   cat "$W/said.txt"; return 1
 }

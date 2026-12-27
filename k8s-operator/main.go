@@ -109,7 +109,7 @@ func main() {
 		os.Exit(1)
 	}
 	if writeAllowlist != nil {
-		setupLog.Info("Replica writes are limited to the write allowlist", "deployments", writeAllowlist.Len())
+		setupLog.Info("Replica writes are limited to the write allowlist", "targets", writeAllowlist.Len())
 	}
 	centralUse, err := controllers.CentralForecastUseFromEnv()
 	if err != nil {

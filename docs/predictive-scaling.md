@@ -49,8 +49,8 @@ long to start that scaling after the rise is too late.
 ## 2. What you need
 
 - **Kubernetes** 1.33 to 1.35 (tested; later versions are not), Helm, and the right to install a CRD and cluster roles.
-- **A Deployment.** Other kinds, such as a StatefulSet, are not supported. Its readiness probe must succeed only when
-  the pod can really serve.
+- **A Deployment**, or an Argo Rollout ([what to write for it](user-guide.md#an-argo-rollout)). Other kinds, such as a
+  StatefulSet, are not supported. Its readiness probe must succeed only when the pod can really serve.
 - **A Prometheus-compatible metrics store** (Prometheus, VictoriaMetrics, Thanos Query, ...) that the cluster can reach.
   If it needs a token, a password, a tenant header or a private CA, read
   [helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca) first. Never write a password
@@ -349,7 +349,7 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 | `EvidenceCollecting` | Fewer than three of the last seven complete UTC days count, or yesterday is not known. A day is known when it was measured for at least 90 %, and it counts when it also had a forecast for at least half of the day. | Wait. The message lists what the last three days lack, or says why your recorded days cannot be replayed. After a change of the settings it passes within minutes, and so it does when the message says that there is no evidence yet although there was some: the operator ended while it asked for the recording, or its clock went back. Then compare the clocks of your nodes. If hours are missing every day, the query answers nothing at those times: run its parts for such an hour (section 3). A Deployment that is at 0 replicas for more than a tenth of every day stays here for good. |
 | `NoNetBenefit` | The forecast would have cost more than it saved, over the last week, or yesterday alone lost more than 1 % of the pod time, or today it has cost too much so far (5 % of a day's pod time). | Nothing has to be done: the reactive rule scales. Look at the days below. |
 | `NotReleased` | It would pay, but the operator may not use it. | Set `operator.useCentralForecast: true` and upgrade the release. The evidence stays. |
-| `NotEvaluated` | The Deployment is paused at 0 replicas, not there or in another namespace, or the query is invalid. | Read the message. |
+| `NotEvaluated` | The Deployment is paused at 0 replicas, not there or in another namespace, a Rollout cannot be read, or the query is invalid. | Read the message. |
 | `CapacityMissing`, `SettingsInvalid` | A setting is missing, or does not fit the others. | Read the message. |
 | `CadenceTooSlow` | Decisions are too far apart to be judged. An autoscaler from an earlier version can still have 300 seconds. | Set `prediction.sampleIntervalSeconds` and `prediction.updateIntervalSeconds` to 60. |
 | `HistoryInsufficient` | There is no forecast for this minute, because the traffic of one day earlier is not known. Less than a day is recorded, or yesterday has a gap of more than five minutes at this time. The message names the first missing minute. | Nothing if it passes. Otherwise look for the gap in your store. If there is none, the store had no data when the forecasting service read that day: the service reads it again after an hour, or at once when you restart it. |
@@ -527,6 +527,9 @@ run itself, in Recommend mode too. Add this number to your HPA as one more metri
 daily rise. Its own metrics go on working: they add pods when something happens that yesterday did not show, or when a
 release makes every request more expensive. The operator writes nothing.
 
+An HPA on an Argo Rollout stays where it is too: name the same Rollout [in the autoscaler](user-guide.md#an-argo-rollout), and
+add the number to that HPA in the way described here.
+
 1. **Leave the autoscaler in Recommend mode**, with the `minReplicas` and `maxReplicas` of your HPA.
    `ConflictDetected=True` names the HPA then. That is as it should be, and raises no alert.
 2. **Let your store read the operator's metrics**: the values are in [section 6](#6-switch-to-active). The operator needs no
@@ -606,6 +609,12 @@ What to know about it:
   Kubernetes 1.35 on, an HPA that you write yourself can have a smaller `tolerance` in its `behavior`, for all of its
   metrics (KEDA 2.21 has no field for it).
 - **Not with a minimum of 0.** For the operator a Deployment at 0 replicas is paused, and in an outage.
+- **On an Argo Rollout an HPA does not wait for a release.** In Active mode the operator writes no count while
+  [a canary is halted, or a version that was given up still gets requests](configuration.md#an-argo-rollout), because
+  Argo's controller could not end the release then. Your HPA writes one, with this number or without it. So abort a
+  halted canary, and then take the pause away as well. For a blue-green Rollout with a `postPromotionAnalysis`, set
+  `abortScaleDownDelaySeconds: 0`: with any other value a count that your HPA writes after an abort can leave the service
+  without pods, and nothing reports it.
 - **The evidence is about the operator's own rule**: the measured requests, divided by `capacityPerReplica`. It says whether
   the forecast would have paid there, not what your HPA saves with it.
 
@@ -650,7 +659,7 @@ latency and CPU, and measure the capacity again.
 
 - **A daily pattern only.** Weekdays, holidays and trends are not known, and on the day the clocks change the pattern is
   one hour off.
-- **Deployments only.**
+- **Deployments and Argo Rollouts only.**
 - **The request rate only.** CPU, memory and queue lengths are not used.
 - **No cloud request signing** for the metrics store, and no client certificates.
 - **One forecasting service**, one pod with one volume. While it is down, scaling is reactive.

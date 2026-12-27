@@ -1,0 +1,550 @@
+# Argo Rollouts, read from clusters in 2019 and 2020, and ReplicaSets of two of them, as the tests of Argo's kubectl plugin have them.
+#
+# Origin: https://github.com/argoproj/argo-rollouts at v1.9.1 (commit b6bd3bcf8f60d717a98763d26acc983db7f97cb0),
+# pkg/kubectl-argo-rollouts/info/testdata. Copyright The Argo Authors, Apache License 2.0, whose text is
+# in the LICENSE file of this repository. Changed:
+# the namespace is shop, the ReplicaSets are apps/v1, and metadata that says nothing here and the pod templates of all but the
+# first Rollout are left out.
+# blue-green/bluegreen-rollout.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  annotations:
+    rollout.argoproj.io/revision: '11'
+  creationTimestamp: '2019-10-26T03:23:34Z'
+  generation: 410
+  labels:
+    app: bluegreen-demo
+  name: bluegreen-demo
+  namespace: shop
+  uid: fe2872f3-f79f-11e9-a15b-42010aa80033
+spec:
+  replicas: 3
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: bluegreen-demo
+  strategy:
+    blueGreen:
+      activeService: bluegreen-demo
+      autoPromotionEnabled: false
+      previewService: bluegreen-demo-preview
+  template:
+    metadata:
+      labels:
+        app: bluegreen-demo
+    spec:
+      containers:
+      - image: argoproj/rollouts-demo:green
+        imagePullPolicy: Always
+        name: bluegreen-demo
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        resources:
+          requests:
+            cpu: 5m
+            memory: 32Mi
+status:
+  HPAReplicas: 3
+  availableReplicas: 3
+  blueGreen:
+    activeSelector: 6cbccd9f99
+    previewSelector: 74b948fccb
+  canary: {}
+  conditions:
+  - lastTransitionTime: '2019-10-26T03:23:36Z'
+    lastUpdateTime: '2019-10-26T03:23:36Z'
+    message: Rollout has minimum availability
+    reason: AvailableReason
+    status: 'True'
+    type: Available
+  - lastTransitionTime: '2019-10-28T04:50:20Z'
+    lastUpdateTime: '2019-10-28T04:50:20Z'
+    message: Rollout is paused
+    reason: RolloutPaused
+    status: Unknown
+    type: Progressing
+  controllerPause: true
+  currentPodHash: 74b948fccb
+  observedGeneration: '410'
+  pauseConditions:
+  - reason: BlueGreenPause
+    startTime: '2019-10-28T04:50:20Z'
+  readyReplicas: 6
+  replicas: 6
+  selector: app=bluegreen-demo,rollouts-pod-template-hash=6cbccd9f99
+  stableRS: 6cbccd9f99
+  updatedReplicas: 3
+---
+# blue-green/active-rs.yaml
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  annotations:
+    rollout.argoproj.io/desired-replicas: '3'
+    rollout.argoproj.io/revision: '10'
+  creationTimestamp: '2019-10-27T09:50:52Z'
+  generation: 1
+  labels:
+    app: bluegreen-demo
+    rollouts-pod-template-hash: 6cbccd9f99
+  name: bluegreen-demo-6cbccd9f99
+  namespace: shop
+  ownerReferences:
+  - apiVersion: argoproj.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: Rollout
+    name: bluegreen-demo
+    uid: fe2872f3-f79f-11e9-a15b-42010aa80033
+  uid: 43737e88-f89f-11e9-a15b-42010aa80033
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: bluegreen-demo
+      rollouts-pod-template-hash: 6cbccd9f99
+  template:
+    metadata:
+      labels:
+        app: bluegreen-demo
+        rollouts-pod-template-hash: 6cbccd9f99
+    spec:
+      containers:
+      - image: argoproj/rollouts-demo:blue
+        imagePullPolicy: Always
+        name: bluegreen-demo
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        resources:
+          requests:
+            cpu: 5m
+            memory: 32Mi
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 30
+status:
+  availableReplicas: 3
+  fullyLabeledReplicas: 3
+  observedGeneration: 1
+  readyReplicas: 3
+  replicas: 3
+---
+# blue-green/preview-rs.yaml
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  annotations:
+    rollout.argoproj.io/desired-replicas: '3'
+    rollout.argoproj.io/revision: '11'
+  creationTimestamp: '2019-10-28T04:50:18Z'
+  generation: 1
+  labels:
+    app: bluegreen-demo
+    rollouts-pod-template-hash: 74b948fccb
+  name: bluegreen-demo-74b948fccb
+  namespace: shop
+  ownerReferences:
+  - apiVersion: argoproj.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: Rollout
+    name: bluegreen-demo
+    uid: fe2872f3-f79f-11e9-a15b-42010aa80033
+  uid: 70a5bdf5-f93e-11e9-a15b-42010aa80033
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: bluegreen-demo
+      rollouts-pod-template-hash: 74b948fccb
+  template:
+    metadata:
+      labels:
+        app: bluegreen-demo
+        rollouts-pod-template-hash: 74b948fccb
+    spec:
+      containers:
+      - image: argoproj/rollouts-demo:green
+        imagePullPolicy: Always
+        name: bluegreen-demo
+        ports:
+        - containerPort: 8080
+          name: http
+          protocol: TCP
+        resources:
+          requests:
+            cpu: 5m
+            memory: 32Mi
+        terminationMessagePath: /dev/termination-log
+        terminationMessagePolicy: File
+      dnsPolicy: ClusterFirst
+      restartPolicy: Always
+      schedulerName: default-scheduler
+      securityContext: {}
+      terminationGracePeriodSeconds: 30
+status:
+  availableReplicas: 3
+  fullyLabeledReplicas: 3
+  observedGeneration: 1
+  readyReplicas: 3
+  replicas: 3
+---
+# canary/canary-rollout.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  annotations:
+    rollout.argoproj.io/revision: '31'
+  creationTimestamp: '2019-10-25T06:07:18Z'
+  generation: 429
+  labels:
+    app: canary-demo
+  name: canary-demo
+  namespace: shop
+  uid: b350ba76-f6ed-11e9-a15b-42010aa80033
+spec:
+  progressDeadlineSeconds: 30
+  replicas: 5
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: canary-demo
+  strategy:
+    canary:
+      canaryService: canary-demo-preview
+      steps:
+      - setWeight: 20
+      - pause: {}
+      - setWeight: 40
+      - pause:
+          duration: 10s
+      - setWeight: 60
+      - pause:
+          duration: 10s
+      - setWeight: 80
+      - pause:
+          duration: 10s
+status:
+  HPAReplicas: 6
+  availableReplicas: 5
+  blueGreen: {}
+  canary: {}
+  conditions:
+  - lastTransitionTime: '2019-10-25T06:07:29Z'
+    lastUpdateTime: '2019-10-25T06:07:29Z'
+    message: Rollout has minimum availability
+    reason: AvailableReason
+    status: 'True'
+    type: Available
+  - lastTransitionTime: '2019-10-28T04:52:55Z'
+    lastUpdateTime: '2019-10-28T04:52:55Z'
+    message: ReplicaSet "canary-demo-65fb5ffc84" has timed out progressing.
+    reason: ProgressDeadlineExceeded
+    status: 'False'
+    type: Progressing
+  currentPodHash: 65fb5ffc84
+  currentStepHash: f64cdc9d
+  currentStepIndex: 0
+  observedGeneration: '429'
+  readyReplicas: 5
+  replicas: 6
+  selector: app=canary-demo
+  stableRS: 877894d5b
+  updatedReplicas: 1
+---
+# canary/stable-rs.yaml
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  annotations:
+    rollout.argoproj.io/desired-replicas: '5'
+    rollout.argoproj.io/revision: '30'
+    rollout.argoproj.io/revision-history: 26,28
+  creationTimestamp: '2019-10-26T08:48:13Z'
+  generation: 7
+  labels:
+    app: canary-demo
+    rollouts-pod-template-hash: 877894d5b
+  name: canary-demo-877894d5b
+  namespace: shop
+  ownerReferences:
+  - apiVersion: argoproj.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: Rollout
+    name: canary-demo
+    uid: b350ba76-f6ed-11e9-a15b-42010aa80033
+  uid: 58286b27-f7cd-11e9-a15b-42010aa80033
+spec:
+  replicas: 5
+  selector:
+    matchLabels:
+      app: canary-demo
+      rollouts-pod-template-hash: 877894d5b
+status:
+  availableReplicas: 5
+  fullyLabeledReplicas: 5
+  observedGeneration: 7
+  readyReplicas: 5
+  replicas: 5
+---
+# canary/canary-rs.yaml
+apiVersion: apps/v1
+kind: ReplicaSet
+metadata:
+  annotations:
+    rollout.argoproj.io/desired-replicas: '5'
+    rollout.argoproj.io/revision: '31'
+  creationTimestamp: '2019-10-28T04:52:26Z'
+  generation: 1
+  labels:
+    app: canary-demo
+    rollouts-pod-template-hash: 65fb5ffc84
+  name: canary-demo-65fb5ffc84
+  namespace: shop
+  ownerReferences:
+  - apiVersion: argoproj.io/v1alpha1
+    blockOwnerDeletion: true
+    controller: true
+    kind: Rollout
+    name: canary-demo
+    uid: b350ba76-f6ed-11e9-a15b-42010aa80033
+  uid: bd2a2b70-f93e-11e9-a15b-42010aa80033
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: canary-demo
+      rollouts-pod-template-hash: 65fb5ffc84
+status:
+  fullyLabeledReplicas: 1
+  observedGeneration: 1
+  replicas: 1
+---
+# canary/canary-rollout3.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  annotations:
+    rollout.argoproj.io/revision: '31'
+  creationTimestamp: '2019-10-25T06:07:18Z'
+  generation: 429
+  labels:
+    app: canary-demo
+  name: canary-demo-workloadRef-deploy
+  namespace: shop
+  uid: b350ba76-f6ed-11e9-a15b-42010aa80033
+spec:
+  progressDeadlineSeconds: 30
+  replicas: 5
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: canary-demo
+  strategy:
+    canary:
+      canaryService: canary-demo-preview
+      steps:
+      - setWeight: 20
+      - pause: {}
+      - setWeight: 40
+      - pause:
+          duration: 10s
+      - setWeight: 60
+      - pause:
+          duration: 10s
+      - setWeight: 80
+      - pause:
+          duration: 10s
+  workloadRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: canary-demo-deploy
+status:
+  HPAReplicas: 6
+  availableReplicas: 5
+  blueGreen: {}
+  canary: {}
+  conditions:
+  - lastTransitionTime: '2019-10-25T06:07:29Z'
+    lastUpdateTime: '2019-10-25T06:07:29Z'
+    message: Rollout has minimum availability
+    reason: AvailableReason
+    status: 'True'
+    type: Available
+  - lastTransitionTime: '2019-10-28T04:52:55Z'
+    lastUpdateTime: '2019-10-28T04:52:55Z'
+    message: ReplicaSet "canary-demo-65fb5ffc84" has timed out progressing.
+    reason: ProgressDeadlineExceeded
+    status: 'False'
+    type: Progressing
+  currentPodHash: 65fb5ffc84
+  currentStepHash: f64cdc9d
+  currentStepIndex: 0
+  observedGeneration: '429'
+  readyReplicas: 5
+  replicas: 6
+  selector: app=canary-demo
+  stableRS: 877894d5b
+  updatedReplicas: 1
+---
+# experiment-analysis/rollout-experiment-analysis.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  annotations:
+    rollout.argoproj.io/revision: '2'
+  creationTimestamp: '2019-10-30T07:26:47Z'
+  generation: 25
+  name: rollout-experiment-analysis
+  namespace: shop
+  uid: a17d1089-fae6-11e9-a15b-42010aa80033
+spec:
+  replicas: 4
+  selector:
+    matchLabels:
+      app: rollout-experiment-analysis
+  strategy:
+    canary:
+      analysis:
+        templates:
+        - templateName: random-fail
+      steps:
+      - setWeight: 25
+      - experiment:
+          templates:
+          - metadata: {}
+            name: baseline
+            replicas: 1
+            specRef: stable
+          - metadata: {}
+            name: canary
+            replicas: 1
+            specRef: canary
+status:
+  HPAReplicas: 4
+  availableReplicas: 4
+  blueGreen: {}
+  canary:
+    currentExperiment: rollout-experiment-analysis-6f646bf7b7-1-vcv27
+  conditions:
+  - lastTransitionTime: '2019-10-30T07:26:49Z'
+    lastUpdateTime: '2019-10-30T07:26:49Z'
+    message: Rollout has minimum availability
+    reason: AvailableReason
+    status: 'True'
+    type: Available
+  - lastTransitionTime: '2019-10-30T16:13:38Z'
+    lastUpdateTime: '2019-10-30T16:13:38Z'
+    message: ReplicaSet "rollout-experiment-analysis-6f646bf7b7" has timed out progressing.
+    reason: ProgressDeadlineExceeded
+    status: 'False'
+    type: Progressing
+  controllerPause: true
+  currentPodHash: 6f646bf7b7
+  currentStepHash: 5f7ff4d7d8
+  currentStepIndex: 1
+  observedGeneration: '25'
+  pauseConditions:
+  - reason: InconclusiveAnalysisRun
+    startTime: '2019-10-30T16:13:40Z'
+  readyReplicas: 4
+  replicas: 4
+  selector: app=rollout-experiment-analysis
+  stableRS: f6db98dff
+  updatedReplicas: 1
+---
+# rollout-aborted/rollout.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  annotations:
+    rollout.argoproj.io/revision: '2'
+  creationTimestamp: '2020-09-22T09:09:46Z'
+  generation: 15
+  name: rollout-background-analysis
+  namespace: shop
+  uid: aeddde25-f8bd-4a68-a4a1-523a559bdb83
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: rollout-background-analysis
+  strategy:
+    canary:
+      analysis:
+        templates:
+        - templateName: web-background
+      steps:
+      - setWeight: 10
+      - pause: {}
+status:
+  HPAReplicas: 1
+  abort: true
+  abortedAt: '2020-09-22T09:10:05Z'
+  availableReplicas: 1
+  blueGreen: {}
+  canary:
+    currentBackgroundAnalysisRunStatus:
+      message: metric "web" assessed Failed due to failed (1) > failureLimit (0)
+      name: rollout-background-analysis-db976bc44-2
+      status: Failed
+  conditions:
+  - lastTransitionTime: '2020-09-22T09:09:47Z'
+    lastUpdateTime: '2020-09-22T09:09:47Z'
+    message: Rollout has minimum availability
+    reason: AvailableReason
+    status: 'True'
+    type: Available
+  - lastTransitionTime: '2020-09-22T09:10:04Z'
+    lastUpdateTime: '2020-09-22T09:10:04Z'
+    message: metric "web" assessed Failed due to failed (1) > failureLimit (0)
+    reason: RolloutAborted
+    status: 'False'
+    type: Progressing
+  currentPodHash: db976bc44
+  currentStepHash: 849b756fd4
+  currentStepIndex: 0
+  observedGeneration: '15'
+  readyReplicas: 1
+  replicas: 1
+  selector: app=rollout-background-analysis
+  stableRS: 7d84d44bb8
+---
+# rollout-invalid/rollout-invalid.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Rollout
+metadata:
+  creationTimestamp: '2020-09-22T07:48:29Z'
+  generation: 3
+  name: rollout-invalid
+  namespace: shop
+  uid: e4bab69c-dac6-49e9-8f5e-36909c596ce6
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: basic
+  strategy:
+    canary: {}
+status:
+  blueGreen: {}
+  canary: {}
+  conditions:
+  - lastTransitionTime: '2020-09-22T07:48:42Z'
+    lastUpdateTime: '2020-09-22T07:48:42Z'
+    message: 'The Rollout "rollout-invalid" is invalid: spec.template.metadata.labels: Invalid value: map[string]string{"app":"doesnt-match"}:
+      `selector` does not match template `labels`'
+    reason: InvalidSpec
+    status: 'True'
+    type: InvalidSpec
+  observedGeneration: '3'

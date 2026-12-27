@@ -119,13 +119,27 @@ Prometheus, Azure Monitor) are not supported directly. Run a signing proxy that 
 
 | Component | Runs as | Can do | Writes to |
 |---|---|---|---|
-| operator (Deployment; leader election always on; one replica and Recreate when the ledger uses a claim) | uid 65532 | read autoscalers and Deployments; write replicas only through `deployments/scale` (none with `operator.rbac.scaleWrite: false`, a shadow Recommend-only install: the operator may then only get `deployments/scale`, and an Active autoscaler's write fails with Forbidden; with `operator.rbac.scaleTargets`, a list of Deployment names, `update` on `deployments/scale` carries `resourceNames` with exactly those names while `get` stays unrestricted, see below), its status and events, cluster-wide when every namespace is watched, otherwise only in `operator.watchNamespaces` (the reads stay cluster-wide; the release namespace gets only the Lease and its events). The watched namespaces must exist before install, and when you narrow or change them on an upgrade, check that the old write bindings are gone (with pruning off, Argo CD keeps them); read HPAs, KEDA ScaledObjects, VPAs and legacy-group autoscalers (coexistence); get/list the ReplicaSets and Pods of its targets (startup measurement, `ScaleOutBlocked`), bound like the writes; read its own CRD (revision gate); emit events; a Lease in the release namespace | nothing (or `/var/lib/predictive-autoscaler` with `operator.forecastLedger.enabled`) |
-| forecasting service (Deployment, 1 replica) | uid 10001 | get autoscalers and Deployments; create TokenReviews when authentication is enabled | `/state` (its journal; with the older engine `/models`), `/tmp` (an emptyDir with a size limit) |
-| trainer, only with `forecaster.engine: legacyLstm` (one CronJob per `training.targets` entry) | uid 10001 | get autoscalers and Deployments | `/models`, `/tmp` |
+| operator (Deployment; leader election always on; one replica and Recreate when the ledger uses a claim) | uid 65532 | read autoscalers and Deployments ([and Argo Rollouts](#allowing-argo-rollouts), if you allow it); write replicas only through `deployments/scale` (none with `operator.rbac.scaleWrite: false`, a shadow Recommend-only install: the operator may then only get `deployments/scale`, and an Active autoscaler's write fails with Forbidden; with `operator.rbac.scaleTargets`, a list of Deployment names, `update` on `deployments/scale` carries `resourceNames` with exactly those names while `get` stays unrestricted, see below), its status and events, cluster-wide when every namespace is watched, otherwise only in `operator.watchNamespaces` (the reads stay cluster-wide; the release namespace gets only the Lease and its events). The watched namespaces must exist before install, and when you narrow or change them on an upgrade, check that the old write bindings are gone (with pruning off, Argo CD keeps them); read HPAs, KEDA ScaledObjects, VPAs and legacy-group autoscalers (coexistence); get/list the ReplicaSets and Pods of its targets (startup measurement, `ScaleOutBlocked`), bound like the writes; read its own CRD (revision gate); emit events; a Lease in the release namespace | nothing (or `/var/lib/predictive-autoscaler` with `operator.forecastLedger.enabled`) |
+| forecasting service (Deployment, 1 replica) | uid 10001 | get autoscalers and Deployments (and Rollouts, if allowed); create TokenReviews when authentication is enabled | `/state` (its journal; with the older engine `/models`), `/tmp` (an emptyDir with a size limit) |
+| trainer, only with `forecaster.engine: legacyLstm` (one CronJob per `training.targets` entry) | uid 10001 | get autoscalers and Deployments (and Rollouts, if allowed) | `/models`, `/tmp` |
 
 Every container runs non-root with a read-only root filesystem, no privilege escalation, all capabilities dropped and
 seccomp `RuntimeDefault`. HOME, TMPDIR, the XDG and Keras directories point into `/tmp`. No role can create Jobs or
 Pods or read Secrets; Pods and ReplicaSets are only read (get/list), by the operator, where it scales.
+
+### Allowing Argo Rollouts
+
+`operator.rbac.argoRollouts: true` lets an autoscaler scale [an Argo Rollout](configuration.md#an-argo-rollout). It is
+`false` by default, and then no role names `argoproj.io`. It adds these rules, and no list, watch or patch:
+
+| Role | Rule | Where |
+|---|---|---|
+| `<release>-operator-targets` | `get` on `rollouts` | where the operator scales (`operator.watchNamespaces`, or the whole cluster) |
+| `<release>-operator-scale` | `get` and `update` on `rollouts/scale`, for the names in `scaleTargets` if there are any | the same; only with `scaleWrite: true` |
+| `<release>-forecaster`, and `<release>-trainer` with the older engine | `get` on `rollouts` | the whole cluster, as for Deployments |
+
+With `scaleWrite: false` the operator can still decide for a Rollout, and publish the count
+[for an HPA on it](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 
 ### Limiting the replica write to named Deployments
 
@@ -152,7 +166,9 @@ the grant this chart made, and only that:
   --as-group=system:serviceaccounts:<release namespace> --as-group=system:authenticated` must answer `no` for each.
   The same question without a name is not enough: a `no` there does not rule out a grant restricted to names. Then
   read every RoleBinding and ClusterRoleBinding whose subjects include that ServiceAccount or one of those three
-  groups, and the rules of the role each one refers to: none may allow `update` or `patch` on `deployments/scale`;
+  groups, and the rules of the role each one refers to: none may allow `update` or `patch` on `deployments/scale`. If the
+  operator scales Rollouts, ask about each of them too (`rollouts.argoproj.io/<rollout>` in place of
+  `deployments.apps/<deployment>`), and look for `rollouts/scale` in the rules;
 - a write the API server admitted before the deletion can still be applied. Wait at least your API server's request
   timeout (kube-apiserver `--request-timeout`; check the value your cluster runs with), then watch the Deployments'
   replica counts over several decision intervals. That is an observation, not a guarantee that no write follows.
@@ -166,6 +182,8 @@ loses `update` before the scale binding exists. A replica write in that moment f
 15 seconds later. Upgrade with the autoscalers in `Recommend` if that matters to you, and afterwards ask the by-name
 question above again: it must answer `yes` for exactly the Deployments you mean the operator to scale.
 
+- With `argoRollouts: true` the names hold for Rollouts as well. A Deployment and a Rollout with a listed name can then both
+  be written; `operator.writeAllowlist` (below) tells them apart by their UID.
 - For a subresource, `resourceNames` holds the parent object's name, so the entries are the Deployments' names. Only
   the write verb the chart grants (`update`) carries them; no `patch` is granted. Names must be distinct DNS-1123
   subdomains (lower-case alphanumeric labels that may contain `-`, joined by single dots, at most 253 characters; so
@@ -182,13 +200,16 @@ question above again: it must answer `yes` for exactly the Deployments you mean 
   Forbidden, as in a shadow install.
 - After changing the list, check the effective permissions as the operator's ServiceAccount, for example
   `kubectl auth can-i update deployments/web --subresource=scale -n shop --as system:serviceaccount:<release namespace>:<operator ServiceAccount>`
-  (expect `yes` for a listed name and `no` for any other name or namespace). Bindings made outside the chart can
-  grant more than the chart renders, so check the answer, not only the rendered role.
+  (expect `yes` for a listed name and `no` for any other name or namespace). With `argoRollouts: true`, ask the same for
+  `rollouts.argoproj.io/web`. Bindings made outside the chart can grant more than the chart renders, so check the answer,
+  not only the rendered role.
 
 ### Limiting the replica write to reviewed Deployments, by UID
 
 `operator.writeAllowlist` (empty by default) lists the Deployments the operator may scale, each with the UID it had
-when it was reviewed:
+when it was reviewed. A Rollout is listed in the same way: the UID says which object is meant, whatever its kind. Before
+[a Rollout takes over](user-guide.md#a-deployment-that-becomes-a-rollout) from a Deployment of the same name, add an entry
+with its UID.
 
 ```yaml
 operator:
@@ -211,7 +232,7 @@ operator:
   `SCALE_WRITE_ALLOWLIST` (`namespace/name=uid`, comma-separated); an operator that cannot read it exactly does not
   start.
 - Refused at render time: an entry outside `operator.watchNamespaces` or, when names are set, outside
-  `operator.rbac.scaleTargets` (it could never be written); a Deployment listed twice; more than 64 entries. With
+  `operator.rbac.scaleTargets` (it could never be written); an entry that is there twice; more than 64 entries. With
   `scaleWrite: false` the list may be set and grants nothing: it stands ready for a permission given outside the chart.
 - This is an operator-side check, not a permission. Keep `scaleTargets` and `watchNamespaces` as the RBAC bound: the
   allowlist narrows what the operator does within it.
@@ -256,7 +277,8 @@ operator:
   adds `spec.behavior.centralForecast` and `status.centralForecast` (7 to 9 were steps of this preview, never released);
   11 = makes `statistical` the default of `spec.prediction.engine` and 60 that of `updateIntervalSeconds` and
   `sampleIntervalSeconds` beside it, and adds `decisionIntervalSeconds`, `startup.replicaSetUID` and `startup.starts`
-  to `status.prediction` ([before you apply it](upgrading.md#the-statistical-engine-is-the-default-crd-revision-11)).
+  to `status.prediction` ([before you apply it](upgrading.md#the-statistical-engine-is-the-default-crd-revision-11));
+  12 = adds `spec.scaleTargetRef`, `status.targetKind` and `status.targetName`.
   While the installed CRD is older than it needs, the operator starts no controller and does not campaign for leadership: its liveness probe passes and its readiness probe fails, with the
   reason in the log.
 - `helm uninstall` keeps the CRD, and with it every PredictiveAutoscaler. Delete the CRD by hand only if you want them
@@ -586,9 +608,9 @@ installation's metrics (its `job` and `pa_install_namespace`), and every alert c
 | `PredictiveAutoscalerNotReady` | `Ready` is not True (reconciles fail) | `notReadyFor` 15m | warning |
 | `PredictiveAutoscalerTelemetryUnavailable` | the request rate cannot be measured, so the replica count is held. Never for a target paused at 0 replicas | `telemetryFor` 10m | warning |
 | `PredictiveAutoscalerForecastUnavailable` | no forecast is used. Expected on the first day of a new workload. After that the forecasting service, the history in your metrics store or `behavior.startup.fallbackDelaySeconds` is missing. Never for `spec.prediction.enabled: false` or a target paused at 0 replicas, nor while a forecast that arrives is not used for a normal reason (`NotTrusted`, `EvidenceCollecting`, `NoNetBenefit`, `NotReleased`, `NotEvaluated`). With `forecaster.engine: legacyLstm`: expected until the first training has enough history. Label `fallback`: `reactive` (decisions use the measured rate) or `capacity_hold` (no per-replica capacity: nothing is forecast or calculated and the count is held; set `capacityPerReplica`) | `forecastFor` 2h | info |
-| `PredictiveAutoscalerConflict` | another replica writer targets the Deployment of an autoscaler in mode `Active`, so the operator writes nothing. Never in Recommend mode: running beside an HPA to compare the two is a normal use | `conflictFor` 5m | warning |
-| `PredictiveAutoscalerNotScaling` | mode `Active`, but `ScalingActive` is False: the replica count does not follow the demand (`CheckFailed`, `TargetNotAllowed`, `CapacityMissing`, a failing reconcile). Never for a paused target, a conflict or a missing request rate, which the alerts above cover | `notScalingFor` 10m | warning |
-| `PredictiveAutoscalerScaleOutBlocked` | pods of the target cannot be scheduled or created (`ScaleOutBlocked`) | `scaleOutBlockedFor` 10m | warning |
+| `PredictiveAutoscalerConflict` | another replica writer has the same target as an autoscaler in mode `Active`, so the operator writes nothing. Never in Recommend mode: running beside an HPA to compare the two is a normal use | `conflictFor` 5m | warning |
+| `PredictiveAutoscalerNotScaling` | mode `Active`, but `ScalingActive` is False: the replica count does not follow the demand (`CheckFailed`, `TargetNotAllowed`, `CapacityMissing`, `ReleaseHold`, a failing reconcile). Never for a paused target, a conflict or a missing request rate, which the alerts above cover | `notScalingFor` 10m | warning |
+| `PredictiveAutoscalerScaleOutBlocked` | pods of the target cannot be scheduled or created, or the controller of an Argo Rollout does not follow the replica count (`ScaleOutBlocked`) | `scaleOutBlockedFor` 10m | warning |
 | `PredictiveAutoscalerAtMaximum` | the demand needed more than `maxReplicas` in at least half of the last ten minutes (`ScalingLimited`). A lasting shortage fires it after about 15 minutes, demand around the maximum a little later | `atMaximumFor` 10m | warning |
 | `PredictiveAutoscalerModelStale` | `forecaster.engine: legacyLstm`: forecasts in the last hour came from a model whose training cutoff is older than `modelStaleHours` (26) | 15m | warning |
 | `PredictiveAutoscalerNotDeciding` | the operator is scraped, but its last decision for the autoscaler (`predictive_autoscaler_last_decision_timestamp_seconds`) is older than `decisionStaleMinutes` 10, or lies in the future because its clock was changed. Never while `Ready` is False. With `spec.prediction.updateIntervalSeconds` above 600, raise the value | 2m | critical |

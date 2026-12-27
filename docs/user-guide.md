@@ -239,19 +239,88 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa
 Within one reconcile you should see `Ready=True`, `CapacityConfigured=True` and `TelemetryAvailable=True` for the
 current generation, and a calculated replica count. The Deployment does not change.
 
+### An Argo Rollout
+
+Do you release with [Argo Rollouts](https://argo-rollouts.readthedocs.io/)? Then the autoscaler can scale the Rollout:
+
+1. **Allow it.** Add this to `my-values.yaml` and upgrade the release. The operator and the forecasting service may then
+   read Rollouts, and the operator may set their replica count:
+
+   ```yaml
+   operator:
+     rbac: {argoRollouts: true}
+   ```
+
+2. **Name the Rollout.** In the autoscaler above, write this in place of `targetDeployment`. The Rollout must be in the
+   autoscaler's namespace:
+
+   ```yaml
+   spec:
+     scaleTargetRef: {apiVersion: argoproj.io/v1alpha1, kind: Rollout, name: web}
+   ```
+
+Everything else in this guide stays the same. "The Deployment" in it then means your Rollout, and in the commands you write
+`rollout` in place of `deployment` or `deploy`. In the middle of a release:
+
+- **The autoscaler goes on scaling**, and both versions get the new count (a canary keeps the size that a step
+  `setCanaryScale` gives it). A forecast can add pods during a canary or before you promote a blue-green release.
+- **`Ready` counts the pods that get requests**, not those of a preview. An outage is judged by them too.
+- **The start time of the pods is not measured**, so set `behavior.startup.fallbackDelaySeconds` for a Rollout.
+- **It writes nothing while a canary is halted**, by you (`spec.paused: true`) or by an inconclusive analysis, and while a
+  version that you aborted or rolled back still gets requests from a router or as the active one of a blue-green release.
+  Argo Rollouts could not take the version away otherwise. `ScalingActive=False` says `ReleaseHold` then. At a pause step
+  the canary is scaled.
+- **After an abort, put the last good version back**: by a revert in Git, or with `kubectl argo rollouts undo web
+  --to-revision=<n>`, where `n` is the revision that `kubectl argo rollouts get rollout web` marks as stable. Without
+  `--to-revision` you get the revision before the present one, which may be another failed one. An abort alone is not enough:
+  a failed canary with a router keeps a part of the requests until all pods of the stable version are Ready, and a failed
+  blue-green version keeps all of them until every pod of its own is Ready.
+- **Does your blue-green Rollout have a `postPromotionAnalysis`?** Set its `abortScaleDownDelaySeconds` to 0. With any other
+  value, also with the default of 30, a failed analysis can leave the service without pods
+  ([why](configuration.md#an-argo-rollout)). With 0 the pods of the failed version stay until the good one is back.
+- **A release waits while the count rises faster than your pods start**, and so does the way back to an older version. If
+  you have to get away from a bad version at such a time, set `mode: Recommend` until the good one serves.
+- **Promote a blue-green release when all pods of its preview are Ready.** Argo Rollouts forgets a promotion that comes
+  while the preview gets pods for a new count. The release waits again then: promote it once more.
+
+The details, and what an HPA on the Rollout does in a release: [configuration.md](configuration.md#an-argo-rollout).
+
+#### A Deployment that becomes a Rollout
+
+Do you have an autoscaler for a Deployment, and [turn the Deployment into a
+Rollout](https://argo-rollouts.readthedocs.io/en/stable/migrating/)? In this order there are enough pods all the time. Do
+one step after the other: one GitOps sync with several of them can remove pods that are still needed.
+
+1. Allow Rollouts, as above.
+2. Create the Rollout beside the Deployment, **with the same name**, and with enough replicas: the count that the
+   Deployment has now, or that of the next peak if the demand is about to rise. The autoscaler scales the Deployment until
+   step 4, but by then the pods of the Deployment may get no requests any more. A blue-green Rollout takes its active
+   service over as soon as its own pods are Ready, and one with a router its stable service. With a `workloadRef` and
+   `scaleDown`, Argo Rollouts removes the pods of the Deployment.
+3. Wait until the pods of the Rollout are Ready. Otherwise the operator takes step 4 for an outage. If you use
+   `operator.writeAllowlist`, add the Rollout with its UID ([how](helm.md#limiting-the-replica-write-to-reviewed-deployments-by-uid)).
+4. Name the Rollout in the autoscaler, in place of the Deployment.
+5. Wait until `Ready` is at least `Calculated` in `kubectl get pa`, for the Rollout. For up to a minute after step 4 the
+   numbers are still those of the Deployment: `kubectl get pa web -o jsonpath='{.status.targetKind}'` says which.
+6. Only now delete the Deployment. With a `workloadRef` the Rollout still needs it: scale it to 0. Until your first
+   release, `scaleDown: progressively` starts pods of the Deployment again for a while at each scale-out.
+
+If the Rollout has another name, the `istio` preset sees only the requests that its own pods get. It is then scaled down to
+its share about ten minutes after step 4, although it gets all of them when the Deployment goes.
+
 ## 6. Read its status
 
 ### `kubectl get pa`
 
 | Column | Meaning |
 |---|---|
-| Target | The Deployment it scales (`spec.targetDeployment.name`). |
+| Target | The Deployment or the Rollout it scales: the name in `spec.targetDeployment` or `spec.scaleTargetRef`. |
 | Min, Max | `spec.minReplicas` and `spec.maxReplicas`. |
 | Mode | The mode applied in the last reconcile (`status.mode`). |
-| Current | The Deployment's replica count (`status.currentReplicas`). |
+| Current | The target's replica count (`status.currentReplicas`). |
 | Calculated | The decision: what the operator would set now (`status.calculatedReplicas`), or the held count while the request rate cannot be measured. Empty while no per-replica capacity is configured (the recommendation is incomplete) and while the target is paused at 0 replicas. |
-| Applied | The last count the operator successfully wrote. Empty until the first write; it keeps showing that last write after a switch back to Recommend, and is cleared only when the target Deployment is replaced. |
-| Ready | The Deployment's **ready replicas** (`status.readyReplicas`), not the `Ready` condition. |
+| Applied | The last count the operator successfully wrote. Empty until the first write; it keeps showing that last write after a switch back to Recommend, and is cleared only when the target is replaced, or the autoscaler names another one. |
+| Ready | The target's **ready replicas** (`status.readyReplicas`), not the `Ready` condition. |
 | Age | Since the autoscaler was created. |
 
 ### More in `kubectl get pa <name> -o yaml`
@@ -264,7 +333,8 @@ current generation, and a calculated replica count. The Deployment does not chan
 - `metricSource`: the compiled query (`query`, `sha256`, `observedGeneration`, `targetUID`, `contract`). Run this query
   yourself when the telemetry looks wrong.
 - `conflicts`: other replica writers found on the target (`group`, `kind`, `namespace`, `name`, `reason`).
-- `targetUID`: the Deployment the status describes; a replaced Deployment clears the write history.
+- `targetKind`, `targetName`, `targetUID`: the Deployment or the Rollout the status describes. A replaced one clears the
+  write history. After a change to another target that cannot be read, Current and Ready show 0.
 - `predictedReplicas`: deprecated; use `calculatedReplicas` and `forecastReplicas`.
 - `centralForecast` (preview, with `behavior.centralForecast`): the evidence for the forecast's central value. `days` has
   what the forecast would have saved and what it would have cost on each of the last seven UTC days, replayed from the demand
@@ -282,15 +352,15 @@ current generation, and a calculated replica count. The Deployment does not chan
 
 | Condition | True means | Reasons |
 |---|---|---|
-| `Ready` | The last reconcile completed. | `ReconcileCompleted` (True). When False, the reason names the failure: `CrossNamespaceTarget` (the target is in another namespace; nothing is written), `DeploymentNotFound`, `InvalidMetricQuery` (the query breaks the template rules, or has a matcher without a value such as `service=""`; nothing is written), `ScalingError` (the write to `/scale` failed; it is decided again every 15 seconds). |
+| `Ready` | The last reconcile completed. | `ReconcileCompleted` (True). When False, the reason names the failure: `CrossNamespaceTarget` (the target is in another namespace; nothing is written), `DeploymentNotFound`, `RolloutNotFound`, `RolloutUnreadable` (the operator may not read Rollouts, or Argo Rollouts is not installed; the message says which), `InvalidMetricQuery` (the query breaks the template rules, or has a matcher without a value such as `service=""`; nothing is written), `ScalingError` (the write to `/scale` failed; it is decided again every 15 seconds). |
 | `CapacityConfigured` | A per-replica capacity is configured; the message names it in requests per second. | `CapacityPerReplica` (True); `DeprecatedTargetRPS` (True, from the deprecated `targetRPS`: move to `capacityPerReplica`); `CapacityMissing` (False: neither field is set, so nothing is calculated and the count is held); `CapacityInvalid` (False: a value the API server would reject, such as both fields at once). |
 | `TelemetryAvailable` | The request rate was measured. | `Measured`; `MetricsUnavailable` when the query failed, returned no series, several series, a partial answer or a non-finite value. The replica count is then held. With no series the message also says what to check. |
 | `ForecastAvailable` | A forecast took part in the decision. | `Used`; `Disabled` (`spec.prediction.enabled: false`); `Unavailable` (no history yet, a refusal or an outage: see [section 7](#7-get-forecasts)); `NotTrusted` (the forecast arrived, and without `behavior.centralForecast` no decision may use it; with it its own reason instead, for example `EvidenceCollecting` or `NoNetBenefit`); `Rejected` (the answer failed the operator's checks); `LeadInsufficient` (no start time to plan with); `SettingsInvalid`; `CapacityMissing` (no forecast is requested without a per-replica capacity); with engine `legacyLstm`, `HorizonElapsed` (every step of the cached forecast has passed) and `SanityRejected` (its first step exceeded ten times the measured rate, so it was discarded); and the authentication failures `Unauthorized`, `Forbidden`, `AuthUnavailable`, `AuthMisconfigured` ([section 12](#12-security)). |
-| `ScalingActive` | Scaling is permitted: Active mode, a target above 0 replicas, no conflict, the check succeeded, no guard abort, a capacity configured, telemetry measured. It does not mean a write happened; `Applied`, `lastScaleTime` and the `ScaledUp`/`ScaledDown` events show writes. | `Active`; `RecommendMode`; `TargetPaused` (the Deployment has 0 desired replicas: nothing is written in any mode, see [Pausing a target](#pausing-a-target)); `CapacityMissing` (holding because no per-replica capacity is configured); `TelemetryHold` (holding because the rate is unavailable); `BoundsEnforced` (nothing could be measured or calculated, and the count was outside `[minReplicas, maxReplicas]`: it is brought inside them, and the message says whether that was written); `TargetNotAllowed` (the operator's write allowlist does not name this Deployment at its current UID; nothing is written until the list does); `Conflict` (another writer); `CheckFailed` (the coexistence check failed); `GuardAborted` (a last-moment check stopped a write; it retries within seconds); or the failure reason from `Ready`. |
-| `ConflictDetected` | Another replica writer targets the Deployment. | `NoConflict` (False); `ReplicaWriter` (True: an HPA, an unpaused KEDA ScaledObject, another Active PredictiveAutoscaler or a legacy-group autoscaler); `CheckFailed` (status `Unknown`: the check could not finish, which blocks writes like a conflict). |
+| `ScalingActive` | Scaling is permitted: Active mode, a target above 0 replicas, no conflict, the check succeeded, no held release, no guard abort, a capacity configured, telemetry measured. It does not mean a write happened; `Applied`, `lastScaleTime` and the `ScaledUp`/`ScaledDown` events show writes. | `Active`; `RecommendMode`; `TargetPaused` (the Deployment has 0 desired replicas: nothing is written in any mode, see [Pausing a target](#pausing-a-target)); `CapacityMissing` (holding because no per-replica capacity is configured); `TelemetryHold` (holding because the rate is unavailable); `BoundsEnforced` (nothing could be measured or calculated, and the count was outside `[minReplicas, maxReplicas]`: it is brought inside them, and the message says whether that was written); `TargetNotAllowed` (the operator's write allowlist does not name this Deployment at its current UID; nothing is written until the list does); `Conflict` (another writer); `CheckFailed` (the coexistence check failed); `ReleaseHold` ([a Rollout](#an-argo-rollout) whose canary is halted, or whose given-up version still gets requests: nothing is written until that has passed); `GuardAborted` (a last-moment check stopped a write; it retries within seconds); or the failure reason from `Ready`. |
+| `ConflictDetected` | Another replica writer has the same target. | `NoConflict` (False); `ReplicaWriter` (True: an HPA, an unpaused KEDA ScaledObject, another Active PredictiveAutoscaler or a legacy-group autoscaler); `CheckFailed` (status `Unknown`: the check could not finish, which blocks writes like a conflict). |
 | `VPAInterference` | A VerticalPodAutoscaler changes the pods' requests. | `None` (False); `VPAUpdatesPods` (True: a VPA in any mode except `Off`; scaling continues, but per-pod capacity may drift); `CheckFailed` (status `Unknown`). |
-| `PredictionReady` | Not with engine `legacyLstm`: the operator verified the last forecast as usable now (ready to activate; Recommend still makes no writes). | `Ready` (True). False with the forecasting service's reason (`HistoryInsufficient`, `CalibrationInsufficient`, `ShadowInsufficient`, `CoverageLow`, `DataUnavailable`, `IdentityMismatch`, `StateUnavailable`, `ConfigurationNotValidated` (the grid, lead, target and family set are not a configuration the trust rules were validated for: see "Validated configurations" in section 11), `LeadInsufficient`, `ReplayGateMissing`) or the operator's own: `SettingsInvalid`, `CapacityMissing`, `RequestRefused` (the service refused the request), `AutoscalerLimitReached` (the service already serves as many autoscalers as it is configured for; it lasts while every registration is in use, see [helm.md](helm.md)), `ForecastRejected` (the answer failed the operator's checks), `NotEligible`, `EvidenceInsufficient`, `EvidenceStale`, `IssuedInFuture`, `DeadlinePassed`; with `behavior.centralForecast` ([configuration.md](configuration.md#central-forecast-preview)) `NetBenefit` (True: it paid for itself over the last week), and False with `EvidenceCollecting` (not three measured days with forecasts yet, or yesterday was not measured; the message says what is missing, or why the recorded demand cannot be replayed), `NoNetBenefit` (it cost more than it saved, over the last week or yesterday alone), `NotReleased` (it pays, but the operator was installed without `operator.useCentralForecast: true`), `NotEvaluated` (the target is paused, not there or in another namespace, or the query is invalid), `CadenceTooSlow` (decisions are too far apart: the message names the two settings), `ForecastMissing` or `RateUnavailable` (no usable forecast, or no measured rate, right now). Collecting evidence is normal: decisions are reactive meanwhile. |
-| `ScaleOutBlocked` | A scale-out cannot complete. | `Unschedulable` (a pod the scheduler cannot place), `QuotaExceeded` or `FailedCreate` (the ReplicaSet cannot create pods) (True); `None` (False); `PodsUnreadable` (status `Unknown`: the operator may not read the target's ReplicaSets or pods); `OwnershipUnresolved` (status `Unknown`: the Deployment's current ReplicaSet could not be identified with certainty). Only the current ReplicaSet's pods count. |
+| `PredictionReady` | Not with engine `legacyLstm`: the operator verified the last forecast as usable now (ready to activate; Recommend still makes no writes). | `Ready` (True). False with the forecasting service's reason (`HistoryInsufficient`, `CalibrationInsufficient`, `ShadowInsufficient`, `CoverageLow`, `DataUnavailable`, `IdentityMismatch`, `StateUnavailable`, `ConfigurationNotValidated` (the grid, lead, target and family set are not a configuration the trust rules were validated for: see "Validated configurations" in section 11), `LeadInsufficient`, `ReplayGateMissing`) or the operator's own: `SettingsInvalid`, `CapacityMissing`, `RequestRefused` (the service refused the request), `AutoscalerLimitReached` (the service already serves as many autoscalers as it is configured for; it lasts while every registration is in use, see [helm.md](helm.md)), `ForecastRejected` (the answer failed the operator's checks), `NotEligible`, `EvidenceInsufficient`, `EvidenceStale`, `IssuedInFuture`, `DeadlinePassed`; with `behavior.centralForecast` ([configuration.md](configuration.md#central-forecast-preview)) `NetBenefit` (True: it paid for itself over the last week), and False with `EvidenceCollecting` (not three measured days with forecasts yet, or yesterday was not measured; the message says what is missing, or why the recorded demand cannot be replayed), `NoNetBenefit` (it cost more than it saved, over the last week or yesterday alone), `NotReleased` (it pays, but the operator was installed without `operator.useCentralForecast: true`), `NotEvaluated` (the target is paused, not there or in another namespace, a Rollout cannot be read, or the query is invalid), `CadenceTooSlow` (decisions are too far apart: the message names the two settings), `ForecastMissing` or `RateUnavailable` (no usable forecast, or no measured rate, right now). Collecting evidence is normal: decisions are reactive meanwhile. |
+| `ScaleOutBlocked` | A scale-out cannot complete. | `Unschedulable` (a pod the scheduler cannot place), `QuotaExceeded` or `FailedCreate` (the ReplicaSet cannot create pods) (True); for [a Rollout](#an-argo-rollout) also `InvalidSpec` (its controller ignores it until its spec is put right), `CanaryHalted` (a canary that is paused by hand or by an inconclusive analysis follows no new count) `ActiveVersionNotScaled` (a third version came before the active one of a blue-green release was stable, and only the other two are scaled) and `ControllerBehind` (its controller has not taken note of the count, so it is probably not running) (True); `None` (False); `ReleaseUnfinished` (False: a release of a Rollout is not finished, or was aborted, and no pod start is measured); `PodsUnreadable` (status `Unknown`: the operator may not read the target's ReplicaSets or pods); `OwnershipUnresolved` (status `Unknown`: the target's current ReplicaSet could not be identified with certainty). Only the current ReplicaSet's pods count, and in a release of a Rollout those of every version that gets requests. |
 | `ScaleDownHeadroom` | A scale-down is held to keep headroom. | `Holding` (True); `NotHolding` (headroom is not blocking a scale-down; it says nothing about how much spare capacity exists); `RecommendMode`. Informational: never affects `Ready` or `ScalingActive`. |
 | `ScaleDownReadiness` | A scale-down is held because the target cannot serve. | `TargetNotReady` (True: a quarter of the pods or more were Ready and are not now, or some pods are not Ready and the Ready ones are no more than the measured rate needs, so a low rate does not show that demand fell; look at the pods); `NotHolding`; `RecommendMode`. Informational too. |
 | `ScalingLimited` | The decision needs more replicas than `maxReplicas`; the message gives both numbers. | `TooManyReplicas` (True); `DesiredWithinRange` (False); `NotMeasured` (False: no measured rate or no capacity, so the need is not known). Set in both modes. |
@@ -391,6 +461,9 @@ To take a workload down for maintenance without touching the autoscaler, scale t
 ```sh
 kubectl --kubeconfig <file> --context <context> -n shop scale deployment web --replicas=0
 ```
+
+A Rollout is scaled in the same way (`scale rollout web`). Is there a Deployment behind it, which its `workloadRef` names?
+Scaling that one pauses nothing.
 
 A Deployment with 0 desired replicas is **paused**: the operator writes nothing to it in any mode and does not bring it
 back to `minReplicas`. `ScalingActive` shows `TargetPaused`, the Calculated column is empty, and the ledger records
@@ -519,7 +592,7 @@ removes them, so an old value is never shown as current.
 | `predictive_autoscaler_decision_action{action}` | One series with value 1: what the last decision did (`scale_up`, `hold_stabilizing`, `recommend`, `conflict_hold`, ...), the `action` of the decision record. |
 | `predictive_autoscaler_last_decision_timestamp_seconds` | When the last decision was completed, whatever it was: a write, a hold or a recommendation. A reconcile that ends before its decision leaves it as it is, so its age is the time without a decision. |
 | `predictive_autoscaler_calculated_replicas` | Stage 1: the calculated count, in any mode. An HPA can [use it as a metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda). |
-| `predictive_autoscaler_requested_replicas` | Stage 2: the count the write path intended: the target of a write attempt, or the held count. A final guard may still have prevented the write (see `scale_writes_total`). Active mode only; absent when nothing was intended (Recommend, a paused target, a conflict, a target that is not allowed). |
+| `predictive_autoscaler_requested_replicas` | Stage 2: the count the write path intended: the target of a write attempt, or the held count (also that of [a held release](#an-argo-rollout)). A final guard may still have prevented the write (see `scale_writes_total`). Active mode only; absent when nothing was intended (Recommend, a paused target, a conflict, a target that is not allowed). |
 | `predictive_autoscaler_applied_replicas`, `predictive_autoscaler_applied_timestamp_seconds` | Stage 3: the last write the API server confirmed, and when. Absent until this operator process has written once, and removed when the Deployment or the autoscaler is replaced by another object; a switch to Recommend keeps it. |
 | `predictive_autoscaler_target_replicas`, `predictive_autoscaler_target_ready_replicas` | Stages 4 and 5: the Deployment's desired and Ready replicas as the last reconcile read them. |
 | `predictive_autoscaler_scale_writes_total{result}` | Write attempts by outcome: `applied`; `stale` (the target changed since the decision); `guard_abort`; `not_allowed`; `read_failed` (nothing was sent); `rejected` (the API server refused it); `unknown` (no answer: the write may or may not have been applied). Every outcome starts at 0. |
@@ -680,12 +753,12 @@ Each rule watches only its own installation, and every alert carries `pa_release
 
 | Alert | Severity | Means | What to do |
 |---|---|---|---|
-| `PredictiveAutoscalerNotReady` | warning | `Ready` has not been True for 15 minutes: reconciles fail. | `kubectl describe pa`: fix the reason (`DeploymentNotFound`, `InvalidMetricQuery`, `CrossNamespaceTarget`, `ScalingError`) and read the operator log. |
+| `PredictiveAutoscalerNotReady` | warning | `Ready` has not been True for 15 minutes: reconciles fail. | `kubectl describe pa`: fix the reason (`DeploymentNotFound`, `RolloutNotFound`, `RolloutUnreadable`, `InvalidMetricQuery`, `CrossNamespaceTarget`, `ScalingError`) and read the operator log. |
 | `PredictiveAutoscalerTelemetryUnavailable` | warning | The request rate has been unmeasurable for 10 minutes; the replica count is held. A target paused at 0 replicas never fires it. | Check the metrics store and run `status.metricSource.query` yourself: it must return exactly one finite series. Fix the scrape or the query. |
 | `PredictiveAutoscalerForecastUnavailable` | info | No forecast used for 2 hours. Never fires when forecasting is switched off or the target is paused at 0 replicas, or while the forecast arrives and collects evidence, does not pay, is not released or, without `behavior.centralForecast`, may not be used. Label `fallback=reactive`: decisions use the measured rate. `fallback=capacity_hold`: no per-replica capacity is configured, so no forecast is requested and the replica count is held. | `reactive`: expected on the first day of a new workload. After that read the `PredictionReady` reason ([predictive-scaling.md](predictive-scaling.md#5-read-the-status)) and the forecasting service's log. Engine `legacyLstm`: expected [until the first training](legacy-engine.md#4-train-and-check-the-forecast). `capacity_hold`: set `capacityPerReplica` ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
-| `PredictiveAutoscalerConflict` | warning | Another replica writer has targeted the Deployment of an Active autoscaler for 5 minutes; nothing is written. An autoscaler in Recommend mode beside an HPA never fires it. | Remove or pause the writer in `status.conflicts`, or switch this autoscaler to Recommend. |
-| `PredictiveAutoscalerNotScaling` | warning | An Active autoscaler has had `ScalingActive=False` for 10 minutes, so its replica count does not follow the demand. A paused target never fires it; a conflict and a missing request rate have their own alerts. | Read the `ScalingActive` reason ([section 6](#6-read-its-status)): `CheckFailed` (the operator's permissions or API discovery), `TargetNotAllowed` (`operator.writeAllowlist`), `CapacityMissing`, or the reason of a failing reconcile. |
-| `PredictiveAutoscalerScaleOutBlocked` | warning | Pods of the target have been unschedulable, or could not be created, for 10 minutes (`ScaleOutBlocked`). | Read the condition's message. Add or free node capacity, or raise the quota. |
+| `PredictiveAutoscalerConflict` | warning | Another replica writer has had the same target as an Active autoscaler for 5 minutes; nothing is written. An autoscaler in Recommend mode beside an HPA never fires it. | Remove or pause the writer in `status.conflicts`, or switch this autoscaler to Recommend. |
+| `PredictiveAutoscalerNotScaling` | warning | An Active autoscaler has had `ScalingActive=False` for 10 minutes, so its replica count does not follow the demand. A paused target never fires it; a conflict and a missing request rate have their own alerts. | Read the `ScalingActive` reason ([section 6](#6-read-its-status)): `CheckFailed` (the operator's permissions or API discovery), `TargetNotAllowed` (`operator.writeAllowlist`), `CapacityMissing`, `ReleaseHold` (resume or end the release of [the Rollout](#an-argo-rollout)), or the reason of a failing reconcile. |
+| `PredictiveAutoscalerScaleOutBlocked` | warning | Pods of the target have been unschedulable, or could not be created, for 10 minutes (`ScaleOutBlocked`), or the controller of a Rollout has not followed the replica count for that long. | Read the condition's message. Add or free node capacity, raise the quota, correct the Rollout's spec, resume or end its release, or start the controller of Argo Rollouts again. |
 | `PredictiveAutoscalerAtMaximum` | warning | The demand has needed more than `maxReplicas` for at least half of the time (`ScalingLimited`). It fires about 15 minutes after a lasting shortage began. | Raise `maxReplicas` if the cluster and what the workload depends on can take it, or measure `capacityPerReplica` again. |
 | `PredictiveAutoscalerModelStale` | warning | Engine `legacyLstm` only: forecasts in the last hour came from a model whose training data ends more than 26 hours ago. | Check the training CronJob (schedule, failed jobs, logs, `activeDeadlineSeconds`); train by hand ([how](legacy-engine.md#4-train-and-check-the-forecast)). |
 | `PredictiveAutoscalerNotDeciding` | critical | The operator runs, but completed its last decision for this autoscaler more than 10 minutes ago (or, by a clock that was changed since, in the future). Nothing is scaled or recommended meanwhile, and all other metrics and conditions show the state of that time. | Read the operator's log, check the clock of its node, and restart the operator pod. If `updateIntervalSeconds` is above 600, raise `metrics.alerts.decisionStaleMinutes` instead. |
@@ -719,9 +792,10 @@ Reference: [helm.md, Monitoring](helm.md#monitoring).
 - **Permissions:** each part has its own service account. The operator reads autoscalers, Deployments and the other
   scalers, and writes only `deployments/scale`, its status, events and its leader-election Lease; with
   `operator.watchNamespaces` set, those writes are granted only in the listed namespaces (its own namespace keeps just
-  the Lease and its events). The forecasting service only reads autoscalers and Deployments and creates TokenReviews,
-  the older engine's trainer only reads. No role can read Secrets or create Pods or Jobs. Every container runs non-root
-  with a read-only root filesystem and no capabilities.
+  the Lease and its events). Only with `operator.rbac.argoRollouts: true` may the operator and the forecasting service
+  also read Rollouts, and the operator write `rollouts/scale`. The forecasting service only reads autoscalers and
+  Deployments and creates TokenReviews, the older engine's trainer only reads. No role can read Secrets or create Pods
+  or Jobs. Every container runs non-root with a read-only root filesystem and no capabilities.
 - The plain manifests in `k8s-manifests/` do not have these protections; use the chart.
 
 Details: [helm.md](helm.md) (What it installs; Authentication).
@@ -744,6 +818,10 @@ helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y
 The operator checks the CRD's revision label at start. If the CRD is older than it needs, it starts no controller:
 the pod stays unready with the reason in its log. With the older engine, check after an upgrade whether models must be
 trained again (a version that changes model provenance refuses older models).
+
+**An Argo Rollout as the target (CRD revision 12).** `spec.scaleTargetRef` names a Deployment or
+[a Rollout](#an-argo-rollout). Nothing changes for the autoscalers you have
+([upgrading.md](upgrading.md#an-argo-rollout-as-the-target-crd-revision-12)).
 
 **The statistical engine is the default (CRD revision 11).** An autoscaler and a chart that name no engine now use the
 one without training. **Before you apply this CRD**, write `engine: legacyLstm` into every autoscaler that is to keep
@@ -799,7 +877,10 @@ table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
 | `helm` times out, and the forecasting service's pod and its volume claim stay `Pending` | The cluster has no default storage class. | `kubectl get storageclass` lists the classes. Set `forecaster.statistical.persistence.storageClass` and run the same `helm upgrade --install` again. |
 | The operator pod stays unready; its log says `Waiting for the Kubernetes API before starting` (or the forecasting service cannot connect to it) | The API server's address changed (a rebuilt or readdressed control plane) and `networkPolicy.kubeAPI.cidrs` still allows only the old one. Nothing is scaled meanwhile. | Compare the list with `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes` and upgrade the release with the current addresses. On Cilium use `networkPolicy.kubeAPI.cilium: true`, which follows the API server ([helm.md](helm.md)). |
 | `Ready=False`, `CrossNamespaceTarget` | `targetDeployment.namespace` differs from the autoscaler's namespace. | Create the autoscaler in the Deployment's namespace. |
-| `Ready=False`, `DeploymentNotFound` | Wrong Deployment name, or it does not exist yet. | Fix `targetDeployment.name`. |
+| `Ready=False`, `DeploymentNotFound` or `RolloutNotFound` | Wrong name, or the Deployment or Rollout does not exist yet. | Fix the name in `targetDeployment` or `scaleTargetRef`. |
+| `Ready=False`, `RolloutUnreadable` | The message says which: the operator is not allowed to read Rollouts, or the cluster does not serve them because Argo Rollouts is not installed. | Set `operator.rbac.argoRollouts: true` and upgrade the release, or install Argo Rollouts. The operator needs no restart for either. |
+| `ScalingActive=False`, `ReleaseHold` | A canary is halted, by hand or by an inconclusive analysis, or a version that was aborted or rolled back still gets requests. With a new count Argo's controller would not take it away. | Halted: resume it (`spec.paused: false`, or `kubectl argo rollouts promote`), or abort it and then take the pause away as well. Given up: [put the stable pod template back](configuration.md#an-argo-rollout). It passes then when all pods of the present count are Ready, so look at those that are not. The count follows after that. **If the message says that the version has no pods any more, nobody is served** until you do so; set `abortScaleDownDelaySeconds: 0`, so that it does not happen again. |
+| `ScaleOutBlocked=True`, `InvalidSpec`, `CanaryHalted`, `ActiveVersionNotScaled` or `ControllerBehind` | The controller of the Rollout follows no new replica count. It ignores an invalid Rollout and a canary that is halted. In a blue-green release it scales the stable version and the newest one, but not a third that is active between them. With `ControllerBehind` it is probably not running. | Correct the Rollout as the message says, or start the controller again. For the halted canary see the row above: if somebody else has changed the count, an abort does nothing until the pause is taken away too. Let the newest version become active, or go back to the stable one. |
 | `TelemetryAvailable=False`, "the metrics store refused access (HTTP 401 ...)" or 403 | The store needs credentials or a tenant header, or does not accept the ones it got. | Set `prometheus.auth.existingSecret`, and `prometheus.headers` for a store with tenants ([helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca)). After a change of the Secret, wait a minute or two: the pods need no restart. |
 | `TelemetryAvailable=False`, "metrics store client not usable: ..." | The Secret with the credentials or the CA is missing or not usable. Nothing was sent. The message names the key. | Correct the Secret. |
 | `TelemetryAvailable=False`, "certificate signed by unknown authority" | The store's certificate comes from a private CA. | Set `prometheus.caSecret`. |
@@ -819,7 +900,7 @@ table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
 | `ForecastAvailable=False`, `AuthMisconfigured` | The operator's projected token or CA file is missing, empty or invalid, or the service URL is not https. | Re-install with the chart; check the operator pod's volumes. |
 | `PredictionReady=False`, `LeadInsufficient` | The message says why. There is no start time to plan with: also in an autoscaler that was made for the older engine and does not name it. Or a pod has been starting for very long. Or it was "too late to issue", because the autoscaler was created or changed at the end of a minute. | Set `behavior.startup.fallbackDelaySeconds`, or for the older engine `prediction.engine: legacyLstm`. Look at the pod. Too late: nothing, the next minute decides. |
 | `ScalingActive=False`, `RecommendMode` | The autoscaler is in Recommend mode. | Set `spec.mode: Active` when ready ([section 8](#8-switch-to-active-and-how-to-stop)). |
-| `ScalingActive=False`, `Conflict` | An HPA, an unpaused KEDA ScaledObject or another Active autoscaler targets the Deployment. | Remove or pause it (see `status.conflicts`). |
+| `ScalingActive=False`, `Conflict` | An HPA, an unpaused KEDA ScaledObject or another Active autoscaler has the same target. | Remove or pause it (see `status.conflicts`). |
 | `ScalingActive=False`, `CheckFailed` | The coexistence check failed: permissions, API discovery, a timeout. | Read the condition message and the operator log; check the operator's RBAC. |
 | `ScalingActive=False`, `TargetNotAllowed` | The install limits replica writes to reviewed Deployments (`operator.writeAllowlist`), and this target is not listed or was deleted and created again (its UID changed). The message says which. | Decisions are still computed and published; nothing is written. Review the Deployment, then set its current UID in `operator.writeAllowlist` and upgrade the release. See [helm.md](helm.md). |
 | `ScalingActive=False`, `GuardAborted` now and then | The autoscaler or the Deployment changed between the decision and the write. | Normal; it is decided again within seconds, or with the next decision when the autoscaler or the Deployment itself was changed. Frequent aborts mean another writer is changing the replica count. |
@@ -830,7 +911,7 @@ table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
 | Replicas flip back and forth | Another writer (GitOps `replicas`, a CI job, `kubectl scale`) that the operator cannot detect. | Remove `replicas` from the managed manifest or ignore the field in GitOps. |
 | No scale-down although traffic dropped | Stabilization, cooldown, the headroom floor (`ScaleDownHeadroom=True`), a target that is not ready (`ScaleDownReadiness=True`), or a forecast that still asks for more pods. | Wait for the windows; look at the pods that are not Ready; compare `forecastReplicas`; see [section 9](#9-scale-down-behaviour-and-headroom). |
 | Replicas stay at `maxReplicas`, `ScalingLimited=True` | The decision needs more replicas than `maxReplicas`. | Raise `maxReplicas` if the cluster and the workload's dependencies allow it, or check that `capacityPerReplica` is not too low. |
-| `Ready=False`, `ScalingError` | The API server refused the write to `/scale` or did not answer. The operator decides again every 15 seconds. | Read the condition message and check the operator's permission to update `deployments/scale`. |
+| `Ready=False`, `ScalingError` | The API server refused the write to `/scale` or did not answer. The operator decides again every 15 seconds. | Read the condition message and check the operator's permission to update `deployments/scale`, or `rollouts/scale` for a Rollout. |
 | Operator pod unready after an upgrade | The CRD is older than the operator needs (revision gate). | Apply the new CRD ([section 13](#13-upgrading-and-the-api-group-migration)). |
 | `VPAInterference=True` | A VPA changes the pods' requests. | Use VPA mode `Off`, or measure `capacityPerReplica` again with it. |
 | Dashboard panels are empty | No scrape object, NetworkPolicy blocks the scraper, or the wrong data source. | Enable `metrics.serviceMonitor`/`vmServiceScrape`, set `networkPolicy.metricsFrom`, pick the data source variable. |
@@ -848,9 +929,9 @@ yet. The full, ordered list: [limitations.md](limitations.md).
 
 | Term | Meaning |
 |---|---|
-| **PredictiveAutoscaler** (`pa`) | The custom resource you create per Deployment (`autoscaling.devkuban.com/v1alpha1`). |
+| **PredictiveAutoscaler** (`pa`) | The custom resource you create per Deployment or Rollout (`autoscaling.devkuban.com/v1alpha1`). |
 | **Recommend mode** | Computes and publishes decisions, writes nothing. The default. |
-| **Active mode** | Writes the replica count to the Deployment's `/scale`. |
+| **Active mode** | Writes the replica count to the target's `/scale`. |
 | **Reconcile** | One evaluation of an autoscaler, every `updateIntervalSeconds`, one minute by default. |
 | **Reactive rule** | `ceil(measured rate / capacity per replica)`: the decision without a forecast. |
 | **Calculated replicas** | The decision: the higher of reactive and forecast, within `[minReplicas, maxReplicas]`. |

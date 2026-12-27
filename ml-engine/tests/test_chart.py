@@ -201,6 +201,49 @@ def test_a_shadow_install_cannot_write_replicas_and_changes_nothing_else(render,
     assert strip(default) == strip(shadow)
 
 
+# --- operator.rbac.argoRollouts: an Argo Rollout as the target ----------------------------------------------------------
+
+READS_ROLLOUTS = (("argoproj.io",), ("rollouts",), (), ("get",))
+WRITES_ROLLOUTS = (("argoproj.io",), ("rollouts/scale",), (), ("get", "update"))
+
+
+@pytest.mark.parametrize("extra", [{}, {"operator": {"watchNamespaces": ["shop", "payments"]}}, LEGACY], ids=["everywhere", "watched", "legacy"])
+def test_argo_rollouts_grants_what_a_rollout_needs_and_nothing_else(render, extra):
+    role = lambda name: ("ClusterRole", "", "pa-predictive-autoscaler-" + name)
+    # The operator reads Rollouts only where it scales, not in the cluster-wide role; whoever resolves the live target reads them too.
+    readers = {role("operator-targets"), role("forecaster")} | ({role("trainer")} if extra == LEGACY else set())
+    for write in (True, False):
+        rbac = {"scaleWrite": write}
+        without = render(_merge(extra, {"operator": {"rbac": rbac}}))
+        docs = render(_merge(extra, {"operator": {"rbac": {**rbac, "argoRollouts": True}}}))
+        before, after = _rbac(without), _rbac(docs)
+        assert before == _rbac(render(_merge(extra, {"operator": {"rbac": {**rbac, "argoRollouts": False}}})))
+        assert before.keys() == after.keys() and not any("argoproj.io" in groups for _, rules in before.values() for groups, *_ in rules)
+        added = {key: rules - before[key][1] for key, (_, rules) in after.items() if rules != before[key][1]}
+        assert added == {**{key: {READS_ROLLOUTS} for key in readers}, **({role("operator-scale"): {WRITES_ROLLOUTS}} if write else {})}
+        assert all(before[key][1] <= after[key][1] and before[key][0] == after[key][0] for key in before)     # nothing goes, no binding changes
+        strip = lambda docs: [d for d in docs if d["kind"] not in RBAC_KINDS + ("Secret",)]
+        assert strip(without) == strip(docs)
+
+
+def test_scale_targets_name_the_rollouts_too(render):
+    docs = render({"operator": {"rbac": {"scaleTargets": ["web", "api"], "argoRollouts": True}}})
+    assert rules_of(docs, SCALE_ROLE) == {SCALE_RULE[:2] + (("web", "api"), ("update",)), WRITES_ROLLOUTS[:2] + (("web", "api"), ("get", "update"))}
+    assert READS_ROLLOUTS in rules_of(docs, "pa-predictive-autoscaler-operator-targets")
+
+
+def test_argo_rollouts_must_be_a_boolean(render, tmp_path):
+    p = render({"operator": {"rbac": {"argoRollouts": "false"}}}, check=False)
+    assert p.returncode != 0 and "argoRollouts" in p.stderr
+    # Without the schema the text "false", like no value at all, is no permission.
+    for value, granted in ((True, True), ("false", False), (None, False)):
+        f = tmp_path / "values.yaml"
+        f.write_text(yaml.safe_dump(_merge(BASE, {"operator": {"rbac": {"argoRollouts": value}}})))
+        p = subprocess.run(["helm", "template", "pa", str(CHART), "-n", NS, "--kube-version", "1.35.0", "-f", str(f), "--skip-schema-validation"],
+                           capture_output=True, text=True, timeout=60)
+        assert p.returncode == 0 and ('resources: ["rollouts' in p.stdout) == granted, value
+
+
 def test_scale_write_must_be_a_boolean(render):
     assert render({"operator": {"rbac": {"scaleWrite": "false"}}}, check=False).returncode != 0
     assert render({"operator": {"rbac": {"scaleWrites": False}}}, check=False).returncode != 0
@@ -358,6 +401,10 @@ def test_no_write_allowlist_by_default_and_the_listed_uids_reach_the_operator(re
                                 "writeAllowlist": [{"namespace": "shop", "name": "web", "uid": UID_WEB},
                                                    {"namespace": "shop", "name": "api", "uid": UID_API}]}})
     assert _operator_env(docs)["SCALE_WRITE_ALLOWLIST"] == f"shop/web={UID_WEB},shop/api={UID_API}"
+    # A Deployment and the Rollout that takes over from it have one name.
+    docs = render({"operator": {"writeAllowlist": [{"namespace": "shop", "name": "web", "uid": UID_WEB},
+                                                   {"namespace": "shop", "name": "web", "uid": UID_API}]}})
+    assert _operator_env(docs)["SCALE_WRITE_ALLOWLIST"] == f"shop/web={UID_WEB},shop/web={UID_API}"
     # Without names or namespaces in RBAC the list still applies on its own.
     docs = render({"operator": {"writeAllowlist": [{"namespace": "shop", "name": "web", "uid": UID_WEB}]}})
     assert _operator_env(docs)["SCALE_WRITE_ALLOWLIST"] == f"shop/web={UID_WEB}"
@@ -401,8 +448,7 @@ def test_a_write_allowlist_that_cannot_be_applied_exactly_is_refused(tmp_path, s
         assert p.returncode != 0 and "writeAllowlist" in p.stderr, repr(bad)
         assert run({"writeAllowlist": [web, bad]}).returncode != 0, repr(bad)     # wherever it stands in the list
     for operator, want in (
-            ({"writeAllowlist": [web, dict(web, uid=UID_API)]}, "writeAllowlist"),            # one UID per Deployment
-            ({"writeAllowlist": [web, dict(web)]}, "writeAllowlist"),
+            ({"writeAllowlist": [web, dict(web, name="api"), dict(web)]}, f"lists shop/web={UID_WEB} more than once"),
             ({"writeAllowlist": [dict(web, name=f"d{i}") for i in range(65)]}, "writeAllowlist"),
             ({"writeAllowlist": [web], "watchNamespaces": ["payments"]}, "outside operator.watchNamespaces"),
             ({"writeAllowlist": [web], "rbac": {"scaleTargets": ["api"]}}, "not in operator.rbac.scaleTargets")):

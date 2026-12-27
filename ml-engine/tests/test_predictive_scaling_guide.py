@@ -1081,7 +1081,7 @@ def test_the_engine_is_changed_and_not_only_left_out():
 def test_the_central_forecast_is_one_revision_in_the_notes_for_an_upgrade():
     page = (DOCS / "upgrading.md").read_text()
     revisions = [int(n) for n in re.findall(r"^## .*\(CRD revision (\d+)\)$", page, re.M)]
-    assert revisions == [11, 10, 6, 5, 4]                                   # 7 to 9 were never released
+    assert revisions == [12, 11, 10, 6, 5, 4]                               # 7 to 9 were never released
     note = said(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 10)")
     assert "Revisions 7 to 9 were previews of it: a cluster that ran one of them begins its evidence anew." in note
     assert "Nothing changes for an autoscaler that does not set `behavior.centralForecast`." in note
@@ -1093,8 +1093,8 @@ def test_the_central_forecast_is_one_revision_in_the_notes_for_an_upgrade():
     others = said(DOCS / "upgrading.md", "## Steps down after a forecast, and the minute of a decision (behaviour change)")
     assert "This holds for every autoscaler" in others and "every autoscaler" not in note and "Decisions of engine `statistical` now start" in others
     listed = re.search(r"Revisions: (.*?) While the installed CRD", " ".join((DOCS / "helm.md").read_text().split()))[1]
-    assert re.findall(r"(\d+) = +", listed) == ["1", "2", "3", "4", "5", "6", "10", "11"]
-    assert "10 = adds `spec.behavior.centralForecast` and `status.centralForecast`" in listed and constant("RequiredCRDRevision", "crd_gate.go") == 11
+    assert re.findall(r"(\d+) = +", listed) == ["1", "2", "3", "4", "5", "6", "10", "11", "12"]
+    assert "10 = adds `spec.behavior.centralForecast` and `status.centralForecast`" in listed and constant("RequiredCRDRevision", "crd_gate.go") == 12
 
 
 # --- the other documents ---------------------------------------------------------------------------------------------

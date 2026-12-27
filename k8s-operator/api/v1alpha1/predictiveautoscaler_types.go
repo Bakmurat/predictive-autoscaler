@@ -6,12 +6,19 @@ import (
 )
 
 // PredictiveAutoscalerSpec defines the desired state of PredictiveAutoscaler
+// +kubebuilder:validation:XValidation:rule="has(self.scaleTargetRef) != has(self.targetDeployment)",message="name the target in scaleTargetRef or in targetDeployment, in exactly one of them"
 // +kubebuilder:validation:XValidation:rule="self.minReplicas <= self.maxReplicas",message="minReplicas must not exceed maxReplicas"
 // +kubebuilder:validation:XValidation:rule="!has(self.behavior) || !has(self.behavior.centralForecast) || !has(self.prediction) || !has(self.prediction.engine) || self.prediction.engine == 'statistical'",message="behavior.centralForecast needs prediction.engine statistical (the default)"
 // +kubebuilder:validation:XValidation:rule="!has(self.behavior) || !has(self.behavior.centralForecast) || !has(self.prediction) || ((!has(self.prediction.sampleIntervalSeconds) || self.prediction.sampleIntervalSeconds <= 120) && (!has(self.prediction.updateIntervalSeconds) || self.prediction.updateIntervalSeconds <= 120))",message="behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120 (60 is the default of both, but an autoscaler from before CRD revision 11 has updateIntervalSeconds 300 stored: write 60)"
 type PredictiveAutoscalerSpec struct {
-	// TargetDeployment specifies the deployment to scale
-	TargetDeployment TargetDeployment `json:"targetDeployment"`
+	// ScaleTargetRef names the workload to scale, as a HorizontalPodAutoscaler does: a Deployment (apiVersion apps/v1) or an Argo
+	// Rollout (apiVersion argoproj.io/v1alpha1) in the autoscaler's own namespace. Set it or targetDeployment, not both.
+	// +optional
+	ScaleTargetRef *ScaleTargetRef `json:"scaleTargetRef,omitempty"`
+
+	// TargetDeployment names the Deployment to scale. It means the same as a scaleTargetRef to that Deployment.
+	// +optional
+	TargetDeployment TargetDeployment `json:"targetDeployment,omitzero"`
 
 	// MinReplicas is the minimum number of replicas
 	// +kubebuilder:validation:Minimum=1
@@ -119,7 +126,7 @@ type CentralForecastStatus struct {
 	PublishedBy string `json:"publishedBy,omitempty"`
 	// Outages are the times in which the operator saw the target in an outage: from the look before a quarter of its pods or more
 	// had stopped serving or were gone, to the look that found fewer than that missing. A target at 0 replicas is in one, and one
-	// whose Deployment is gone. They are written down also while there is no lead yet, the query is invalid or forecasting is switched
+	// that is gone. They are written down also while there is no lead yet, the query is invalid or forecasting is switched
 	// off, and they stay when the basis changes. The rate that is recorded in them is no measure of the demand. So the recorded demand is
 	// replayed without and with them, and the smaller saving and the larger cost count: what is recorded in an outage can only keep
 	// the forecast out. At most 50; of more the oldest is dropped when it ended more than nine days ago, and otherwise the two oldest
@@ -299,6 +306,20 @@ func (s PredictiveAutoscalerSpec) EffectiveMode() string {
 		return ModeActive
 	}
 	return ModeRecommend
+}
+
+// ScaleTargetRef names the target of an autoscaler in the autoscaler's own namespace.
+// +kubebuilder:validation:XValidation:rule="(self.apiVersion == 'apps/v1' && self.kind == 'Deployment') || (self.apiVersion == 'argoproj.io/v1alpha1' && self.kind == 'Rollout')",message="the target is a Deployment (apiVersion apps/v1) or an Argo Rollout (apiVersion argoproj.io/v1alpha1, kind Rollout)"
+type ScaleTargetRef struct {
+	// APIVersion of the target: apps/v1 for a Deployment, argoproj.io/v1alpha1 for a Rollout.
+	APIVersion string `json:"apiVersion"`
+
+	// Kind of the target: Deployment or Rollout.
+	Kind string `json:"kind"`
+
+	// Name of the target.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
 }
 
 // TargetDeployment specifies the target deployment
@@ -523,7 +544,13 @@ type PredictiveAutoscalerStatus struct {
 	// +optional
 	ReadyReplicas int32 `json:"readyReplicas"`
 
-	// TargetUID is the UID of the target Deployment the status describes. When the target is replaced or retargeted,
+	// TargetKind is the kind of the target the status describes: Deployment or Rollout.
+	TargetKind string `json:"targetKind,omitempty"`
+
+	// TargetName is its name.
+	TargetName string `json:"targetName,omitempty"`
+
+	// TargetUID is the UID of the target the status describes. When the target is replaced or retargeted,
 	// the target-specific history (appliedReplicas, lastScaleTime) is cleared.
 	TargetUID string `json:"targetUID,omitempty"`
 
@@ -554,10 +581,11 @@ type PredictiveAutoscalerStatus struct {
 	// Conditions represent the latest available observations: Ready, CapacityConfigured, TelemetryAvailable,
 	// ForecastAvailable, ScalingActive, ScalingLimited, ConflictDetected, VPAInterference, ScaleOutBlocked,
 	// ScaleDownHeadroom, ScaleDownReadiness and, with engine statistical, PredictionReady. ScalingActive is True with reason Active; when False its reason
-	// names why scaling on demand is off: RecommendMode, TargetPaused (the target Deployment has 0 desired
+	// names why scaling on demand is off: RecommendMode, TargetPaused (the target has 0 desired
 	// replicas: nothing is written in any mode until its count is positive again; the operator never writes 0),
 	// TargetNotAllowed (the operator's write allowlist does not name the target at its current UID), Conflict,
-	// CheckFailed, GuardAborted, CapacityMissing or TelemetryHold (the current count is held),
+	// CheckFailed, GuardAborted, CapacityMissing or TelemetryHold (the current count is held), ReleaseHold (an Argo Rollout
+	// whose release is halted, or was given up and still gets requests: a new count would keep its controller from ending it),
 	// BoundsEnforced (no need could be computed and the count was outside minReplicas and maxReplicas: it is brought
 	// inside them, and the message says whether that was written), or the failure reason of Ready.
 	Conditions []metav1.Condition `json:"conditions,omitempty"`
@@ -566,10 +594,10 @@ type PredictiveAutoscalerStatus struct {
 //+kubebuilder:object:root=true
 //+kubebuilder:subresource:status
 //+kubebuilder:resource:shortName=pa
-//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=11"
+//+kubebuilder:metadata:labels="autoscaling.devkuban.com/crd-revision=12"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-options=Prune=false,Delete=false,ServerSideApply=true"
 //+kubebuilder:metadata:annotations="argocd.argoproj.io/sync-wave=-1"
-//+kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec.targetDeployment.name"
+//+kubebuilder:printcolumn:name="Target",type="string",JSONPath=".spec['scaleTargetRef','targetDeployment'].name"
 //+kubebuilder:printcolumn:name="Min",type="integer",JSONPath=".spec.minReplicas"
 //+kubebuilder:printcolumn:name="Max",type="integer",JSONPath=".spec.maxReplicas"
 //+kubebuilder:printcolumn:name="Mode",type="string",JSONPath=".status.mode"

@@ -54,7 +54,7 @@ type decisionRecord struct {
 	DesiredSource      string   `json:"desired_source"` // prediction|reactive|tie|min_replicas|max_replicas|keep_current|paused
 	CurrentReplicas    int32    `json:"current_replicas"`
 	AppliedReplicas    int32    `json:"applied_replicas"`
-	Action             string   `json:"action"` // scale_up|scale_down|hold_stabilizing|hold_cooldown|hold_recent_decision|hold_headroom|hold_not_ready|at_target|keep_current|scale_error|recommend|conflict_hold|target_not_allowed|guard_abort|paused
+	Action             string   `json:"action"` // scale_up|scale_down|hold_stabilizing|hold_cooldown|hold_recent_decision|hold_headroom|hold_not_ready|at_target|keep_current|scale_error|recommend|conflict_hold|target_not_allowed|hold_release|guard_abort|paused
 	// ScaleDownHeadroomFloor is the smallest count that keeps spec.behavior.scaleDown.headroomPercent of spare capacity at
 	// the measured rate (Active scale-down decisions only; absent otherwise). While the evidence keeps the central forecast out, it keeps
 	// no pod that only a forecast has added: it is no more than the policy without forecasts has (v2.central.virtual_replicas_without), or
@@ -73,8 +73,9 @@ type decisionRecord struct {
 }
 
 func newDecisionRecord(a *autoscalerv1alpha1.PredictiveAutoscaler, forecasting bool, current int32) *decisionRecord {
+	target := targetRef(a)
 	d := &decisionRecord{
-		Event: "decision", Application: a.Spec.TargetDeployment.Name, Namespace: a.Spec.TargetDeployment.Namespace,
+		Event: "decision", Application: target.Name, Namespace: target.Namespace,
 		Forecasting: forecasting, ForecastStatus: "unavailable", Safeguards: []string{},
 		MinReplicas: a.Spec.MinReplicas, MaxReplicas: a.Spec.MaxReplicas, CurrentReplicas: current,
 	}
@@ -132,7 +133,7 @@ func (d *decisionRecord) setForecast(p *MLPredictionResponse, det predictedDetai
 // A hold (keepCurrent) is keep_current only when the held count is the current one: when the bounds moved it, the
 // bound set the decision (min_replicas or max_replicas, with the safeguard bounds_enforced), and the action says
 // what became of the write (scale_up, scale_down, a hold_* before a scale-down, scale_error, guard_abort,
-// conflict_hold, target_not_allowed or recommend).
+// conflict_hold, target_not_allowed, hold_release or recommend).
 func (d *decisionRecord) setDecision(predicted, desired int32, keepCurrent bool) {
 	d.PredictedReplicas, d.DesiredReplicas = predicted, desired
 	used := d.ForecastStatus == "used"

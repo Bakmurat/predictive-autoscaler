@@ -68,7 +68,8 @@ helm --kubeconfig <file> --kube-context <context> upgrade --install pa charts/pr
 ```
 
 The chart makes one CronJob for each entry of `training.targets`: the **trainer**. It has a service account of its own,
-which may only read autoscalers and Deployments, and accepts no connection. The other values for it:
+which may only read autoscalers and Deployments (and Rollouts, if allowed), and accepts no connection. The other values
+for it:
 
 | Value | Default | What it does |
 |---|---|---|
@@ -160,7 +161,9 @@ be fresh and really measured, and only short gaps are filled. Otherwise the serv
 
 **A model belongs to one autoscaler.** It is bound to the autoscaler's namespace, name and UID, to the UID of its
 Deployment, and to the exact query. Change the query, or create the autoscaler or the Deployment again, and the old
-model is refused: train again. Models from versions that did not record this are not loaded either.
+model is refused: train again. So it is when a Rollout takes the place of a Deployment. There is one model for each name of
+a target: do not train for a Deployment and a Rollout of the same name, for the last training replaces the other's model.
+Models from versions that did not record this are not loaded either.
 
 ## 5. How a decision uses the forecast
 

@@ -264,6 +264,54 @@ def test_identity_refuses_every_mismatch(req, reader):
         resolve_signal(req, reader, CLUSTER_WIDE)
 
 
+ROLLOUT = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "name": "web"}
+
+
+def by_reference(ref, **over):
+    """The autoscaler with spec.scaleTargetRef in place of targetDeployment."""
+    return pa_object(**{"spec.targetDeployment": None, "spec.scaleTargetRef": ref, **over})
+
+
+@pytest.mark.parametrize("ref,path", [
+    (ROLLOUT, "/apis/argoproj.io/v1alpha1/namespaces/shop/rollouts/web"),
+    ({"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "/apis/apps/v1/namespaces/shop/deployments/web"),
+])
+def test_a_target_by_reference_is_read_by_its_kind(ref, path):
+    reader = FakeReader(pa=by_reference(ref))
+    assert resolve_signal(request(), reader, CLUSTER_WIDE) == resolve_signal(request(), FakeReader(), CLUSTER_WIDE)
+    assert reader.paths[1:] == [path]
+
+
+@pytest.mark.parametrize("pa,target,why", [
+    (by_reference(ROLLOUT), {"metadata": {"uid": "ro-2"}}, "the target Rollout was replaced"),
+    (by_reference(ROLLOUT), "missing", "target Rollout shop/web not found"),
+    (by_reference(ROLLOUT), {"metadata": {}}, "the target Rollout has no UID"),
+    (pa_object(), "missing", "target Deployment shop/web not found"),
+    (by_reference({**ROLLOUT, "name": "../web"}), None, "target name is malformed"),
+    (by_reference({**ROLLOUT, "apiVersion": "apps/v1"}), None, "neither a Deployment nor an Argo Rollout"),
+    (by_reference({**ROLLOUT, "kind": "StatefulSet"}), None, "neither a Deployment nor an Argo Rollout"),
+    (by_reference({**ROLLOUT, "kind": ["Rollout"]}), None, "neither a Deployment nor an Argo Rollout"),
+    (by_reference({"name": "web"}), None, "neither a Deployment nor an Argo Rollout"),
+    (by_reference("web"), None, "scaleTargetRef is not an object"),
+    (by_reference({**ROLLOUT, "name": "api"}), None, "do not name the autoscaler's target"),
+])
+def test_a_target_by_reference_is_refused_when_it_is_not_the_one(pa, target, why):
+    with pytest.raises(ProvenanceRefused, match=why):
+        resolve_signal(request(), FakeReader(pa=pa, dep=target), CLUSTER_WIDE)
+
+
+def test_only_the_api_servers_not_found_proves_that_a_rollout_is_gone(tmp_path):
+    (tmp_path / "token").write_text("t")
+    path, answers = "/apis/argoproj.io/v1alpha1/namespaces/shop/rollouts/web", []
+    kr = KubeReader(host="https://k8s:443", sa_dir=str(tmp_path), fetch=lambda url, **kw: (404, answers[-1]))
+    answers.append(b'{"kind":"Status","status":"Failure","reason":"NotFound","code":404,'
+                   b'"details":{"name":"web","group":"argoproj.io","kind":"rollouts"}}')
+    assert kr.get(path) is None
+    answers.append(b"404 page not found\n")          # the cluster does not serve Rollouts
+    with pytest.raises(LookupFailed, match="may not be served"):
+        kr.get(path)
+
+
 def test_lookup_failures_are_not_refusals():
     with pytest.raises(LookupFailed):
         resolve_signal(request(), FakeReader(fail=LookupFailed("api down")), CLUSTER_WIDE)

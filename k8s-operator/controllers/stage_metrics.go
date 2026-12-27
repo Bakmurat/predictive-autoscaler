@@ -58,11 +58,11 @@ var (
 	}, stageLabels)
 	targetReplicasGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_target_replicas",
-		Help: "Stage 4: the target Deployment's desired replica count as the last reconcile read it",
+		Help: "Stage 4: the target's desired replica count as the last reconcile read it",
 	}, stageLabels)
 	targetReadyReplicasGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_target_ready_replicas",
-		Help: "Stage 5: the target Deployment's Ready replicas as the last reconcile read them",
+		Help: "Stage 5: the target's pods that are Ready and serve, as the last reconcile read them",
 	}, stageLabels)
 	scaleWritesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "predictive_autoscaler_scale_writes_total",
@@ -137,14 +137,14 @@ var (
 	modes        = []string{autoscalerv1alpha1.ModeRecommend, autoscalerv1alpha1.ModeActive}
 	// decisionActions are the actions recordDecision is called with (decision_record.go).
 	decisionActions = []string{"scale_up", "scale_down", "hold_stabilizing", "hold_cooldown", "hold_recent_decision", "hold_headroom",
-		"hold_not_ready", "at_target", "keep_current", "scale_error", "recommend", "conflict_hold", "target_not_allowed", "guard_abort", "paused"}
+		"hold_not_ready", "at_target", "keep_current", "scale_error", "recommend", "conflict_hold", "target_not_allowed", "hold_release", "guard_abort", "paused"}
 	// conditionReasons is every reason the operator sets on an exported condition; any other value is exported as
 	// Other. TestEveryReasonTheOperatorSetsIsExportedByName scans the sources for reasons missing here.
 	conditionReasons = []string{
 		// Ready and the failure reasons it shares with ScalingActive
-		"ReconcileCompleted", "CrossNamespaceTarget", "DeploymentNotFound", "InvalidMetricQuery", "ScalingError",
+		"ReconcileCompleted", "CrossNamespaceTarget", "DeploymentNotFound", "RolloutNotFound", "RolloutUnreadable", "InvalidMetricQuery", "ScalingError",
 		// ScalingActive
-		"Active", "RecommendMode", "TargetPaused", "TargetNotAllowed", "CheckFailed", "Conflict", "GuardAborted",
+		"Active", "RecommendMode", "TargetPaused", "TargetNotAllowed", "CheckFailed", "Conflict", "ReleaseHold", "GuardAborted",
 		"BoundsEnforced", "CapacityMissing", "TelemetryHold",
 		// CapacityConfigured
 		"CapacityPerReplica", "DeprecatedTargetRPS", "CapacityInvalid",
@@ -155,7 +155,7 @@ var (
 		"AuthUnavailable", "AuthMisconfigured", "NotTrusted", "Rejected", "LeadInsufficient", "SettingsInvalid",
 		// ConflictDetected, VPAInterference, ScaleOutBlocked, ScaleDownHeadroom, ScaleDownReadiness
 		"ReplicaWriter", "NoConflict", "VPAUpdatesPods", "None", "FailedCreate", "QuotaExceeded", "Unschedulable",
-		"OwnershipUnresolved", "PodsUnreadable", "Holding", "NotHolding", "TargetNotReady",
+		"InvalidSpec", "CanaryHalted", "ActiveVersionNotScaled", "ControllerBehind", "ReleaseUnfinished", "OwnershipUnresolved", "PodsUnreadable", "Holding", "NotHolding", "TargetNotReady",
 		// ScalingLimited
 		"TooManyReplicas", "DesiredWithinRange", "NotMeasured",
 		// PredictionReady: the service's reasons, the operator's own verdicts and request failures

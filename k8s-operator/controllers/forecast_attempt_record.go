@@ -99,7 +99,8 @@ func predictionRequest(a *autoscalerv1alpha1.PredictiveAutoscaler) MLPredictionR
 	if horizon == 0 {
 		horizon = defaultHorizonMinutes
 	}
-	req := MLPredictionRequest{Application: a.Spec.TargetDeployment.Name, Namespace: a.Spec.TargetDeployment.Namespace,
+	target := targetRef(a)
+	req := MLPredictionRequest{Application: target.Name, Namespace: target.Namespace,
 		MetricType: metric, HorizonMinutes: horizon,
 		AutoscalerName: a.Name, AutoscalerNamespace: a.Namespace, AutoscalerUID: string(a.UID), AutoscalerGeneration: a.Generation}
 	if ms := a.Status.MetricSource; ms != nil {

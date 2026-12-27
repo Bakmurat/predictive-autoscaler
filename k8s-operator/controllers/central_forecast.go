@@ -331,17 +331,17 @@ func earlier(a, b time.Time) time.Time {
 func wallClock(t time.Time) time.Time { return t.UTC().Truncate(time.Second) }
 
 // podCount are the target's pods at a look: the Ready ones, those that were Ready and are not now (lostReadiness), and its count. All
-// are 0 when there is no such Deployment (absent).
+// are 0 when there is no such target (absent), or when it could not be read (unknown): then nobody looked.
 type podCount struct {
 	ready, lost, current int32
-	absent               bool
+	absent, unknown      bool
 }
 
 // outage says whether the target is in an outage, after a look that found one or not (before). One begins when a quarter of the count
 // or more stopped serving, or is gone: a pod that is deleted is never seen without readiness, but served pods would be Ready if none had
 // gone. It lasts until fewer than that are missing, whatever became of them: the pods of a dead node are deleted after some minutes, and
-// their successors still have to start. The new pods of a scale-out are not gone. Nor does a target serve that is at 0, or whose
-// Deployment is gone. But one that was never seen with a pod is a wrong name, and the right target may serve.
+// their successors still have to start. The new pods of a scale-out are not gone. Nor does a target serve that is at 0, or that
+// is gone. But one that was never seen with a pod is a wrong name, and the right target may serve.
 func (p podCount) outage(before bool, served int32) bool {
 	quarter := func(n int32) bool { return 4*n >= p.current }
 	switch {
@@ -764,16 +764,19 @@ func (r *PredictiveAutoscalerReconciler) centralDetail(detail string) string {
 	return detail + centralNotReleased
 }
 
-// skipCentral is a reconcile in which the forecast is not judged: no lead, a target that is paused, not there or in another namespace, an invalid
-// query, or forecasting that is switched off. Nothing is erased, but for a replay that a clock which went back takes along (look). The recording does not
-// know that the pods were out, so an outage is written down all the same. Without spec.behavior.centralForecast there is nothing to say (nil).
+// skipCentral is a reconcile in which the forecast is not judged: no lead, a target that is paused, not there, not readable or in another namespace, an
+// invalid query, or forecasting that is switched off. Nothing is erased, but for a replay that a clock which went back takes along (look). The recording
+// does not know that the pods were out, so an outage is written down all the same. Without spec.behavior.centralForecast there is nothing to say (nil).
 func (r *PredictiveAutoscalerReconciler) skipCentral(key string, a *autoscalerv1alpha1.PredictiveAutoscaler, reason, detail string,
 	pods podCount) *centralOutcome {
 	if a.Spec.CentralForecast() == nil {
 		return nil
 	}
 	e := r.evidenceOf(key, a)
-	if e.look(r.now(), pods, false); e.report != nil {
+	if !pods.unknown {
+		e.look(r.now(), pods, false)
+	}
+	if e.report != nil {
 		detail += "; the evidence so far is kept"
 	} else if e.note != "" {
 		detail += "; " + e.note

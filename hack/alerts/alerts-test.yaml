@@ -66,7 +66,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web}
             exp_annotations:
-              summary: "shop/web: another replica writer targets the Deployment"
+              summary: "shop/web: another replica writer has the same target"
               description: "The operator writes nothing while another writer (an HPA, KEDA, another autoscaler) exists."
       - {eval_time: 9m, alertname: PredictiveAutoscalerConflict, exp_alerts: []}
       - {eval_time: 30m, alertname: PredictiveAutoscalerConflict, exp_alerts: []}
@@ -343,7 +343,7 @@ tests:
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: check}
             exp_annotations:
               summary: "shop/check: Active, but the target is not scaled"
-              description: &notscaling "The autoscaler is in mode Active and ScalingActive is False, so the replica count does not follow the demand. The condition's reason says why (kubectl describe pa): CheckFailed (the operator cannot tell whether another autoscaler owns the target: permissions, API discovery), TargetNotAllowed (operator.writeAllowlist does not name the Deployment at its current UID), CapacityMissing, or a failing reconcile. A target paused at 0 replicas never alerts; a conflict and a missing request rate have their own alerts."
+              description: &notscaling "The autoscaler is in mode Active and ScalingActive is False, so the replica count does not follow the demand. The condition's reason says why (kubectl describe pa): CheckFailed (the operator cannot tell whether another autoscaler owns the target: permissions, API discovery), TargetNotAllowed (operator.writeAllowlist does not name the target at its current UID), CapacityMissing, ReleaseHold (the canary of an Argo Rollout is halted, or a version that was given up still gets requests), or a failing reconcile. A target paused at 0 replicas never alerts; a conflict and a missing request rate have their own alerts."
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: foreign}
             exp_annotations: {summary: "shop/foreign: Active, but the target is not scaled", description: *notscaling}
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: pay}
@@ -376,7 +376,7 @@ tests:
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web}
             exp_annotations:
               summary: "shop/web: a scale-out cannot complete"
-              description: "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), so the replica count was raised and the capacity did not follow. The condition's message names the pod or the error: free or add node capacity, or raise the quota."
+              description: "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), or the controller of an Argo Rollout does not act on a new replica count (InvalidSpec, CanaryHalted, ActiveVersionNotScaled or ControllerBehind), so the capacity does not follow the replica count. The condition's message names the pod or the error: free or add node capacity, raise the quota, correct the Rollout's spec, or resume or end its release."
       - {eval_time: 17m, alertname: PredictiveAutoscalerScaleOutBlocked, exp_alerts: []}
       - {eval_time: 9m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}
       - eval_time: 11m

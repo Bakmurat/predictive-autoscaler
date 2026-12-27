@@ -309,16 +309,16 @@ carries the release and its namespace. */}}
         "description" (printf "{{ if eq $labels.fallback \"capacity_hold\" }}No per-replica capacity is configured (CapacityConfigured=False, reason CapacityMissing): no forecast is requested and the replica count is held, not scaled on the measured rate. Set spec.metrics.requests.capacityPerReplica.{{ else }}Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). %s{{ end }}" $why))
   (dict "alert" "PredictiveAutoscalerConflict" "for" $a.conflictFor "severity" "warning"
         "expr" (printf "(%s == 1) and on (namespace, autoscaler) (%s == 1)" (printf $cond "ConflictDetected" "True") $active)
-        "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: another replica writer targets the Deployment"
+        "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: another replica writer has the same target"
         "description" "The operator writes nothing while another writer (an HPA, KEDA, another autoscaler) exists.")
   (dict "alert" "PredictiveAutoscalerNotScaling" "for" $a.notScalingFor "severity" "warning"
         "expr" $notScaling
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: Active, but the target is not scaled"
-        "description" "The autoscaler is in mode Active and ScalingActive is False, so the replica count does not follow the demand. The condition's reason says why (kubectl describe pa): CheckFailed (the operator cannot tell whether another autoscaler owns the target: permissions, API discovery), TargetNotAllowed (operator.writeAllowlist does not name the Deployment at its current UID), CapacityMissing, or a failing reconcile. A target paused at 0 replicas never alerts; a conflict and a missing request rate have their own alerts.")
+        "description" "The autoscaler is in mode Active and ScalingActive is False, so the replica count does not follow the demand. The condition's reason says why (kubectl describe pa): CheckFailed (the operator cannot tell whether another autoscaler owns the target: permissions, API discovery), TargetNotAllowed (operator.writeAllowlist does not name the target at its current UID), CapacityMissing, ReleaseHold (the canary of an Argo Rollout is halted, or a version that was given up still gets requests), or a failing reconcile. A target paused at 0 replicas never alerts; a conflict and a missing request rate have their own alerts.")
   (dict "alert" "PredictiveAutoscalerScaleOutBlocked" "for" $a.scaleOutBlockedFor "severity" "warning"
         "expr" (printf "%s == 1" (printf $cond "ScaleOutBlocked" "True"))
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: a scale-out cannot complete"
-        "description" "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), so the replica count was raised and the capacity did not follow. The condition's message names the pod or the error: free or add node capacity, or raise the quota.")
+        "description" "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), or the controller of an Argo Rollout does not act on a new replica count (InvalidSpec, CanaryHalted, ActiveVersionNotScaled or ControllerBehind), so the capacity does not follow the replica count. The condition's message names the pod or the error: free or add node capacity, raise the quota, correct the Rollout's spec, or resume or end its release.")
   (dict "alert" "PredictiveAutoscalerAtMaximum" "for" $a.atMaximumFor "severity" "warning"
         "expr" $atMaximum
         "summary" "{{ $labels.namespace }}/{{ $labels.autoscaler }}: needs more than maxReplicas"

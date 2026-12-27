@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
@@ -170,7 +169,7 @@ func leadEqual(a, b *autoscalerv1alpha1.PredictionLead) bool {
 // runV2 asks for the forecast of the current grid origin (or reuses the verified answer for it) and records the
 // operator's verdict. Nothing here writes.
 func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler,
-	dep *appsv1.Deployment, out *v2Outcome, now time.Time) {
+	target *workload, out *v2Outcome, now time.Time) {
 	lead := out.published.Lead
 	ms := a.Status.MetricSource
 	if out.SettingsErr != nil || lead == nil || ms == nil {
@@ -180,7 +179,7 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 	s := out.Settings
 	dt := s.SampleIntervalSeconds
 	b := v2Binding{AutoscalerNamespace: a.Namespace, AutoscalerName: a.Name, AutoscalerUID: string(a.UID),
-		Generation: a.Generation, TargetNamespace: dep.Namespace, TargetName: dep.Name, TargetUID: ms.TargetUID,
+		Generation: a.Generation, TargetNamespace: target.Namespace, TargetName: target.Name, TargetUID: ms.TargetUID,
 		QuerySHA: ms.SHA256, Settings: s, SettingsSHA: out.published.SettingsSHA256, Origin: now.Unix() / dt * dt,
 		Lead: *lead}
 	b.EvidenceKey = v2EvidenceKey(b.AutoscalerUID, b.TargetUID, b.QuerySHA, s, int64(lead.Seconds))
