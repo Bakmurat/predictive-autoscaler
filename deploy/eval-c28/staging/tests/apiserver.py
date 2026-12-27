@@ -11,6 +11,7 @@ import signal
 import socket
 import ssl
 import subprocess
+import threading
 import time
 
 import pytest
@@ -31,11 +32,18 @@ def die_with_me():
 
 
 class Client:
-    """One identity's connection."""
+    """One identity's connections, one for each thread: a test and what acts beside it ask at the same time."""
 
     def __init__(self, port, ca, token):
-        self.port, self.token, self.tls = port, token, ssl.create_default_context(cafile=ca)
-        self.connection = None
+        self.port, self.token, self.tls, self._mine = port, token, ssl.create_default_context(cafile=ca), threading.local()
+
+    @property
+    def connection(self):
+        return getattr(self._mine, "connection", None)
+
+    @connection.setter
+    def connection(self, c):
+        self._mine.connection = c
 
     def call(self, method, path, body=None, kind="application/json"):
         """(status, the answer; {} for a page that is not JSON). A GET on a connection that died with an earlier server is

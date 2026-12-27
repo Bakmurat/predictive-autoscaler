@@ -32,6 +32,7 @@ import (
 // a full allowance, 5 s per 30 s sustained), plus at most each worker's overrun of one deadline, which is charged too and
 // repaid before the next request is sent. That holds for any number of autoscalers and any mix of answers. A request for the
 // recorded demand (central_history.go) has a third allowance: it may take seconds every day, and no forecast shall pay for that.
+// Beside all this, and only while nobody hears from the metrics store, one worker waits for half a second in five (answersAgain).
 //
 // The autoscaler's own allowance and the reserve are for fairness: one whose requests hang can take the whole fleet
 // allowance once. Its own allowance alone does not stop it after that: at one decision a minute it is full again every
@@ -124,6 +125,8 @@ type waitAllowance struct {
 	asking  int           // requests under way: their deadlines are booked
 	returns time.Duration // of these, the deadlines of autoscalers that were answered last time: they need little of them
 	keys    map[string]*waitBucket
+	answers bool      // the last request that has ended had an answer, whoever sent it
+	tried   time.Time // when somebody last asked only to hear whether the service answers again (mayTry)
 	// waited is everything charged so far (tests assert the bound on it).
 	waited time.Duration
 }
@@ -250,6 +253,7 @@ func (a *waitAllowance) bounded(ctx context.Context, key, service string) (conte
 		}
 		timedOut := timeoutError(err)
 		a.bucket(key, a.clock()).late = timedOut
+		a.answers = answered(err)
 		if !timedOut { // answered (also with an error status) or failed at once; the time it took is charged all the same
 			if err == nil {
 				a.count("answered")
@@ -280,21 +284,64 @@ func (r *PredictiveAutoscalerReconciler) allowance(a *waitAllowance, p *waitPoli
 }
 
 const (
-	secondQuestion = 2 * time.Second // the longest that a second question waits (missingRateRetry)
-	againKey       = " again"        // no name of an object has a space
+	secondQuestion = 2 * time.Second        // the longest that a second question waits (missingRateLook)
+	againKey       = " again"               // no name of an object has a space
+	shortTry       = 500 * time.Millisecond // the longest that a question waits which asks only whether the store answers again
 )
 
-// plenty says whether a second question may be sent, which must take nothing from the first ones. 15 seconds after a store stood still half of the
-// allowance is there again. A store that is too slow for so many autoscalers leaves less: there each second question would cost a first one its answer.
-func (a *waitAllowance) plenty() bool {
+func answered(err error) bool {
+	return err == nil || stderrors.As(err, new(settledError))
+}
+
+// answersAgain says whether a second question may be sent, rest before the autoscaler's next usual decision: the store answers, and it takes nothing from
+// anybody's first question (room). The last request that has ended tells whether it answers, whoever sent it. When that had no answer, one autoscaler asks
+// for all of them (mayTry), and for a moment only. That is on nobody's account.
+func (r *PredictiveAutoscalerReconciler) answersAgain(ctx context.Context, key, query string, rest time.Duration) bool {
+	a := &r.metricsWait
+	if a.mayTry() {
+		tctx, cancel := context.WithTimeout(ctx, shortTry)
+		defer cancel()
+		if _, err := r.queryCurrentRPM(tctx, query); answered(err) {
+			a.answersNow()
+		}
+	}
+	return a.room(key, rest)
+}
+
+// mayTry: once in missingRateLook, for as long as the service does not answer.
+func (a *waitAllowance) mayTry() bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.policy == nil {
+	if a.policy == nil || a.answers || a.clock().Sub(a.tried) < missingRateLook {
 		return false
 	}
-	a.fleet.refill(a.clock(), a.full(), a.policy.Fleet)
-	return a.fleet.left+a.returns >= 3*a.full()/8
+	a.tried = a.clock()
+	return true
 }
+
+func (a *waitAllowance) answersNow() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.answers = true
+}
+
+// room says whether the service answers, and whether the allowance bears a second question of this autoscaler: it has a deadline for it, and is full again
+// when the next interval begins, after rest. A service that is too slow for so many autoscalers never leaves that much.
+func (a *waitAllowance) room(key string, rest time.Duration) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.policy == nil || !a.answers {
+		return false
+	}
+	_, ok := a.grant(key + againKey)
+	refill := time.Duration(float64(a.full()) * float64(rest) / float64(a.policy.Fleet))
+	return ok && a.fleet.left+a.returns-secondQuestion+refill >= a.full()
+}
+
+// settledError is a whole answer that is no measurement, or a refusal of the question itself: some seconds later it would be the same.
+type settledError struct{ error }
+
+func (e settledError) Unwrap() error { return e.error }
 
 // measureRPM is queryCurrentRPM under the metrics wait allowance. Whatever goes wrong (not asked, no answer in time,
 // an unusable answer) is an error: the rate is then unavailable and the decision holds. It is never zero traffic.

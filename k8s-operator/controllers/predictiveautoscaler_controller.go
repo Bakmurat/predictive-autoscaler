@@ -372,6 +372,21 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 
 	key := req.NamespacedName.String()
 	mine := r.of(key)
+	// A retry comes first, after a failed /scale write or a missing rate: nothing runs before it is due, also not the reconcile that
+	// the failure's own status update triggers, and it does not wait for the next interval or grid origin.
+	retry := !mine.retryAt.IsZero()
+	again := false // this is the second decision of its interval, for want of the rate
+	if retry {
+		if wait := mine.retryAt.Sub(r.now()); wait > 0 {
+			return ctrl.Result{RequeueAfter: wait}, nil
+		}
+		if rest := mine.usualAt.Sub(r.now()); mine.askAgain != "" && rest > 0 {
+			if again = r.answersAgain(ctx, key, mine.askAgain, rest); !again && rest-missingRateLook >= missingRateRest {
+				mine.retryAt = r.now().Add(missingRateLook)
+				return ctrl.Result{RequeueAfter: missingRateLook}, nil
+			}
+		}
+	}
 	// The evidence for the central forecast goes on from the status (knowsEvidence), so nothing is decided by a cache that is behind.
 	if autoscaler.Spec.CentralForecast() != nil {
 		var err error
@@ -383,20 +398,14 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 	}
 
-	// Throttle reconciliation to prevent tight loops from status updates
-	// A retry comes first, after a failed /scale write or a missing rate: nothing runs before it is due, also not the reconcile that
-	// the failure's own status update triggers, and it does not wait for the next interval or grid origin.
-	again := false // this is the second decision of its interval, for want of the rate
-	if due := mine.retryAt; !due.IsZero() {
-		if wait := due.Sub(r.now()); wait > 0 {
-			return ctrl.Result{RequeueAfter: wait}, nil
-		}
-		again = mine.askAgain && r.metricsWait.plenty()
-		if again || !mine.askAgain { // otherwise the next one is at its usual time
+	if retry {
+		if again || mine.askAgain == "" { // otherwise the next one is at its usual time
 			mine.lastReconcile = time.Time{}
 		}
-		mine.retryAt, mine.askAgain = time.Time{}, false
+		mine.retryAt, mine.askAgain = time.Time{}, ""
 	}
+
+	// Throttle reconciliation to prevent tight loops from status updates
 	// The same value the forecast settings bind (v2Settings.UpdateIntervalSeconds): one definition of the cadence.
 	reconcileInterval := time.Duration(v2EffectiveUpdateInterval(autoscaler.Spec.Prediction.UpdateIntervalSeconds)) * time.Second
 	// Forecast v2 decisions are anchored to grid origins, the multiples of the decision interval C (the reconcile interval
@@ -1128,9 +1137,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		// The next decision: one decision interval after this decision's origin, net of the time this one took.
 		next = v2Wait(r.now(), v2Origin+v2C, v2C)
 	}
-	// Early enough that the allowance which all share is full again at the next interval.
-	if keepCurrent && capacityOK && vmErr != nil && !stderrors.Is(vmErr, errNoSeries) && !again && next >= missingRateRetry+secondQuestion+metricsWaitPolicy.Fleet {
-		mine.askAgain, mine.retryAt, next = true, r.now().Add(missingRateRetry), missingRateRetry
+	if keepCurrent && capacityOK && vmErr != nil && !stderrors.As(vmErr, new(settledError)) && !again && next >= missingRateLook+missingRateRest {
+		mine.askAgain, mine.usualAt, mine.retryAt, next = compiled.Query, r.now().Add(next), r.now().Add(missingRateLook), missingRateLook
 	}
 	return ctrl.Result{RequeueAfter: next}, nil
 }
@@ -1294,6 +1302,15 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 	if vmResp.IsPartial {
 		return 0, fmt.Errorf("%w: partial response", errMetricsUnavailable)
 	}
+	rpm, err := rateIn(&vmResp)
+	if err != nil {
+		return 0, settledError{err}
+	}
+	return rpm, nil
+}
+
+// rateIn is the measurement in a whole answer.
+func rateIn(vmResp *VMInstantQueryResponse) (float64, error) {
 	if vmResp.Data.ResultType != "vector" {
 		return 0, fmt.Errorf("%w: the answer is not a vector (a query with scalar() gives none)", errMetricsUnavailable)
 	}
@@ -1884,10 +1901,14 @@ const staleDecisionRetry = 5 * time.Second
 // because demand may be waiting for the pods, and never sooner, whatever triggers a reconcile.
 const failedWriteRetry = 15 * time.Second
 
-// missingRateRetry is the time between a decision that holds the count because the store did not say the rate, and a complete new
-// one: a store that stands still for some seconds costs these, and not the whole interval. Once for an interval, and only while the
-// wait allowance has plenty (forecast_wait.go), so that a store in trouble gets no more than twice its queries.
-const missingRateRetry = 15 * time.Second
+// A decision that holds the count because the store did not say the rate is followed by a complete new one as soon as the store answers again
+// and the wait allowance bears it (answersAgain, looked at every missingRateLook). So a store that stands still, or starts again, costs these
+// seconds and not the whole interval. Once for an interval, and not in the last missingRateRest of it: the usual next decision shall not have
+// to wait. A store in trouble gets one query more in missingRateLook, however many autoscalers wait for it.
+const (
+	missingRateLook = 5 * time.Second
+	missingRateRest = 15 * time.Second
+)
 
 // errStopped: the operator was told to stop before it sent the count. That is no decision.
 var errStopped = stderrors.New("the operator stops")

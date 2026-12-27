@@ -685,10 +685,11 @@ func TestRequestsUnderWayCannotSpendTheSameSeconds(t *testing.T) {
 }
 
 // round is one interval: the workers of a take one autoscaler after the other from the queue, all at its beginning, as after a start of the operator.
-// takes is how long the service needs for each at that moment (time.Hour: it never answers), work the rest of a decision: half before the request, half
-// after it. answered: before the deadline of the first question. later: who was asked for again, as Reconcile does it, and answered then
-// (missingRateRetry; not when `once`).
-func (c *fakeClock) round(a *waitAllowance, once bool, work time.Duration, queue []int, takes func(i int) time.Duration) (answered, later map[int]bool) {
+// takes is how long the store needs for each at that moment (time.Hour: it never answers; below 0: it refuses at once), work the rest of a decision: half
+// before the requests, half after them. forecasts is the allowance of the second request, for which the service asks the same store (nil: there is none).
+// answered: before the deadline of the first question. later: by the second decision that Reconcile makes for want of the rate (missingRateLook; not when
+// `once`). used: how many of the first decisions had a forecast.
+func (c *fakeClock) round(a, forecasts *waitAllowance, once bool, work time.Duration, queue []int, takes func(i int) time.Duration) (answered, later map[int]bool, used int) {
 	type question struct {
 		i     int
 		due   time.Time
@@ -714,13 +715,37 @@ func (c *fakeClock) round(a *waitAllowance, once bool, work time.Duration, queue
 			}
 		}
 		if c.t = w.next; w.end != nil {
-			w.end()
-			w.end, w.next = nil, c.t.Add(work/2)
+			end := w.end
+			w.end = nil
+			end()
 			continue
+		}
+		// ask sends a request, and then is what the worker does when it knows whether that had its answer.
+		ask := func(a *waitAllowance, key string, limit, need time.Duration, then func(ok bool)) {
+			budget, _ := a.grant(key)
+			budget = min(budget, limit)
+			ctx, cancel := context.WithTimeout(context.Background(), limit)
+			defer cancel()
+			_, done, err := a.bounded(ctx, key, "the service")
+			if err != nil { // not sent
+				then(false)
+				return
+			}
+			w.next, w.end = c.t.Add(min(max(0, need), budget)), func() {
+				switch {
+				case need < 0:
+					err = done(errors.New("refused"))
+				case need >= budget:
+					err = done(context.DeadlineExceeded)
+				default:
+					err = done(nil)
+				}
+				then(err == nil)
+			}
 		}
 		if len(waiting) == 0 {
 			if !slices.ContainsFunc(workers, func(w worker) bool { return w.end != nil }) {
-				return answered, later
+				return answered, later, used
 			}
 			w.next = c.t.Add(work / 2)
 			continue
@@ -731,96 +756,192 @@ func (c *fakeClock) round(a *waitAllowance, once bool, work time.Duration, queue
 			continue
 		}
 		waiting = slices.DeleteFunc(waiting, func(q question) bool { return q == next })
-		key, limit := fmt.Sprint("pa-", next.i), time.Hour
+		name := fmt.Sprint("pa-", next.i)
+		key, limit := name, time.Hour
 		if next.again {
-			if !a.plenty() {
+			key, limit = name+againKey, secondQuestion
+			if a.mayTry() {
+				need := takes(next.i)
+				w.next, w.end = c.t.Add(min(max(0, need), shortTry)), func() {
+					if need >= 0 && need < shortTry {
+						a.answersNow()
+					}
+					waiting = append(waiting, question{next.i, c.t, true}) // and then it looks at what that told
+				}
 				continue
 			}
-			key, limit = key+againKey, secondQuestion
-		}
-		c.t = c.t.Add(work / 2)
-		unanswered := func() {
-			if due := c.t.Add(missingRateRetry); !once && !next.again && began.Add(time.Minute).Sub(due) >= secondQuestion+metricsWaitPolicy.Fleet {
-				waiting = append(waiting, question{next.i, due, true})
+			if rest := began.Add(time.Minute).Sub(c.t); !a.room(name, rest) {
+				if rest-missingRateLook >= missingRateRest {
+					waiting = append(waiting, question{next.i, c.t.Add(missingRateLook), true})
+				}
+				continue
 			}
 		}
-		budget, _ := a.grant(key)
-		budget = min(budget, limit)
-		ctx, cancel := context.WithTimeout(context.Background(), limit)
-		defer cancel()
-		_, done, err := a.bounded(ctx, key, "the service")
-		if err != nil { // not sent
-			unanswered()
-			w.next = c.t.Add(work / 2)
-			continue
-		}
-		need := takes(next.i)
-		w.next, w.end = c.t.Add(min(need, budget)), func() {
+		c.t = c.t.Add(work / 2)
+		ask(a, key, limit, takes(next.i), func(ok bool) {
 			switch {
-			case need >= budget:
-				_ = done(context.DeadlineExceeded)
-				unanswered()
-			case done(nil) == nil && next.again:
+			case ok && next.again:
 				later[next.i] = true
-			default:
+			case ok:
 				answered[next.i] = true
+			}
+			rest := func(ok bool) {
+				if ok && !next.again {
+					used++
+				}
+				w.next = c.t.Add(work / 2)
+				if due := w.next.Add(missingRateLook); !once && !next.again && !answered[next.i] && began.Add(time.Minute).Sub(due) >= missingRateRest {
+					waiting = append(waiting, question{next.i, due, true})
+				}
+			}
+			if forecasts == nil {
+				rest(false)
+				return
+			}
+			ask(forecasts, name, time.Hour, takes(next.i), rest)
+		})
+		if w.end == nil && w.next.Before(c.t) { // nothing was sent
+			w.next = c.t
+		}
+	}
+}
+
+// The store stands still for some seconds at the beginning of an interval, or refuses everything because it starts again: everybody has the rate in the
+// same interval all the same. And where a second question cannot help, because the store is too slow for so many autoscalers, it costs no first one its answer.
+func TestSecondQuestionsTakeNothingFromTheFirstOnes(t *testing.T) {
+	const n, rounds = 64, 20
+	const refuses = -1
+	for _, tc := range []struct {
+		name   string
+		answer time.Duration
+		sick   int                                      // so many hang always
+		away   func(second time.Duration) time.Duration // in every third interval, so long after its beginning: what a request takes beside the answer
+		total  float64                                  // the smallest share of the others that have the rate in the end
+	}{
+		{"nothing is wrong", 20 * time.Millisecond, 0, nil, 1},
+		{"it stands still for 8 s", 20 * time.Millisecond, 0, still(8), 1},
+		{"it stands still for 14 s", 20 * time.Millisecond, 0, still(14), 1},
+		{"it stands still for 22 s", 20 * time.Millisecond, 0, still(22), 1},
+		{"it stands still for 38 s", 20 * time.Millisecond, 0, still(38), 0.95},
+		{"it stands still for 14 s and needs 250 ms", 250 * time.Millisecond, 0, still(14), 1},
+		{"it refuses for 10 s", 20 * time.Millisecond, 0, refused(10), 1},
+		{"it refuses for 38 s", 20 * time.Millisecond, 0, refused(38), 0.95},
+		{"it needs 1 s", time.Second, 0, nil, 0.85},
+		{"it needs 1.5 s", 1500 * time.Millisecond, 0, nil, 0.45},
+		{"it needs 2.5 s", 2500 * time.Millisecond, 0, nil, 0.2},
+		{"it needs 3.5 s", 3500 * time.Millisecond, 0, nil, 0.1},
+		{"16 hang always", 250 * time.Millisecond, 16, nil, 0.98},
+		{"32 hang always", 20 * time.Millisecond, 32, nil, 0.9},
+		{"16 hang always, it needs 1 s", time.Second, 16, nil, 0.5},
+	} {
+		for _, work := range []time.Duration{60 * time.Millisecond, 500 * time.Millisecond} { // what a decision takes beside its requests
+			share := func(once bool) (first, total, used float64) {
+				for seed := range int64(10) {
+					rng, clock := rand.New(rand.NewSource(seed)), &fakeClock{t: time.Unix(1_800_000_000, 0)}
+					a := &waitAllowance{policy: &metricsWaitPolicy, workers: 8, now: clock.now}
+					f := &waitAllowance{policy: &forecastWaitPolicy, workers: 8, now: clock.now}
+					for round := range rounds {
+						began := time.Unix(1_800_000_000, 0).Add(time.Duration(round) * time.Minute)
+						if clock.t.After(began) {
+							t.Fatalf("%s: interval %d is over by %s", tc.name, round-1, clock.t.Sub(began))
+						}
+						clock.t = began
+						answered, later, forecasts := clock.round(a, f, once, work, rng.Perm(n), func(i int) time.Duration {
+							if i < tc.sick {
+								return time.Hour
+							}
+							if tc.away != nil && round%3 == 2 {
+								switch more := tc.away(clock.t.Sub(began)); {
+								case more == refuses:
+									return refuses
+								case more > 0:
+									return more + tc.answer
+								}
+							}
+							return tc.answer
+						})
+						first += float64(len(answered)) / float64(10*rounds*(n-tc.sick))
+						total += float64(len(answered)+len(later)) / float64(10*rounds*(n-tc.sick))
+						used += float64(forecasts) / float64(10*rounds*(n-tc.sick))
+					}
+					if a.asking != 0 || a.returns != 0 || f.asking != 0 {
+						t.Fatalf("%s, seed %d: %d requests and %s are still booked", tc.name, seed, a.asking, a.returns)
+					}
+				}
+				return first, total, used
+			}
+			before, _, usedBefore := share(true)
+			first, total, used := share(false)
+			t.Logf("%-42s %-6s first %5.1f %% (%5.1f), in all %5.1f %%, forecasts %5.1f %% (%5.1f)", tc.name, work, 100*first, 100*before, 100*total, 100*used, 100*usedBefore)
+			if first < before-0.01 || used < usedBefore-0.01 || total < tc.total-1e-9 {
+				t.Errorf("%s, %s for a decision: %.1f %% by the first question (%.1f %% without second ones), %.1f %% in all, %.1f %% with a forecast (%.1f %%)", tc.name, work,
+					100*first, 100*before, 100*total, 100*used, 100*usedBefore)
 			}
 		}
 	}
 }
 
-// The store stands still for some seconds at the beginning of an interval: everybody has the rate in the same interval all the same. And where a second
-// question cannot help, because the store is too slow for so many autoscalers, it costs no first one its answer.
-func TestSecondQuestionsTakeNothingFromTheFirstOnes(t *testing.T) {
-	const n, rounds = 64, 20
-	for _, tc := range []struct {
-		name   string
-		answer time.Duration
-		sick   int           // so many hang always
-		stall  time.Duration // in every third interval, from its beginning on
-		total  float64       // the smallest share of the others that have an answer in the end
-	}{ // by the first questions alone: 100, 70, 70, 86, 48, 24, 13, 98 and 52 %
-		{"nothing is wrong", 20 * time.Millisecond, 0, 0, 1},
-		{"it stands still for 8 s", 20 * time.Millisecond, 0, 8 * time.Second, 1},
-		{"it stands still for 18 s", 20 * time.Millisecond, 0, 18 * time.Second, 1},
-		{"it needs 1 s", time.Second, 0, 0, 0.88},
-		{"it needs 1.5 s", 1500 * time.Millisecond, 0, 0, 0.48},
-		{"it needs 2.5 s", 2500 * time.Millisecond, 0, 0, 0.2},
-		{"it needs 3.5 s", 3500 * time.Millisecond, 0, 0, 0.1},
-		{"16 hang always", 250 * time.Millisecond, 16, 0, 0.98},
-		{"16 hang always, it needs 1 s", time.Second, 16, 0, 0.6},
-	} {
-		share := func(once bool) (first, total float64) {
-			for seed := range int64(10) {
-				rng, clock := rand.New(rand.NewSource(seed)), &fakeClock{t: time.Unix(1_800_000_000, 0)}
-				a := &waitAllowance{policy: &metricsWaitPolicy, workers: 8, now: clock.now}
-				for round := range rounds {
-					began := time.Unix(1_800_000_000, 0).Add(time.Duration(round) * time.Minute)
-					if clock.t.After(began) {
-						t.Fatalf("%s: interval %d is over by %s", tc.name, round-1, clock.t.Sub(began))
+// The same for few and many workers and autoscalers, with a store that answers after 20 ms, 300 ms or a second, and stands still for a while or not:
+// of a hundred first questions at most one loses its answer, or its forecast, by the second ones.
+func TestSecondQuestionsWithAnyNumberOfWorkers(t *testing.T) {
+	calculates(t)
+	const rounds, seeds = 20, 3
+	cases, gain := 0, 0.0
+	for _, workers := range []int{1, 4, 8, 16} {
+		for _, n := range []int{8, 20, 40, 64, 100} {
+			for _, answer := range []time.Duration{20 * time.Millisecond, 300 * time.Millisecond, time.Second} {
+				for _, stands := range []int{0, 5, 14, 25} {
+					const work = 60 * time.Millisecond
+					if time.Duration(n/workers)*(work+2*answer) > 40*time.Second {
+						continue // too many for so few workers with any rule
 					}
-					clock.t = began
-					// The rest of a decision is 60 ms and the forecast, for which the service asks the store as well.
-					answered, later := clock.round(a, once, tc.answer+60*time.Millisecond, rng.Perm(n), func(i int) time.Duration {
-						if i < tc.sick {
-							return time.Hour
+					share := func(once bool) (first, total, used float64) {
+						for seed := range int64(seeds) {
+							rng, clock := rand.New(rand.NewSource(seed)), &fakeClock{t: time.Unix(1_800_000_000, 0)}
+							a := &waitAllowance{policy: &metricsWaitPolicy, workers: workers, now: clock.now}
+							f := &waitAllowance{policy: &forecastWaitPolicy, workers: workers, now: clock.now}
+							for round := range rounds {
+								began := time.Unix(1_800_000_000, 0).Add(time.Duration(round) * time.Minute)
+								if clock.t.After(began) {
+									t.Fatalf("%d workers, %d autoscalers, %s, away for %d s: interval %d is over by %s", workers, n, answer, stands, round-1, clock.t.Sub(began))
+								}
+								clock.t = began
+								answered, later, forecasts := clock.round(a, f, once, work, rng.Perm(n), func(int) time.Duration {
+									if round%3 == 2 {
+										return answer + still(stands)(clock.t.Sub(began))
+									}
+									return answer
+								})
+								first += float64(len(answered)) / float64(seeds*rounds*n)
+								total += float64(len(answered)+len(later)) / float64(seeds*rounds*n)
+								used += float64(forecasts) / float64(seeds*rounds*n)
+							}
 						}
-						if still := tc.stall - clock.t.Sub(began); round%3 == 2 && still > 0 {
-							return still + tc.answer
-						}
-						return tc.answer
-					})
-					first += float64(len(answered)) / float64(10*rounds*(n-tc.sick))
-					total += float64(len(answered)+len(later)) / float64(10*rounds*(n-tc.sick))
+						return first, total, used
+					}
+					before, _, usedBefore := share(true)
+					first, total, used := share(false)
+					if cases, gain = cases+1, gain+total-before; first < before-0.01 || used < usedBefore-0.01 {
+						t.Errorf("%d workers, %d autoscalers, %s, away for %d s: %.1f %% by the first question (%.1f %% without second ones), %.1f %% in all, %.1f %% with a forecast (%.1f %%)",
+							workers, n, answer, stands, 100*first, 100*before, 100*total, 100*used, 100*usedBefore)
+					}
 				}
 			}
-			return first, total
 		}
-		before, _ := share(true)
-		first, total := share(false)
-		if first < before-0.005 || total < tc.total-1e-9 {
-			t.Errorf("%s: %.1f %% by the first question (%.1f %% without second ones), %.1f %% in all", tc.name, 100*first, 100*before, 100*total)
+	}
+	t.Logf("%d cases, %.1f %% more have the rate in their interval", cases, 100*gain/float64(cases))
+}
+
+func still(seconds int) func(time.Duration) time.Duration {
+	return func(second time.Duration) time.Duration { return max(0, time.Duration(seconds)*time.Second-second) }
+}
+
+func refused(seconds int) func(time.Duration) time.Duration {
+	return func(second time.Duration) time.Duration {
+		if second < time.Duration(seconds)*time.Second {
+			return -1
 		}
+		return 0
 	}
 }
 
@@ -858,7 +979,7 @@ func TestOneLateAnswerCostsOneAnswer(t *testing.T) {
 							}
 							return tc.answer
 						}
-						answered, _ := clock.round(a, false, 60*time.Millisecond, rng.Perm(n), takes)
+						answered, _, _ := clock.round(a, nil, false, 60*time.Millisecond, rng.Perm(n), takes)
 						for i := tc.sick; i < n; i++ {
 							if tc.hangs(round, i) {
 								hung[i] = round
@@ -903,7 +1024,7 @@ func TestAPauseOfTheProcessCostsNobodyTheNextAnswer(t *testing.T) {
 			_ = done(context.DeadlineExceeded)
 		}
 		clock.t = clock.t.Add(35 * time.Second)
-		answered, _ := clock.round(a, true, 60*time.Millisecond, rand.New(rand.NewSource(1)).Perm(2*workers), func(int) time.Duration { return 20 * time.Millisecond })
+		answered, _, _ := clock.round(a, nil, true, 60*time.Millisecond, rand.New(rand.NewSource(1)).Perm(2*workers), func(int) time.Duration { return 20 * time.Millisecond })
 		for i := range 2 * workers {
 			if !answered[i] {
 				t.Errorf("%d workers: pa-%d has no answer in the round after the pause", workers, i)
@@ -912,30 +1033,41 @@ func TestAPauseOfTheProcessCostsNobodyTheNextAnswer(t *testing.T) {
 	}
 }
 
-// All are decided in the same seconds, so a store that stands still then says nobody's rate. That costs these seconds and not the whole interval: after a
-// decision that holds the count for want of the rate comes another one, 15 seconds later and no sooner. When that has no rate either, the next one is at its
-// usual time.
-func TestAMissingRateIsAskedForOnceMore(t *testing.T) {
-	const down, up, noSeries = "", "3000", "no series"
+// All are decided in the same seconds, so a store that stands still then says nobody's rate. That costs these seconds and not the whole interval: a decision
+// that holds the count for want of the rate is followed by another one as soon as the store answers again. An answer that will be the same then is not asked
+// for again.
+func TestAMissingRateIsAskedForAgain(t *testing.T) {
+	const down, up, once, noSeries, refusal = "", "3000", "for one question", "no series", "refusal"
 	for _, engine := range []string{autoscalerv1alpha1.EngineStatistical, autoscalerv1alpha1.EngineLegacyLSTM} {
 		r, reqs, path, _ := fleetHarness(t, engine, 1)
 		start, answer := v2Origin, down
 		now := start
 		r.Clock = func() time.Time { return now }
+		r.metricsWait.now = r.Clock
 		store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			switch answer {
 			case down:
 				w.WriteHeader(http.StatusServiceUnavailable)
+			case refusal:
+				w.WriteHeader(http.StatusUnprocessableEntity)
 			case noSeries:
 				fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+			case once:
+				fmt.Fprint(w, rateBody(t, up))
+				answer = down
 			default:
 				fmt.Fprint(w, rateBody(t, answer))
 			}
 		}))
 		defer store.Close()
 		t.Setenv("PROMETHEUS_URL", store.URL)
-		rest := map[string]time.Duration{autoscalerv1alpha1.EngineStatistical: 285 * time.Second, autoscalerv1alpha1.EngineLegacyLSTM: time.Minute}[engine]
-		usual := map[string]time.Duration{autoscalerv1alpha1.EngineStatistical: 300 * time.Second, autoscalerv1alpha1.EngineLegacyLSTM: time.Minute}[engine]
+		// The statistical engine decides at fixed times, every 300 seconds here; the older one a minute after the decision before.
+		usual := func(second int) time.Duration {
+			if engine == autoscalerv1alpha1.EngineLegacyLSTM {
+				return time.Minute
+			}
+			return time.Duration(300-(second-1)%300) * time.Second
+		}
 		for i, step := range []struct {
 			at        int // seconds
 			answer    string
@@ -943,15 +1075,18 @@ func TestAMissingRateIsAskedForOnceMore(t *testing.T) {
 			action    string
 			next      time.Duration
 		}{
-			{1, down, 1, "keep_current", 15 * time.Second},
-			{6, up, 1, "keep_current", 10 * time.Second}, // the status that was written wakes the operator
-			{16, up, 2, "scale_up", rest},
-			{301, down, 3, "keep_current", 15 * time.Second},
-			{316, down, 4, "keep_current", rest},
-			{601, down, 5, "keep_current", 15 * time.Second}, // the next interval has its own second question
-			{616, up, 6, "at_target", rest},
-			{901, noSeries, 7, "keep_current", usual}, // an answer, and it will be the same in 15 seconds
-			{1201, up, 8, "at_target", usual},
+			{1, down, 1, "keep_current", 5 * time.Second},
+			{3, up, 1, "keep_current", 3 * time.Second}, // the status that was written wakes the operator
+			{6, up, 2, "scale_up", usual(6)},
+			{301, down, 3, "keep_current", 5 * time.Second},
+			{306, down, 3, "keep_current", 5 * time.Second}, // it asks, and decides nothing
+			{311, up, 4, "at_target", usual(311)},
+			{601, refusal, 5, "keep_current", usual(601)},
+			{901, noSeries, 6, "keep_current", usual(901)},
+			{1201, up, 7, "at_target", usual(1201)},
+			{1501, down, 8, "keep_current", 5 * time.Second},
+			{1506, once, 9, "keep_current", usual(1506)}, // there is one second decision in an interval, whatever comes of it
+			{1511, up, 9, "keep_current", usual(1511)},
 		} {
 			now, answer = start.Add(time.Duration(step.at)*time.Second), step.answer
 			if step.at%300 == 1 {
@@ -961,41 +1096,170 @@ func TestAMissingRateIsAskedForOnceMore(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			raw, _ := os.ReadFile(path)
-			if n, d := strings.Count(string(raw), `"event":"decision"`), lastDecision(t, path); n != step.decisions || d.Action != step.action || res.RequeueAfter != step.next {
+			if d := lastDecision(t, path); decisions(t, path) != step.decisions || d.Action != step.action || res.RequeueAfter.Round(time.Second) != step.next {
 				t.Errorf("%s, step %d (second %d): %d decisions, the last one %s, the next after %s; want %d, %s, %s",
-					engine, i, step.at, n, d.Action, res.RequeueAfter, step.decisions, step.action, step.next)
+					engine, i, step.at, decisions(t, path), d.Action, res.RequeueAfter, step.decisions, step.action, step.next)
 			}
 		}
 	}
 }
 
-// There is no second question when it could take something from a first one: too late in the interval, or when the allowance that all share is used up.
-func TestNoSecondQuestionWhereAFirstOneNeedsTheTime(t *testing.T) {
-	r, reqs, path, _ := fleetHarness(t, autoscalerv1alpha1.EngineStatistical, 1)
-	now := v2Origin
+func decisions(t *testing.T, path string) int {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Count(string(raw), `"event":"decision"`)
+}
+
+// While the store is away one autoscaler asks for all of them, once in five seconds, and nobody decides. The first answer lets all of them decide, as soon as
+// the time that all share allows it, and not in the last seconds before the next interval.
+func TestOneAsksForAllWhetherTheStoreAnswersAgain(t *testing.T) {
+	const n = 3
+	r, reqs, path, _ := fleetHarness(t, autoscalerv1alpha1.EngineStatistical, n)
+	now, up, empty := v2Origin, false, false
 	r.Clock = func() time.Time { return now }
-	vmServer(t, "busy", http.StatusServiceUnavailable)
-	decide := func(second int, want time.Duration, decisions int) {
+	r.metricsWait.now = r.Clock
+	var queries atomic.Int64
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		switch queries.Add(1); {
+		case empty:
+			fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[]}}`)
+		case up:
+			fmt.Fprint(w, rateBody(t, "3000"))
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	defer store.Close()
+	t.Setenv("PROMETHEUS_URL", store.URL)
+	round := func(what string, second, wantQueries, wantDecisions int, next time.Duration) {
 		t.Helper()
 		now = v2Origin.Add(time.Duration(second) * time.Second)
-		res, err := r.Reconcile(context.Background(), reqs[0])
-		if err != nil {
-			t.Fatal(err)
+		asked, decided := queries.Load(), decisions(t, path)
+		for _, q := range reqs {
+			res, err := r.Reconcile(context.Background(), q)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.RequeueAfter != next {
+				t.Errorf("%s, second %d: %s is looked at again after %s, want %s", what, second, q.Name, res.RequeueAfter, next)
+			}
 		}
-		raw, _ := os.ReadFile(path)
-		if n := strings.Count(string(raw), `"event":"decision"`); res.RequeueAfter != want || n != decisions {
-			t.Errorf("second %d: the next one after %s, %d decisions; want %s, %d", second, res.RequeueAfter, n, want, decisions)
+		if a, d := int(queries.Load()-asked), decisions(t, path)-decided; a != wantQueries || d != wantDecisions {
+			t.Errorf("%s, second %d: %d queries and %d decisions, want %d and %d", what, second, a, d, wantQueries, wantDecisions)
 		}
 	}
-	decide(255, 46*time.Second, 1) // the interval has 300 seconds, and 47 are needed
-	decide(270, 31*time.Second, 1)
-	decide(301, 15*time.Second, 2)
-	r.metricsWait.mu.Lock()
-	r.metricsWait.fleet.left = 0 // the others' requests take long
-	r.metricsWait.mu.Unlock()
-	decide(316, 285*time.Second, 2)
-	decide(601, 15*time.Second, 3) // a new interval
+	const look = 5 * time.Second
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	round("the store is away", 1, n, n, look)
+	round("still away", 6, 1, 0, look)
+	round("still away", 11, 1, 0, look)
+	up = true
+	round("it is back", 16, 1+n, n, 285*time.Second)
+	round("nothing is missing", 17, 0, 0, 284*time.Second)
+	up = false
+	round("away again", 301, n, n, look)
+	up, r.metricsWait.fleet = true, waitBucket{left: -20 * time.Second, at: v2Origin.Add(306 * time.Second)}
+	round("back, and the first questions of others need all the time that is left", 306, 1, 0, look)
+	r.metricsWait.fleet = waitBucket{left: 4 * time.Second, at: v2Origin.Add(311 * time.Second)}
+	round("now there is time", 311, n, n, 290*time.Second)
+	up = false
+	round("away once more", 601, n, n, look)
+	up, r.metricsWait.answers = true, true
+	round("somebody else had an answer", 606, n, n, 295*time.Second)
+	up = false
+	round("away for long", 901, n, n, look)
+	round("the last time that another look is left", 1181, 1, 0, look)
+	round("the usual decision comes first", 1186, 1, 0, 15*time.Second)
+	round("a new interval", 1201, n, n, look)
+	empty = true
+	round("it is back without the series", 1206, 1+n, n, 295*time.Second)
+	empty = false
+	round("away for the last time", 1501, n, n, look)
+	round("nobody had time for a look before the next interval", 1801, n, n, look)
+	for _, q := range reqs {
+		r.forget(q.String()) // as after a start of the operator
+	}
+	round("a first decision has no second one so late", 2082, n, n, 19*time.Second)
+}
+
+// The autoscaler cannot be read past the cache at the moment at which the second decision is due: it is made as soon as it can, and is still the second one.
+func TestTheSecondDecisionIsNotLostWithAFailedRead(t *testing.T) {
+	r, reqs, path, _ := fleetHarness(t, autoscalerv1alpha1.EngineStatistical, 1)
+	pa := getPA(t, r, reqs[0])
+	pa.Spec.Behavior.CentralForecast = &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: 120}
+	if err := r.Client.Update(context.Background(), pa); err != nil {
+		t.Fatal(err)
+	}
+	now, up, refuses := v2Origin, false, false
+	r.Clock = func() time.Time { return now }
+	r.metricsWait.now = r.Clock
+	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+		if _, is := obj.(*autoscalerv1alpha1.PredictiveAutoscaler); is && refuses {
+			return errors.New("it does not answer")
+		}
+		return c.Get(ctx, key, obj, opts...)
+	}})
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if !up {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, rateBody(t, "3000"))
+	}))
+	defer store.Close()
+	t.Setenv("PROMETHEUS_URL", store.URL)
+	for _, step := range []struct {
+		second      int
+		up, refuses bool
+		decisions   int
+		next        time.Duration
+	}{
+		{1, false, false, 1, missingRateLook},
+		{6, true, true, 1, staleDecisionRetry},
+		{11, true, false, 2, 290 * time.Second},
+		{16, true, false, 2, 285 * time.Second},
+	} {
+		now, up, refuses = v2Origin.Add(time.Duration(step.second)*time.Second), step.up, step.refuses
+		res, err := r.Reconcile(context.Background(), reqs[0])
+		if err != nil || res.RequeueAfter != step.next || decisions(t, path) != step.decisions {
+			t.Errorf("second %d: %d decisions, the next after %s, %v; want %d, %s", step.second, decisions(t, path), res.RequeueAfter, err, step.decisions, step.next)
+		}
+	}
+}
+
+// Some answers are the same some seconds later: a refusal of the question, and a whole answer that is no measurement.
+func TestWhichAnswersAreAskedForAgain(t *testing.T) {
+	r := &PredictiveAutoscalerReconciler{}
+	vector := func(series string) string {
+		return `{"status":"success","data":{"resultType":"vector","result":[` + series + `]}}`
+	}
+	for _, tc := range []struct {
+		body    string
+		code    int
+		settled bool
+	}{
+		{"bad query", 400, true}, {"", 401, true}, {"", 403, true}, {"", 404, true}, {"bad query", 422, true},
+		{"", 408, false}, {"", 425, false}, {"", 429, false}, {"", 500, false}, {"", 502, false}, {"", 503, false}, {"", 504, false},
+		{vector(""), 200, true},
+		{vector(`{"value":[1,"1"]},{"value":[1,"2"]}`), 200, true},
+		{vector(`{"value":[1,"NaN"]}`), 200, true},
+		{vector(`{"value":[1,"-1"]}`), 200, true},
+		{`{"status":"success","data":{"resultType":"matrix","result":[]}}`, 200, true},
+		{`{"status":"error","errorType":"timeout"}`, 200, false},
+		{`{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[{"value":[1,"5"]}]}}`, 200, false},
+		{`{"status":"succ`, 200, false},
+	} {
+		vmServer(t, tc.body, tc.code)
+		_, err := r.measureRPM(context.Background(), "shop/web", "up", false)
+		if err == nil || errors.As(err, new(settledError)) != tc.settled {
+			t.Errorf("%d %q: settled=%t, want %t: %v", tc.code, tc.body, !tc.settled, tc.settled, err)
+		}
+	}
 }
 
 // A store that never answers holds the second question for two seconds, and that takes nothing from the autoscaler's next one.
@@ -1009,9 +1273,18 @@ func TestTheSecondQuestionIsShortAndHasItsOwnAccount(t *testing.T) {
 		t.Errorf("after %s: %v", took, err)
 	}
 	r.metricsWait.mu.Lock()
-	defer r.metricsWait.mu.Unlock()
 	if d, _ := r.metricsWait.grant("shop/web"); d < 2900*time.Millisecond { // two of the five seconds that all share are gone, and none of its own
 		t.Errorf("the next question may take %s", d)
+	}
+	before := r.metricsWait.waited
+	r.metricsWait.mu.Unlock()
+	// Whoever asks only whether it answers again waits for half a second, and that is charged to nobody.
+	began = time.Now()
+	if r.answersAgain(context.Background(), "shop/web", "up", time.Hour) {
+		t.Error("it does not answer")
+	}
+	if took := time.Since(began); took < shortTry || took > 4*shortTry || r.metricsWait.waited != before {
+		t.Errorf("the try took %s, and %s are charged", took, r.metricsWait.waited-before)
 	}
 }
 

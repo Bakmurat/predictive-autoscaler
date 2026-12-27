@@ -217,7 +217,7 @@ func TestHangingRequestsLeaveTheOthersTheirShare(t *testing.T) {
 }
 
 // The reserve is not a penalty that has to be served: a query that hung for an hour and now needs up to 4 s is answered at
-// its next request, although each time it was asked twice (missingRateRetry).
+// its next request, although each time it was asked twice (missingRateLook).
 func TestAQueryThatRecoversIsAnsweredAtOnce(t *testing.T) {
 	for takes := 500 * time.Millisecond; takes <= 4*time.Second; takes += 500 * time.Millisecond {
 		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
@@ -227,7 +227,7 @@ func TestAQueryThatRecoversIsAnsweredAtOnce(t *testing.T) {
 			if clock.request(a, "pa", time.Hour) {
 				t.Fatal("setup: it hangs")
 			}
-			clock.t = clock.t.Add(missingRateRetry)
+			clock.t = clock.t.Add(missingRateLook)
 			if clock.requestWithin(a, "pa"+againKey, time.Hour, secondQuestion) {
 				t.Fatal("setup: it hangs")
 			}

@@ -187,8 +187,8 @@ answers. Fewer requests are left out, and with a very slow store some still are.
   capacity").
 - **A new alert**, `PredictiveAutoscalerRequestsUnanswered`, says when more than one of twenty requests is left out or gets no
   answer in time. It comes with the chart's other alerts, if you have them.
-- **A missing rate is asked for once more**, 15 seconds after the decision that held the count for want of it, and once in an
-  interval. Until now the count was held until the next interval.
+- **When the metrics store answers again** after it stood still or started again, every autoscaler that had no rate decides at once.
+  Until now the count was held until the next interval.
 - **To have what you had**, set `operator.workers: 1`.
 
 [How many autoscalers](helm.md#how-many-autoscalers) one installation serves was measured with this version.

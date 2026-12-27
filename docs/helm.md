@@ -363,8 +363,8 @@ each decision asks the metrics store and the forecasting service. When their ans
 [time that is set aside for them](configuration.md#waiting-for-the-forecasting-service-and-the-metrics-backend), some decisions are
 made without: a count is held when the measured rate is missing, and the reactive rule decides when the forecast is. The alert
 `PredictiveAutoscalerRequestsUnanswered` says so, and the status of the autoscaler too (`TelemetryAvailable`, `PredictionReady`): "the
-wait allowance is used up" or "did not answer within". When the rate is missing the operator asks once more after 15 seconds, so a
-store that stands still for a moment costs these and not the whole minute.
+wait allowance is used up" or "did not answer within". When the rate is missing the operator decides again as soon as the store
+answers again. So a store that stands still for a moment, or starts again, costs these seconds and not the whole minute.
 
 - **The measured rate is missing: the metrics store is slow.** Raise `operator.workers`, up to 16: so many autoscalers are decided at
   the same time, and as much more time is set aside. Or make the query cheaper with a recording rule.

@@ -13,8 +13,9 @@ import (
 type memory struct {
 	lastReconcile  time.Time // when the last decision began (zero: the next one need not wait for the interval)
 	v2LastOrigin   int64     // the grid origin of the last v2 decision (0: none; scheduling, see Reconcile)
-	retryAt        time.Time // when to decide again before the usual time (failedWriteRetry, missingRateRetry; zero: then)
-	askAgain       bool      // retryAt is for want of the rate, and not after a failed write
+	retryAt        time.Time // when to decide again before the usual time (failedWriteRetry, missingRateLook; zero: then)
+	askAgain       string    // the query of the rate, when retryAt is for want of it ("": after a failed write)
+	usualAt        time.Time // ... and the usual time of the next decision
 	limitedEventAt time.Time // the last ScalingLimited event (limitedEventEvery)
 	prediction     *cachedPrediction
 	v2             *v2CachedForecast

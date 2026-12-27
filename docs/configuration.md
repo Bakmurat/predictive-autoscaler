@@ -173,12 +173,16 @@ several series or a non-finite value is "unavailable" — never zero traffic. Th
 the store to fail rather than answer partially (`deny_partial_response=1` for VictoriaMetrics, `partial_response=false` for
 Thanos Query; Prometheus ignores both). Without a measurement the operator holds the
 current replica count, whether or not a forecast exists: it neither scales down on
-missing data nor scales on a forecast alone. After a failed or a missing answer it decides once more 15 seconds later, so
-that a store that stands still for a moment does not hold the count for a whole `updateIntervalSeconds`. That question waits two
-seconds at most. It is left out when the next decision is less than 47 seconds away, or when the store is too slow for all the
-[first ones](#waiting-for-the-forecasting-service-and-the-metrics-backend). The decision ledger records `telemetry_status: unavailable` with the reason and
+missing data nor scales on a forecast alone. The decision ledger records `telemetry_status: unavailable` with the reason and
 the safeguard `telemetry_unavailable_hold`, and the measurement gauges (current RPM, actual need, prediction error) are
 removed instead of showing stale or invented values.
+
+**As soon as the store answers again, the operator decides again**, and does not wait for the next `updateIntervalSeconds`. So a
+store that stands still for a moment, or starts again, costs these seconds and no more. While nobody hears from the store, the
+operator asks every five seconds, one autoscaler for all of them, and waits half a second for the answer. A second decision takes
+nothing from the next interval: there is none in its last 15 seconds, and none that would use up
+[time](#waiting-for-the-forecasting-service-and-the-metrics-backend) which the first questions need then. An answer that will be
+the same a moment later is not asked for again: no series, several series, or a status such as 400, 401 or 422.
 
 **The bounds are enforced also when nothing can be measured.** A hold keeps a count that lies inside
 `[minReplicas, maxReplicas]`. A positive count outside them is not held: below `minReplicas` it is raised to `minReplicas`
