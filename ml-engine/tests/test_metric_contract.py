@@ -530,9 +530,8 @@ def test_slow_name_resolution_ends_at_the_deadline(monkeypatch):
     assert time.monotonic() - t0 < 1.0
 
 
-def test_the_deadline_interrupts_a_tls_header_trickle(tmp_path):
-    # Over TLS, wrap_socket detaches the connected socket, so only the watchdog's duplicate descriptor can still shut
-    # the connection down while getresponse() blocks across many small reads.
+def throwaway_certificate(tmp_path):
+    """(a server's context with a certificate of its own, a client's that trusts it and no other)"""
     import shutil
     import ssl
     import subprocess
@@ -543,6 +542,49 @@ def test_the_deadline_interrupts_a_tls_header_trickle(tmp_path):
                     "-keyout", str(key), "-out", str(cert), "-days", "1"], check=True, capture_output=True)
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.load_cert_chain(str(cert), str(key))
+    client_ctx = ssl.create_default_context(cafile=str(cert))
+    client_ctx.check_hostname = False
+    return server_ctx, client_ctx
+
+
+def test_no_request_reads_the_systems_authorities_again(tmp_path, monkeypatch):
+    """There are more than a hundred. Reading them took more processor time than all the rest of a forecast, and
+    http.client did it for every request, for a context of its own that nothing used."""
+    import ssl
+
+    import data.bounded_http as bh
+    server_ctx, client_ctx = throwaway_certificate(tmp_path)
+    read, real = [], ssl.SSLContext.load_default_certs
+    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", lambda self, *a: (read.append(1), real(self, *a))[1])
+    bh._public_authorities.cache_clear()
+
+    def h(conn, stop):
+        try:
+            tls = server_ctx.wrap_socket(conn, server_side=True)
+            _drain_request(tls)
+            tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            tls.close()
+        except (OSError, ssl.SSLError):
+            pass
+    url, close = serve(h)
+    url = url.replace("http://", "https://") + "/x"
+    try:
+        for _ in range(3):
+            assert bounded_get(url, deadline_s=5, max_bytes=100, ssl_context=client_ctx) == (200, b"ok")
+        assert read == []
+        for _ in range(3):                                   # a store with a public certificate: these are the ones it needs
+            with pytest.raises(bh.UnknownAuthority):
+                bounded_get(url, deadline_s=5, max_bytes=100)
+        assert read == [1]
+    finally:
+        close()
+
+
+def test_the_deadline_interrupts_a_tls_header_trickle(tmp_path):
+    # Over TLS, wrap_socket detaches the connected socket, so only the watchdog's duplicate descriptor can still shut
+    # the connection down while getresponse() blocks across many small reads.
+    import ssl
+    server_ctx, client_ctx = throwaway_certificate(tmp_path)
 
     def h(conn, stop):
         try:
@@ -559,8 +601,6 @@ def test_the_deadline_interrupts_a_tls_header_trickle(tmp_path):
             pass
 
     url, close = serve(h)
-    client_ctx = ssl.create_default_context(cafile=str(cert))
-    client_ctx.check_hostname = False
     try:
         t0 = time.monotonic()
         with pytest.raises(DeadlineExceeded):
