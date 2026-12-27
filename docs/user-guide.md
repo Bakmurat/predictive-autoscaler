@@ -134,7 +134,7 @@ want:
 |---|---|
 | `prometheus.auth.existingSecret`, `prometheus.caSecret`, `prometheus.headers` | Access to a metrics store that needs a bearer token or basic authentication (from a Secret you create), a private CA, or a tenant header such as `X-Scope-OrgID`. Every part gets the same access. [How, with an example](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca). |
 | `operator.watchNamespaces` | Limit the operator to these namespaces (empty: all). The forecaster enforces the same list: a forecast request for another namespace is refused before any lookup (HTTP 422; in the v2 API with the reason `IdentityMismatch`). Its read permissions stay cluster-wide, so the list, not RBAC, is the forecaster's namespace boundary. |
-| `operator.forecastLedger.enabled` | Keep an append-only JSON-lines ledger of every forecast attempt and decision, for auditing; on an emptyDir unless you give `persistence.existingClaim`. |
+| `operator.forecastLedger.enabled` | Keep one JSON line for every decision, for auditing ([The decision ledger](helm.md#the-decision-ledger)); on an emptyDir unless you give `persistence.existingClaim`. |
 | `forecaster.statistical.persistence.*` | The forecasting service's volume: size, storage class, `retain` (`true` by default: the chart-created claim is kept on uninstall), or your own `existingClaim`. |
 | `forecaster.statistical.maxAutoscalers` | How many autoscalers the service forecasts for, 8 by default ([with its resources](helm.md#the-statistical-forecaster)). |
 | `forecaster.auth.*`, `forecaster.tls.*` | Authentication and TLS between the operator and the forecasting service (on by default; see [Security](#12-security)). |
@@ -866,5 +866,5 @@ yet. The full, ordered list: [limitations.md](limitations.md).
 | **Training cutoff** | Engine `legacyLstm`: the time of the last observation a model was trained on. |
 | **Provenance** | What a forecast, and a model of the older engine, is bound to: the autoscaler, its target, their UIDs and the query hash. |
 | **Replica writer** | Anything that sets a Deployment's replica count: HPA, KEDA, another autoscaler, GitOps, a person. |
-| **Forecast ledger** | The optional append-only JSON-lines log of every forecast attempt and decision. |
+| **Decision ledger** | The optional log with one JSON line for every decision ([helm.md](helm.md#the-decision-ledger)). |
 | **CRD revision gate** | The operator's start-up check that the installed CRD is new enough. |

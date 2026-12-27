@@ -167,8 +167,8 @@ kubectl --kubeconfig <file> --context <context> -n shop get pods -l app=web -o j
 Take what nine of ten of your starts need. A rare slow one, on a new node for example, needs no allowance: while a pod
 takes longer than that, the operator looks further ahead by itself. A value that is far too high makes the forecast look
 better than it is. Once the operator has watched 20 starts within seven days, it uses what it measured itself.
-It begins to count again after every release and after every restart of the operator. If fewer than 20 pods start between
-two releases, your number always counts: check it from time to time.
+It begins to count again after every release of your application; a restart of the operator changes nothing. If fewer than 20
+pods start between two releases, your number always counts: check it from time to time.
 
 ### How far to look ahead
 
@@ -194,8 +194,9 @@ pods in 40 minutes adds 4 pods in ten minutes: `maxReplicas: 4`. At its start 4 
 `maxPercent: 100`.
 
 This is also the most that a wrong forecast can ask for at a time: 4 idle pods. They leave as slowly as all others, so
-some can still run ten or twenty minutes after the forecast was gone. If you keep `minReplicas` far above what the traffic
-needs, the forecast adds nothing.
+some can still run ten or twenty minutes after the forecast was gone. **On a bad day they can be there all day:** what the
+forecast cost is judged at midnight UTC, and only then it stays out for a day. If you keep `minReplicas` far above what the
+traffic needs, the forecast adds nothing.
 
 ### The other limits
 

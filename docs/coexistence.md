@@ -90,7 +90,8 @@ Keep a KEDA ScaledObject for the same Deployment, **paused**, as a ready-made re
 3. **Hand-over to KEDA:** first stop the PredictiveAutoscaler from writing:
    - set `mode: Recommend` (or delete the CR);
    - wait one reconcile interval;
-   - check that `ScalingActive` shows `RecommendMode` and that the ledger shows no further writes.
+   - check that `ScalingActive` shows `RecommendMode` and that nothing is written any more: `status.lastScaleTime` stays, and
+     no new event `ScaledUp` or `ScaledDown` appears.
 
    Then remove the annotation and confirm that KEDA's HPA (`keda-hpa-<scaledobject>`) exists and is active. Had you
    skipped the first step, the operator would have refused to scale once KEDA became active (`ConflictDetected`). It

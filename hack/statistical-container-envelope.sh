@@ -7,7 +7,7 @@
 # worker ON and 8 days of history so E1-product fits really run in their own processes. The container's cgroup
 # memory peak covers the service and every fit process; an OOM kill or a budget breach fails the run.
 #
-# Needs docker and network for the build (no cluster, no kubeconfig). Intended for the aspire kind bed host:
+# Needs docker and network for the build (no cluster, no kubeconfig). Intended for a host with docker that nothing else is measured on:
 #   hack/statistical-container-envelope.sh [--pas 8] [--interval 60] [--hours 12]
 # Writes the JSON report to stdout and keeps it as logs/statistical-container-envelope-<utc>.json.
 set -euo pipefail

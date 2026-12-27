@@ -703,7 +703,7 @@
     {
       "type": "timeseries",
       "title": "Scrape targets",
-      "description": "1 when Prometheus scrapes the operator (job <release>-operator-metrics) or the forecasting service (job <release>-forecaster); needs metrics.serviceMonitor or metrics.vmServiceScrape.",
+      "description": "1 when Prometheus scrapes the operator (job <release>-predictive-autoscaler-operator-metrics) or the forecasting service (job <release>-predictive-autoscaler-forecaster); needs metrics.serviceMonitor or metrics.vmServiceScrape.",
       "datasource": {
         "type": "prometheus",
         "uid": "${datasource}"

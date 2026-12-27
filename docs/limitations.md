@@ -29,7 +29,8 @@ production-ready. Known limits, most important first:
    Friday. With quiet weekends it adds nothing on Monday, and on Saturday it can add pods nobody needs. Holidays, trends
    and single events are not known. The reactive rule applies on all these days. `prediction.predictiveExtra` limits the
    pods a wrong forecast asks for, the scale-down waits hold them for some time after it, and after a day on which it
-   lost more than 1 % of the pod time it stays out for a day. The check compares calculated pod counts, not latency, and
+   lost more than 1 % of the pod time it stays out for a day. Nothing ends it earlier: on that day itself it can keep these
+   pods idle from midnight to midnight, UTC. The check compares calculated pod counts, not latency, and
    the method was tuned offline on public traces; it is not validated for any release. How to use it:
    [predictive-scaling.md](predictive-scaling.md).
 

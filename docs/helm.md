@@ -378,7 +378,7 @@ without TensorFlow, Keras, CUDA, pandas or scikit-learn, and started as `python 
 - **Checks:** `hack/sbom-check-statistical.py` checks the pinned requirements and the Dockerfile offline (part of the
   test suite); with `--image <ref>` it lists the built image's packages and shared libraries and imports the service
   with TensorFlow blocked (needs docker: a release gate). `hack/statistical-envelope.py` estimates memory, CPU, latency
-  and journal growth offline. `hack/statistical-container-envelope.sh` (docker, on the aspire kind bed host) runs it
+  and journal growth offline. `hack/statistical-container-envelope.sh` (it needs docker) runs it
   inside the built image under the profile's limits (512 MiB, 1 CPU, read-only root) with the fit worker on and 8
   days of history, and fails on an OOM kill, a budget breach, any failed fit, no issuance that used a fitted artifact,
   or a missing cgroup measurement: the gate for the 384 MiB fit limit and these resources.
@@ -536,7 +536,8 @@ without TensorFlow, Keras, CUDA, pandas or scikit-learn, and started as `python 
 ## Monitoring
 
 `metrics.serviceMonitor.enabled` (Prometheus Operator) or `metrics.vmServiceScrape.enabled` (VictoriaMetrics
-Operator) scrapes the operator (port 8080) and the forecasting service (port 8000). Both scrapes keep the metrics' own
+Operator) scrapes the operator (port 8080) and the forecasting service (port 8443 over HTTPS, or 8000 over HTTP with
+`forecaster.auth.enabled: false`). Both scrapes keep the metrics' own
 `namespace` label (the autoscaler's and its workload's namespace; `honorLabels`), so it is not renamed to
 `exported_namespace` even for a workload outside the chart's namespace. Both add `pa_install_namespace`, the namespace
 the chart is installed in; together with `job` (the Service name) it identifies one installation.
@@ -599,6 +600,30 @@ installation's metrics (its `job` and `pa_install_namespace`), and every alert c
 the rules' unit tests with promtool (`hack/alerts/alerts-test.yaml`): each alert firing, recovering and staying silent,
 including missing series.
 
+## The decision ledger
+
+`operator.forecastLedger.enabled: true` makes the operator append one JSON line for every decision to
+`/var/lib/predictive-autoscaler/forecasts.jsonl` in its pod. Status and metrics show the last decision; the ledger keeps all of
+them, for an audit or an evaluation. It is off by default.
+
+| Line | Written |
+|---|---|
+| `"event": "decision"` | At every decision, by default once a minute for each autoscaler: the measured rate, the forecast and whether it was used, the count that the decision wanted and the one that it left, the checks that changed it (`safeguards`), and what was done (`action`). |
+| all others | With engine `legacyLstm` only: every forecast that was issued (a line without `event`), the requests for them (`forecast_attempt_started`, `forecast_attempt_completed`), one line for each run of the operator (`forecast_ledger_session`), and forecasts that were discarded (`sanity_rejected`). |
+
+`action` is `scale_up` or `scale_down` when the count was written, and `recommend` in Recommend mode. `at_target` means that
+the count is right, `keep_current` that no need could be computed, for example without a measured rate, and `paused` that the
+target is at 0. A name that begins with `hold_` says which check held a scale-down. `conflict_hold`, `target_not_allowed`,
+`guard_abort` and `scale_error` say why a count was not written.
+
+- **Where it lies.** In an `emptyDir`, which is gone with the pod. To keep it, name a claim in
+  `operator.forecastLedger.persistence.existingClaim`, with `operator.replicas: 1`; the chart then replaces the pod instead of
+  rolling it.
+- **How to read it.** The operator's image has no shell and no `tar`, so `kubectl exec` and `kubectl cp` do not work. Mount the
+  claim read-only in a pod of your own, on the same node when it is ReadWriteOnce.
+- **It is never rotated.** A decision takes about 2 KB, so an autoscaler that decides every minute writes about 3 MB a day.
+  When the volume is full the operator logs `forecast log write failed` and goes on scaling.
+
 ## Authentication between the operator and the forecasting service
 
 It is on by default (`forecaster.auth.enabled`).
@@ -619,7 +644,7 @@ The certificate comes from `forecaster.tls.source`:
 | Source | Use it for | Renewal |
 |---|---|---|
 | `selfSigned` (default) | plain Helm, the quickstart | valid `selfSigned.validityDays` (365); it is **not** renewed automatically (the install notes say so): renew before it expires by deleting the Secret `<release>-predictive-autoscaler-forecaster-tls` and running `helm upgrade`; prefer `certManager` in production. The Secret's `ca.crt` does not tell you the served certificate's expiry: check `tls.crt` or the served certificate. `helm upgrade` keeps it through `lookup`, which Argo CD and `helm template` cannot do, so **do not use it with Argo CD** |
-| `certManager` | Argo CD, production | cert-manager renews it (`duration`, `renewBefore`); the Issuer must put its CA into the Secret's `ca.crt` (a CA issuer does) |
+| `certManager` | Argo CD, installations that stay | cert-manager renews it (`duration`, `renewBefore`); the Issuer must put its CA into the Secret's `ca.crt` (a CA issuer does) |
 | `existingSecret` | certificates managed elsewhere | yours: a Secret with `tls.crt`, `tls.key` and `ca.crt` |
 
 When the certificate files change, the forecasting service restarts itself within about a minute to load them, and

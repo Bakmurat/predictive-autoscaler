@@ -61,7 +61,7 @@ operator:
   # in front of the forecaster (C2.8's scheduled forecast outages). With authentication on, the host must be listed in
   # forecaster.tls.extraDNSNames, so certificate verification stays on.
   forecasterAddress: ""
-  forecastLedger:            # the append-only forecast/decision evidence log; off by default
+  forecastLedger:            # one line for every decision, never rotated; off by default (docs/helm.md, "The decision ledger")
     enabled: false
     persistence:
       existingClaim: ""      # empty: an emptyDir (lost on restart); a claim needs replicas: 1 (the chart uses Recreate)
