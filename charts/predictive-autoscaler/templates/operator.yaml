@@ -77,6 +77,8 @@ spec:
             {{- with include "pa.prometheusEnv" . | trim }}
             {{- . | nindent 12 }}
             {{- end }}
+            - name: OPERATOR_WORKERS
+              value: {{ .Values.operator.workers | default 8 | quote }}
             {{- with .Values.operator.watchNamespaces }}
             - name: WATCH_NAMESPACES
               value: {{ join "," . | quote }}

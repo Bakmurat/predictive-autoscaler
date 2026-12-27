@@ -152,7 +152,7 @@ func watchedStarts(t *testing.T, key string, pods ...*corev1.Pod) *PredictiveAut
 		t.Fatalf("precondition: %+v", obs)
 	}
 	second := startupReconciler(t, pods...)
-	second.startupTrackers = first.startupTrackers
+	second.memories = first.memories
 	return second
 }
 
@@ -178,7 +178,7 @@ func TestStartupSamplesCountOnlyCompletedStartsOfTheCurrentTemplate(t *testing.T
 	}
 	// The samples outlive their pods (until 7 days), and a pod is sampled once.
 	r2 := startupReconciler(t)
-	r2.startupTrackers = r.startupTrackers // the same ReplicaSet: its samples stay
+	r2.memories = r.memories // the same ReplicaSet: its samples stay
 	if obs := r2.observeStartup(context.Background(), "shop/web-pa", startupDeployment(), nil, startupNow.Add(time.Minute)); obs.SampleCount != 20 {
 		t.Fatalf("samples after the pods left: %d", obs.SampleCount)
 	}
@@ -269,16 +269,16 @@ func TestStartupPendingCountsOnlyPodsThatWereNeverReady(t *testing.T) {
 				name += " (after an operator restart)"
 			}
 			t.Run(name, func(t *testing.T) {
-				trackers := map[string]*startupTracker{}
+				known := map[string]*memory{}
 				if tc.before != nil && !restart {
 					r := startupReconciler(t, startupPod(*tc.before))
-					r.startupTrackers = trackers
+					r.memories = known
 					if obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow.Add(-time.Minute)); obs.Pending != nil {
 						t.Fatalf("precondition: %+v", obs)
 					}
 				}
 				r := startupReconciler(t, startupPod(tc.pod))
-				r.startupTrackers = trackers
+				r.memories = known
 				obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 				d, l := lead(obs)
 				if tc.pending == 0 {
@@ -306,7 +306,7 @@ func TestStartupUncertainHistoryIsAPendingStartUnlessTheOperatorSawThePodReady(t
 		t.Fatalf("precondition: %+v", obs)
 	}
 	seen := startupReconciler(t, bare)
-	seen.startupTrackers = r.startupTrackers
+	seen.memories = r.memories
 	if obs := seen.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Pending != nil {
 		t.Fatalf("the operator saw this pod Ready: it is a readiness loss, not a start: pending %d", *obs.Pending)
 	}
@@ -358,7 +358,7 @@ func TestStartupSamplesOnlyStartsItWatchedNeverARecovery(t *testing.T) {
 	}
 	recovered := startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: 20 * time.Minute, readyAfter: 20 * time.Minute}) // Ready again now
 	r2 := startupReconciler(t, recovered)
-	r2.startupTrackers = r.startupTrackers
+	r2.memories = r.memories
 	obs := r2.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	if d, method, _ := startupBudget(obs, cfg); obs.SampleCount != 0 || obs.Pending != nil || d != 120 || method != "configured" {
 		t.Fatalf("a recovery must not be sampled as a 1200 s start: %+v budget %d %s", obs, d, method)
@@ -395,7 +395,7 @@ func TestStartupSamplesOnlyStartsItWatchedNeverARecovery(t *testing.T) {
 		t.Fatalf("precondition: %+v", obs)
 	}
 	later := startupReconciler(t, startupPod(podSpec{name: "web-x", hash: "h2", createdAgo: 400 * time.Second, readyAfter: 390 * time.Second}))
-	later.startupTrackers = bare.startupTrackers
+	later.memories = bare.memories
 	if obs := later.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.SampleCount != 0 {
 		t.Fatalf("an uncertain pod turning Ready is not sampled: %+v", obs)
 	}
@@ -403,18 +403,18 @@ func TestStartupSamplesOnlyStartsItWatchedNeverARecovery(t *testing.T) {
 	slow := podSpec{name: "web-s", hash: "h2", createdAgo: 10 * time.Minute, readyAfter: 300 * time.Second}
 	w := watchedStarts(t, "k", startupPod(slow))
 	if obs := w.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.SampleCount != 1 ||
-		w.startupTrackers["k"].samples["uid-web-s"].seconds != 300 {
-		t.Fatalf("a watched start: %+v %+v", obs, w.startupTrackers["k"].samples)
+		w.of("k").startup.samples["uid-web-s"].seconds != 300 {
+		t.Fatalf("a watched start: %+v %+v", obs, w.of("k").startup.samples)
 	}
 	slow.lostReadyAgo = 2 * time.Minute
 	flap := startupReconciler(t, startupPod(slow))
-	flap.startupTrackers = w.startupTrackers
+	flap.memories = w.memories
 	flap.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow)
 	again := startupReconciler(t, startupPod(podSpec{name: "web-s", hash: "h2", createdAgo: 10 * time.Minute, readyAfter: 590 * time.Second}))
-	again.startupTrackers = w.startupTrackers
+	again.memories = w.memories
 	if obs := again.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.SampleCount != 1 ||
-		again.startupTrackers["k"].samples["uid-web-s"].seconds != 300 {
-		t.Fatalf("the sample of a watched start must survive a later flap unchanged: %+v", again.startupTrackers["k"].samples)
+		again.of("k").startup.samples["uid-web-s"].seconds != 300 {
+		t.Fatalf("the sample of a watched start must survive a later flap unchanged: %+v", again.of("k").startup.samples)
 	}
 }
 
@@ -463,7 +463,7 @@ func TestStartupARestartChangesNoBudget(t *testing.T) {
 			t.Errorf("%d watched starts, after a restart: %+v, before it %+v", n, after, before)
 		}
 		for _, r := range []*PredictiveAutoscalerReconciler{one, other} { // both see the next start
-			r.startupTrackers["k"].starting[next.UID] = struct{}{}
+			r.of("k").startup.starting[next.UID] = struct{}{}
 			if err := r.Client.Create(ctx, next.DeepCopy()); err != nil {
 				t.Fatal(err)
 			}
@@ -552,7 +552,7 @@ func TestStartupCountsThePodsThatLostReadiness(t *testing.T) {
 	served := startupReconciler(t, startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, readyAfter: 20 * time.Second}))
 	served.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow.Add(-time.Minute))
 	now := startupReconciler(t, startupPod(podSpec{name: "web-a", hash: "h2", createdAgo: time.Hour, bareNotReady: true}))
-	now.startupTrackers = served.startupTrackers
+	now.memories = served.memories
 	if obs := now.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Lost != 1 {
 		t.Errorf("seen Ready a minute ago: %+v, want 1", obs)
 	}
@@ -655,7 +655,7 @@ func TestLostReadinessNeedsNoCurrentReplicaSet(t *testing.T) {
 	r.observeStartup(context.Background(), "k", dep, nil, startupNow.Add(-2*time.Minute))
 	for i, sets := range [][]client.Object{{h2}, {h2, h3}, {h2, h3}} {
 		next := startupReconcilerWith(t, sets, startupPod(silent))
-		next.startupTrackers = r.startupTrackers
+		next.memories = r.memories
 		dep := changed.DeepCopy()
 		if i > 0 {
 			dep.Annotations[revisionAnnotation] = "3"
@@ -742,7 +742,7 @@ func TestAStartIsMeasuredWithAnInvalidQuery(t *testing.T) {
 	f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.Metrics.Requests.Source = nil })
 	serve(podSpec{name: "new", hash: "h", readyAfter: 30 * time.Minute})
 	f.minute(t, 31)
-	samples := f.r.startupTrackers[f.req.NamespacedName.String()].samples
+	samples := f.r.of(f.req.NamespacedName.String()).startup.samples
 	if s, ok := samples["uid-new"]; len(samples) != 1 || !ok || s.seconds != 20 || f.cond(t, "Ready").Status != "True" {
 		t.Fatalf("%+v", samples)
 	}

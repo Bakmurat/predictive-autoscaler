@@ -388,7 +388,7 @@ func TestEnvtestCentralHistoryIsStored(t *testing.T) {
 		reconcileOnce(t, f.r, f.req)
 		now = now.Add(time.Minute)
 	}
-	e := f.r.central[f.req.NamespacedName.String()]
+	e := f.r.of(f.req.NamespacedName.String()).central
 	if e == nil || e.report == nil {
 		t.Fatal("no replay")
 	}

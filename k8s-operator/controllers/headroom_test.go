@@ -97,7 +97,7 @@ func setReplicas(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Reque
 func agedState(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request, path string) *scaleState {
 	t.Helper()
 	runRPMReconcile(t, r, req, path)
-	st := r.scaleStates[req.NamespacedName.String()]
+	st := r.of(req.NamespacedName.String()).scale
 	old := time.Now().Add(-time.Hour)
 	st.lastScaleUp, st.lastScaleDown, st.belowCurrentSince = old, old, old
 	return st

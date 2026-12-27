@@ -55,7 +55,6 @@ BENCHMARK_SWITCHES = ("ALLOW_BENCHMARK_EXPERIMENTS", "SEASONAL_EXPERIMENT", "ENS
 MAX_BODY = 64 << 10
 MAINTENANCE_SECONDS = 5.0      # how often the service's housekeeping runs (journal recovery and recorded days to read
                                # again, when they are due)
-LOADING_ANSWER_SECONDS = 0.5   # a request that waits for the first read of its history is answered after this long
 
 
 MIN_STATE_QUOTA_BYTES, MAX_STATE_QUOTA_BYTES = 1 << 20, 1 << 40    # FORECAST_STATE_QUOTA_BYTES: 1 MiB to 1 TiB
@@ -168,7 +167,7 @@ def create_app(env: Mapping[str, str] = os.environ, service_factory: Optional[Ca
                   docs_url=None, redoc_url=None, openapi_url=None)
     if auth_config.enabled:
         app.add_middleware(AuthMiddleware, config=auth_config, reviewer=TokenReviewer(auth_config))
-    admission = Admission(_int_env(env, "FORECAST_ADMISSION", 4, 1, MAX_ADMISSION))
+    admission = Admission(_int_env(env, "FORECAST_ADMISSION", 16, 1, MAX_ADMISSION))
     registry = CollectorRegistry()
     ProcessCollector(registry=registry)
 
@@ -182,23 +181,12 @@ def create_app(env: Mapping[str, str] = os.environ, service_factory: Optional[Ca
         return JSONResponse({"detail": {"error": reason, "message": message}}, status_code=status)
 
     async def run(method, body):
-        """The job's answer. The first read of a history can take longer than the operator waits, 5 s for all its
-        autoscalers together: the caller then hears at once how far it is, also when the first reads of others hold all
-        slots. The work goes on in its slot, so that a later request finds the history."""
-        job = asyncio.ensure_future(admission.run(method, body))
-        done, _ = await asyncio.wait({job}, timeout=LOADING_ANSWER_SECONDS)
-        waits = not done or isinstance(job.exception(), Busy)
-        loading = service().loading(body) if waits else None
-        if loading is None:
-            return await job
-        job.add_done_callback(unheard)
-        raise loading
-
-    def unheard(job):
-        """Nobody waits for this job any more: an error that is no answer would leave no trace."""
-        from forecasting.service import ServiceError
-        if not job.cancelled() and not isinstance(job.exception(), (type(None), Busy, ServiceError)):
-            logger.error("a request failed after its early answer", exc_info=job.exception())
+        """The job's answer. When every place is taken, and this one's history is not there yet, the caller hears that and
+        not only that the service is at capacity."""
+        try:
+            return await admission.run(method, body)
+        except Busy as e:
+            raise service().loading(body) or e
 
     @app.get("/health")
     async def health():

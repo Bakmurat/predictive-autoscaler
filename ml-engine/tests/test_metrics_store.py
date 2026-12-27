@@ -6,6 +6,7 @@ import base64
 import json
 import logging
 import os
+import random
 import re
 import shutil
 import ssl
@@ -14,6 +15,7 @@ import sys
 import threading
 import traceback
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -23,6 +25,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from data import metrics_store as ms  # noqa: E402
+from data.bounded_http import UnknownAuthority, bounded_get  # noqa: E402
 from data.history import HistoryUnavailable, query_history  # noqa: E402
 from data.victoriametrics_collector import VictoriaMetricsCollector  # noqa: E402
 from forecasting.history import read_rps_history  # noqa: E402
@@ -356,6 +359,26 @@ def test_the_ca_may_be_an_intermediate_and_needs_https(store, access, pki):
     with pytest.raises(HistoryUnavailable, match=PARITY["ca_without_https"]):
         v1(plain.url)
     assert plain.seen == []
+
+
+def test_requests_at_the_same_time_trust_each_its_own_ca(store, pki):
+    """The API server has a private CA and the store another one, and the context with the system's authorities is kept for all requests that name none.
+    Eight at a time are accepted or refused as if each were alone."""
+    servers = {n: store(answer=lambda h: reply(h, 200, "ok"), certificate=(pki / f"{n}.crt", pki / f"{n}.key")).url for n in ("store", "other")}
+
+    def ask(case):
+        server, ca = case
+        context = None if ca is None else ssl.create_default_context(cafile=str(pki / f"{ca}.crt"))
+        try:
+            return bounded_get(servers[server] + "/x", deadline_s=10, max_bytes=100, ssl_context=context)
+        except UnknownAuthority:
+            return "refused"
+
+    cases = [(server, ca) for server in servers for ca in ("store", "other", None)] * 15
+    random.Random(1).shuffle(cases)
+    with ThreadPoolExecutor(8) as pool:
+        got = list(zip(cases, pool.map(ask, cases)))
+    assert [x for x in got if x[1] != ((200, b"ok") if x[0][0] == x[0][1] else "refused")] == []
 
 
 # --- redirects, refusals and leaks ----------------------------------------------------------------------------------

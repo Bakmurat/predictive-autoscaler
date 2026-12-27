@@ -476,7 +476,7 @@ func TestV2HasNoConfidenceOrOverestimateInfluence(t *testing.T) {
 			t.Fatalf("reconcile %d: v1 forecast fields on the v2 path: %+v", i, d)
 		}
 	}
-	if st := f.r.scaleStates[f.req.NamespacedName.String()]; st.overestimateStreak != 0 || st.overrideActive {
+	if st := f.r.of(f.req.NamespacedName.String()).scale; st.overestimateStreak != 0 || st.overrideActive {
 		t.Fatalf("overestimate state on the v2 path: %+v", st)
 	}
 }
@@ -587,7 +587,7 @@ func TestV2KeepsHeadroomAndRestartSafeguards(t *testing.T) {
 		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "600") // R = 1
 		setReplicas(t, f.r, f.req, 6)
 		f.stub.set("eligible", 10) // P = 1
-		f.r.scaleStates = map[string]*scaleState{}
+		f.r.of(f.req.String()).scale = nil
 		if d := f.reconcile(t); d.AppliedReplicas != 6 || d.Action != "hold_stabilizing" {
 			t.Fatalf("a fresh Active state must not scale down at once: %+v", d)
 		}
@@ -635,7 +635,7 @@ func TestV2LeadIsFrozenAndNeedsABudget(t *testing.T) {
 	}
 	serveCurrentReplicaSet(t, f)
 	f.reconcile(t)
-	tr := f.r.startupTrackers[f.req.NamespacedName.String()]
+	tr := f.r.of(f.req.NamespacedName.String()).startup
 	if tr.rsUID == "" {
 		t.Fatal("precondition: the current ReplicaSet is resolved")
 	}
@@ -865,7 +865,7 @@ func TestV2SchedulingIsAnchoredToTheDecisionOrigin(t *testing.T) {
 			f.stub.set("eligible", 100)
 			f.at(c.start)
 			f.stub.after = func() { f.at(c.start + c.took) }
-			delete(f.r.lastReconcileMap, f.req.NamespacedName.String())
+			f.r.of(f.req.NamespacedName.String()).lastReconcile = time.Time{}
 			res, err := f.r.Reconcile(context.Background(), f.req)
 			if err != nil {
 				t.Fatal(err)
@@ -1120,7 +1120,7 @@ func TestV2ReadinessLossAndDeadPodsKeepTheLeadAndTheEpoch(t *testing.T) {
 	serve(flap, evicted, terminating)
 	for i, at := range []int{301, 601, 901, 1201, 1501, 1801, 3301, 6901} {
 		if i == 3 {
-			f.r.startupTrackers = nil // an operator restart: only the pod objects say what the pods were
+			f.r.of(f.req.String()).startup = nil // an operator restart: only the pod objects say what the pods were
 		}
 		f.at(at)
 		before := f.stub.requests.Load()

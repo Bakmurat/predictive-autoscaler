@@ -136,7 +136,7 @@ want:
 | `operator.watchNamespaces` | Limit the operator to these namespaces (empty: all). The forecaster enforces the same list: a forecast request for another namespace is refused before any lookup (HTTP 422; in the v2 API with the reason `IdentityMismatch`). Its read permissions stay cluster-wide, so the list, not RBAC, is the forecaster's namespace boundary. |
 | `operator.forecastLedger.enabled` | Keep one JSON line for every decision, for auditing ([The decision ledger](helm.md#the-decision-ledger)); on an emptyDir unless you give `persistence.existingClaim`. |
 | `forecaster.statistical.persistence.*` | The forecasting service's volume: size, storage class, `retain` (`true` by default: the chart-created claim is kept on uninstall), or your own `existingClaim`. |
-| `forecaster.statistical.maxAutoscalers` | How many autoscalers the service forecasts for, 8 by default ([with its resources](helm.md#the-statistical-forecaster)). |
+| `forecaster.statistical.maxAutoscalers` | How many autoscalers the service forecasts for, 8 by default ([what to raise with it](helm.md#how-many-autoscalers)). |
 | `forecaster.auth.*`, `forecaster.tls.*` | Authentication and TLS between the operator and the forecasting service (on by default; see [Security](#12-security)). |
 | `networkPolicy.*` | The NetworkPolicies (on by default): DNS, Kubernetes API addresses and ports, Prometheus peers, who may scrape metrics. |
 | `metrics.serviceMonitor` / `metrics.vmServiceScrape` | Scrape objects for the Prometheus Operator or the VictoriaMetrics Operator. |
@@ -408,8 +408,8 @@ down to the headroom ([section 9](#9-scale-down-behaviour-and-headroom)). Failed
 `AuthUnavailable` or `AuthMisconfigured` ([section 12](#12-security)).
 
 **A slow or silent forecasting service is waited for only within an allowance.** One forecast request waits at most
-5 seconds, and all forecast requests of all autoscalers together at most 5 seconds plus one sixth of the elapsed time
-(10 seconds in a 30-second round), whether the service answers slowly, answers with errors or does not answer at all.
+5 seconds, and all forecast requests of all autoscalers together at most 5 seconds plus one sixth of the elapsed time for
+each of the operator's workers, whether the service answers slowly, answers with errors or does not answer at all.
 Requests the allowance does not cover are not sent; reactive scaling goes on, and an answer that arrives too late is
 never used. The same rule, with its own allowance, bounds the metrics query; without a measured rate the count is held
 ([configuration.md](configuration.md#waiting-for-the-forecasting-service-and-the-metrics-backend)).
@@ -564,6 +564,9 @@ Most series carry `application` (the target Deployment's name) and `namespace`:
   can read 0 after a sanity rejection (the reactive count stands in), and the series is removed while the rate cannot be
   measured. Read it with `ForecastAvailable`.
 - **Scaling:** `predictive_autoscaler_scale_events_total{direction="up"|"down"}`.
+- **What the operator asks for:** `predictive_autoscaler_decision_requests_total{request="rate"|"forecast"|"recorded_demand", outcome="answered"|"failed"|"timeout"|"not_sent"}`,
+  of all autoscalers together and without the other two labels. `not_sent`: the
+  [time set aside for answers](configuration.md#waiting-for-the-forecasting-service-and-the-metrics-backend) was used up.
 - **Forecast record** (engine `legacyLstm`): `predictive_autoscaler_forecast_rpm{step}` and
   `predictive_autoscaler_forecast_target_timestamp_seconds{step}` (one series per step),
   `predictive_autoscaler_forecast_issued_timestamp_seconds`, `predictive_autoscaler_forecast_step_minutes`.
@@ -749,7 +752,7 @@ Enable `metrics.alerts.prometheusRule.enabled` or `metrics.alerts.vmRule.enabled
 Each rule watches only its own installation, and every alert carries `pa_release` and `pa_release_namespace`;
 `metrics.alerts.labels` adds your routing labels. Thresholds are values (`notReadyFor`, `telemetryFor`, `forecastFor`,
 `conflictFor`, `notScalingFor`, `scaleOutBlockedFor`, `atMaximumFor`, `modelStaleHours`, `decisionStaleMinutes`,
-`absentFor`, `journalFor`).
+`absentFor`, `journalFor`, `unansweredFor`).
 
 | Alert | Severity | Means | What to do |
 |---|---|---|---|
@@ -763,6 +766,7 @@ Each rule watches only its own installation, and every alert carries `pa_release
 | `PredictiveAutoscalerModelStale` | warning | Engine `legacyLstm` only: forecasts in the last hour came from a model whose training data ends more than 26 hours ago. | Check the training CronJob (schedule, failed jobs, logs, `activeDeadlineSeconds`); train by hand ([how](legacy-engine.md#4-train-and-check-the-forecast)). |
 | `PredictiveAutoscalerNotDeciding` | critical | The operator runs, but completed its last decision for this autoscaler more than 10 minutes ago (or, by a clock that was changed since, in the future). Nothing is scaled or recommended meanwhile, and all other metrics and conditions show the state of that time. | Read the operator's log, check the clock of its node, and restart the operator pod. If `updateIntervalSeconds` is above 600, raise `metrics.alerts.decisionStaleMinutes` instead. |
 | `PredictiveAutoscalerOperatorDown` | critical | No operator scrape target has been up for 10 minutes. | Check the operator pod, its events and log. An unready operator after an upgrade usually means an old CRD ([section 13](#13-upgrading-and-the-api-group-migration)). Also check the scrape object and NetworkPolicy `metricsFrom`. |
+| `PredictiveAutoscalerRequestsUnanswered` | warning | For 15 minutes more than one of twenty requests of one kind (label `request`), and at least three in ten minutes, got no answer in time, or was not sent because the time set aside for answers was used up. Of `recorded_demand`: none in three hours was answered. An answer that says what is wrong is an answer: those show in the conditions. | `rate` comes from the metrics store, and without it a replica count is held. If the store is only slow, raise `operator.workers`, up to 16. `forecast` and `recorded_demand` come from the forecasting service, and without them the reactive rule decides. If the service uses all of its CPU limit, give it more; otherwise it waits for the metrics store, and more workers help ([how many](helm.md#how-many-autoscalers)). |
 | `PredictiveAutoscalerForecasterDown` | warning | No forecasting-service scrape target has been up for 10 minutes. | Check the forecasting service pod, its log and its volume. Decisions are reactive meanwhile. |
 | `PredictiveAutoscalerForecastJournalUnhealthy` | warning | Not with engine `legacyLstm`: the forecasting service's journal has been unwritable or untrustworthy for 15 minutes, although the service retries by itself. It answers 503 and is not ready. | Read the reason on the forecasting service's `/ready` (or its log). A full quota or state volume: enlarge it, or wait for retention to free expired windows; a corrupt journal: move the file away and the service starts an empty one ([helm.md](helm.md#the-statistical-forecaster)). Decisions are reactive meanwhile. |
 

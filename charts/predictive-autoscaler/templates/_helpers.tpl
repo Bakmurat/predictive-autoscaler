@@ -294,6 +294,14 @@ carries the release and its namespace. */}}
        its last decision comes again. */ -}}
 {{- $staleMinutes := int ($a.decisionStaleMinutes | default 10) -}}
 {{- $notDeciding := printf "(abs(time() - max by (namespace, autoscaler) (predictive_autoscaler_last_decision_timestamp_seconds{%s})) > %d) unless on (namespace, autoscaler) (%s == 0)" $op (mul $staleMinutes 60) (printf $cond "Ready" "True") -}}
+{{- /* Of all requests of one kind in ten minutes, and at least three: one alone, or a start with many autoscalers, is no reason.
+       The recorded demand is asked for once a day, and after a failure 10, 20, 40, 80 and then every 120 minutes later: there it is
+       that none is answered in three hours. */ -}}
+{{- $asked := printf "sum by (request) (increase(predictive_autoscaler_decision_requests_total{%s, %%s}[%%s]))" $op -}}
+{{- $lost := "outcome=~\"not_sent|timeout\"" -}}
+{{- $minutes := printf "((%s / %s > 0.05) and (%s > 2.5))" (printf $asked (printf "request!=\"recorded_demand\", %s" $lost) "10m") (printf $asked "request!=\"recorded_demand\"" "10m") (printf $asked $lost "10m") -}}
+{{- $hours := printf "((%s > 0) unless on (request) (%s > 0))" (printf $asked (printf "request=\"recorded_demand\", %s" $lost) "3h") (printf $asked "request=\"recorded_demand\", outcome=\"answered\"" "3h") -}}
+{{- $unanswered := printf "%s or %s" $minutes $hours -}}
 {{- $rules := list
   (dict "alert" "PredictiveAutoscalerNotReady" "for" $a.notReadyFor "severity" "warning"
         "expr" (printf "%s == 0" (printf $cond "Ready" "True"))
@@ -335,6 +343,10 @@ carries the release and its namespace. */}}
         "expr" (printf "absent(up{%s} == 1)" $op)
         "summary" "predictive-autoscaler operator not scraped"
         "description" "No operator scrape target is up. A healthy scrape proves only that the endpoint answers, not that reconciles succeed (see PredictiveAutoscalerNotReady).")
+  (dict "alert" "PredictiveAutoscalerRequestsUnanswered" "for" ($a.unansweredFor | default "15m") "severity" "warning"
+        "expr" $unanswered
+        "summary" "predictive-autoscaler operator: some decisions do without: {{ $labels.request }}"
+        "description" "{{ if eq $labels.request \"recorded_demand\" }}In three hours no such request got an answer in time. Without the recorded demand no forecast is used.{{ else }}More than one of twenty such requests got no answer in time, or was not sent because the time set aside for answers was used up.{{ end }} {{ if eq $labels.request \"rate\" }}The metrics store is slow or silent, and these autoscalers hold their count. If it is only slow, more workers of the operator help (operator.workers, up to 16).{{ else }}{{ if eq $labels.request \"forecast\" }}Those decisions use the measured rate only. {{ end }}The forecasting service did not answer in time. If it uses all of its CPU limit, it needs more, and more workers of the operator do not help. If it does not, it waits: for the metrics store, which it asks before each forecast (then more workers help), or after a crash for its disk (then it passes).{{ end }} See docs/helm.md, How many autoscalers.")
   (dict "alert" "PredictiveAutoscalerForecasterDown" "for" $a.absentFor "severity" "warning"
         "expr" (printf "absent(up{%s} == 1)" $fc)
         "summary" "predictive-autoscaler forecaster not scraped"

@@ -431,7 +431,7 @@ func (e *centralEvidence) replayDue(now time.Time, out *v2Outcome, cost int32) b
 
 // seedCentral asks for the recorded demand when it is due (replayDue) and replays it. It runs after the decision was applied, or its write has
 // failed, and published, so that decision does not wait for it, and it draws on a wait allowance of its own, so it takes nothing from the one for
-// forecasts. (The autoscalers behind it in the queue wait until it ends.) Whatever fails changes only the message, as long as the last verdict holds.
+// forecasts. (It holds up one worker until it ends.) Whatever fails changes only the message, as long as the last verdict holds.
 //
 // The status that was published before has no days (centralOutcome.status). They come back here, the new ones or, without an answer, the old ones,
 // beside the reason and the message of the last decision. The error is the one of this write, when it has something new. A process that is told to stop
@@ -476,10 +476,7 @@ func (r *PredictiveAutoscalerReconciler) fetchCentralHistory(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	if r.historyWait.policy == nil {
-		r.historyWait.policy = &historyWaitPolicy
-	}
-	fctx, answered, err := r.historyWait.bounded(ctx, key, "the forecasting service")
+	fctx, answered, err := r.allowance(&r.historyWait, &historyWaitPolicy, "recorded_demand").bounded(ctx, key, "the forecasting service")
 	if err != nil {
 		return nil, err
 	}

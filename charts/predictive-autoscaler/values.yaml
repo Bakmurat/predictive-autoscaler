@@ -31,6 +31,9 @@ prometheus:
 
 operator:
   replicas: 1                # more replicas only add standby leaders (leader election is always on)
+  # How many autoscalers are decided at the same time, 1 to 16. More helps when the metrics store takes long to answer
+  # (docs/helm.md, "How many autoscalers"). The forecasting service gets two places for requests for each (at least 8).
+  workers: 8
   watchNamespaces: []        # empty: every namespace. The forecaster gets the same list and refuses a request that
                              # names an autoscaler or target namespace outside it, before reading anything.
   rbac:
@@ -100,9 +103,9 @@ forecaster:
     stateQuota: 1536Mi       # the journal's own budget inside the volume (database + WAL): at most 80 % of
                              # persistence.size (checked); with an existingClaim, of that claim's capacity (not checked)
     # The autoscalers (namespace/name) the service registers at once; one more is refused with 503
-    # AutoscalerLimitReached and that autoscaler stays reactive. The resources and stateQuota above are sized for 8
-    # (hack/statistical-envelope.py): raise them with it. A registration is released when the Kubernetes API says its
-    # autoscaler is deleted (404) or replaced (another UID), never because a lookup failed. See docs/helm.md
+    # AutoscalerLimitReached and that autoscaler stays reactive. More than 20 also need a larger stateQuota and
+    # persistence.size (docs/helm.md, "How many autoscalers"). A registration is released when the Kubernetes API says its
+    # autoscaler is deleted (404) or replaced (another UID), never because a lookup failed.
     maxAutoscalers: 8
     # ... and when no request arrived for it for this many hours (0: never). Its journal evidence is kept either way.
     autoscalerIdleReleaseHours: 24
@@ -215,6 +218,7 @@ metrics:
     decisionStaleMinutes: 10           # the operator is up, its last decision older than this (keep above updateIntervalSeconds)
     absentFor: 10m                     # a scrape target down or missing
     journalFor: 15m                    # the statistical forecaster's journal unhealthy (it retries by itself first)
+    unansweredFor: 15m                 # requests of the operator without an answer in time: a slow or silent service
 
 # The optional Grafana "Help & Overview" dashboard (dashboards/overview.json): a walkthrough, what every panel and
 # alert means, and panels on the operator's metrics. Rendered as a ConfigMap for the Grafana dashboard sidecar.

@@ -286,9 +286,9 @@ func TestAuthenticationFailureCachePolicy(t *testing.T) {
 			t.Setenv("ML_API_URL", srv.URL)
 			a := &autoscalerv1alpha1.PredictiveAutoscaler{}
 			response := &MLPredictionResponse{Predictions: []float64{100, 100}}
-			r := &PredictiveAutoscalerReconciler{predictionCache: map[string]*cachedPrediction{}}
+			r := &PredictiveAutoscalerReconciler{}
 			seed := func(age time.Duration) {
-				r.predictionCache["k"] = &cachedPrediction{response: response, fetchedAt: time.Now().Add(-age), binding: forecastBinding(a)}
+				r.of("k").prediction = &cachedPrediction{response: response, fetchedAt: time.Now().Add(-age), binding: forecastBinding(a)}
 			}
 			seed(predictionCacheTTL + time.Minute)
 			got, err := r.getCachedPrediction(context.Background(), a, "k")
@@ -299,7 +299,7 @@ func TestAuthenticationFailureCachePolicy(t *testing.T) {
 				seed(predictionStaleMax + time.Second)
 				got, err = r.getCachedPrediction(context.Background(), a, "k")
 			}
-			if err == nil || got != nil || r.predictionCache["k"] != nil {
+			if err == nil || got != nil || r.of("k").prediction != nil {
 				t.Fatalf("refused or expired forecast must be dropped: got=%v err=%v", got, err)
 			}
 		})
@@ -308,16 +308,12 @@ func TestAuthenticationFailureCachePolicy(t *testing.T) {
 	t.Run("missing credentials", func(t *testing.T) {
 		t.Setenv("ML_API_URL", "https://127.0.0.1:1")
 		a := &autoscalerv1alpha1.PredictiveAutoscaler{}
-		r := &PredictiveAutoscalerReconciler{
-			MLAPI: newMLAPIClient(filepath.Join(t.TempDir(), "missing-token"), "", time.Second),
-			predictionCache: map[string]*cachedPrediction{"k": {
-				response:  &MLPredictionResponse{Predictions: []float64{100}},
-				fetchedAt: time.Now().Add(-predictionCacheTTL - time.Minute), binding: forecastBinding(a),
-			}},
-		}
+		r := &PredictiveAutoscalerReconciler{MLAPI: newMLAPIClient(filepath.Join(t.TempDir(), "missing-token"), "", time.Second)}
+		r.of("k").prediction = &cachedPrediction{response: &MLPredictionResponse{Predictions: []float64{100}},
+			fetchedAt: time.Now().Add(-predictionCacheTTL - time.Minute), binding: forecastBinding(a)}
 		got, err := r.getCachedPrediction(context.Background(), a, "k")
 		var cfg *mlAPIConfigError
-		if !stderrors.As(err, &cfg) || got != nil || r.predictionCache["k"] != nil {
+		if !stderrors.As(err, &cfg) || got != nil || r.of("k").prediction != nil {
 			t.Fatalf("missing credentials must drop the cached forecast: got=%v err=%v", got, err)
 		}
 	})

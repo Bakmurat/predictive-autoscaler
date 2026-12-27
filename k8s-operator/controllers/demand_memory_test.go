@@ -3,9 +3,9 @@ package controllers
 import (
 	"context"
 	"fmt"
-	"reflect"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"testing"
 	"time"
@@ -213,7 +213,7 @@ func TestAChangedQueryForgetsTheDemand(t *testing.T) {
 	setDemandMemory(t, f, 900)
 	f.reconcile(t)
 	key := f.req.NamespacedName.String()
-	if p, _ := f.r.scaleStates[key].demand.peak(f.now); p != 6000 {
+	if p, _ := f.r.of(key).scale.demand.peak(f.now); p != 6000 {
 		t.Fatalf("remembered %v", p)
 	}
 	a := f.pa(t)
@@ -225,7 +225,7 @@ func TestAChangedQueryForgetsTheDemand(t *testing.T) {
 	vmServer(t, rateBody(t, "600"), 200)
 	f.at(310)
 	f.reconcile(t)
-	m := &f.r.scaleStates[key].demand
+	m := &f.r.of(key).scale.demand
 	if p, complete := m.peak(f.now); p != 600 || complete || !m.since.Equal(f.now) {
 		t.Fatalf("the previous query's rates are still remembered: %+v", m)
 	}
@@ -262,7 +262,7 @@ func TestAnOutageOfTheMetricsRestartsTheDemandMemory(t *testing.T) {
 				}
 				return d
 			}
-			memory := func() *demandMemory { return &f.r.scaleStates[f.req.NamespacedName.String()].demand }
+			memory := func() *demandMemory { return &f.r.of(f.req.NamespacedName.String()).scale.demand }
 			windows := tc.memory / tc.interval
 			run(rateBody(t, "6000"), 2*windows)
 			since := memory().since
@@ -300,7 +300,7 @@ func TestTheVirtualFleetsMeasureGapsByTheTargetsInterval(t *testing.T) {
 		f.at(at)
 		f.reconcile(t)
 		e := f.evidence(t)
-		return []time.Time{f.r.scaleStates[f.req.NamespacedName.String()].demand.since, e.fleets.without.state.demand.since,
+		return []time.Time{f.r.of(f.req.NamespacedName.String()).scale.demand.since, e.fleets.without.state.demand.since,
 			e.fleets.with.state.demand.since}
 	}
 	for _, at := range []int{10, 130, 250, 490, 610} { // the measurement at 370 s is missing: one missing is no gap
@@ -336,8 +336,7 @@ func TestARecreatedAutoscalerStartsWithAFreshScaleState(t *testing.T) {
 			f.reconcile(t) // scales up to 10
 			f.at(310)
 			f.reconcile(t)
-			f.r.writeRetryAt, f.r.limitedEventAt = map[string]time.Time{key: f.now.Add(failedWriteRetry)}, map[string]time.Time{key: f.now}
-			f.r.predictionCache, f.r.central = map[string]*cachedPrediction{key: {}}, map[string]*centralEvidence{key: {}}
+			f.r.of(key).retryAt = f.now.Add(failedWriteRetry)
 			a = f.pa(t)
 			if err := f.r.Delete(context.Background(), a); err != nil {
 				t.Fatal(err)
@@ -352,7 +351,7 @@ func TestARecreatedAutoscalerStartsWithAFreshScaleState(t *testing.T) {
 					}
 				}
 			}
-			delete(f.r.writeRetryAt, key)
+			f.r.of(key).retryAt = time.Time{}
 			fresh := &autoscalerv1alpha1.PredictiveAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: a.Name, Namespace: a.Namespace, UID: "second"}, Spec: a.Spec}
 			if err := f.r.Create(context.Background(), fresh); err != nil {
 				t.Fatal(err)
@@ -362,7 +361,7 @@ func TestARecreatedAutoscalerStartsWithAFreshScaleState(t *testing.T) {
 			if d := f.reconcile(t); d.AppliedReplicas != 10 {
 				t.Fatalf("the first decision of the new autoscaler: %+v", d)
 			}
-			st := f.r.scaleStates[key]
+			st := f.r.of(key).scale
 			if peak, complete := st.demand.peak(f.now); peak != 600 || complete || !st.demand.since.Equal(f.now) {
 				t.Fatalf("the predecessor's rates are still remembered: %+v", st.demand)
 			}

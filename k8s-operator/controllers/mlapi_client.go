@@ -109,14 +109,17 @@ func (c *mlAPIClient) httpClient() (*http.Client, error) {
 		}
 		tlsConfig = &tls.Config{RootCAs: pool, MinVersion: tls.VersionTLS12}
 	}
-	// Without a CA the client uses http.DefaultTransport at call time, as before; with one it gets its own transport.
-	var transport http.RoundTripper
-	if tlsConfig != nil {
+	transport := http.DefaultTransport // a test's
+	base, ok := transport.(*http.Transport)
+	if ok || tlsConfig != nil {
 		t := &http.Transport{}
-		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		if ok {
 			t = base.Clone()
 		}
-		t.TLSClientConfig = tlsConfig
+		if tlsConfig != nil {
+			t.TLSClientConfig = tlsConfig
+		}
+		t.MaxIdleConnsPerHost = maxWorkers // of the two that Go keeps, most workers would find none
 		transport = t
 	}
 	c.client = &http.Client{

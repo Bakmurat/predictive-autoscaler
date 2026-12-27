@@ -13,6 +13,9 @@ Every test here fails on the code before its fix.
 import math
 import os
 import sys
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
 import numpy as np
@@ -208,3 +211,43 @@ def test_predictor_return_dict_carries_target_timestamps(monkeypatch):
     # And they are the model's, keyed off the forecast origin, one grid step apart.
     ts = [datetime.fromisoformat(t) for t in out["target_timestamps"]]
     assert all((b - a) == GRID for a, b in zip(ts, ts[1:]))
+
+
+# =======================================================================================
+# The operator decides for several autoscalers at the same time, so several forecasts are asked for at the same time.
+# =======================================================================================
+def test_answers_given_at_the_same_time_are_those_of_each_alone(monkeypatch):
+    """Eight autoscalers, each at a level of its own, so that a mixed-up answer shows."""
+    from fastapi.testclient import TestClient
+    from api import main as api_main
+
+    if 600 - time.time() % 600 < 5:
+        time.sleep(6)                                       # the grid's next point must not come in between
+    now = datetime.utcnow()
+    end = now.replace(minute=now.minute // 10 * 10, second=0, microsecond=0)
+    signals, histories = {}, {}
+    for i in range(8):
+        signal = make_signal(name=f"web-{i}", autoscaler_uid=f"pa-{i}", target_uid=f"dep-{i}")
+        series = daily_series(8, end, base=600.0 + 500 * i)
+        model = fitted(series, network_scaled=0.1)
+        network = model.model.predict
+        model.model.predict = lambda x, verbose=0, network=network: time.sleep(0.02) or network(x, verbose=verbose)     # others run meanwhile
+        install_model(api_main.predictor, model, signal, artifact_sha256=f"{i:064x}")
+        signals[signal.name] = signal
+        histories[signal.query] = [{"timestamp": t.isoformat(), "value": float(v)} for t, v in series.items()]
+    monkeypatch.setattr(api_main, "resolve_signal", lambda request, reader, watch: signals[request["application"]])
+    monkeypatch.setattr(api_main, "query_history", lambda url, query: list(histories[query]))
+    monkeypatch.setattr(api_main, "_admission", threading.BoundedSemaphore(8))
+    monkeypatch.setattr(api_main, "_forecast_executor", ThreadPoolExecutor(8))
+    client = TestClient(api_main.app)
+
+    def ask(name):
+        r = client.post("/predict", json=product_body(signals[name]))
+        assert r.status_code == 200, r.text
+        return tuple(r.json()["predictions"])
+
+    alone = {name: ask(name) for name in signals}
+    assert len(set(alone.values())) == 8
+    with ThreadPoolExecutor(8) as pool:
+        for _ in range(3):
+            assert dict(zip(signals, pool.map(ask, signals))) == alone

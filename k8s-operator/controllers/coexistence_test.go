@@ -555,7 +555,7 @@ func TestTwoActiveAutoscalersOnOneTargetBothRefuse(t *testing.T) {
 	}
 	twinReq := req
 	twinReq.Name = other.Name
-	delete(r.lastReconcileMap, twinReq.NamespacedName.String())
+	r.of(twinReq.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), twinReq); err != nil {
 		t.Fatal(err)
 	}
@@ -804,7 +804,7 @@ func TestCrossNamespaceTargetIsRejected(t *testing.T) {
 	if err := r.Update(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -830,7 +830,7 @@ func TestAConflictHoldStopsTheScaleDownTimer(t *testing.T) {
 	if dec := runRPMReconcile(t, r, req, path); dec.Action != "hold_stabilizing" {
 		t.Fatalf("precondition: %+v", dec)
 	}
-	st := r.scaleStates[req.NamespacedName.String()]
+	st := r.of(req.NamespacedName.String()).scale
 	// The fresh Active state's startup floor holds first; once it has passed, the below-current timer starts.
 	st.lastScaleUp, st.lastScaleDown = time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)
 	if dec := runRPMReconcile(t, r, req, path); dec.Action != "hold_stabilizing" {
@@ -846,7 +846,7 @@ func TestAConflictHoldStopsTheScaleDownTimer(t *testing.T) {
 	if dec := runRPMReconcile(t, r, req, path); dec.Action != "conflict_hold" {
 		t.Fatalf("conflict: %+v", dec)
 	}
-	if !r.scaleStates[req.NamespacedName.String()].belowCurrentSince.IsZero() {
+	if !r.of(req.NamespacedName.String()).scale.belowCurrentSince.IsZero() {
 		t.Fatal("a conflict hold must stop the scale-down timer")
 	}
 }

@@ -44,13 +44,13 @@ func restartAfterScaleUp(t *testing.T, clearStatus bool) (*PredictiveAutoscalerR
 			t.Fatal(err)
 		}
 	}
-	r.scaleStates = map[string]*scaleState{}
+	r.of(req.String()).scale = nil
 	vmServer(t, rateBody(t, "600"), 200)
 	restart := time.Now()
 	if got := runRPMReconcile(t, r, req, path); got.AppliedReplicas != 5 {
 		t.Fatalf("the first reconcile after a restart scaled down to %d", got.AppliedReplicas)
 	}
-	return r, r.scaleStates[req.NamespacedName.String()], restart
+	return r, r.of(req.NamespacedName.String()).scale, restart
 }
 
 func TestRestartHoldsBothStabilizationWindows(t *testing.T) {
@@ -95,9 +95,9 @@ func TestRecommendModeKeepsNoScaleHistoryAfterARestart(t *testing.T) {
 	r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "3000")
 	setTargetUID(t, r, req.NamespacedName, "dep-1")
 	runRPMReconcile(t, r, req, path)
-	r.scaleStates = map[string]*scaleState{}
+	r.of(req.String()).scale = nil
 	runRPMReconcile(t, r, req, path)
-	if st := r.scaleStates[req.NamespacedName.String()]; !st.lastScaleUp.IsZero() || !st.lastScaleDown.IsZero() {
+	if st := r.of(req.NamespacedName.String()).scale; !st.lastScaleUp.IsZero() || !st.lastScaleDown.IsZero() {
 		t.Fatalf("Recommend mode keeps no hypothetical write history: up=%v down=%v", st.lastScaleUp, st.lastScaleDown)
 	}
 }

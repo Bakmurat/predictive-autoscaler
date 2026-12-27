@@ -157,7 +157,7 @@ func TestNoCapacityHoldsAndSaysWhy(t *testing.T) {
 				if err := r.Get(context.Background(), req.NamespacedName, &dep); err != nil || *dep.Spec.Replicas != 1 {
 					t.Fatalf("the target was written: %v %v", dep.Spec.Replicas, err)
 				}
-				st := r.scaleStates[req.NamespacedName.String()]
+				st := r.of(req.NamespacedName.String()).scale
 				if mode == autoscalerv1alpha1.ModeRecommend && (!st.lastScaleUp.IsZero() || !st.lastScaleDown.IsZero()) {
 					t.Fatalf("Recommend advanced the scale history: %+v", st)
 				}

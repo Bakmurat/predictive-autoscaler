@@ -181,7 +181,7 @@ func TestHoursThatTheOperatorMissesDecideNothing(t *testing.T) {
 				seen["a wrong clock"]++
 			}
 			if forgets[i] {
-				other.r.central, other.a.Status.CentralForecast = nil, nil
+				other.r.of("shop/web").central, other.a.Status.CentralForecast = nil, nil
 				seen["everything forgotten"]++
 			}
 			one.minute(i)
@@ -371,28 +371,36 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 // not listed here needs an answer to that question first: the evidence for the central forecast had none.
 func TestWhatIsKeptUnderANameKnowsWhoseItIs(t *testing.T) {
 	kept := map[string]string{
-		"central":           "begins again for another autoscaler (evidenceOf)",
-		"scaleStates":       "begins again for another autoscaler or target",
-		"predictionCache":   "is bound to the autoscaler, the target and the signal (forecastBinding)",
-		"v2Cache":           "is bound to the request, which names the autoscaler and the target (v2Binding.key)",
-		"startupTrackers":   "is about the pods of one ReplicaSet, whoever scales it, and begins again for another one",
-		"lastReconcileMap":  "only spaces reconciles",
-		"v2LastOrigin":      "only spaces reconciles",
-		"writeRetryAt":      "only spaces reconciles",
-		"limitedEventAt":    "only spaces events",
-		"forecastWait.keys": "only spaces requests",
-		"metricsWait.keys":  "only spaces requests",
-		"historyWait.keys":  "only spaces requests",
+		"memories":                "see its fields",
+		"memories.central":        "begins again for another autoscaler (evidenceOf)",
+		"memories.scale":          "begins again for another autoscaler or target",
+		"memories.prediction":     "is bound to the autoscaler, the target and the signal (forecastBinding)",
+		"memories.v2":             "is bound to the request, which names the autoscaler and the target (v2Binding.key)",
+		"memories.startup":        "is about the pods of one ReplicaSet, whoever scales it, and begins again for another one",
+		"memories.lastReconcile":  "only spaces reconciles",
+		"memories.v2LastOrigin":   "only spaces reconciles",
+		"memories.retryAt":        "only spaces reconciles",
+		"memories.askAgain":       "only spaces reconciles",
+		"memories.limitedEventAt": "only spaces events",
+		"forecastWait.keys":       "only spaces requests",
+		"metricsWait.keys":        "only spaces requests",
+		"historyWait.keys":        "only spaces requests",
+		"busy.since":              "is there only while a reconcile for the name runs, and never two of them run",
 	}
 	var walk func(prefix string, typ reflect.Type)
 	walk = func(prefix string, typ reflect.Type) {
 		for i := 0; i < typ.NumField(); i++ {
 			f := typ.Field(i)
 			switch name := prefix + f.Name; {
-			case f.Type.Kind() == reflect.Map && kept[name] == "":
+			case (f.Type.Kind() == reflect.Map || typ == reflect.TypeFor[memory]()) && kept[name] == "":
 				t.Errorf("%s: what does it do when another object has the name?", name)
+			case typ == reflect.TypeFor[memory]():
+				delete(kept, name)
 			case f.Type.Kind() == reflect.Map:
 				delete(kept, name)
+				if f.Type.Elem() == reflect.TypeFor[*memory]() {
+					walk(name+".", reflect.TypeFor[memory]())
+				}
 			case f.Type.Kind() == reflect.Struct && f.Type.PkgPath() == typ.PkgPath():
 				walk(name+".", f.Type)
 			}

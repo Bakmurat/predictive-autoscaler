@@ -410,6 +410,20 @@ def test_no_write_allowlist_by_default_and_the_listed_uids_reach_the_operator(re
     assert _operator_env(docs)["SCALE_WRITE_ALLOWLIST"] == f"shop/web={UID_WEB}"
 
 
+@both_engines
+def test_the_service_has_two_places_for_every_worker_of_the_operator(render, tmp_path, engine):
+    """A request that the operator has given up holds its place until it ends."""
+    def places(docs):
+        (dep,) = [d for d in by_kind(docs, "Deployment") if d["metadata"]["name"].endswith("-forecaster")]
+        return [e["value"] for e in dep["spec"]["template"]["spec"]["containers"][0]["env"] if e["name"] == "FORECAST_ADMISSION"]
+    for workers, want in ((None, "16"), (1, "8"), (4, "8"), (5, "10"), (16, "32")):          # None: the chart's own default
+        docs = render({**engine, "operator": {"workers": workers}})
+        assert _operator_env(docs)["OPERATOR_WORKERS"] == str(workers or 8) and places(docs) == [want]
+    for bad in (0, 17, 2.5, "4"):
+        p = helm(_merge(BASE, {**engine, "operator": {"workers": bad}}), tmp_path, check=False)
+        assert p.returncode != 0 and "workers" in p.stderr, repr(bad)
+
+
 def test_the_allowlist_without_the_write_role_grants_nothing(render):
     """Installed first, for a permission that is given outside the chart and for a limited time only."""
     shadow = {"watchNamespaces": ["shop"], "rbac": {"scaleWrite": False}}
@@ -914,7 +928,7 @@ def test_alert_rules_are_opt_in_and_identical_for_both_rule_engines(render, engi
         "PredictiveAutoscalerForecastUnavailable", "PredictiveAutoscalerConflict", "PredictiveAutoscalerNotScaling",
         "PredictiveAutoscalerScaleOutBlocked", "PredictiveAutoscalerAtMaximum", "PredictiveAutoscalerModelStale",
         "PredictiveAutoscalerNotDeciding", "PredictiveAutoscalerOperatorDown", "PredictiveAutoscalerForecasterDown",
-        "PredictiveAutoscalerForecastJournalUnhealthy"}
+        "PredictiveAutoscalerForecastJournalUnhealthy", "PredictiveAutoscalerRequestsUnanswered"}
     journal = next(r for r in rules if r["alert"] == "PredictiveAutoscalerForecastJournalUnhealthy")
     assert journal["for"] == "15m" and journal["expr"] == (
         'max(predictive_autoscaler_forecaster_journal_unhealthy_since_seconds{job="pa-predictive-autoscaler-forecaster", '
@@ -952,7 +966,8 @@ ALERT_DURATIONS = {"PredictiveAutoscalerNotReady": "notReadyFor", "PredictiveAut
                    "PredictiveAutoscalerScaleOutBlocked": "scaleOutBlockedFor",
                    "PredictiveAutoscalerAtMaximum": "atMaximumFor", "PredictiveAutoscalerOperatorDown": "absentFor",
                    "PredictiveAutoscalerForecasterDown": "absentFor",
-                   "PredictiveAutoscalerForecastJournalUnhealthy": "journalFor"}
+                   "PredictiveAutoscalerForecastJournalUnhealthy": "journalFor",
+                   "PredictiveAutoscalerRequestsUnanswered": "unansweredFor"}
 
 
 def test_every_alert_duration_is_a_documented_value(render):

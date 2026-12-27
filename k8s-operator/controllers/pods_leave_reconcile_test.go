@@ -180,7 +180,8 @@ func TestReconcileIsThePolicyStepForHours(t *testing.T) {
 				good = !good
 			}
 			if one(150) {
-				m.r.central, m.r.scaleStates, m.r.process = nil, map[string]*scaleState{}, ""
+				mine := m.r.of(m.req.String())
+				mine.central, mine.scale, m.r.process = nil, nil, ""
 				target, fleet, past = fresh(), fresh(), nil
 				seen["restarts"]++
 			}
@@ -198,7 +199,7 @@ func TestReconcileIsThePolicyStepForHours(t *testing.T) {
 					a.Spec.Prediction.Enabled = &no
 				}
 			})
-			if e := m.r.central[m.req.NamespacedName.String()]; e != nil && one(3) {
+			if e := m.r.of(m.req.NamespacedName.String()).central; e != nil && one(3) {
 				e.know(m.now, goodDays(m.now, map[bool]float64{true: 6000}[good], 60000))
 			}
 			if m.rpm.Store(600 * need * (1 + 0.01*rng.NormFloat64())); blind > 0 {
@@ -208,7 +209,7 @@ func TestReconcileIsThePolicyStepForHours(t *testing.T) {
 				m.stub.set("status:503", 0)
 			}
 			before := m.count(t)
-			delete(m.r.v2LastOrigin, m.req.NamespacedName.String())
+			m.r.of(m.req.NamespacedName.String()).v2LastOrigin = 0
 			d := m.next(t)
 
 			var rate, forecast *float64

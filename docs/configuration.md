@@ -173,7 +173,10 @@ several series or a non-finite value is "unavailable" — never zero traffic. Th
 the store to fail rather than answer partially (`deny_partial_response=1` for VictoriaMetrics, `partial_response=false` for
 Thanos Query; Prometheus ignores both). Without a measurement the operator holds the
 current replica count, whether or not a forecast exists: it neither scales down on
-missing data nor scales on a forecast alone. The decision ledger records `telemetry_status: unavailable` with the reason and
+missing data nor scales on a forecast alone. After a failed or a missing answer it decides once more 15 seconds later, so
+that a store that stands still for a moment does not hold the count for a whole `updateIntervalSeconds`. That question waits two
+seconds at most. It is left out when the next decision is less than 47 seconds away, or when the store is too slow for all the
+[first ones](#waiting-for-the-forecasting-service-and-the-metrics-backend). The decision ledger records `telemetry_status: unavailable` with the reason and
 the safeguard `telemetry_unavailable_hold`, and the measurement gauges (current RPM, actual need, prediction error) are
 removed instead of showing stale or invented values.
 
@@ -316,27 +319,29 @@ of Argo Rollouts v1.9.1 and v1.10.1, and [tried](limitations.md) with the contro
   the Deployment is no conflict for an autoscaler of the Rollout.
 
 ### Waiting for the forecasting service and the metrics backend
-The forecast and the current request rate are requested inside the reconcile, before the decision, and one worker
-reconciles every autoscaler in turn, so whatever one request waits is added to the decisions queued behind it. The
-operator therefore accounts these waits **cumulatively, per service**: every request draws its deadline from an
-allowance, and the time it really waited is charged back, whatever came of it: an answer, an error status, a refusal
-or a timeout. A slow success costs what a timeout costs.
+The forecast and the current request rate are requested inside the reconcile, before the decision. A few workers decide
+for all autoscalers at the same time (the chart value `operator.workers`, 8 by default), so whatever one request waits
+holds up one of them. The operator therefore accounts these waits **cumulatively, per service**: every request draws its
+deadline from an allowance, and the time it really waited is charged back, whatever came of it: an answer, an error
+status, a refusal or a timeout. A slow success costs what a timeout costs.
 
 | | value | meaning |
 |---|---|---|
 | request deadline | 5 s | the longest one request to the forecasting service, or one metrics query, waits (connect, headers and body) |
-| fleet allowance | 5 s, refilled completely in 30 s | what all requests of all autoscalers to that service may wait together |
+| fleet allowance | 5 s for each worker, refilled completely in 30 s | what all requests of all autoscalers to that service may wait together |
 | autoscaler allowance | 5 s, refilled completely in 60 s | what one autoscaler's requests to that service may wait |
-| reserve | 1 s of the fleet allowance | what an autoscaler leaves to the others after a request that ran out of its deadline, until one of its requests ends in time (not for the recorded demand) |
-| minimum | 0.25 s | with less than this left in either allowance, the request is not sent |
+| reserve | 1 s of the fleet allowance for each worker | what an autoscaler leaves to the others after a request that ran out of its deadline, until one of its requests ends in time (not for the recorded demand) |
+| minimum | 0.25 s | with a shorter deadline than this the request is not sent |
 
-A request's deadline is the smaller of the two allowances. All requests to one service together therefore wait, in any
-window of `W` seconds, at most `5 s + W/6`: 10 s in a 30-second round that starts with a full allowance, and 5 s per 30
-seconds for as long as the service stays slow or silent (plus at most one request's overrun past its deadline, which is
-charged and repaid before the next request is sent). This holds for any number of autoscalers and any mix of slow
-answers, slow error statuses and requests that never answer; the forecasting service and the metrics backend each have
-their own allowance, and requests for the [recorded demand](#evidence-from-the-recorded-demand) have a third, so together
-they are bounded by three times that. The autoscaler's own allowance and the reserve keep an autoscaler whose requests hang
+A request's deadline is the smaller of the autoscaler's own allowance and its worker's share of the fleet allowance: what
+is left of that, divided among the workers that are not waiting already. It is booked before the request is sent, and
+what the request did not need is given back. All requests to one service together therefore wait, in any
+window of `T` seconds, at most `5 s + T/6` for each worker: 10 s of its 30 in a 30-second round that starts with a full
+allowance, and 5 s per 30 seconds for as long as the service stays slow or silent (plus at most each worker's overrun of
+one deadline, which is charged and repaid before the next request is sent). This holds for any number of autoscalers and any
+mix of slow answers, slow error statuses and requests that never answer; the forecasting service and the metrics backend
+each have their own allowance, and requests for the [recorded demand](#evidence-from-the-recorded-demand) have a third,
+so together they are bounded by three times that. The autoscaler's own allowance and the reserve keep an autoscaler whose requests hang
 from taking the fleet allowance in every round: it can take all of it once, and then leaves a part to the others. A
 request that hung and now needs at most 4 s comes back by itself. One that needs longer may not: make a slow query
 cheaper, for example with a recording rule. Otherwise recovery needs nothing special: quick answers cost little, the
@@ -357,16 +362,17 @@ it is neither cached nor used.
   a NetworkPolicy that does not allow the store (chart value `networkPolicy.prometheus`: the store's pods and their own
   port, which can differ from the Service's).
 
-**What these figures are, and are not.** They are a declared policy, fixed in this version. They are sized for about
-20 autoscalers on one operator (20 answers of 0.25 s are one round's refill); that is a sizing assumption, not a
-supported limit and not a cadence guarantee. With more autoscalers, or with answers slower than that, some requests of
-a round are not sent: the bound is kept at the price of forecasts (reactive decisions) or measurements (holds) for
-those autoscalers in that round. The bound covers these two services only. A reconcile also waits for the Kubernetes
-API, bounded per reconcile and not across the fleet: reading the autoscaler itself past the operator's cache (5 s, with
-`behavior.centralForecast`), reading the target itself when it is an Argo Rollout, its ReplicaSets and its pods (3 s
-each), the coexistence check (10 s), the identity guard before a write (5 s), the scale write (10 s) and every status
-update (10 s each). A slow API server
-therefore still delays a round by up to those figures per autoscaler.
+**What these figures are, and are not.** They are a declared policy, fixed in this version, and no cadence guarantee. The
+Helm guide says [how many autoscalers](helm.md#how-many-autoscalers) one installation served in a measurement. With more
+of them, or with slower answers, some requests of a round are not sent: the bound is kept at the price of forecasts
+(reactive decisions) or measurements (holds) for those autoscalers in that round. More workers help when the metrics
+store is slow. They do not make the forecasting service faster, which computes one forecast after the other.
+
+The bound covers these two services only. A reconcile also waits for the Kubernetes API, bounded per reconcile and not
+across the fleet: reading the autoscaler itself past the operator's cache (5 s, with `behavior.centralForecast`), reading
+the target itself when it is an Argo Rollout, its ReplicaSets and its pods (3 s each), the coexistence check (10 s), the
+identity guard before a write (5 s), the scale write (10 s) and every status update (10 s each). A slow API server
+therefore holds up as many autoscalers at a time as there are workers, each by up to those figures.
 
 **Compatibility.** The 5-second request deadline replaces a 120-second client timeout for the forecasting service
 (both engines) and a 10-second one for the metrics query. A forecast, also a valid one, that takes longer than its
@@ -940,7 +946,7 @@ The chart sets these for you. They hold for the services of both engines, except
 | `PROMETHEUS_AUTH_DIR` / `PROMETHEUS_CA_FILE` / `PROMETHEUS_HEADERS` | unset | Access to the metrics store, with the same rules and messages as for the operator above; also for the trainer. Redirects are never followed. |
 | `MODEL_DIR` | `/app/models/trained` | Engine `legacyLstm`: model store (artifacts `lstm_<key>.pkl` + `.meta.json`). |
 | `COLD_START_CRONJOB` | unset | Engine `legacyLstm`: without any compatible model at startup, create one Job from this CronJob. Unset = never (a local run or a test cannot create Jobs). |
-| `FORECAST_ADMISSION` | `4` | Concurrent forecast jobs; beyond that the service answers 503. |
+| `FORECAST_ADMISSION` | `16` | Concurrent forecast jobs; beyond that the service answers 503. The chart sets two for each of the operator's workers, at least 8: a request that the operator has given up holds its place until it ends. |
 | `FORECAST_INFERENCE_SLOTS` | `2` | Engine `legacyLstm`: concurrent inferences. |
 | `FORECASTER_AUTH` | `off` | `tokenreview`: every path except `/health`, `/ready` and open `/metrics` needs exactly one `Authorization: Bearer` token that TokenReview authenticates for `FORECASTER_AUTH_AUDIENCE` (default `predictive-autoscaler-forecaster`) and whose user is in `FORECASTER_AUTH_SUBJECTS` (comma-separated `system:serviceaccount:<ns>:<sa>`; required). This includes API docs, path variants and future endpoints. The token is checked before the body is read; the body is capped at 1 MiB. Answers: 401 Unauthenticated, 403 Forbidden, 503 AuthUnavailable (TokenReview cannot judge: never an open door), 500 TLSRequired (the request did not arrive over TLS). Positive results are cached for at most 60 s and never past the token's expiry, so a revocation takes effect within 60 s. The service needs `create` on `tokenreviews`. Unsafe settings stop the service at startup. |
 | `FORECASTER_TLS_CERT` / `FORECASTER_TLS_KEY` | unset | Serve HTTPS (port 8443, `FORECASTER_PORT`). Required with `FORECASTER_AUTH=tokenreview`. When the files change (a renewal), the service restarts itself to load them (checked every 60 s). |
@@ -983,10 +989,12 @@ before, until its next turn. The service's log names the day and the reason.
 
 **There is no forecast until every day was read once.** Decisions are reactive meanwhile, and `PredictionReady=False`
 (`DataUnavailable`) says how far it is: "the history is being loaded from the metrics store: 6 of 15 days so far". The
-operator gets this answer after half a second. The service goes on reading for up to 20 seconds, and the next request
-goes on with the missing days. It loads four histories at a time; for the others the message says that theirs is loaded
-after those. If the number does not grow, the message says why the last attempt failed. After an attempt that got not one
-day the store has 15 times as long to rest: five minutes after 20 seconds, and also after a query that it refused.
+operator gets this answer after at most half a second, and the service goes on by itself. It loads four histories at a
+time, in the order in which they were asked for; for the others the message says how many are before theirs. After 20
+seconds one attempt ends, and the next request goes on with the missing days. If the number does not grow, the message
+says why the last attempt failed. After an attempt that got not one day, that history is not asked for again for 15 times
+as long as the attempt took: five minutes from the beginning of one that took 20 seconds. The same holds after a query
+that the store refused.
 
 **Expensive queries.** The store evaluates the query once for every step, so a day at a 60-second step costs 1,440
 evaluations. Two limits follow:
@@ -1021,5 +1029,6 @@ its restart. A changed query also starts the evidence for forecasts again.
 |---|---|---|
 | `--leader-elect` | `true` | Only the instance holding the Lease `predictive-autoscaler.autoscaling.devkuban.com` reconciles (the legacy operator's Lease was `predictive-autoscaler-leader`, so the two do not block each other during a migration). Installations whose watched namespaces overlap must share the Lease namespace. Set `false` only for a single local run. |
 | `--leader-election-namespace` | the pod's namespace | Namespace of the Lease; required when running outside a cluster with leader election on. |
+| `OPERATOR_WORKERS` (environment) | `8` | How many autoscalers are decided at the same time, 1 to 16 (chart: `operator.workers`). With anything else the operator does not start. |
 | `--metrics-bind-address` | `:8080` | Prometheus metrics (plain HTTP). |
 | `--health-probe-bind-address` | `:8081` | `/healthz` and `/readyz`. `/healthz` fails when one decision has not ended for five minutes, and the kubelet restarts the container; every request in a decision has a deadline of seconds, so that is a fault. |

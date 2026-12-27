@@ -44,6 +44,16 @@ var (
 		[]string{"application", "namespace"},
 	)
 
+	// decisionRequestsTotal counts the requests that the wait allowances account (forecast_wait.go). It is about the operator, not
+	// about one autoscaler: whose request is not sent depends on the order of the queue.
+	decisionRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "predictive_autoscaler_decision_requests_total",
+			Help: "Requests of the operator for its decisions, by request (rate: from the metrics store; forecast and recorded_demand: from the forecasting service) and outcome: answered, failed, timeout, or not_sent because the time set aside for answers was used up",
+		},
+		[]string{"request", "outcome"},
+	)
+
 	overestimateOverridesTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "predictive_autoscaler_overestimate_overrides_total",
@@ -269,6 +279,12 @@ func forgetConditionMetrics(ns, name string) {
 func init() {
 	metrics.Registry.MustRegister(forecastRpmGauge, forecastTargetTsGauge, forecastIssuedTsGauge, forecastStepMinutesGauge, modelTrainedTsGauge, modelTrainingCutoffTsGauge, modelInfoGauge, scaleEventsTotal, desiredReplicasGauge, conditionGauge, forecastingEnabledGauge)
 	metrics.Registry.MustRegister(predictiveExtraReplicasGauge, predictiveCappedGauge, predictionGateGauge)
+	metrics.Registry.MustRegister(decisionRequestsTotal)
+	for _, request := range []string{"rate", "forecast", "recorded_demand"} { // from the start, so that the first one counts as an increase
+		for _, outcome := range []string{"answered", "failed", "timeout", "not_sent"} {
+			decisionRequestsTotal.WithLabelValues(request, outcome)
+		}
+	}
 	metrics.Registry.MustRegister(
 		predictedReplicasGauge,
 		actualNeededReplicasGauge,

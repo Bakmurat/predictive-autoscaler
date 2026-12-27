@@ -170,7 +170,7 @@ func envHarnessOn(t *testing.T, cfg *rest.Config, mode string) *envFixture {
 		t.Fatal(err)
 	}
 	r := &PredictiveAutoscalerReconciler{Client: c, Scheme: s, Log: logr.Discard(), APIReader: c,
-		Discovery: RESTDiscovery{Client: dc.RESTClient()}, predictionCache: map[string]*cachedPrediction{}}
+		Discovery: RESTDiscovery{Client: dc.RESTClient()}}
 	return &envFixture{r: r, c: c, req: ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "web"}}, path: path}
 }
 

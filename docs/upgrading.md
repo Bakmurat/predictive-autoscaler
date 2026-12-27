@@ -50,6 +50,28 @@ The steps are always the same:
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
 
+## Several autoscalers at the same time (the CRD stays the same)
+
+The operator decided for one autoscaler after the other, and all of them shared a short time for the answers of the metrics store
+and of the forecasting service. With many autoscalers, or a slow store, some were not asked for: they held their count, or decided
+without a forecast. Now eight are decided at the same time (`operator.workers`), and eight times as much time is set aside for the
+answers. Fewer requests are left out, and with a very slow store some still are. How a count is decided stays the same.
+
+- **Your metrics store** gets more queries at the same time: up to eight from the operator, where it was one, and usually as many from
+  the forecasting service. While recorded days are loaded that is four more, and one for a day that is read again; at most it is 21,
+  where it was five. Prometheus runs 20 at the same time by default and lets the others wait.
+- **Your API server** gets the requests of eight decisions at the same time.
+- **After a start of the forecasting service** the recorded days of all autoscalers are read in the background, four at a time.
+  Before, each waited for a request of its own, and a request for another autoscaler could be refused meanwhile ("the service is at
+  capacity").
+- **A new alert**, `PredictiveAutoscalerRequestsUnanswered`, says when more than one of twenty requests is left out or gets no
+  answer in time. It comes with the chart's other alerts, if you have them.
+- **A missing rate is asked for once more**, 15 seconds after the decision that held the count for want of it, and once in an
+  interval. Until now the count was held until the next interval.
+- **To have what you had**, set `operator.workers: 1`.
+
+[How many autoscalers](helm.md#how-many-autoscalers) one installation serves was measured with this version.
+
 ## An Argo Rollout as the target (CRD revision 12)
 
 An autoscaler can now name its target in `spec.scaleTargetRef`, as an HPA does: a Deployment, or
@@ -133,7 +155,7 @@ that.
    - In `my-values.yaml`, name its image (`images.statisticalForecaster`) and remove `training.targets`. What you set
      for the older service's volume and resources does not count for this one. Without a default storage class in your
      cluster, set `forecaster.statistical.persistence.storageClass`. For more than eight autoscalers, raise
-     `forecaster.statistical.maxAutoscalers` ([with its resources](helm.md#the-statistical-forecaster)).
+     `forecaster.statistical.maxAutoscalers` ([what to raise with it](helm.md#how-many-autoscalers)).
    - [Predictive scaling](predictive-scaling.md) says what an autoscaler needs for a forecast that may act. Add that
      after the upgrade, for the old CRD refuses it. Write `updateIntervalSeconds: 60` in the same change: the old CRD has
      stored 300 there, and with that the API server refuses `behavior.centralForecast`.

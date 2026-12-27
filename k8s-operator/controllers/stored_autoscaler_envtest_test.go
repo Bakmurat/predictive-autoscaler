@@ -158,7 +158,7 @@ func TestEnvtestAutoscalersStoredUnderTheOldCRD(t *testing.T) {
 	stub.history = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) } // no replay
 	f.r.Clock = func() time.Time { return v2Origin.Add(10 * time.Second) }
 	reconcileOnce(t, f.r, f.req)
-	f.r.central[f.req.NamespacedName.String()].know(f.r.now(), goodDays(f.r.now(), 600, 60000))
+	f.r.of(f.req.NamespacedName.String()).central.know(f.r.now(), goodDays(f.r.now(), 600, 60000))
 	evidence("under the old CRD", f.r)
 
 	// An operator that is running, as its cache sees the objects.
@@ -264,7 +264,7 @@ func TestEnvtestAutoscalersStoredUnderTheOldCRD(t *testing.T) {
 	}
 	// The operator that starts now goes on with the evidence, and still does not use the forecast.
 	evidence("under the new CRD", &PredictiveAutoscalerReconciler{Client: f.c, Scheme: f.r.Scheme, Log: f.r.Log, APIReader: f.c,
-		Discovery: f.r.Discovery, predictionCache: map[string]*cachedPrediction{}})
+		Discovery: f.r.Discovery})
 
 	// The deployment tool's next run does not take the 300 s away; a value does, and a central forecast needs it.
 	update := func(name string) interface{} {

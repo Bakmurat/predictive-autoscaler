@@ -86,7 +86,7 @@ func rpmGaugeReconciler(t *testing.T) (*PredictiveAutoscalerReconciler, *autosca
 	d := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: a.Namespace, UID: types.UID("uid-" + name)},
 		Spec: appsv1.DeploymentSpec{Replicas: &replicas}}
 	client := withReadyPods(fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(a).WithObjects(a, d).Build())
-	r := &PredictiveAutoscalerReconciler{Client: client, Scheme: scheme, Log: logr.Discard(), predictionCache: map[string]*cachedPrediction{}}
+	r := &PredictiveAutoscalerReconciler{Client: client, Scheme: scheme, Log: logr.Discard()}
 	vm := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"5"]}]}}`) // 5 req/s = 300 req/min
 	}))
@@ -136,7 +136,8 @@ func setReadyPods(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Requ
 
 func runRPMReconcile(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request, logPath string) decisionRecord {
 	t.Helper()
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	m := r.of(req.NamespacedName.String())
+	m.lastReconcile, m.retryAt = time.Time{}, time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +188,7 @@ func TestReconcileRPMGaugeUsesSelectedWindow(t *testing.T) {
 				t.Fatal(err)
 			}
 			now := time.Now()
-			r.predictionCache[req.NamespacedName.String()] = &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: now, response: &MLPredictionResponse{
+			r.of(req.NamespacedName.String()).prediction = &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: now, response: &MLPredictionResponse{
 				Predictions: tc.pred, Confidence: 0.9, anchorAt: now.Add(-tc.age), issuedAt: now,
 			}}
 			d := runRPMReconcile(t, r, req, path)
@@ -212,7 +213,7 @@ func TestReconcileRPMGaugeRemovesUnusedForecast(t *testing.T) {
 			cached := &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: now, response: &MLPredictionResponse{
 				Predictions: []float64{600, 600, 600, 600, 600, 600}, Confidence: 0.9, anchorAt: now.Add(-time.Minute), issuedAt: now,
 			}}
-			r.predictionCache[req.NamespacedName.String()] = cached
+			r.of(req.NamespacedName.String()).prediction = cached
 			runRPMReconcile(t, r, req, path)
 			if value, present := observedPredictedRPM(t, a.Name, a.Namespace); !present || value != 600 {
 				t.Fatalf("precondition metric=%v present=%v", value, present)

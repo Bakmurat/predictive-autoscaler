@@ -49,7 +49,8 @@ in Recommend mode: they publish recommendations and change nothing until `spec.m
 | `networkPolicy.kubeAPI` | any address, on ports 443 and 6443 | Your API server listens on another port, or you want to allow its addresses only ([network policies](#network-policies)). |
 | `forecaster.tls.source` | `selfSigned` | You use Argo CD ([certificates](#authentication-between-the-operator-and-the-forecasting-service)). |
 | `operator.useCentralForecast` | `false` | Forecasts may act, where an autoscaler asks for it. |
-| `forecaster.statistical.maxAutoscalers` | `8` | You have more autoscalers ([with its resources](#the-statistical-forecaster)). |
+| `forecaster.statistical.maxAutoscalers` | `8` | You have more autoscalers ([what to raise with it](#how-many-autoscalers)). |
+| `operator.workers` | `8` | Your metrics store takes long to answer ([how many autoscalers](#how-many-autoscalers)). |
 
 The older forecasting engine, which trains a neural network, needs other values: [legacy-engine.md](legacy-engine.md).
 
@@ -264,7 +265,7 @@ operator:
   The pods that the last forecasts asked for stay for five minutes and then go step by step. Beyond that, losing the
   forecaster adds no hold of its own, and only a bounded wait: a refused connection costs nothing, and whatever else the
   forecaster does (accept requests without answering, drop packets, answer slowly), all forecast requests of all
-  autoscalers together wait at most 5 s plus one sixth of the elapsed time, 10 s in a 30-second round
+  autoscalers together wait at most 5 s plus one sixth of the elapsed time for each of the operator's workers
   ([configuration.md](configuration.md#waiting-for-the-forecasting-service-and-the-metrics-backend)). Missing telemetry
   triggers the existing telemetry hold (user guide, [section 7](user-guide.md#7-get-forecasts)). Upgrade outside your
   peak if you rely on the forecast's lead time.
@@ -338,6 +339,59 @@ request history is in your metrics store, and the evidence for the central forec
 The older engine keeps its models on another volume, shared with its trainer
 ([what that volume needs](legacy-engine.md#7-the-model-volume)).
 
+## How many autoscalers
+
+One installation forecasts for up to 64 autoscalers. The defaults are for 8. For more, set these together:
+
+| For | `forecaster.statistical.maxAutoscalers` | `forecaster.statistical.stateQuota` | `forecaster.statistical.persistence.size` |
+|---|---|---|---|
+| up to 8 | `8` (default) | `1536Mi` (default) | `2Gi` (default) |
+| up to 20 | `20` | `1536Mi` | `2Gi` |
+| up to 64 | `64` | `6Gi` | `8Gi` |
+
+The CPU and memory of the chart's defaults are enough for all three. On a busy node the forecasting service may get no more than the
+250m CPU that it requests. Then 64 autoscalers wait about six minutes for their forecasts after a start of the service, and no longer
+than others from then on. An autoscaler without a forecast needs none of this: the one that is one too many goes on with the reactive
+rule, and its status says `AutoscalerLimitReached`.
+
+**What grows with the number** is the journal of the forecasting service. For each autoscaler with one decision a minute it is about
+65 MB after a week, and stays there: that is how long most of it is kept. The volume cannot shrink again, and not every storage class
+can enlarge it.
+
+**What limits an installation** is waiting. All autoscalers with the same interval are decided at the start of the same minute, and
+each decision asks the metrics store and the forecasting service. When their answers take longer than the
+[time that is set aside for them](configuration.md#waiting-for-the-forecasting-service-and-the-metrics-backend), some decisions are
+made without: a count is held when the measured rate is missing, and the reactive rule decides when the forecast is. The alert
+`PredictiveAutoscalerRequestsUnanswered` says so, and the status of the autoscaler too (`TelemetryAvailable`, `PredictionReady`): "the
+wait allowance is used up" or "did not answer within". When the rate is missing the operator asks once more after 15 seconds, so a
+store that stands still for a moment costs these and not the whole minute.
+
+- **The measured rate is missing: the metrics store is slow.** Raise `operator.workers`, up to 16: so many autoscalers are decided at
+  the same time, and as much more time is set aside. Or make the query cheaper with a recording rule.
+- **The forecast is missing.** Look at the processor time of the forecasting service. If it uses all of its limit, it is behind: it
+  computes one forecast after the other, and more workers only make that worse. Raise its limit. If it uses little, it waits for the
+  metrics store, which it asks before each forecast: then more workers help here, too.
+
+Measured with this version on one computer: the operator and the forecasting service with the limits of the chart, a journal of
+seven days, and a stand-in for the metrics store that answers after a fixed time. 12 minutes, with a new wave for each autoscaler
+every 40 minutes. This says how the two keep up, and nothing about your cluster.
+
+| Autoscalers | The store answers after | Decisions with the measured rate | Decisions with a forecast | Operator | Forecasting service |
+|---|---|---|---|---|---|
+| 8 | 20 ms | 100 % | 100 % | 4m CPU, 43 MiB | 4m CPU, 134 MiB |
+| 8 | 250 ms | 100 % | 100 % | 4m CPU, 44 MiB | 4m CPU, 133 MiB |
+| 20 | 20 ms | 100 % | 100 % | 12m CPU, 50 MiB | 9m CPU, 141 MiB |
+| 20 | 250 ms | 100 % | 100 % | 12m CPU, 48 MiB | 9m CPU, 140 MiB |
+| 64 | 20 ms | 100 % | 100 % | 72m CPU, 73 MiB | 27m CPU, 172 MiB |
+| 64 | 250 ms | 100 % | 100 % | 69m CPU, 73 MiB | 24m CPU, 166 MiB |
+
+After a start of the forecasting service the recorded days of all autoscalers are read again, four autoscalers at a time. With 64
+and a store that needs a quarter of a second 58 had a forecast in the first minute, and all of them in the second. A first
+installation takes some minutes longer, because every autoscaler's days then go into the journal.
+
+**More than 64?** Install the chart a second time, with another release name and in another namespace, and give each installation
+its own namespaces in `operator.watchNamespaces`. They share the CRD.
+
 ## The statistical forecaster
 
 This is the forecasting service that the chart installs by default (`forecaster.engine: statistical`; forecast contract
@@ -364,10 +418,10 @@ without TensorFlow, Keras, CUDA, pandas or scikit-learn, and started as `python 
   holds the fit artifacts, and a journal that fills the volume fails); with an `existingClaim` the chart cannot see
   the capacity, so keep the quota at or below 80 % of that claim's capacity yourself. A write that would exceed the
   quota first lets retention free what it may (expired windows and samples); nothing still in retention is deleted to
-  make room. After an ordinary restart the service answers at once. After a crash it reads the whole journal first: about
-  five minutes for 64 autoscalers and a volume with 3000 reads a second. The startup probe gives it an hour; the
-  autoscalers are reactive meanwhile. What is kept of an autoscaler that you delete goes by itself, the last of it after 28
-  days.
+  make room. After an ordinary restart the service answers at once. After a crash it checks the whole journal first. With
+  64 autoscalers, 3.5 GB of journal and an SSD all of them had a forecast again in the fourth minute; a slower volume
+  takes longer. The startup probe gives it an hour; the autoscalers are reactive meanwhile. What is kept of an
+  autoscaler that you delete goes by itself, the last of it after 28 days.
 - **Journal failures and recovery:** when the journal cannot be written or trusted (the quota or the volume is full,
   an I/O error, a record that fails its checksum), nothing is issued: `/v2/predict` answers 503 `StateUnavailable`,
   `/ready` answers 503 with the reason, and the autoscalers are reactive meanwhile. The service then recovers in place,
@@ -412,8 +466,8 @@ without TensorFlow, Keras, CUDA, pandas or scikit-learn, and started as `python 
   repairs neither a full nor a corrupt volume and would only loop. Young history or untrusted models do not make the
   service unready.
 - **Autoscaler limit:** the service registers at most `forecaster.statistical.maxAutoscalers` autoscalers
-  (namespace/name) at once, 8 by default (1 to 64); its resources and `stateQuota` are sized for 8, so raise them
-  together. A request for one more is refused with HTTP 503, error `AutoscalerLimitReached`: that autoscaler stays
+  (namespace/name) at once, 8 by default (1 to 64; [what to raise with it](#how-many-autoscalers)). A request for one more is
+  refused with HTTP 503, error `AutoscalerLimitReached`: that autoscaler stays
   reactive (`PredictionReady=False`, reason `AutoscalerLimitReached`, with the error in the condition's message),
   and the others are served as before. It lasts while every registration is in use: raise the limit or free a registration (see below for when one is released). A registration is released, and its metric series removed, only when
   - the Kubernetes API answers a definite 404 for the autoscaler (it was deleted): on a request for it, or when the
@@ -618,6 +672,7 @@ installation's metrics (its `job` and `pa_install_namespace`), and every alert c
 | `PredictiveAutoscalerModelStale` | `forecaster.engine: legacyLstm`: forecasts in the last hour came from a model whose training cutoff is older than `modelStaleHours` (26) | 15m | warning |
 | `PredictiveAutoscalerNotDeciding` | the operator is scraped, but its last decision for the autoscaler (`predictive_autoscaler_last_decision_timestamp_seconds`) is older than `decisionStaleMinutes` 10, or lies in the future because its clock was changed. Never while `Ready` is False. With `spec.prediction.updateIntervalSeconds` above 600, raise the value | 2m | critical |
 | `PredictiveAutoscalerOperatorDown` | no operator scrape target is up (down or missing); a healthy scrape does not prove reconciles succeed, which `NotReady` covers | `absentFor` 10m | critical |
+| `PredictiveAutoscalerRequestsUnanswered` | more than 5 % of the operator's requests of one kind in the last ten minutes, and at least three, got no answer in time, or were not sent because the time set aside for answers was used up (`predictive_autoscaler_decision_requests_total`, outcomes `timeout` and `not_sent`); of the requests for the recorded demand, which are seldom, none was answered in three hours ([what to do](#how-many-autoscalers)) | `unansweredFor` 15m | warning |
 | `PredictiveAutoscalerForecasterDown` | no forecaster scrape target is up | `absentFor` 10m | warning |
 | `PredictiveAutoscalerForecastJournalUnhealthy` | the statistical forecaster's journal has been unhealthy (`predictive_autoscaler_forecaster_journal_unhealthy_since_seconds` present) although the service retries by itself; never with `forecaster.engine: legacyLstm` | `journalFor` 15m | warning |
 

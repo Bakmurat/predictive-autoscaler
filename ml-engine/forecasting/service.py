@@ -3,7 +3,8 @@
 For a request at decision origin t (all under one journal; nothing is wired to the operator before C2.7):
   1. bind the request to the live autoscaler (forecasting.contracts.bind_request: identity, settings hash, origin);
   2. bring the signal's finalized RPS history up to date (forecasting.history.RollingHistory, kept in memory per
-     registration: a small query in a normal minute; no request waits for the days that maintain() reads again) and
+     registration: a small query in a normal minute; no request waits for the days that maintain() reads again, and for
+     the first read of all days only half a second: FirstReads) and
      record what is new in the journal (first receipts);
   3. close the issued windows that have settled (forecasting.maturation, the fixed truth deadline);
   4. fold new issuances and outcomes into the epoch's state exactly once: per model, its calibration
@@ -113,7 +114,7 @@ from forecasting.artifacts import ArtifactRefused, ArtifactStore, Binding, encod
 from forecasting.clock import ReceiptClock
 from forecasting.contracts import FAMILY_MODELS, FORECAST_CONTRACT, UNIT, BoundRequest, ContractRefused, V2Response, \
     bind_request, canonical_json, check_response, format_ms, sha256_hex, validated_profile
-from forecasting.history import HistoryRefused, HistoryUnavailable, RollingHistory, RpsGrid, watermark
+from forecasting.history import FirstReads, HistoryRefused, HistoryUnavailable, RollingHistory, RpsGrid, watermark
 from forecasting.maturation import candidate, issued_outcome
 from forecasting.metrics import ForecastMetrics, RegistryFull, ServiceMetrics, Snapshot, UidConflict, model_samples
 from forecasting.qualification_metrics import QualificationMetrics
@@ -137,6 +138,8 @@ RECOVERY_BACKOFF_SECONDS = (5, 15, 60, 300, 900)   # a failed journal: the wait 
 RECOVERY_SLOW_SECONDS = 1800        # ... and between the attempts after those (a permanent failure, still retried)
 RECOVERY_STABLE_SECONDS = 3600      # healthy this long after a recovery: the next failure starts the schedule again
 CLOSE_WAIT_SECONDS = 30             # close() waits this long for a maintenance pass in flight before it closes anyway
+NEWEST_SECONDS = 4.5                # the longest a request waits for the newest points: nobody hears its answer after five
+#                                     seconds (the operator's own limit), and until then it holds one of the service's places
 
 logger = logging.getLogger("forecasting.service")
 
@@ -239,6 +242,7 @@ class ForecastService:
         self._recorded: Dict[Tuple[str, str], Tuple[str, Series]] = {}  # (namespace, autoscaler) -> what _record compared last
         self._histories: Dict[Tuple[str, str], RollingHistory] = {}     # (namespace, autoscaler) -> its kept history
         self._histories_lock = threading.Lock()         # guards the dict only: never held while a store is asked
+        self._first_reads = FirstReads()
         self._sweep_lock = threading.Lock()             # one check of a full registry at a time
         self._swept_ms: Optional[int] = None            # when the last one started
         self._sweep_after: Optional[Tuple[str, str]] = None   # the last (namespace, autoscaler) a check looked up
@@ -300,6 +304,7 @@ class ForecastService:
         a worker thread that cancelling its caller does not stop) is waited for, and only then are the fit worker and
         the journal closed. A closed service never opens its journal again."""
         self._closing.set()
+        self._first_reads.close()
         waited = self._recovery_lock.acquire(timeout=CLOSE_WAIT_SECONDS)
         try:
             if not waited:
@@ -450,11 +455,12 @@ class ForecastService:
         if bound.lead is None:
             raise ServiceError(503, "LeadInsufficient", bound.lead_problem)
         s = bound.settings
+        history = self._history(bound, token)
+        # The overlap: a sample of a window's first target counts until the window's end + settlement + grace.
+        read = dict(now=now_ms / 1000, overlap_s=bound.lead.lead_seconds + s.outcome_grace_seconds, receipt_ms=self.clock.now_ms)
         try:
-            # The overlap: a sample of a window's first target counts until the window's end + settlement + grace.
-            grid = self._history(bound, token).read(
-                now=now_ms / 1000, overlap_s=bound.lead.lead_seconds + s.outcome_grace_seconds,
-                receipt_ms=self.clock.now_ms)
+            self._first_reads.wait_for(history, **read)
+            grid = history.read(**read, deadline_s=NEWEST_SECONDS)
         except (HistoryRefused, HistoryUnavailable) as e:
             raise _no_history(e) from e
         if not grid.is_fresh(self.clock.now_ms() / 1000, s.settlement_seconds):
@@ -982,7 +988,10 @@ class ForecastService:
                                     fetch=self.fetch)
             kept = self._histories.get(name)
             if kept is None or kept.key != wanted.key:
-                kept = self._histories[name] = wanted
+                self._histories[name] = wanted
+                if kept is not None:
+                    self._first_reads.drop(kept)
+                return wanted
             return kept
 
     def loading(self, body) -> Optional[ServiceError]:
@@ -991,19 +1000,15 @@ class ForecastService:
         if not isinstance(body, dict):
             return None
         with self._histories_lock:
-            kept = dict(self._histories)
-        history = kept.get((str(body.get("namespace")), str(body.get("autoscaler_name"))))
-        if history is not None:
-            e = history.loading()
-        elif others := sum(h.loading() is not None for h in kept.values()):
-            e = HistoryUnavailable(f"the history is loaded after those of other autoscalers ({others})")
-        else:
-            e = None
+            history = self._histories.get((str(body.get("namespace")), str(body.get("autoscaler_name"))))
+        e = (history.loading() if history else None) or self._first_reads.waiting(history)
         return None if e is None else _no_history(e)
 
     def _forget(self, namespace: str, autoscaler: str) -> None:
         with self._histories_lock:
-            self._histories.pop((namespace, autoscaler), None)
+            history = self._histories.pop((namespace, autoscaler), None)
+        if history is not None:
+            self._first_reads.drop(history)
         with self._lock:
             self._uppers.pop((namespace, autoscaler), None)
             self._costs.pop((namespace, autoscaler), None)

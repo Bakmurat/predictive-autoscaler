@@ -122,6 +122,12 @@
         "replicas": {"type": "integer", "minimum": 1},
         "watchNamespaces": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}},
         "useCentralForecast": {"type": "boolean"},
+        "workers": {
+          "type": "integer",
+          "description": "How many autoscalers the operator decides at the same time; the forecasting service gets two places for requests for each (at least 8).",
+          "minimum": 1,
+          "maximum": 16
+        },
         "rbac": {
           "type": "object",
           "additionalProperties": false,
@@ -194,7 +200,7 @@
               }
             },
             "stateQuota": {"type": "string", "pattern": "^[0-9]+(Mi|Gi)$"},
-            "maxAutoscalers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Autoscalers the statistical forecaster registers at once; one more is refused (503 AutoscalerLimitReached). Resources and stateQuota are sized for 8."},
+            "maxAutoscalers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Autoscalers the statistical forecaster registers at once; one more is refused (503 AutoscalerLimitReached). More than 20 need a larger stateQuota and persistence.size (docs/helm.md)."},
             "autoscalerIdleReleaseHours": {"type": "integer", "minimum": 0, "maximum": 8760, "description": "A registration without a request for this many hours is released (its journal evidence is kept); 0: never."},
             "labQualification": {
               "type": "object",
@@ -329,7 +335,7 @@
           "prometheusRule": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}}},
           "vmRule": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}}},
           "labels": {"type": "object", "additionalProperties": {"type": "string"}},
-          "notReadyFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "telemetryFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "forecastFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "conflictFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "notScalingFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "scaleOutBlockedFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "atMaximumFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "absentFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "journalFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"},
+          "notReadyFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "telemetryFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "forecastFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "conflictFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "notScalingFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "scaleOutBlockedFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "atMaximumFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "absentFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "journalFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "unansweredFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"},
           "modelStaleHours": {"type": "integer", "minimum": 1}, "decisionStaleMinutes": {"type": "integer", "minimum": 1}}}
       }
     },

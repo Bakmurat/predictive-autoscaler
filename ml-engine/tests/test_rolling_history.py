@@ -3,6 +3,7 @@ over gaps, late samples, backfills, outages, pauses, refusals and concurrent req
 it. The fake store answers what it holds at the wall time it is asked, and records every query."""
 
 import collections
+import contextlib
 import hashlib
 import json
 import os
@@ -10,6 +11,7 @@ import random
 import sys
 import threading
 import time
+import types
 import urllib.parse
 
 import numpy as np
@@ -696,6 +698,31 @@ def test_a_clock_that_steps_back_starts_again():
     assert len(store.queries) == asked + 1                               # and it started again only once
 
 
+@pytest.mark.parametrize("seed", range(4))
+def test_it_knows_beforehand_whether_a_read_needs_whole_days(seed):
+    """there() decides who reads: a first read is not for a request to do, and nobody waits for one that is not needed."""
+    rng, store, seen = random.Random(300 + seed), Store(), []
+    history, now = rolling(store), T0
+    load, loaded = history._load, []
+    history._load = lambda *a: loaded.append(None) or loaded.append(load(*a)) or loaded[-1]
+    for _ in range(300):
+        there, down = history.there(now), rng.random() < 0.1
+        assert history.there(now) == there
+        loaded.clear()
+        store.fail = (lambda lo, hi: throw(TransportFailure("down")) if rng.random() < 0.5 else None) if down else None
+        try:
+            read(history, store, now)
+        except HistoryUnavailable:                                       # in the first read (None: it has not returned), or in the tail
+            pass
+        assert there == (loaded[-1] == 0)
+        seen.append(there)
+        x = rng.random()
+        now += DT if x < 0.5 else rng.randrange(DT, 3 * 3600) if x < 0.6 else rng.randrange(20 * 3600, 30 * 3600) if x < 0.8 else \
+            -rng.randrange(1, 200)
+    assert 40 < sum(seen) < 260
+    assert not rolling(store).there(T0)
+
+
 # --- two requests at the same time ----------------------------------------------------------------------------------
 
 def in_threads(*work):
@@ -952,10 +979,8 @@ def test_while_the_history_is_loaded_the_answer_says_how_far_it_is(tmp_path):
     assert "2 of 3 days so far" in e.message and "exceeded its 4 s deadline" in e.message
     assert [f"{i} of 3 days so far" in seen[i].message for i in range(3)] == [True] * 3
     assert svc.store.issuances() == []
-    again, other = (svc.loading(dict(t.body(t.T0), autoscaler_name=name)) for name in ("web-pa", "another-pa"))
+    again = svc.loading(t.body(t.T0))
     assert (again.status, again.reason, again.message) == (e.status, e.reason, e.message)
-    assert (other.status, other.reason) == (503, "DataUnavailable")
-    assert "after those of other autoscalers (1)" in other.message
     prom.queries.clear()
     r = c.response_from_wire(t.ask(svc, clock, t.T0 + 2 * t.DT))         # a decision later: the last day and the tail
     assert len(prom.queries) == 2 and r.point_rps == tuple(t.rps(ts - DAY) for ts in r.target_timestamps)
@@ -964,9 +989,9 @@ def test_while_the_history_is_loaded_the_answer_says_how_far_it_is(tmp_path):
 
 
 def test_over_http_a_slow_first_read_is_reported_and_found_done_later(tmp_path, monkeypatch):
-    """The app, the service and the reader together, on both routes: each request hears the progress in time, the first one
-    goes on reading, the second one waits for it, and nothing is read twice."""
-    monkeypatch.setattr(statistical, "LOADING_ANSWER_SECONDS", 0.1)
+    """The app, the service and the reader together, on both routes: each request hears the progress in time, the reading
+    goes on, and nothing is read twice."""
+    monkeypatch.setattr(h.FirstReads, "ANSWER_SECONDS", 0.1)
     go, prom = threading.Event(), Prom()
     prom.on_fetch = lambda: len(prom.queries) == 2 and go.wait(20)       # the second day takes long
     svc, clock = t.make(tmp_path, backend=prom)
@@ -987,23 +1012,235 @@ def test_over_http_a_slow_first_read_is_reported_and_found_done_later(tmp_path, 
         assert len(prom.queries) == 3 and len(svc.store.issuances()) == 1
 
 
-def test_eight_autoscalers_that_load_at_once_all_hear_it_in_the_five_seconds_they_share(tmp_path):
-    """After an upgrade every history is read again. The operator asks one autoscaler after the other, and all of them
-    may wait 5 s together. Four of them take the slots; the others must not hear only that the service is at capacity."""
-    go, prom, cluster = threading.Event(), Prom(), Cluster({f"pa-{i}": f"uid-{i}" for i in range(8)})
+def test_twenty_autoscalers_that_load_at_once_all_hear_it_and_then_have_their_history(tmp_path):
+    """After an upgrade every history is read again. The operator asks for one autoscaler after the other, and all of them
+    may wait 5 s together. Four are read at the same time; the others hear how many are before them, and are read
+    without being asked for again."""
+    go, prom, cluster = threading.Event(), Prom(), Cluster({f"pa-{i:02d}": f"uid-{i}" for i in range(20)})
     prom.on_fetch = lambda: go.wait(20)
-    svc, clock = t.make(tmp_path, reader=cluster, backend=prom)
+    svc, clock = t.make(tmp_path, reader=cluster, backend=prom, max_autoscalers=20)
     clock.set((t.T0 + t.DT) * 1000 + 10_000)
-    with TestClient(statistical.create_app({}, service_factory=lambda: svc)) as http:
+
+    def ask(http, name):
+        return http.post("/v2/predict", json=dict(t.body(t.T0 + t.DT), autoscaler_name=name, autoscaler_uid=cluster.live[name]))
+
+    with TestClient(statistical.create_app({"FORECAST_ADMISSION": "1"}, service_factory=lambda: svc)) as http:
         begun, said = time.monotonic(), []
-        for name, uid in cluster.live.items():
-            r = http.post("/v2/predict", json=dict(t.body(t.T0 + t.DT), autoscaler_name=name, autoscaler_uid=uid))
+        for name in cluster.live:
+            r = ask(http, name)
             assert (r.status_code, r.json()["detail"]["error"]) == (503, "DataUnavailable")
             said.append(r.json()["detail"]["message"].removeprefix("history unavailable: "))
         assert time.monotonic() - begun < 5
         assert said == ["the history is being loaded from the metrics store: 0 of 3 days so far"] * 4 + [
-            "the history is loaded after those of other autoscalers (4)"] * 4
+            f"the history is loaded after those of other autoscalers ({i})" for i in range(4, 20)]
+        assert len(prom.queries) == 4
         go.set()
+        for _ in range(200):
+            if len(prom.queries) == 60 and not svc._first_reads._jobs:
+                break
+            time.sleep(0.05)
+        assert len(prom.queries) == 60                                   # three days for each, and nobody has asked again
+        assert [ask(http, name).status_code for name in cluster.live] == [200] * 20 and len(prom.queries) == 60
+
+
+def test_nothing_is_read_twice_however_many_ask(tmp_path, monkeypatch):
+    """Forty autoscalers and eight threads that ask for all of them again and again: three queries for each, and not one more."""
+    monkeypatch.setattr(h.FirstReads, "ANSWER_SECONDS", 0.01)
+    prom, cluster = Prom(), Cluster({f"pa-{i:02d}": f"uid-{i}" for i in range(40)})
+    prom.on_fetch = lambda: time.sleep(0.01)
+    svc, clock = t.make(tmp_path, reader=cluster, backend=prom, max_autoscalers=40)
+    clock.set((t.T0 + t.DT) * 1000 + 10_000)
+    answered, until = set(), time.monotonic() + 60
+
+    def ask(seed):
+        names = random.Random(seed).sample(sorted(cluster.live), 40)
+        while len(answered) < 40 and time.monotonic() < until:
+            for name in names:
+                with contextlib.suppress(ServiceError):
+                    svc.predict(dict(t.body(t.T0 + t.DT), autoscaler_name=name, autoscaler_uid=cluster.live[name]))
+                    answered.add(name)
+
+    threads = [threading.Thread(target=ask, args=(seed,)) for seed in range(8)]
+    for x in threads:
+        x.start()
+    for x in threads:
+        x.join(90)
+    svc.close()
+    assert len(answered) == 40 and len(prom.queries) == 120
+
+
+def test_a_request_whose_history_is_there_is_answered_while_others_are_loaded(tmp_path):
+    """A first read holds no place for requests: with one place, four histories that hang, and more of them waiting."""
+    prom, cluster = Prom(), Cluster({f"pa-{i}": f"uid-{i}" for i in range(7)})
+    svc, clock = t.make(tmp_path, reader=cluster, backend=prom)
+    go = threading.Event()
+    with TestClient(statistical.create_app({"FORECAST_ADMISSION": "1"}, service_factory=lambda: svc)) as http:
+        def ask(i, step):
+            clock.set((t.T0 + step * t.DT) * 1000 + 10_000)
+            return http.post("/v2/predict", json=dict(t.body(t.T0 + step * t.DT), autoscaler_name=f"pa-{i}", autoscaler_uid=f"uid-{i}"))
+
+        assert ask(0, 1).status_code == 200
+        prom.on_fetch = lambda: threading.current_thread().name.startswith("first-read") and go.wait(20)
+        assert [ask(i, 1).status_code for i in range(1, 7)] == [503] * 6
+        assert [ask(0, step).status_code for step in (2, 3)] == [200, 200]
+        go.set()
+
+
+def test_a_request_gives_its_place_back_before_the_operator_has_given_it_up(tmp_path):
+    """A store that stops answering for one autoscaler. Its requests end after 4.5 seconds, for the operator hears nothing after
+    five; the first read, for which no request waits, has its 20 seconds."""
+    asked = []
+
+    class Slow(Prom):
+        def __call__(self, url, **kw):
+            asked.append(kw["deadline_s"])
+            return super().__call__(url, **kw)
+
+    svc, clock = t.make(tmp_path, backend=Slow())
+    t.ask(svc, clock, t.T0 + t.DT)
+    assert len(asked) == 3 and min(asked) > 15
+    t.ask(svc, clock, t.T0 + 2 * t.DT)
+    assert len(asked) == 4 and 4 < asked[-1] <= 4.5
+    svc.close()
+
+
+def test_who_asks_again_and_again_holds_up_no_other_first_read(tmp_path, monkeypatch):
+    """One read for one history, however often it is asked for: the readers are four."""
+    monkeypatch.setattr(h.FirstReads, "ANSWER_SECONDS", 0.05)
+    go, prom, cluster = threading.Event(), Prom(), Cluster({"pa-0": "uid-0", "pa-1": "uid-1"})
+    prom.on_fetch = lambda: len(prom.queries) == 1 and go.wait(20)       # the very first query hangs
+    svc, clock = t.make(tmp_path, reader=cluster, backend=prom)
+    clock.set((t.T0 + t.DT) * 1000 + 10_000)
+
+    def ask(name):
+        return svc.predict(dict(t.body(t.T0 + t.DT), autoscaler_name=name, autoscaler_uid=cluster.live[name]))
+
+    for _ in range(6):
+        assert "0 of 3 days so far" in refused(lambda: ask("pa-0")).message
+    monkeypatch.setattr(h.FirstReads, "ANSWER_SECONDS", 10)
+    assert ask("pa-1")["point_rps"]
+    go.set()
+    assert ask("pa-0")["point_rps"]
+    svc.close()
+
+
+def test_who_waits_for_a_first_read_hears_it_and_who_is_deleted_or_changed_is_not_read(tmp_path, monkeypatch):
+    prom, cluster = Prom(), Cluster({f"pa-{i}": f"uid-{i}" for i in range(12)})
+    svc, clock = t.make(tmp_path, reader=cluster, backend=prom, max_autoscalers=12)
+    go = threading.Event()
+    prom.on_fetch = lambda: go.wait(20)
+    clock.set((t.T0 + t.DT) * 1000 + 10_000)
+
+    def requests():
+        return [dict(t.body(t.T0 + t.DT), autoscaler_name=f"pa-{i}", autoscaler_uid=f"uid-{i}") for i in range(12)]
+
+    bodies = requests()
+    try:
+        for body in bodies[:11]:
+            refused(lambda: svc.predict(body))
+        # What they hear when every place for a request is taken, too: the four that are read, those behind them, and a new one.
+        said = [str(getattr(svc.loading(body), "message", None)).removeprefix("history unavailable: ") for body in bodies]
+        assert said == ["the history is being loaded from the metrics store: 0 of 3 days so far"] * 4 + [
+            f"the history is loaded after those of other autoscalers ({i})" for i in range(4, 12)]
+        for i in range(3, 10):                                           # one of them is read now, the others wait
+            del cluster.live[f"pa-{i}"]
+            refused(lambda: svc.predict(bodies[i]))
+        assert "after those of other autoscalers (4)" in svc.loading(bodies[10]).message
+        monkeypatch.setattr(t, "PREDICTION", dict(t.PREDICTION, historyDays=3))      # changed while it waits: a new history
+        bodies = requests()
+        assert "after those of other autoscalers (4)" in refused(lambda: svc.predict(bodies[10])).message
+    finally:
+        go.set()
+    for _ in range(400):
+        if not svc._first_reads._jobs:
+            break
+        time.sleep(0.02)
+    assert len(prom.queries) == 4 * 3 + 4 and svc._first_reads._jobs == {}           # what has begun goes on to its end
+    assert svc.predict(bodies[10])["point_rps"] and len(prom.queries) == 4 * 3 + 4
+    svc._first_reads.close()
+    assert "the service is stopping" in refused(lambda: svc.predict(bodies[11])).message
+    svc.close()
+
+
+def test_a_stop_and_a_new_history_at_the_same_moment(monkeypatch):
+    """One history is read, one waits, and while the service stops a request comes for a third. It is read, or the request hears
+    that the service stops; the stop ends either way."""
+    monkeypatch.setattr(h.FirstReads, "AT_ONCE", 1)
+    monkeypatch.setattr(h.FirstReads, "ANSWER_SECONDS", 0)
+    reads, go, asking, said = h.FirstReads(), threading.Event(), threading.Event(), []
+
+    def hangs(url, *, deadline_s, max_bytes):
+        go.wait(20)
+        raise TransportFailure("exchange exceeded its 20 s deadline")
+
+    def ask():
+        with pytest.raises(HistoryUnavailable) as e:
+            reads.wait_for(rolling(hangs), now=T0, overlap_s=OVERLAP)
+        said.append(str(e.value))
+
+    ask()
+    ask()
+    submit = reads._pool.submit
+    reads._pool.submit = lambda *a: (asking.set(), time.sleep(0.3)) and submit(*a)       # the stop begins in this moment
+    threads = [threading.Thread(target=ask, daemon=True), threading.Thread(target=reads.close, daemon=True)]
+    try:
+        threads[0].start()
+        assert asking.wait(10)
+        threads[1].start()
+        for thread in threads:
+            thread.join(10)
+        assert not any(thread.is_alive() for thread in threads), "the stop and the request wait for each other"
+        ask()
+        assert len(said) == 4 and said[-1] == "the service is stopping"
+    finally:
+        go.set()
+
+
+def test_the_store_rests_from_the_read_on_and_not_from_the_request(monkeypatch):
+    """Of many histories in a queue the last is asked for minutes before it is read."""
+    clock = [1000.0]
+    monkeypatch.setattr(h, "time", types.SimpleNamespace(monotonic=lambda: clock[0], time_ns=time.time_ns))
+    monkeypatch.setattr(h.FirstReads, "AT_ONCE", 1)
+
+    def hangs(url, *, deadline_s, max_bytes):
+        clock[0] += 20
+        raise TransportFailure("exchange exceeded its 20 s deadline")
+
+    reads, waiting = h.FirstReads(), [rolling(hangs) for _ in range(30)]
+    begin, first = threading.Event(), waiting[0].read
+    waiting[0].read = lambda **kw: begin.wait(20) and first(**kw)
+    monkeypatch.setattr(h.FirstReads, "ANSWER_SECONDS", 0)
+    for history in waiting:                                              # all in the same second, as after a start
+        with pytest.raises(HistoryUnavailable):
+            reads.wait_for(history, now=T0, overlap_s=OVERLAP, monotonic=lambda: clock[0])
+    begin.set()
+    reads._pool.shutdown()
+    assert [history._load_from_s - T0 for history in waiting] == [20 * i + 15 * 20 for i in range(30)]
+
+
+def test_a_first_read_that_fails_for_an_unforeseen_reason_is_in_the_log(tmp_path, caplog):
+    """A store that is down, or refuses the query, is no fault of this service: the next request hears why."""
+    prom = Prom()
+    svc, clock = t.make(tmp_path, backend=prom)
+
+    def down():
+        raise TransportFailure("connection refused")
+
+    prom.on_fetch = down
+    assert "connection refused" in refused(lambda: t.ask(svc, clock, t.T0)).message
+
+    def broken():
+        raise RuntimeError("can't start new thread")
+
+    prom.on_fetch = broken
+    with pytest.raises(RuntimeError):
+        t.ask(svc, clock, t.T0 + t.DT)
+    prom.on_fetch = None
+    assert t.ask(svc, clock, t.T0 + t.DT)["point_rps"]
+    svc._first_reads._pool.shutdown()                # what became of a read is noted after its answer
+    [r] = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert r.getMessage() == "a history could not be read" and "can't start new thread" in str(r.exc_info[1])
+    svc.close()
 
 
 def test_a_day_the_store_refuses_costs_no_forecast_and_a_warning(tmp_path, caplog):

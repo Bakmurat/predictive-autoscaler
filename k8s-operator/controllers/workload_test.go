@@ -2,6 +2,8 @@ package controllers
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,7 +17,9 @@ import (
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
@@ -253,5 +257,28 @@ func TestAWorkloadThatCannotBeRead(t *testing.T) {
 	w, err := readWorkload(context.Background(), r.Client, "Deployment", types.NamespacedName{Namespace: "shop", Name: "web"})
 	if w != nil || client.IgnoreNotFound(err) != nil || err == nil {
 		t.Errorf("%+v, %v", w, err)
+	}
+}
+
+// The client library asks the API server for a kind that it does not know with its lock held. The question has a deadline, and for a Rollout there is none.
+func TestTheLibrarysQuestionForAKindEnds(t *testing.T) {
+	asked := 0
+	m, err := NewRESTMapper(&rest.Config{Host: "https://api"}, &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		asked++
+		if until, has := r.Context().Deadline(); !has || time.Until(until) > mapperTimeout {
+			t.Errorf("%s may take until %s (%v)", r.URL.Path, until, has)
+		}
+		return nil, errors.New("down")
+	})})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.RESTMapping(schema.GroupKind{Group: "keda.sh", Kind: "ScaledObject"}, "v1alpha1"); err == nil || asked == 0 {
+		t.Errorf("setup: %d questions, %v", asked, err)
+	}
+	asked = 0
+	got, err := m.RESTMapping(rolloutGVK.GroupKind(), rolloutGVK.Version)
+	if err != nil || asked != 0 || got.Resource.String() != "argoproj.io/v1alpha1, Resource=rollouts" || got.Scope.Name() != "namespace" {
+		t.Errorf("%+v, %v, %d questions", got, err, asked)
 	}
 }

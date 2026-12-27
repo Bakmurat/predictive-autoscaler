@@ -713,6 +713,8 @@ func centralGap(out *v2Outcome, configured, paused bool) (reason, detail string)
 
 // processID names this process and no other one, nor this one after a restart.
 func (r *PredictiveAutoscalerReconciler) processID() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	if r.process == "" {
 		r.process = string(uuid.NewUUID())
 	}
@@ -723,7 +725,7 @@ func (r *PredictiveAutoscalerReconciler) processID() string {
 // recording, and a status is only taken when it is based on the last one. So while the last one is its own, no other process has asked since this one has read or
 // published it, and nobody knows a newer replay. When there is none, nobody has published yet, or somebody has removed it: then nothing is known.
 func (r *PredictiveAutoscalerReconciler) knowsEvidence(key string, a *autoscalerv1alpha1.PredictiveAutoscaler) bool {
-	e, st := r.central[key], a.Status.CentralForecast
+	e, st := r.of(key).central, a.Status.CentralForecast
 	return e != nil && e.uid == a.UID && st != nil && st.PublishedBy == e.process
 }
 
@@ -731,18 +733,15 @@ func (r *PredictiveAutoscalerReconciler) knowsEvidence(key string, a *autoscaler
 // now, without a basis: an outage is written down from the first look on, whatever is still missing for a replay. The
 // evidence of another object of the same name, which was deleted and created again while nobody looked, is forgotten whole.
 func (r *PredictiveAutoscalerReconciler) evidenceOf(key string, a *autoscalerv1alpha1.PredictiveAutoscaler) *centralEvidence {
-	if r.central == nil {
-		r.central = map[string]*centralEvidence{}
-	}
-	st := a.Status.CentralForecast
+	m, st := r.of(key), a.Status.CentralForecast
 	if !r.knowsEvidence(key, a) {
 		e := &centralEvidence{}
 		if st != nil && st.LastLook != nil {
 			e = publishedEvidence(st, wallClock(r.now()))
 		}
-		e.uid, e.process, r.central[key] = a.UID, r.processID(), e
+		e.uid, e.process, m.central = a.UID, r.processID(), e
 	}
-	return r.central[key]
+	return m.central
 }
 
 // startAgain is the evidence for another basis, or for the first one: the replay is to fill the days. The outages stay, also those of
@@ -793,7 +792,7 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	e := r.evidenceOf(key, a)
 	if e.basis != basis {
 		e = e.startAgain(basis, now)
-		r.central[key] = e
+		r.of(key).central = e
 	}
 	if e.fleets.without.count == 0 { // new: the virtual fleets start at the target's count
 		e.fleets.without, e.fleets.with = newShadowFleet(now, pods.current), newShadowFleet(now, pods.current)

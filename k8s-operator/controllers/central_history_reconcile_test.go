@@ -602,7 +602,7 @@ func TestNoPodIsWrittenByWhatAnotherProcessHasReplaced(t *testing.T) {
 		f.minute(t, 0)
 		f.shopWants(t, "setup", 1, "NetBenefit")
 		f.minute(t, due-1)
-		read, stands := f.pa(t), operatorProcess{scale: map[string]*scaleState{}}
+		read, stands := f.pa(t), operatorProcess{}
 		if !begins {
 			stands = f.restart()
 		}
@@ -653,7 +653,7 @@ func TestNoPodIsWrittenByWhatAnotherProcessHasReplaced(t *testing.T) {
 		checks := false
 		f.r.APIReader = interceptor.NewClient(f.r.Client.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey,
 			obj client.Object, opts ...client.GetOption) error {
-			if _, target := obj.(*appsv1.Deployment); target && checks && other.central == nil {
+			if _, target := obj.(*appsv1.Deployment); target && checks && other.of(f.req.String()).central == nil {
 				reconcileOnce(t, other, f.req)
 			}
 			return c.Get(ctx, key, obj, opts...)
@@ -664,11 +664,11 @@ func TestNoPodIsWrittenByWhatAnotherProcessHasReplaced(t *testing.T) {
 			return c.SubResource(sub).Get(ctx, obj, out, opts...)
 		}})
 		f.at(10 + 60*due)
-		delete(f.r.lastReconcileMap, f.req.String())
+		f.r.of(f.req.String()).lastReconcile = time.Time{}
 		res := reconcileOnce(t, f.r, f.req)
-		if d := lastDecision(t, f.path); other.central == nil || d.DesiredReplicas != want || d.Action != "guard_abort" || *targetOf(t, f).Spec.Replicas != pods ||
+		if d := lastDecision(t, f.path); other.of(f.req.String()).central == nil || d.DesiredReplicas != want || d.Action != "guard_abort" || *targetOf(t, f).Spec.Replicas != pods ||
 			res.RequeueAfter != staleDecisionRetry {
-			t.Errorf("published during the last check (%v), the first status %v: %d are wanted, %s, %d are asked for, again after %s", other.central != nil, first,
+			t.Errorf("published during the last check (%v), the first status %v: %d are wanted, %s, %d are asked for, again after %s", other.of(f.req.String()).central != nil, first,
 				d.DesiredReplicas, d.Action, *targetOf(t, f).Spec.Replicas, res.RequeueAfter)
 		}
 		f.shopWants(t, fmt.Sprintf("published during the last check, the first status %v, the next decision", first), due+1, "NoNetBenefit")
@@ -768,7 +768,7 @@ func TestAProcessNoticesAnotherOneThatAskedMeanwhile(t *testing.T) {
 	f.minute(t, due-1)
 	other := &PredictiveAutoscalerReconciler{Client: f.r.Client, Scheme: f.r.Scheme, Log: f.r.Log, Clock: f.r.Clock, CentralForecastUse: true}
 	rec.before = func() {
-		if other.central != nil { // it is the one that asks
+		if other.of(f.req.String()).central != nil { // it is the one that asks
 			f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Labels = map[string]string{"changed": "meanwhile"} })
 			return
 		}
@@ -779,7 +779,7 @@ func TestAProcessNoticesAnotherOneThatAskedMeanwhile(t *testing.T) {
 	}
 	asked := rec.asked.Load()
 	st := f.minute(t, due)
-	report := other.central[f.req.String()].report
+	report := other.of(f.req.String()).central.report
 	if rec.asked.Load() != asked+2 || st.History != nil || st.Reason != "EvidenceCollecting" || !st.LastLook.Time.Equal(f.evidence(t).last) ||
 		f.evidence(t).report == nil || report == nil || utcDate(report.To.Time) != "2026-11-07" {
 		t.Fatalf("setup: asked %d times, published %+v, the first one %+v, the other one %+v", rec.asked.Load()-asked, st, f.evidence(t), report)
@@ -817,7 +817,7 @@ func TestOfTwoProcessesThatBeginTogetherTheLastOneToAskCounts(t *testing.T) {
 		}
 	}
 	st := f.minute(t, due)
-	mine, others := f.evidence(t), other.central[f.req.String()]
+	mine, others := f.evidence(t), other.of(f.req.String()).central
 	if use, _, _ := mine.verdict(f.now, 120); !use || others.report == nil || st.History != nil || rec.asked.Load() != 2 {
 		t.Fatalf("setup: asked %d times, the first one %+v, the second one %+v, published %+v", rec.asked.Load(), mine.report, others.report, st)
 	}
@@ -906,7 +906,7 @@ func TestACacheThatIsBehindTakesNothing(t *testing.T) {
 		f.evidence(t).outages = timeSpans{{at.Add(-2 * time.Hour), at.Add(-time.Hour)}}
 		view.cached = looks[len(looks)-1-behind]
 		f.at(10 + 60*4)
-		delete(f.r.lastReconcileMap, f.req.String())
+		f.r.of(f.req.String()).lastReconcile = time.Time{}
 		_, err := f.r.Reconcile(context.Background(), f.req)
 		if st := f.pa(t).Status.CentralForecast; (end == refused) == st.LastLook.Time.Equal(f.now) || (err != nil) != (end != accepted && !valid) {
 			t.Errorf("%s: %v, %+v", name, err, st)
@@ -985,7 +985,7 @@ func TestNothingIsDecidedWithoutThePublishedEvidence(t *testing.T) {
 	}
 }
 
-// The API server takes a status and never says anything. Every such write has an end, so the only worker goes on. After the one with the answer the next decision
+// The API server takes a status and never says anything. Every such write has an end, so the worker goes on. After the one with the answer the next decision
 // comes soon.
 func TestEveryStatusWriteHasAnEnd(t *testing.T) {
 	defer func(d time.Duration) { scaleWriteTimeout = d }(scaleWriteTimeout)
@@ -1071,7 +1071,7 @@ func TestNoPodIsWrittenAfterTheClockWentBack(t *testing.T) {
 				return err
 			}})
 			f.at(10 + 60*now)
-			delete(f.r.lastReconcileMap, f.req.String())
+			f.r.of(f.req.String()).lastReconcile = time.Time{}
 			res, err := f.r.Reconcile(context.Background(), f.req)
 			d, st := lastDecision(t, f.path), f.pa(t).Status.CentralForecast
 			if err != nil || d.DesiredReplicas != 7 || *targetOf(t, f).Spec.Replicas != pods || st.InUse == writes || (d.Action == "guard_abort") != writes ||
@@ -1080,7 +1080,7 @@ func TestNoPodIsWrittenAfterTheClockWentBack(t *testing.T) {
 			}
 			right = func() {}
 			f.at(15 + 60*(now-by))
-			delete(f.r.lastReconcileMap, f.req.String())
+			f.r.of(f.req.String()).lastReconcile = time.Time{}
 			reconcileOnce(t, f.r, f.req)
 			if then == "NetBenefit" {
 				pods = 7
@@ -1122,7 +1122,7 @@ func TestNoPodIsWrittenByAVerdictThatHasEnded(t *testing.T) {
 					return c.SubResource(sub).Get(ctx, obj, out, opts...)
 				}})
 				f.at(1 + 60*at)
-				delete(f.r.lastReconcileMap, f.req.String())
+				f.r.of(f.req.String()).lastReconcile = time.Time{}
 				reconcileOnce(t, f.r, f.req)
 				d, st := lastDecision(t, f.path), f.pa(t).Status.CentralForecast
 				want := map[bool]string{true: "ForecastMissing", false: map[string]string{"midnight": "NoNetBenefit", "one o'clock": "EvidenceCollecting"}[name]}[back > 0]
@@ -1185,7 +1185,7 @@ func TestADecisionLooksAndJudgesAtOneTime(t *testing.T) {
 			}
 			return clock()
 		}
-		delete(f.r.lastReconcileMap, f.req.String())
+		f.r.of(f.req.String()).lastReconcile = time.Time{}
 		reconcileOnce(t, f.r, f.req)
 		st := f.pa(t).Status.CentralForecast
 		want := map[bool]string{true: "NetBenefit", false: "EvidenceCollecting"}[st.LastLook.Time.Equal(before)]
@@ -2169,10 +2169,8 @@ func TestAnotherStartTimeJudgesEveryDayAnew(t *testing.T) {
 	serveCurrentReplicaSet(t, f)
 	f.minute(t, 0)
 	first := f.minute(t, 1)
-	for _, tr := range f.r.startupTrackers {
-		for i := range 20 {
-			tr.samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now, seconds: 20}
-		}
+	for i := range 20 {
+		f.r.of(f.req.String()).startup.samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now, seconds: 20}
 	}
 	f.minute(t, shopMidnight+5)
 	second := f.minute(t, shopMidnight+6)
@@ -2840,7 +2838,7 @@ func TestARestartKeepsTheMeasuredStarts(t *testing.T) {
 	setReplicas(t, f.r, f.req, 7)
 	f.minute(t, 0)
 	for i := range 20 {
-		f.r.startupTrackers[f.req.String()].samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now.Add(-time.Hour), seconds: 20}
+		f.r.of(f.req.String()).startup.samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now.Add(-time.Hour), seconds: 20}
 	}
 	for m := 1; m <= 1450; m++ {
 		if m > 3 && m < 1438 {

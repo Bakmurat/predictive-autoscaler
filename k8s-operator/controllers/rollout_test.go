@@ -382,8 +382,8 @@ func workloadOf(t *testing.T, ro *unstructured.Unstructured) *workload {
 	return w
 }
 
-// look observes the Rollout's pods as one reconcile does, at a time after startupNow; trackers carries what the operator knows from one look to the next.
-func look(t *testing.T, trackers map[string]*startupTracker, ro *unstructured.Unstructured, published *autoscalerv1alpha1.PredictionStatus, after time.Duration,
+// look observes the Rollout's pods as one reconcile does, at a time after startupNow; known carries what the operator knows from one look to the next.
+func look(t *testing.T, known map[string]*memory, ro *unstructured.Unstructured, published *autoscalerv1alpha1.PredictionStatus, after time.Duration,
 	sets []*appsv1.ReplicaSet, pods ...*corev1.Pod) startupObservation {
 	t.Helper()
 	var objs []client.Object
@@ -391,7 +391,7 @@ func look(t *testing.T, trackers map[string]*startupTracker, ro *unstructured.Un
 		objs = append(objs, rs)
 	}
 	r := startupReconcilerWith(t, objs, pods...)
-	r.startupTrackers = trackers
+	r.memories = known
 	return r.observePods(context.Background(), "k", workloadOf(t, ro), published, startupNow.Add(after))
 }
 
@@ -409,34 +409,34 @@ func TestNoStartOfARolloutIsMeasuredInARelease(t *testing.T) {
 		return fmt.Sprintf("%s %d, %d starts", method, d, len(obs.Starts))
 	}
 	for name, strategy := range map[string]map[string]interface{}{"canary": canaryStrategy, "blue-green": blueGreenStrategy} {
-		trackers := map[string]*startupTracker{}
+		known := map[string]*memory{}
 		stable, release := rolloutObj(strategy, "h1", "h1", 2, 2), rolloutObj(strategy, "h1", "h2", 2, 2)
 		h1, h2 := []*appsv1.ReplicaSet{rolloutSet("h1", 2)}, []*appsv1.ReplicaSet{rolloutSet("h1", 2), rolloutSet("h2", 1)}
 		starting := podSpec{name: "started-before", hash: "h1", createdAgo: 10 * time.Second}
-		if obs := look(t, trackers, stable, published, 0, h1, rolloutPod(starting)); !obs.Observable || obs.Releasing || budget(obs) != "measured 50, 20 starts" {
+		if obs := look(t, known, stable, published, 0, h1, rolloutPod(starting)); !obs.Observable || obs.Releasing || budget(obs) != "measured 50, 20 starts" {
 			t.Fatalf("%s: the stable template: %+v", name, obs)
 		}
 		// The release: the new pods start, and the one that was starting before it is Ready, loses that, and is Ready again after half an hour.
 		starting.readyAfter = 30 * time.Minute
 		inRelease := []*corev1.Pod{rolloutPod(starting), rolloutPod(podSpec{name: "new", hash: "h2", createdAgo: time.Second})}
 		for i, ro := range []*unstructured.Unstructured{release, with(release, true, "status", "abort")} {
-			obs := look(t, trackers, ro, nil, time.Duration(i+1)*20*time.Minute, h2, inRelease...)
+			obs := look(t, known, ro, nil, time.Duration(i+1)*20*time.Minute, h2, inRelease...)
 			if obs.Observable || !obs.Releasing || obs.Unresolved || obs.ReadError != "" || obs.Pending != nil || budget(obs) != "configured 300, 20 starts" {
 				t.Errorf("%s, in the release: %+v", name, obs)
 			}
 		}
 		// Back to the stable template: what was measured before counts, and the pod that nobody watched in the release gives no start.
-		if obs := look(t, trackers, stable, nil, 45*time.Minute, h1, inRelease[0]); !obs.Observable || obs.Releasing || budget(obs) != "measured 50, 20 starts" {
+		if obs := look(t, known, stable, nil, 45*time.Minute, h1, inRelease[0]); !obs.Observable || obs.Releasing || budget(obs) != "measured 50, 20 starts" {
 			t.Errorf("%s: after an abort: %+v", name, obs)
 		}
 		// The release is through: another template, and its starts are measured from now on.
 		done := rolloutObj(strategy, "h2", "h2", 2, 2)
 		next := podSpec{name: "next", hash: "h2", createdAgo: -time.Hour}
-		if obs := look(t, trackers, done, nil, time.Hour, h2, rolloutPod(next)); !obs.Observable || budget(obs) != "configured 300, 0 starts" || obs.Pending == nil {
+		if obs := look(t, known, done, nil, time.Hour, h2, rolloutPod(next)); !obs.Observable || budget(obs) != "configured 300, 0 starts" || obs.Pending == nil {
 			t.Errorf("%s: after the release: %+v", name, obs)
 		}
 		next.readyAfter = 25 * time.Second
-		if obs := look(t, trackers, done, nil, 61*time.Minute, h2, rolloutPod(next)); len(obs.Starts) != 1 || obs.Starts[0].Seconds != 25 || obs.ReplicaSet != "rs-h2" {
+		if obs := look(t, known, done, nil, 61*time.Minute, h2, rolloutPod(next)); len(obs.Starts) != 1 || obs.Starts[0].Seconds != 25 || obs.ReplicaSet != "rs-h2" {
 			t.Errorf("%s: a start after the release: %+v", name, obs)
 		}
 	}
@@ -465,7 +465,7 @@ func TestAScaleOutThatIsBlockedInARelease(t *testing.T) {
 		"a pod of the first version": {weights(rolloutObj(routedStrategy, "", "h1", 3, 2), "h1", 0, "", 100), stuck("h1"),
 			"Unschedulable pod stuck-h1: 0/3 nodes are available: insufficient cpu"},
 	} {
-		if obs := look(t, map[string]*startupTracker{}, c.ro, nil, 0, sets, c.pod); obs.Blocked+" "+obs.BlockedMsg != c.want {
+		if obs := look(t, map[string]*memory{}, c.ro, nil, 0, sets, c.pod); obs.Blocked+" "+obs.BlockedMsg != c.want {
 			t.Errorf("%s: %q %q, want %q", name, obs.Blocked, obs.BlockedMsg, c.want)
 		}
 	}
@@ -524,14 +524,14 @@ func TestThePodsOfARolloutThatServe(t *testing.T) {
 		if w.Name != "web" {
 			pods = nil
 		}
-		if obs := look(t, map[string]*startupTracker{}, c.ro, nil, 0, c.sets, pods...); obs.Ready != c.ready || obs.Lost != c.lost {
+		if obs := look(t, map[string]*memory{}, c.ro, nil, 0, c.sets, pods...); obs.Ready != c.ready || obs.Lost != c.lost {
 			t.Errorf("%s: %d Ready and %d lost, want %d and %d (its status says %d)", name, obs.Ready, obs.Lost, c.ready, c.lost, w.Ready)
 		}
 	}
 	// Nobody else's ReplicaSet counts, and without an answer about them the status has to do.
 	stranger := rolloutSet("h3", 9)
 	stranger.OwnerReferences[0].UID = "another-rollout"
-	if obs := look(t, map[string]*startupTracker{}, canary, nil, 0, []*appsv1.ReplicaSet{h1, stranger}); obs.Ready != 3 {
+	if obs := look(t, map[string]*memory{}, canary, nil, 0, []*appsv1.ReplicaSet{h1, stranger}); obs.Ready != 3 {
 		t.Errorf("with another Rollout's ReplicaSet: %d Ready", obs.Ready)
 	}
 	r := startupReconcilerWith(t, nil)
@@ -542,7 +542,7 @@ func TestThePodsOfARolloutThatServe(t *testing.T) {
 	if obs := r.observePods(context.Background(), "k", workloadOf(t, canary), nil, startupNow); obs.Ready != 4 || obs.ReadError != "timed out" {
 		t.Errorf("without an answer: %+v", obs)
 	}
-	if obs := look(t, map[string]*startupTracker{}, with(canary, nil, "status"), nil, 0, []*appsv1.ReplicaSet{h1}); obs.Ready != 0 || obs.Releasing || obs.ReadError == "" {
+	if obs := look(t, map[string]*memory{}, with(canary, nil, "status"), nil, 0, []*appsv1.ReplicaSet{h1}); obs.Ready != 0 || obs.Releasing || obs.ReadError == "" {
 		t.Errorf("without a status: %+v", obs)
 	}
 	// A Deployment's own count stays: its controller sums the ReplicaSets itself.

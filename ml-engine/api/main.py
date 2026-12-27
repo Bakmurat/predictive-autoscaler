@@ -838,7 +838,7 @@ kube_reader = KubeReader()
 # Admission: a request takes a slot before any Kubernetes or history work and keeps it until its worker thread has
 # really finished (a cancelled or timed-out request still holds it); a full house is 503. Inference has its own,
 # smaller bound inside the job.
-FORECAST_ADMISSION = int(os.getenv("FORECAST_ADMISSION", "4"))
+FORECAST_ADMISSION = int(os.getenv("FORECAST_ADMISSION", "16"))
 _admission = threading.BoundedSemaphore(FORECAST_ADMISSION)
 _forecast_executor = concurrent.futures.ThreadPoolExecutor(max_workers=FORECAST_ADMISSION,
                                                            thread_name_prefix="forecast")

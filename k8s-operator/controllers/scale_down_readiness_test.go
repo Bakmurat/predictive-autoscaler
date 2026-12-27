@@ -73,7 +73,7 @@ func readinessHarness(t *testing.T) *readinessFixture {
 	return f
 }
 
-func (f *readinessFixture) state() *scaleState { return f.r.scaleStates[f.req.NamespacedName.String()] }
+func (f *readinessFixture) state() *scaleState { return f.r.of(f.req.NamespacedName.String()).scale }
 
 func (f *readinessFixture) after(t *testing.T, d time.Duration) decisionRecord {
 	t.Helper()

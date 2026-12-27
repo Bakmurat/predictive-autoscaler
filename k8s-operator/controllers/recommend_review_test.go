@@ -6,6 +6,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -40,8 +41,8 @@ func TestReplacedTargetClearsThePersistedWriteHistory(t *testing.T) {
 	if err := r.Update(context.Background(), &dep); err != nil {
 		t.Fatal(err)
 	}
-	r.scaleStates = map[string]*scaleState{} // as after an operator restart: only the persisted status remains
-	runRPMReconcile(t, r, req, path)         // at target (5): no new write
+	r.of(req.String()).scale = nil   // as after an operator restart: only the persisted status remains
+	runRPMReconcile(t, r, req, path) // at target (5): no new write
 	s := getPA(t, r, req).Status
 	if s.TargetUID != "replacement" || s.AppliedReplicas != 0 || s.LastScaleTime != nil {
 		t.Fatalf("the predecessor's write history must be cleared: %+v", s)
@@ -63,7 +64,7 @@ func TestMissingTargetReportsTheEffectiveModeAndInactiveScaling(t *testing.T) {
 	if err := r.Delete(context.Background(), &dep); err != nil {
 		t.Fatal(err)
 	}
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -87,7 +88,7 @@ func TestNoEventsWhenTheStatusWriteFails(t *testing.T) {
 	})
 	// The compiled metric source is published before anything else; when that status write fails the reconcile stops
 	// (an error, retried) before forecasting, scaling or emitting anything.
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err == nil {
 		t.Fatal("a failed status write must fail the reconcile")
 	}

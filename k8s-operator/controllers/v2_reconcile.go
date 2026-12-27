@@ -173,7 +173,7 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 	lead := out.published.Lead
 	ms := a.Status.MetricSource
 	if out.SettingsErr != nil || lead == nil || ms == nil {
-		delete(r.v2Cache, key)
+		r.of(key).v2 = nil
 		return
 	}
 	s := out.Settings
@@ -189,7 +189,7 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 		var refused *forecastRefusedError
 		if stderrors.Is(out.Err, errV2Refused) || (stderrors.As(out.Err, &refused) &&
 			(refused.status == http.StatusUnauthorized || refused.status == http.StatusForbidden)) {
-			delete(r.v2Cache, key)
+			r.of(key).v2 = nil
 		}
 		return
 	}

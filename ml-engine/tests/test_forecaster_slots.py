@@ -3,10 +3,13 @@ refused with its own reason, and a slot is freed only on authoritative evidence 
 lookup's definite 404) or replaced (another UID), or after the configured idle period. An API failure proves nothing
 and frees nothing; a release frees the registration and the metric series, never the journal's durable evidence."""
 
+import collections
 import json
 import os
+import random
 import sys
 import threading
+import time
 
 import pytest
 
@@ -15,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from api.identity import API_GROUP, KubeReader, LookupFailed, definite_not_found  # noqa: E402
 from data.bounded_http import TransportFailure  # noqa: E402
 from forecasting import contracts as c  # noqa: E402
+from forecasting import history  # noqa: E402
 from forecasting import service as service_module  # noqa: E402
 from forecasting.artifacts import Binding  # noqa: E402
 from forecasting.service import ServiceConfig, ServiceError  # noqa: E402
@@ -353,17 +357,20 @@ def test_an_unusable_ca_file_is_a_failed_lookup_not_an_error(tmp_path, ca):
 # --- requests still in flight when their registration changes -----------------------------------------------------
 
 def in_flight(tmp_path, cluster, name, uid):
-    """A service with one registration and a request for (name, uid) held while it reads its history: (service, clock,
-    resume, join) where resume() lets it finish and join() returns its answer or its ServiceError."""
-    entered, go, result, backend = threading.Event(), threading.Event(), {}, Backend()
+    """A service with one registration and a request for (name, uid) held when it has read its history: (service, clock,
+    join) where join() lets it finish and returns its answer or its ServiceError."""
+    entered, go, result = threading.Event(), threading.Event(), {}
+    svc, clock = make(tmp_path, reader=cluster, max_autoscalers=1)
+    real = svc._read
 
-    def fetch(*a, **kw):
+    def read(body):
+        got = real(body)
         if threading.current_thread().name == "held-request":
             entered.set()
             assert go.wait(10)
-        return backend(*a, **kw)
+        return got
 
-    svc, clock = make(tmp_path, reader=cluster, backend=fetch, max_autoscalers=1)
+    svc._read = read
 
     def held():
         try:
@@ -504,3 +511,43 @@ def test_slow_lookups_cannot_keep_the_check_from_a_later_registration(tmp_path, 
     assert svc.metrics.released["not_found"] == 1
     monkeypatch.undo()
     svc.close()
+
+
+def test_the_limit_holds_for_sixteen_requests_at_the_same_time(tmp_path, monkeypatch):
+    """Twenty autoscalers for a registry of eight, some of them deleted and created again meanwhile."""
+    monkeypatch.setattr(history.FirstReads, "ANSWER_SECONDS", 0.02)
+    cluster = Cluster({f"pa-{i:02d}": f"uid-{i}" for i in range(20)})
+    svc, clock = make(tmp_path, reader=cluster, backend=Backend(), max_autoscalers=8)
+    clock.set((T0 + DT) * 1000 + 10_000)
+    said, most, unforeseen, until = collections.Counter(), [0], [], time.monotonic() + 3
+
+    def ask(seed):
+        r = random.Random(seed)
+        while time.monotonic() < until:
+            name = f"pa-{r.randrange(20):02d}"
+            try:
+                svc.predict(dict(body(T0 + DT), autoscaler_name=name, autoscaler_uid=cluster.live.get(name, "uid-gone")))
+                said["answered"] += 1
+            except ServiceError as e:
+                said[e.reason] += 1
+            except Exception as e:                              # noqa: BLE001
+                unforeseen.append(repr(e))
+            most[0] = max(most[0], len(svc.metrics.slots()))
+
+    def life():
+        r = random.Random(1)
+        while time.monotonic() < until:
+            name = r.choice(sorted(cluster.live))
+            uid = cluster.live.pop(name)
+            time.sleep(0.02)
+            cluster.live[name] = r.choice([uid, uid + "-again"])
+            svc.maintain()
+
+    threads = [threading.Thread(target=ask, args=(seed,)) for seed in range(16)] + [threading.Thread(target=life)]
+    for x in threads:
+        x.start()
+    for x in threads:
+        x.join(60)
+    kept = len(svc._histories)
+    svc.close()
+    assert unforeseen == [] and most[0] == 8 and kept <= 8 and said["answered"] and said["AutoscalerLimitReached"], said

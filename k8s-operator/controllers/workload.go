@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv1 "k8s.io/api/autoscaling/v1"
@@ -19,7 +21,9 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/apiutil"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -104,6 +108,28 @@ func (r *PredictiveAutoscalerReconciler) readTarget(ctx context.Context, kind st
 	ctx, cancel := context.WithTimeout(ctx, startupListTimeout)
 	defer cancel()
 	return readWorkload(ctx, r.reader(), kind, ref)
+}
+
+// mapperTimeout is the longest that the client library waits when it asks the API server for a kind that it does not know yet.
+const mapperTimeout = 5 * time.Second
+
+// NewRESTMapper is the manager's (ctrl.Options.MapperProvider). The library asks for a kind when it first meets it, without a deadline and with its lock held:
+// while such a question hangs, no autoscaler is decided. Here it ends after mapperTimeout, and for a Rollout there is none.
+func NewRESTMapper(cfg *rest.Config, c *http.Client) (meta.RESTMapper, error) {
+	bounded := *c
+	bounded.Timeout = mapperTimeout
+	m, err := apiutil.NewDynamicRESTMapper(cfg, &bounded)
+	return knowsRollouts{m}, err
+}
+
+// knowsRollouts has the answer for a Rollout, which a cluster need not serve: the library would ask again at every decision about one.
+type knowsRollouts struct{ meta.RESTMapper }
+
+func (m knowsRollouts) RESTMapping(kind schema.GroupKind, versions ...string) (*meta.RESTMapping, error) {
+	if kind == rolloutGVK.GroupKind() {
+		return &meta.RESTMapping{Resource: rolloutGVK.GroupVersion().WithResource("rollouts"), GroupVersionKind: rolloutGVK, Scope: meta.RESTScopeNamespace}, nil
+	}
+	return m.RESTMapper.RESTMapping(kind, versions...)
 }
 
 // readWorkload reads the target through rd. The error is the reader's own: targetFailure says what it means.

@@ -3,8 +3,9 @@
 requests' timeouts bound connecting and each period of inactivity, not the whole exchange: a server that trickles a
 byte at a time can hold a worker indefinitely. Here the deadline covers every phase:
   - name resolution runs in a helper thread and is abandoned at the deadline (getaddrinfo cannot be interrupted). A
-    lookup holds one of RESOLVER_SLOTS permits until it actually finishes, so abandoned lookups can never queue up: when
-    all slots are taken the call fails at once (TransportFailure, a 503 for the caller);
+    lookup holds one of RESOLVER_SLOTS permits until it actually finishes, so abandoned lookups can never queue up: a call
+    waits RESOLVER_WAIT_S for a permit at most, and then it fails (TransportFailure, a 503 for the caller). An address
+    needs no lookup;
   - each resolved address is tried in turn, with the remaining time as the connect timeout;
   - a timer shuts the connection down when the deadline passes, through a duplicate of the socket's descriptor held
     here: shutdown acts on the connection, not the descriptor, so it still works after http.client closes its socket
@@ -22,8 +23,10 @@ reason the library's error is not kept as the cause: a traceback would print it.
 from __future__ import annotations
 
 import concurrent.futures
+import contextlib
 import functools
 import http.client
+import ipaddress
 import os
 import socket
 import ssl
@@ -35,13 +38,18 @@ from typing import Dict, Optional, Tuple
 _NO_TRUSTED_ISSUER = (2, 7, 18, 19, 20, 21)  # OpenSSL's verify codes: self-signed, or its issuer is not known here (7: the
 #                                              name is, with another key)
 RESOLVER_SLOTS = 4
+RESOLVER_WAIT_S = 1.0    # several requests at the same time are ordinary, and a lookup takes milliseconds
 _resolver = concurrent.futures.ThreadPoolExecutor(max_workers=RESOLVER_SLOTS, thread_name_prefix="bounded-http-dns")
 _resolver_slots = threading.BoundedSemaphore(RESOLVER_SLOTS)   # held from submission until the lookup has finished
 _getaddrinfo = socket.getaddrinfo   # replaceable in tests
 
 
 def _resolve(host: str, port: int, timeout: float):
-    if not _resolver_slots.acquire(blocking=False):
+    end = time.monotonic() + timeout
+    with contextlib.suppress(ValueError):                         # not an address, but a name
+        family = {4: socket.AF_INET, 6: socket.AF_INET6}[ipaddress.ip_address(host).version]
+        return [(family, socket.SOCK_STREAM, 0, "", (host, port))]
+    if not _resolver_slots.acquire(timeout=min(RESOLVER_WAIT_S, timeout)):
         raise TransportFailure("name resolution saturated (earlier lookups still running)")
     try:
         fut = _resolver.submit(_getaddrinfo, host, port, 0, socket.SOCK_STREAM)
@@ -50,7 +58,7 @@ def _resolve(host: str, port: int, timeout: float):
         raise
     fut.add_done_callback(lambda _f: _resolver_slots.release())   # only when the lookup really ends
     try:
-        return fut.result(timeout=timeout)
+        return fut.result(timeout=max(0.0, end - time.monotonic()))
     except concurrent.futures.TimeoutError as e:
         raise DeadlineExceeded(f"name resolution of {host} exceeded the deadline") from e
     except (OSError, UnicodeError):                               # UnicodeError: no name that DNS can hold

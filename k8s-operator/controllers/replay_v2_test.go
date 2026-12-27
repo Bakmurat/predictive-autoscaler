@@ -61,7 +61,7 @@ type replayV2Decision struct {
 
 // replayV2 replays an Active autoscaler from a fresh state (as after a start: the restart hold applies) at `current`.
 func replayV2(in replayV2Input, current int32) []replayV2Decision {
-	r := &PredictiveAutoscalerReconciler{scaleStates: map[string]*scaleState{}}
+	r := &PredictiveAutoscalerReconciler{}
 	times, timed := make([]time.Time, len(in.Steps)), len(in.Steps) > 0
 	for i, s := range in.Steps {
 		t, err := time.Parse(time.RFC3339, s.T)
@@ -109,7 +109,7 @@ func TestV2ReplayMatchesReconcile(t *testing.T) {
 	want := replayV2(in, 1)
 
 	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
-	f.r.scaleStates = map[string]*scaleState{}
+	f.r.of(f.req.String()).scale = nil
 	for i, s := range in.Steps {
 		f.at(10 + 300*i)
 		if s.RPM != nil {
@@ -162,7 +162,7 @@ func timedReplayMatchesReconcile(t *testing.T, memory int32) {
 	}
 	want := replayV2(in, 1)
 	f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
-	f.r.scaleStates = map[string]*scaleState{}
+	f.r.of(f.req.String()).scale = nil
 	setDemandMemory(t, f, memory)
 	downs := 0
 	for i, s := range in.Steps {

@@ -51,7 +51,7 @@ func centralHarness(t *testing.T, mode, rpm string, cost int32) *v2Fixture {
 
 func (f *v2Fixture) evidence(t *testing.T) *centralEvidence {
 	t.Helper()
-	e := f.r.central[f.req.NamespacedName.String()]
+	e := f.r.of(f.req.NamespacedName.String()).central
 	if e == nil {
 		t.Fatal("no central evidence")
 	}
@@ -409,21 +409,22 @@ func (f *v2Fixture) point(t *testing.T, deployment string, source *autoscalerv1a
 // operatorProcess is what one process is and remembers.
 type operatorProcess struct {
 	id      string
-	central map[string]*centralEvidence
-	startup map[string]*startupTracker
-	scale   map[string]*scaleState
+	central *centralEvidence
+	startup *startupTracker
+	scale   *scaleState
 }
 
 // goOn lets another process go on, and says which one it was before.
 func (f *v2Fixture) goOn(p operatorProcess) (before operatorProcess) {
-	before = operatorProcess{f.r.process, f.r.central, f.r.startupTrackers, f.r.scaleStates}
-	f.r.process, f.r.central, f.r.startupTrackers, f.r.scaleStates = p.id, p.central, p.startup, p.scale
+	mine := f.r.of(f.req.String())
+	before = operatorProcess{f.r.process, mine.central, mine.startup, mine.scale}
+	f.r.process, mine.central, mine.startup, mine.scale = p.id, p.central, p.startup, p.scale
 	return before
 }
 
 // restart is another operator process: it knows only what is in the status.
 func (f *v2Fixture) restart() (before operatorProcess) {
-	return f.goOn(operatorProcess{scale: map[string]*scaleState{}})
+	return f.goOn(operatorProcess{})
 }
 
 // minute runs the reconcile of minute m, whatever Deployment it is about and also when it ends before a decision.
@@ -456,7 +457,7 @@ func newEvidenceRun(now time.Time, cost int32) *evidenceRun {
 	return v
 }
 
-func (v *evidenceRun) evidence() *centralEvidence { return v.r.central["shop/web"] }
+func (v *evidenceRun) evidence() *centralEvidence { return v.r.of("shop/web").central }
 
 // publish writes the status, as writeStatus does.
 func (v *evidenceRun) publish(c *centralOutcome) *centralOutcome {
@@ -511,7 +512,7 @@ func (v *evidenceRun) idle(outage bool) {
 }
 
 // restart is another operator process: it knows what was published.
-func (v *evidenceRun) restart() { v.r.central = nil }
+func (v *evidenceRun) restart() { v.r.of("shop/web").central = nil }
 
 func (v *evidenceRun) every(step time.Duration, until time.Time, decide func()) {
 	for ; v.now.Before(until); v.now = v.now.Add(step) {

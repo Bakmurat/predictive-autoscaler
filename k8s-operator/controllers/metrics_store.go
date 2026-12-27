@@ -268,7 +268,7 @@ func (c *metricsStoreClient) credential(key string, allowed *regexp.Regexp, othe
 
 // storeTransport trusts the configured CA only, or the system's without one; it is rebuilt when the CA's content changes. It
 // speaks HTTP/1.1 only, as the forecasting service does to the same store: in Go's HTTP/2 client (1.25.3) a server that breaks
-// the protocol can hold a query past its deadline for ever, and with it the one worker of all autoscalers.
+// the protocol can hold a query past its deadline for ever, and with it one of the few workers of all autoscalers.
 func (c *metricsStoreClient) storeTransport(scheme string) (http.RoundTripper, error) {
 	var ca []byte
 	if c.caFile != "" {
@@ -295,6 +295,7 @@ func (c *metricsStoreClient) storeTransport(scheme string) (http.RoundTripper, e
 	}
 	t.Protocols = new(http.Protocols)
 	t.Protocols.SetHTTP1(true)
+	t.MaxIdleConnsPerHost = maxWorkers
 	if c.caFile != "" {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(ca) {

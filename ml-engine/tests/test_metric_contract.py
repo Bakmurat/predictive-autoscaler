@@ -1,5 +1,6 @@
 """B4b-1: the forecasting service's side of the metric contract (strict history, identity resolution, model records)."""
 
+import concurrent.futures
 import dataclasses
 import hashlib
 import json
@@ -622,7 +623,7 @@ def resolver_slots_held(bh):
 
 def test_abandoned_lookups_never_queue_up(monkeypatch):
     # Codex r17: lookups abandoned at the deadline keep their slot until they finish; when every slot is taken the
-    # call fails at once instead of queueing another lookup.
+    # call waits a moment for one and fails instead of queueing another lookup.
     #
     # Synchronised on state, not on time (it failed once on a loaded host): a call whose short deadline has already
     # passed when it reaches the resolver raises DeadlineExceeded without taking a slot, so "one call per slot" did not
@@ -640,6 +641,7 @@ def test_abandoned_lookups_never_queue_up(monkeypatch):
 
     wait_for_free_resolver_slots(bh)   # an earlier test's slow lookup may still hold one
     monkeypatch.setattr(bh, "_getaddrinfo", stuck)
+    monkeypatch.setattr(bh, "RESOLVER_WAIT_S", 0.05)
     try:
         calls = 0
         while resolver_slots_held(bh) < bh.RESOLVER_SLOTS:   # each call that reaches the resolver abandons one lookup
@@ -647,7 +649,7 @@ def test_abandoned_lookups_never_queue_up(monkeypatch):
             assert calls <= 50 * bh.RESOLVER_SLOTS, "the resolver never saturated"
             with pytest.raises(DeadlineExceeded):
                 bounded_get("http://stuck.invalid/x", deadline_s=0.05, max_bytes=100)
-        for _ in range(5):   # refused at once, nothing queued behind the stuck lookups: with every slot held a call
+        for _ in range(5):   # refused soon, nothing queued behind the stuck lookups: with every slot held a call
             # that queued or started a lookup would run into its 60 s deadline instead
             with pytest.raises(TransportFailure) as exc:
                 bounded_get("http://stuck.invalid/x", deadline_s=60, max_bytes=100)
@@ -657,6 +659,35 @@ def test_abandoned_lookups_never_queue_up(monkeypatch):
         release.set()
     wait_for_free_resolver_slots(bh)   # slots return only when the stuck lookups really end
     assert len(executed) == bh.RESOLVER_SLOTS   # exactly one lookup per slot was ever started
+
+
+def test_requests_at_the_same_moment_wait_for_a_lookup_and_an_address_needs_none(monkeypatch):
+    """The operator asks for several autoscalers at the start of a minute: more requests than slots are ordinary."""
+    import data.bounded_http as bh
+    wait_for_free_resolver_slots(bh)
+    looked, together = [], 3 * bh.RESOLVER_SLOTS
+
+    def answers(conn, stop):
+        _drain_request(conn)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        conn.close()
+
+    def lookup(host, port, *_):
+        looked.append(host)
+        time.sleep(0.02)
+        return socket.getaddrinfo("127.0.0.1", port, 0, socket.SOCK_STREAM)
+
+    monkeypatch.setattr(bh, "_getaddrinfo", lookup)
+    url, close = serve(answers)
+    try:
+        for asked, lookups in ((url.replace("127.0.0.1", "store.invalid"), together), (url, 0)):
+            looked.clear()
+            with concurrent.futures.ThreadPoolExecutor(together) as pool:
+                said = [pool.submit(bounded_get, asked, deadline_s=10, max_bytes=100) for _ in range(together)]
+                assert [f.result() for f in said] == [(200, b"ok")] * together
+            assert len(looked) == lookups
+    finally:
+        close()
 
 
 def wait_for_free_resolver_slots(bh, timeout=10.0):

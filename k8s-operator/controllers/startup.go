@@ -250,10 +250,8 @@ func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, 
 // current one they are dropped below like those in memory.
 func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key string, target *workload,
 	published *autoscalerv1alpha1.PredictionStatus, now time.Time) startupObservation {
-	if r.startupTrackers == nil {
-		r.startupTrackers = map[string]*startupTracker{}
-	}
-	tr := r.startupTrackers[key]
+	m := r.of(key)
+	tr := m.startup
 	if tr == nil || tr.targetUID != target.UID {
 		tr = &startupTracker{targetUID: target.UID, samples: map[types.UID]startupSample{}}
 		if published != nil && published.Startup != nil {
@@ -262,7 +260,7 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 				tr.samples[types.UID(fmt.Sprintf("published-%d", i))] = startupSample{created: s.CreatedAt.Time, seconds: int64(s.Seconds)}
 			}
 		}
-		r.startupTrackers[key] = tr
+		m.startup = tr
 	}
 	obs := startupObservation{Ready: target.Ready, Blocked: target.Blocked, BlockedMsg: target.BlockedMsg}
 	err := target.SelectorErr

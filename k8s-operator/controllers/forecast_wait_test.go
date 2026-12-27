@@ -144,8 +144,15 @@ func TestWaitAllowanceIsFairToHealthyAutoscalersAndRecovers(t *testing.T) {
 // request sends one request of key as the operator does (bounded and its done): takes is how long the service needs for it
 // (time.Hour: it never answers). True: answered before its deadline.
 func (c *fakeClock) request(a *waitAllowance, key string, takes time.Duration) bool {
+	return c.requestWithin(a, key, takes, time.Hour)
+}
+
+func (c *fakeClock) requestWithin(a *waitAllowance, key string, takes, limit time.Duration) bool {
 	budget, _ := a.grant(key)
-	_, done, err := a.bounded(context.Background(), key, "the service")
+	budget = min(budget, limit)
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	_, done, err := a.bounded(ctx, key, "the service")
 	if err != nil {
 		return false // not sent
 	}
@@ -210,7 +217,7 @@ func TestHangingRequestsLeaveTheOthersTheirShare(t *testing.T) {
 }
 
 // The reserve is not a penalty that has to be served: a query that hung for an hour and now needs up to 4 s is answered at
-// its next request.
+// its next request, although each time it was asked twice (missingRateRetry).
 func TestAQueryThatRecoversIsAnsweredAtOnce(t *testing.T) {
 	for takes := 500 * time.Millisecond; takes <= 4*time.Second; takes += 500 * time.Millisecond {
 		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
@@ -218,6 +225,10 @@ func TestAQueryThatRecoversIsAnsweredAtOnce(t *testing.T) {
 		for i := 0; i < 60; i++ {
 			began := clock.t
 			if clock.request(a, "pa", time.Hour) {
+				t.Fatal("setup: it hangs")
+			}
+			clock.t = clock.t.Add(missingRateRetry)
+			if clock.requestWithin(a, "pa"+againKey, time.Hour, secondQuestion) {
 				t.Fatal("setup: it hangs")
 			}
 			clock.t = began.Add(time.Minute)
@@ -240,14 +251,16 @@ func TestOnlyTheRequestsOfADecisionLeaveAReserve(t *testing.T) {
 		want   time.Duration
 	}{"forecast": {&forecastWaitPolicy, 4 * time.Second}, "metrics": {&metricsWaitPolicy, 4 * time.Second},
 		"history": {&historyWaitPolicy, 5 * time.Second}} {
-		clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
-		a := &waitAllowance{policy: tc.policy, now: clock.now}
-		if clock.request(a, "pa", time.Hour) {
-			t.Fatal("setup: it hangs")
-		}
-		clock.t = clock.t.Add(10 * time.Minute)
-		if d, _ := a.grant("pa"); d != tc.want {
-			t.Errorf("%s: the deadline after a timeout is %s, want %s", name, d, tc.want)
+		for _, workers := range []int{1, 4} { // each worker's share has the reserve
+			clock := &fakeClock{t: time.Unix(1_800_000_000, 0)}
+			a := &waitAllowance{policy: tc.policy, workers: workers, now: clock.now}
+			if clock.request(a, "pa", time.Hour) {
+				t.Fatal("setup: it hangs")
+			}
+			clock.t = clock.t.Add(10 * time.Minute)
+			if d, _ := a.grant("pa"); d != tc.want {
+				t.Errorf("%s, %d workers: the deadline after a timeout is %s, want %s", name, workers, d, tc.want)
+			}
 		}
 	}
 }
@@ -378,7 +391,7 @@ func deafService(t *testing.T, accepts bool) (string, *serviceWaits) {
 	return rawURL, f
 }
 
-// fleet adds n-1 copies of the harness autoscaler and its Deployment, so that n autoscalers share the one worker.
+// fleet adds n-1 copies of the harness autoscaler and its Deployment, so that n autoscalers share the workers.
 func fleet(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request, n int) []ctrl.Request {
 	t.Helper()
 	ctx := context.Background()
@@ -727,7 +740,7 @@ func TestV1AValidAnswerSlowerThanTheDeadlineFallsBackToTheCacheOrTheReactiveRule
 				runRPMReconcile(t, r, req, path) // publishes the metric source the cache is bound to; scales 1 to 5
 				r.forecastWait = waitAllowance{}
 				old := time.Now().Add(-6 * time.Minute) // past the 5-minute refresh, inside the 10-minute reuse
-				r.predictionCache[key] = &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: old, response: &MLPredictionResponse{
+				r.of(key).prediction = &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: old, response: &MLPredictionResponse{
 					Predictions: []float64{4200, 4200, 4200, 4200, 4200, 4200}, Confidence: 0.9, anchorAt: time.Now().Add(-time.Minute), issuedAt: old}}
 			}
 			start := time.Now()
@@ -747,7 +760,7 @@ func TestV1AValidAnswerSlowerThanTheDeadlineFallsBackToTheCacheOrTheReactiveRule
 			} else if d.ForecastStatus != "unavailable" || d.ForecastLookup.Resolution != "unavailable" || d.DesiredSource != "reactive" || d.AppliedReplicas != 5 {
 				t.Fatalf("without a cache the decision is reactive: %+v / %+v", d, d.ForecastLookup)
 			}
-			if _, kept := r.predictionCache[key]; kept != cached {
+			if kept := r.of(key).prediction != nil; kept != cached {
 				t.Fatalf("the late answer must not reach the cache (cached before: %v, now: %v)", cached, kept)
 			}
 			select {
@@ -783,7 +796,7 @@ func TestV2AnAnswerSlowerThanTheDeadlineIsNeverUsed(t *testing.T) {
 		d.V2 == nil || d.V2.Accepted || d.V2.IssuanceID != nil || d.V2.Request != "timeout" {
 		t.Fatalf("the decision must not wait for the slow answer: %+v / %+v", d, d.V2)
 	}
-	if _, cached := f.r.v2Cache[f.req.NamespacedName.String()]; cached || f.stub.requests.Load() != 0 {
+	if cached := f.r.of(f.req.NamespacedName.String()).v2 != nil; cached || f.stub.requests.Load() != 0 {
 		t.Fatal("a request that ran out of its deadline must leave no answer behind")
 	}
 	// The same origin a little later, the service answering in time: a fresh request, a verified answer for a window
@@ -912,7 +925,7 @@ func TestAForecastDeliveredAfterTheDeadlineIsRecordedAsATimeoutAndNeverUsed(t *t
 			d.ForecastLookup.ReturnedIssuanceID != "" || d.DesiredSource != "reactive" || d.AppliedReplicas != 5 {
 			t.Fatalf("the late forecast must not be used: %+v / %+v", d, d.ForecastLookup)
 		}
-		if _, cached := r.predictionCache[req.NamespacedName.String()]; cached {
+		if cached := r.of(req.NamespacedName.String()).prediction != nil; cached {
 			t.Fatal("the late answer reached the cache")
 		}
 	})
@@ -929,7 +942,7 @@ func TestAForecastDeliveredAfterTheDeadlineIsRecordedAsATimeoutAndNeverUsed(t *t
 			d.ForecastStatus != "unavailable" || d.DesiredSource != "reactive" || d.AppliedReplicas != 5 {
 			t.Fatalf("the late forecast must be a timeout and unused: %+v / %+v", d, d.V2)
 		}
-		if _, cached := f.r.v2Cache[f.req.NamespacedName.String()]; cached {
+		if cached := f.r.of(f.req.NamespacedName.String()).v2 != nil; cached {
 			t.Fatal("the late answer reached the cache")
 		}
 		if c := f.cond(t, "PredictionReady"); c.Status != "False" || c.Reason != "DataUnavailable" || !strings.Contains(c.Message, "did not answer within") {

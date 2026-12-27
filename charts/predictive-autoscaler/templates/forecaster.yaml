@@ -78,6 +78,8 @@ spec:
             {{- end }}
             - name: POD_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: FORECAST_ADMISSION         # two for each worker of the operator: a request that it gave up holds its place until it ends
+              value: {{ mul 2 (max 4 (int (.Values.operator.workers | default 8))) | quote }}
             {{- if $stat }}
             - name: FORECAST_STATE_DIR
               value: /state

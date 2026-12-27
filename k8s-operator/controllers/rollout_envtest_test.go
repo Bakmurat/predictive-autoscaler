@@ -469,10 +469,13 @@ func TestEnvtestTheManagerWatchesNoRollout(t *testing.T) {
 	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
 	serveRollouts(t, envCfg, false)
 	f.aim(t)
-	var gets, others atomic.Int32
+	var gets, others, questions atomic.Int32
 	cfg := rest.CopyConfig(envCfg)
 	cfg.Wrap(func(rt http.RoundTripper) http.RoundTripper {
 		return countedTransport{rt, func(r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/argoproj.io/v1alpha1") {
+				questions.Add(1)
+			}
 			if strings.Contains(r.URL.Path, "/rollouts") {
 				if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/rollouts/web") && r.URL.Query().Get("watch") == "" {
 					gets.Add(1)
@@ -483,7 +486,7 @@ func TestEnvtestTheManagerWatchesNoRollout(t *testing.T) {
 		}}
 	})
 	yes := true
-	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: envScheme(), Metrics: metricsserver.Options{BindAddress: "0"}, Logger: logr.Discard(),
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: envScheme(), Metrics: metricsserver.Options{BindAddress: "0"}, Logger: logr.Discard(), MapperProvider: NewRESTMapper,
 		Cache: cache.Options{DefaultNamespaces: map[string]cache.Config{f.req.Namespace: {}}}, Controller: config.Controller{SkipNameValidation: &yes}})
 	if err != nil {
 		t.Fatal(err)
@@ -518,9 +521,7 @@ func TestEnvtestTheManagerWatchesNoRollout(t *testing.T) {
 		})
 	}
 	ready("RolloutUnreadable")
-	if gets.Load()+others.Load() != 0 {
-		t.Errorf("%d reads and %d other requests about a kind that is not served", gets.Load(), others.Load())
-	}
+	unserved := gets.Load()
 	serveRollouts(t, envCfg, true)
 	f.createRollout(t)
 	pa := getPA(t, f.r, f.req) // an event, as any change of the autoscaler is one: the operator looks again without waiting for its minute
@@ -532,8 +533,8 @@ func TestEnvtestTheManagerWatchesNoRollout(t *testing.T) {
 	if st := getPA(t, f.r, f.req).Status; st.TargetKind != "Rollout" || st.CalculatedReplicas != 5 {
 		t.Errorf("%+v", st)
 	}
-	if gets.Load() != 1 || others.Load() != 0 {
-		t.Errorf("one decision took %d reads of the Rollout and %d other requests about Rollouts", gets.Load(), others.Load())
+	if n := gets.Load() - unserved; n != 1 || others.Load()+questions.Load() != 0 {
+		t.Errorf("one decision took %d reads of the Rollout; %d other requests about Rollouts, %d questions for the kind", n, others.Load(), questions.Load())
 	}
 }
 

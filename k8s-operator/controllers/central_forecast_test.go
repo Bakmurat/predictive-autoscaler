@@ -163,15 +163,15 @@ func TestCentralEvidenceBelongsToOneBasis(t *testing.T) {
 		func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.TargetDeployment.Namespace = "elsewhere" },
 	} {
 		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec = *good.DeepCopy() })
-		if f.minute(t, 4+2*i) == nil || len(f.r.central) != 1 {
+		if f.minute(t, 4+2*i) == nil || f.r.of(f.req.String()).central == nil {
 			t.Fatalf("setup: %d", i)
 		}
 		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
 			a.Spec.Behavior.CentralForecast = nil
 			fail(&a.Spec)
 		})
-		if st := f.minute(t, 5+2*i); st != nil || len(f.r.central) != 0 {
-			t.Errorf("%d: switched off, no evidence is kept or published: %+v, %+v", i, st, f.r.central)
+		if st, e := f.minute(t, 5+2*i), f.r.of(f.req.String()).central; st != nil || e != nil {
+			t.Errorf("%d: switched off, no evidence is kept or published: %+v, %+v", i, st, e)
 		}
 	}
 }
@@ -1166,7 +1166,7 @@ func TestAMomentWithoutALeadKeepsTheEvidence(t *testing.T) {
 			key := f.req.NamespacedName.String()
 			measured := func() { // 20 starts of 60 s
 				for i := 0; i < startupMinSamples; i++ {
-					f.r.startupTrackers[key].samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now.Add(-time.Hour), seconds: 60}
+					f.r.of(key).startup.samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now.Add(-time.Hour), seconds: 60}
 				}
 			}
 			f.reconcile(t)
@@ -1185,7 +1185,7 @@ func TestAMomentWithoutALeadKeepsTheEvidence(t *testing.T) {
 			case "an operator restart":
 				f.restart()
 			case "a rollout":
-				f.r.startupTrackers[key].rsUID = "rs-previous"
+				f.r.of(key).startup.rsUID = "rs-previous"
 			}
 			f.at(190)
 			d := f.reconcile(t)

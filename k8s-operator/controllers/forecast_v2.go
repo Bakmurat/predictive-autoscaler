@@ -1063,15 +1063,13 @@ func mlAPIBaseURL() string {
 // past its deadline is never used, and a request that ran out of its deadline is cancelled, so no late answer exists
 // here (the service may still have journalled an issuance for it: that is not delivery, and never use).
 func (r *PredictiveAutoscalerReconciler) fetchV2(ctx context.Context, key string, b v2Binding, now time.Time) (*v2Response, bool, error) {
-	if r.v2Cache == nil {
-		r.v2Cache = map[string]*v2CachedForecast{}
-	}
-	if c, ok := r.v2Cache[key]; ok {
+	m := r.of(key)
+	if c := m.v2; c != nil {
 		w := v2Window{c.resp.DecisionOrigin, c.resp.SampleIntervalSeconds, c.resp.LeadSeconds}
 		if c.binding == b.key() && w.actionableAt(now.UnixMilli(), c.resp.StartupDelaySeconds, c.resp.ActuationAllowanceSeconds) {
 			return c.resp, true, nil
 		}
-		delete(r.v2Cache, key)
+		m.v2 = nil
 	}
 	body, err := json.Marshal(b.request())
 	if err != nil {
@@ -1085,7 +1083,7 @@ func (r *PredictiveAutoscalerReconciler) fetchV2(ctx context.Context, key string
 	if err = answered(err); err != nil {
 		return nil, false, err // also a verified answer that arrived after the deadline: v2.request is then "timeout"
 	}
-	r.v2Cache[key] = &v2CachedForecast{resp: out, binding: b.key()}
+	m.v2 = &v2CachedForecast{resp: out, binding: b.key()}
 	return out, false, nil
 }
 

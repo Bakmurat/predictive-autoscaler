@@ -237,7 +237,7 @@ func TestAnInvalidQueryWithdrawsTheCompiledSourceAndWritesNothing(t *testing.T) 
 	r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
 	runRPMReconcile(t, r, req, path) // publishes a valid source and scales 1 → 5
 	key := req.NamespacedName.String()
-	r.predictionCache[key] = &cachedPrediction{binding: "anything", fetchedAt: time.Now()}
+	r.of(key).prediction = &cachedPrediction{binding: "anything", fetchedAt: time.Now()}
 	a := getPA(t, r, req)
 	a.Spec.Metrics.Requests.Source = &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: `{{ printf "x" }}`}
 	if err := r.Update(context.Background(), a); err != nil {
@@ -260,7 +260,7 @@ func TestAnInvalidQueryWithdrawsTheCompiledSourceAndWritesNothing(t *testing.T) 
 	if c := condition(t, r, req.NamespacedName, "Ready"); c.Reason != "InvalidMetricQuery" {
 		t.Fatalf("Ready: %+v", c)
 	}
-	if _, cached := r.predictionCache[key]; cached {
+	if cached := r.of(key).prediction != nil; cached {
 		t.Fatal("the cached forecast must be dropped")
 	}
 	if n := replicasOf(t, r, req.NamespacedName); n != 2 {
@@ -293,7 +293,7 @@ func TestAForecastForAnotherQueryIsRefused(t *testing.T) {
 			if d.ForecastStatus == "used" || d.AppliedReplicas != 1 {
 				t.Fatalf("the forecast must not drive the decision: %+v", d)
 			}
-			if _, cached := r.predictionCache[req.NamespacedName.String()]; cached {
+			if cached := r.of(req.NamespacedName.String()).prediction != nil; cached {
 				t.Fatal("a refused forecast must not be cached")
 			}
 		})
@@ -305,7 +305,7 @@ func TestAReplacedTargetInvalidatesTheCachedForecast(t *testing.T) {
 	r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "300") // reactive: 1 replica
 	key := req.NamespacedName.String()
 	now := time.Now()
-	r.predictionCache[key] = &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: now, response: &MLPredictionResponse{
+	r.of(key).prediction = &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: now, response: &MLPredictionResponse{
 		Predictions: []float64{1200, 1200, 1200, 1200, 1200, 1200}, Confidence: 0.9, anchorAt: now.Add(-time.Minute), issuedAt: now,
 	}}
 	var dep appsv1.Deployment
@@ -348,7 +348,7 @@ func TestAQueryEditRestartsTheSignalState(t *testing.T) {
 	if d := runRPMReconcile(t, r, req, path); d.Action != "hold_stabilizing" {
 		t.Fatalf("precondition: %+v", d)
 	}
-	st := r.scaleStates[req.NamespacedName.String()]
+	st := r.of(req.NamespacedName.String()).scale
 	scaledUp := time.Now().Add(-2 * time.Hour)
 	st.overrideActive, st.overestimateStreak, st.lastRPM = true, 3, 999
 	st.belowCurrentSince = time.Now().Add(-time.Hour) // stabilization long passed for the OLD signal
@@ -364,7 +364,7 @@ func TestAQueryEditRestartsTheSignalState(t *testing.T) {
 	if d.Action != "hold_stabilizing" || d.AppliedReplicas != 5 {
 		t.Fatalf("the new signal must start its own stabilization, not inherit the old one: %+v", d)
 	}
-	st = r.scaleStates[req.NamespacedName.String()]
+	st = r.of(req.NamespacedName.String()).scale
 	if st.overrideActive || st.overestimateStreak != 0 || st.lastRPM == 999 || !st.lastScaleUp.Equal(scaledUp) {
 		t.Fatalf("signal state not restarted or write history lost: %+v", st)
 	}
@@ -391,7 +391,7 @@ func TestAQueryEditRestartsTheOverrideWithAUsableForecast(t *testing.T) {
 	if d := runRPMReconcile(t, r, req, path); d.ForecastStatus != "used" || d.Action != "hold_stabilizing" {
 		t.Fatalf("precondition: %+v", d)
 	}
-	st := r.scaleStates[req.NamespacedName.String()]
+	st := r.of(req.NamespacedName.String()).scale
 	st.overrideActive, st.overestimateStreak = true, 3
 	st.belowCurrentSince = time.Now().Add(-time.Hour)
 
@@ -405,7 +405,7 @@ func TestAQueryEditRestartsTheOverrideWithAUsableForecast(t *testing.T) {
 	if d.ForecastStatus != "used" || d.Action != "hold_stabilizing" || d.AppliedReplicas != 5 {
 		t.Fatalf("the inherited override must not let the new signal skip stabilization: %+v", d)
 	}
-	if st = r.scaleStates[req.NamespacedName.String()]; st.overrideActive {
+	if st = r.of(req.NamespacedName.String()).scale; st.overrideActive {
 		t.Fatal("the override must restart with the signal")
 	}
 }

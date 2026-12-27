@@ -183,7 +183,7 @@ func TestAWriteThatWasNotConfirmedIsNeverCountedAsApplied(t *testing.T) {
 					return cl.SubResource(sub).Update(ctx, obj, opts...)
 				},
 			})
-			delete(r.lastReconcileMap, req.NamespacedName.String())
+			r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 			_, _ = r.Reconcile(context.Background(), req) // a failed write ends the reconcile with its error
 			ns, name := req.Namespace, req.Name
 			wantWrites(t, seriesOf(t, scaleWritesTotal, ns, name), map[string]float64{c.result: 1})
@@ -326,7 +326,7 @@ func TestADeletedAutoscalerLeavesNoStageSeries(t *testing.T) {
 	if err := r.Delete(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -634,7 +634,7 @@ func TestAReconcileThatEndsEarlyRemovesTheStagesOfThePreviousOne(t *testing.T) {
 	if err := r.Delete(context.Background(), &dep); err != nil {
 		t.Fatal(err)
 	}
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
