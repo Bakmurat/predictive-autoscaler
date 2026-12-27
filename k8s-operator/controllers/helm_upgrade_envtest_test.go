@@ -3,6 +3,8 @@ package controllers
 import (
 	"context"
 	"reflect"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 
@@ -75,6 +77,30 @@ func TestEnvtestAnUpgradeThatChangesTheEngine(t *testing.T) {
 
 	now(installationValues + olderEngine + itsTraining)
 	fresh := forecaster()
+
+	// What somebody has changed by hand shows, and otherwise only the certificate, which this rendering cannot know.
+	needTool(t, "diff")
+	byHand := func() (lines []string) {
+		t.Helper()
+		out, _ := user.try(command(t, every, "helm template pa")) // it ends with 1 when there is a difference
+		for _, line := range regexp.MustCompile(`(?m)^[-+] .*$`).FindAllString(out, -1) {
+			if !strings.Contains(line, "'*** (") && !strings.Contains(line, "  generation: ") {
+				lines = append(lines, strings.Join(strings.Fields(line), " "))
+			}
+		}
+		if !strings.Contains(out, "*** (after)") {
+			t.Fatalf("not a comparison: %s", out)
+		}
+		return lines
+	}
+	if got := byHand(); got != nil {
+		t.Errorf("nobody has changed anything, and the command shows %q", got)
+	}
+	user.run(t, "kubectl --kubeconfig <file> --context <context> -n "+ns+" scale deployment "+full+"-operator --replicas=2")
+	if got := byHand(); !slices.Equal(got, []string{"- replicas: 2", "+ replicas: 1"}) {
+		t.Errorf("a second operator by hand, and the command shows %q", got)
+	}
+	user.run(t, "kubectl --kubeconfig <file> --context <context> -n "+ns+" scale deployment "+full+"-operator --replicas=1")
 
 	// Tried out first: the refusal says what to change, and nothing has changed. Values that fit print nothing, above all not the
 	// key of the certificate, which is a part of what Helm renders.

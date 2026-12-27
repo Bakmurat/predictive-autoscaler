@@ -279,8 +279,32 @@ func TestV2ColdStartIsReactiveAndSaysWhy(t *testing.T) {
 	if c := f.cond(t, "ForecastAvailable"); c.Reason != "NotTrusted" {
 		t.Fatalf("ForecastAvailable: %+v", c)
 	}
-	if ev := strings.Join(f.events(), "\n"); strings.Contains(ev, "Warning PredictionNotReady") {
-		t.Fatalf("collecting history is not a warning: %s", ev)
+	if ev := strings.Join(f.events(), "\n"); strings.Contains(ev, "Warning") || !strings.Contains(ev, "Normal NotTrusted") ||
+		!strings.Contains(ev, " from 1 to 5: the measured rate asks for 5") {
+		t.Fatalf("collecting history is not a warning, and an autoscaler that asks for no forecast has no fault: %s", ev)
+	}
+	if st := f.pa(t).Status; st.LastPrediction != nil {
+		t.Fatalf("no forecast was used, and the status names one: %s", st.LastPrediction)
+	}
+}
+
+// The event of a higher count names what asked for it, and nothing that did not.
+func TestWhyUp(t *testing.T) {
+	for want, c := range map[string]struct {
+		desired, forecast, measured int32
+		used, known                 bool
+	}{
+		"the forecast asks for 7, the measured rate for 5":  {7, 7, 5, true, true},
+		"the forecast asks for 20, the measured rate for 5": {12, 20, 5, true, true}, // maxReplicas 12
+		"the measured rate asks for 6":                      {6, 5, 6, true, true},
+		"the measured rate asks for 5":                      {5, 5, 5, true, true}, // it would have been written without the forecast
+		"the measured rate asks for 8":                      {8, 9, 8, false, true},
+		"minReplicas is 3":                                  {3, 2, 1, true, true},
+		"the need is not known, and minReplicas is 2":       {2, 0, 0, false, false},
+	} {
+		if got := whyUp(c.desired, c.forecast, c.measured, c.used, c.known); got != want {
+			t.Errorf("%+v: %q, want %q", c, got, want)
+		}
 	}
 }
 
@@ -313,7 +337,7 @@ func TestV2ForecastAvailableSaysWhatWentWrong(t *testing.T) {
 		"an outage":          {"status:503", nil, "Unavailable", []string{"forecast status: unavailable", "status 503", "stub"}},
 		"a refusal":          {"status:422", nil, "Unavailable", []string{"status 422", "stub"}},
 		"a malformed answer": {"malformed", nil, "Rejected", []string{"field autoscaler_namespace is missing"}},
-		"an untrusted bound": {"shadow", nil, "NotTrusted", []string{"ShadowInsufficient"}},
+		"an untrusted bound": {"shadow", nil, "NotTrusted", []string{"no decision uses it, because spec.behavior.centralForecast is not set", "ShadowInsufficient"}},
 		"no lead": {"eligible", func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Behavior = nil }, "LeadInsufficient",
 			[]string{"spec.behavior.startup.fallbackDelaySeconds"}},
 		"invalid settings": {"eligible", func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Prediction.HorizonMinutes = 7 }, "SettingsInvalid",
@@ -432,6 +456,12 @@ func TestV2EligibleForecastRaisesTheDecisionWithinTheCap(t *testing.T) {
 	}
 	if st.CalculatedReplicas != 7 || st.ForecastReplicas != 7 {
 		t.Fatalf("status: %+v", st)
+	}
+	if st.LastPrediction == nil || st.LastPrediction.Time.Before(st.Prediction.DecisionOrigin.Time) || !st.LastPrediction.Time.Before(st.Prediction.ValidUntil.Time) {
+		t.Fatalf("lastPrediction is %v, and the forecast in use is of %v", st.LastPrediction, st.Prediction.DecisionOrigin)
+	}
+	if ev := strings.Join(f.events(), "\n"); !strings.Contains(ev, " from 1 to 7: the forecast asks for 7, the measured rate for 5") {
+		t.Fatalf("the event does not say that it was the forecast: %s", ev)
 	}
 	if c := f.cond(t, "PredictionReady"); c.Status != "True" || c.Reason != "Ready" {
 		t.Fatalf("PredictionReady: %+v", c)

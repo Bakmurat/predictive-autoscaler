@@ -1017,7 +1017,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if wrote {
 			r.recordDecision(dec, "scale_up", desiredReplicas)
 			stabilized, applied = desiredReplicas, desiredReplicas
-			r.event(&autoscaler, "Normal", "ScaledUp", fmt.Sprintf("Scaled %s from %d to %d", workload.Name, currentReplicas, desiredReplicas))
+			r.event(&autoscaler, "Normal", "ScaledUp", fmt.Sprintf("Scaled %s from %d to %d: %s", workload.Name, currentReplicas, desiredReplicas,
+				whyUp(desiredReplicas, predictedReplicas, reactiveReplicas, dec.ForecastStatus == "used", needMeasured)))
 			log.Info("Scaled deployment", "from", currentReplicas, "to", desiredReplicas)
 		}
 
@@ -1425,6 +1426,20 @@ func unifiedDesired(predicted, reactive, minReplicas, maxReplicas, current int32
 		desired = reactive
 	}
 	return clamp(desired), false
+}
+
+// whyUp says what asks for a higher count, for its event: an owner wants to see when it was the forecast. known: the measured
+// rate gave a need.
+func whyUp(desired, forecast, measured int32, forecastUsed, known bool) string {
+	switch {
+	case !known:
+		return "the need is not known, and minReplicas is " + strconv.Itoa(int(desired))
+	case forecastUsed && forecast > measured && forecast >= desired:
+		return fmt.Sprintf("the forecast asks for %d, the measured rate for %d", forecast, measured)
+	case measured < desired:
+		return "minReplicas is " + strconv.Itoa(int(desired))
+	}
+	return "the measured rate asks for " + strconv.Itoa(int(measured))
 }
 
 // getCachedPrediction returns ML predictions, using a 5-min cache to avoid
@@ -1995,6 +2010,10 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		now := metav1.Now()
 		st.LastScaleTime = &now
 	}
+	if in.v2 != nil && in.forecastStatus == "used" && in.v2.Response != nil {
+		mt := metav1.NewTime(time.UnixMilli(in.v2.Response.IssuedAtMs).UTC().Truncate(time.Second))
+		st.LastPrediction = &mt
+	}
 	if in.forecastIssuedAt != nil {
 		if t, err := time.Parse(time.RFC3339, normalizeRFC3339(*in.forecastIssuedAt)); err == nil {
 			mt := metav1.NewTime(t)
@@ -2182,8 +2201,9 @@ func statusEqual(a, b *autoscalerv1alpha1.PredictiveAutoscalerStatus) bool {
 }
 
 // expectedReasons are configured or normal states, not faults: a condition that is False for one of them emits a Normal
-// event of that name.
-var expectedReasons = []string{"RecommendMode", "Disabled", "TargetPaused",
+// event of that name. NotTrusted is the state of every autoscaler of the statistical engine that is not allowed to use a forecast
+// (spec.behavior.centralForecast).
+var expectedReasons = []string{"RecommendMode", "Disabled", "TargetPaused", "NotTrusted",
 	"EvidenceCollecting", "NoNetBenefit", "NotReleased", "NotEvaluated", "CadenceTooSlow"}
 
 // limitedEventEvery is the least time between two ScalingLimited events of one autoscaler: demand around maxReplicas turns

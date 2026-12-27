@@ -418,6 +418,78 @@ func TestStartupSamplesOnlyStartsItWatchedNeverARecovery(t *testing.T) {
 	}
 }
 
+// Pods that are Ready within seconds are never seen starting. One that was not there at the last look has started since, so its start
+// counts too: at most as much too long as the time between the looks.
+func TestStartupCountsAPodThatIsReadyBeforeItIsSeen(t *testing.T) {
+	ctx, dep := context.Background(), startupDeployment()
+	look := func(from *PredictiveAutoscalerReconciler, at time.Duration, pods ...*corev1.Pod) *PredictiveAutoscalerReconciler {
+		r := startupReconciler(t, pods...)
+		if from != nil {
+			r.memories = from.memories
+		}
+		if obs := r.observeStartup(ctx, "k", dep, nil, startupNow.Add(at)); !obs.Observable {
+			t.Fatalf("precondition: %+v", obs)
+		}
+		return r
+	}
+	seconds := func(r *PredictiveAutoscalerReconciler) (out []int64) {
+		for _, s := range r.of("k").startup.samples {
+			out = append(out, s.seconds)
+		}
+		slices.Sort(out)
+		return out
+	}
+	there := startupPod(podSpec{name: "there", hash: "h2", createdAgo: time.Hour, readyAfter: 59 * time.Minute}) // it recovered a minute ago
+	quick := startupPod(podSpec{name: "quick", hash: "h2", createdAgo: 40 * time.Second, readyAfter: 2 * time.Second})
+	restarted := startupPod(podSpec{name: "restarted", hash: "h2", createdAgo: 40 * time.Second, readyAfter: 30 * time.Second, restarts: 1})
+	old := startupPod(podSpec{name: "old", hash: "h1", createdAgo: 40 * time.Second, readyAfter: 5 * time.Second})
+
+	if got := seconds(look(nil, 0, there, quick)); len(got) != 0 {
+		t.Fatalf("at the first look nobody knows since when they are there: %v", got)
+	}
+	r := look(nil, -time.Minute, there)
+	r = look(r, 0, there, quick, restarted, old)
+	if got := seconds(r); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("a pod that came and was Ready between two looks: %v, want its 2 seconds", got)
+	}
+	r = look(r, time.Minute, there, quick, restarted, old)
+	if got := seconds(r); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("it counts once: %v", got)
+	}
+	// A look that saw no pod at all is a look; one that failed is none.
+	r = look(nil, -time.Minute)
+	if got := seconds(look(r, 0, quick)); !slices.Equal(got, []int64{2}) {
+		t.Fatalf("the first pod of a target: %v", got)
+	}
+	failed := startupReconciler(t)
+	failed.Client = fake.NewClientBuilder().WithScheme(runtime.NewScheme()).Build() // it knows no pods
+	if obs := failed.observeStartup(ctx, "k", dep, nil, startupNow.Add(-time.Minute)); obs.Observable {
+		t.Fatalf("precondition: %+v", obs)
+	}
+	if got := seconds(look(failed, 0, quick)); len(got) != 0 {
+		t.Fatalf("nobody has looked before: %v", got)
+	}
+	// While a release may go either way nobody watches: what was there at its end had perhaps started long before.
+	r = look(nil, -2*time.Minute, there)
+	rolling := deploymentWorkload(dep)
+	rolling.Releasing = true
+	if obs := r.observePods(ctx, "k", rolling, nil, startupNow.Add(-time.Minute)); !obs.Releasing {
+		t.Fatalf("precondition: %+v", obs)
+	}
+	if got := seconds(look(r, 0, there, quick)); len(got) != 0 {
+		t.Fatalf("at the first look after a release: %v", got)
+	}
+	// The pods of another ReplicaSet were not looked at: when the Deployment goes back to that template, they may have been there for long.
+	before := startupDeployment()
+	before.Spec.Template.Spec.Containers[0].Image, before.Annotations[revisionAnnotation] = "nginx:0", "3"
+	undone := startupReconcilerWith(t, []client.Object{startupReplicaSet("h2", "2", dep.Spec.Template, dep.UID),
+		startupReplicaSet("h1", "3", before.Spec.Template, dep.UID)}, startupPod(podSpec{name: "kept", hash: "h1", createdAgo: time.Hour, readyAfter: 59 * time.Minute}))
+	undone.memories = look(nil, -time.Minute, there).memories
+	if obs := undone.observeStartup(ctx, "k", before, nil, startupNow); !obs.Observable || obs.SampleCount != 0 {
+		t.Fatalf("at the first look after going back to an earlier template: %+v", obs)
+	}
+}
+
 func TestStartupSurfacesBlockedScaleOuts(t *testing.T) {
 	r := startupReconciler(t, startupPod(podSpec{name: "stuck", hash: "h2", createdAgo: time.Minute, unschedulable: true}))
 	if obs := r.observeStartup(context.Background(), "k", startupDeployment(), nil, startupNow); obs.Blocked != "Unschedulable" ||

@@ -470,7 +470,7 @@ kubectl --kubeconfig <file> --context <context> -n shop describe pa web-pa
 ```
 
 With the next decision, within a minute, `ScalingActive=True` says that the operator may write. The events `ScaledUp`
-and `ScaledDown` show each change. Pods are added at once. They are removed slowly, and not in the first ten minutes
+and `ScaledDown` show each change, and `ScaledUp` says when it was the forecast. Pods are added at once. They are removed slowly, and not in the first ten minutes
 after the switch. After a fall the operator keeps 10 % spare capacity (`ScaleDownHeadroom=True`), so the count can stay
 a little above `Calculated`. It does not do that for pods that only a forecast has added: they leave when the evidence keeps
 the forecast out. The evidence collected in Recommend mode stays valid.

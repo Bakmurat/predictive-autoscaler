@@ -15,8 +15,8 @@ The same command applies a change of `my-values.yaml`, and can be repeated after
 
 Requirements: Kubernetes 1.33–1.35 (the versions the chart is tested against: rendered and schema-checked on 1.33, 1.34
 and 1.35, the operator's envtest on 1.35; the chart's `kubeVersion` admits any version from 1.33, but later ones are
-untested), and a Prometheus-compatible query API with the request metrics of your
-workloads. Install **one release per cluster**, or give several releases disjoint `operator.watchNamespaces`: each
+untested), with IPv4 addresses, IPv6 addresses or both, and a Prometheus-compatible query API with the request metrics of
+your workloads. Install **one release per cluster**, or give several releases disjoint `operator.watchNamespaces`: each
 release elects its own leader in its own namespace, so two releases watching the same namespace would both scale its
 autoscalers. Before Helm 3.18, `helm template` needs `--kube-version`, because its offline default is older than 1.33.
 Argo CD passes the cluster's version itself.
@@ -723,7 +723,7 @@ The certificate comes from `forecaster.tls.source`:
 
 | Source | Use it for | Renewal |
 |---|---|---|
-| `selfSigned` (default) | plain Helm, the quickstart | valid `selfSigned.validityDays` (365); it is **not** renewed automatically (the install notes say so): renew before it expires by deleting the Secret `<release>-predictive-autoscaler-forecaster-tls` and running `helm upgrade`; prefer `certManager` in production. The Secret's `ca.crt` does not tell you the served certificate's expiry: check `tls.crt` or the served certificate. `helm upgrade` keeps it through `lookup`, which Argo CD and `helm template` cannot do, so **do not use it with Argo CD** |
+| `selfSigned` (default) | plain Helm, the quickstart | valid `selfSigned.validityDays` (3650, ten years: when it expires, no forecast arrives any more); it is **not** renewed automatically (the install notes say so): renew it by deleting the Secret `<release>-predictive-autoscaler-forecaster-tls` and running `helm upgrade`; prefer `certManager` for an installation that stays. The Secret's `ca.crt` does not tell you the served certificate's expiry: check `tls.crt` or the served certificate. `helm upgrade` keeps it through `lookup`, which Argo CD and `helm template` cannot do, so **do not use it with Argo CD** |
 | `certManager` | Argo CD, installations that stay | cert-manager renews it (`duration`, `renewBefore`); the Issuer must put its CA into the Secret's `ca.crt` (a CA issuer does) |
 | `existingSecret` | certificates managed elsewhere | yours: a Secret with `tls.crt`, `tls.key` and `ca.crt` |
 

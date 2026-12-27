@@ -52,31 +52,31 @@ var CRDName = "predictiveautoscalers." + autoscalerv1alpha1.GroupVersion.Group
 // crdGateCheckTimeout bounds one read of the CRD.
 var crdGateCheckTimeout = 10 * time.Second
 
-// CheckCRDRevision reads the installed CRD's metadata through rd (uncached) and fails unless its revision label is a
-// positive integer at least required. A missing CRD, a missing or malformed label and a failed read all fail.
-func CheckCRDRevision(ctx context.Context, rd client.Reader, required int) error {
+// CheckCRDRevision reads the installed CRD's metadata through rd (uncached), returns its revision, and fails unless its revision
+// label is a positive integer at least required. A missing CRD, a missing or malformed label and a failed read all fail.
+func CheckCRDRevision(ctx context.Context, rd client.Reader, required int) (int, error) {
 	crd := &metav1.PartialObjectMetadata{}
 	crd.SetGroupVersionKind(schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"})
 	if err := rd.Get(ctx, client.ObjectKey{Name: CRDName}, crd); err != nil {
 		if unreachable(err) {
-			return fmt.Errorf("the Kubernetes API cannot be reached (the CRD was not checked): %w; if the API server's address "+
+			return 0, fmt.Errorf("the Kubernetes API cannot be reached (the CRD was not checked): %w; if the API server's address "+
 				"changed, a NetworkPolicy may still allow only the old one (chart value networkPolicy.kubeAPI.cidrs; compare "+
 				"kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes)", err)
 		}
-		return fmt.Errorf("read CRD %s: %w", CRDName, err)
+		return 0, fmt.Errorf("read CRD %s: %w", CRDName, err)
 	}
 	raw, ok := crd.GetLabels()[CRDRevisionLabel]
 	if !ok {
-		return fmt.Errorf("CRD %s has no %s label: %s", CRDName, CRDRevisionLabel, applyCRD)
+		return 0, fmt.Errorf("CRD %s has no %s label: %s", CRDName, CRDRevisionLabel, applyCRD)
 	}
 	n, err := strconv.Atoi(raw)
 	if err != nil || n < 1 {
-		return fmt.Errorf("CRD %s has a malformed %s label %q", CRDName, CRDRevisionLabel, raw)
+		return 0, fmt.Errorf("CRD %s has a malformed %s label %q", CRDName, CRDRevisionLabel, raw)
 	}
 	if n < required {
-		return fmt.Errorf("CRD %s is revision %d and this operator needs %d: %s", CRDName, n, required, applyCRD)
+		return n, fmt.Errorf("CRD %s is revision %d and this operator needs %d: %s", CRDName, n, required, applyCRD)
 	}
-	return nil
+	return n, nil
 }
 
 // unreachable reports whether err is a failure to reach the API server (no route, a refused or timed-out connection, the
@@ -122,9 +122,10 @@ func WaitForCRDRevision(ctx context.Context, rd client.Reader, required int, pro
 	delay := time.Second
 	for {
 		checkCtx, cancel := context.WithTimeout(ctx, crdGateCheckTimeout)
-		err := CheckCRDRevision(checkCtx, rd, required)
+		found, err := CheckCRDRevision(checkCtx, rd, required)
 		cancel()
 		if err == nil {
+			log.Info("CRD revision", "found", found, "required", required)
 			return nil
 		}
 		reason.Store(err.Error())

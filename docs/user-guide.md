@@ -368,7 +368,7 @@ its share about ten minutes after step 4, although it gets all of them when the 
 ### Events
 
 `kubectl describe pa <name>` shows events. They are emitted when a condition changes, not on every reconcile: `ScaledUp`
-and `ScaledDown` (each applied change); `TelemetryUnavailable` / `TelemetryRestored`; `ForecastUnavailable` /
+and `ScaledDown` (each applied change; `ScaledUp` names what asked for it: "the forecast asks for 7, the measured rate for 5"); `TelemetryUnavailable` / `TelemetryRestored`; `ForecastUnavailable` /
 `ForecastRestored`; `ScalingInactive` / `ScalingActive`; `CapacityNotConfigured` (Warning) / `CapacityConfigured`;
 `ScaleOutBlocked` (Warning) / `ScaleOutUnblocked`; `ScaleDownHeld` (Warning: the target is not ready) /
 `ScaleDownHoldEnded`; `ScalingLimited` (Warning, at most once an hour); `PredictionReady` / `PredictionNotReady` (a
@@ -838,7 +838,7 @@ for the reactive rule and 30,000 for the forecast when `targetRPS` was unset. No
 its current count and reports `CapacityConfigured=False`. Before upgrading, list the autoscalers without one, and set
 `capacityPerReplica` on each. Keep `targetRPS` where it is set until the new operator runs and is verified, and never
 hand a capacity-only object back to an older Active operator
-([upgrading.md](upgrading.md#capacityperreplica-replaces-the-hidden-defaults), with the rollback steps).
+([upgrading.md](upgrading.md#capacityperreplica-replaces-the-hidden-defaults-crd-revision-3)).
 
 **Forecast contract v2 (CRD revision 4).** Revision 4 adds the settings of the statistical engine under
 `spec.prediction`, `spec.behavior.startup` and `status.prediction`. Its forecasts need
@@ -896,6 +896,7 @@ table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
 | Calculated is always `minReplicas` | `capacityPerReplica` far too high, or the query counts another workload's traffic or is in the wrong unit (it must be per second). | Check `predictive_autoscaler_current_rpm` against what you expect (requests per minute = 60 × per second). |
 | `ForecastAvailable=False`, `Unavailable` on a new autoscaler | The history is still being loaded, or is younger than a day. | Read the message, and the two rows about `PredictionReady` below. |
 | `ForecastAvailable=False`, `Unavailable`; the message says that the forecasting service runs the other engine | The chart's `forecaster.engine` and the autoscaler's `prediction.engine` differ. The two engines are separate services. | Make them the same. Where the field is absent the engine is `statistical`, in both places: leave it out of both, or write `legacyLstm` into both. |
+| `ForecastAvailable=False`, `Unavailable`, "certificate has expired" | Nobody renews the chart's own certificate (`forecaster.tls.source: selfSigned`). It is valid for ten years, or for one when an older chart made it. | Delete the Secret `<release>-predictive-autoscaler-forecaster-tls` and run `helm upgrade` with your values. The rate alone decides until then. |
 | `ForecastAvailable=False`, `Unavailable` after it worked | The forecasting service is down or restarting, or cannot read your metrics store. | Check its pod and log. After a restart it loads the history again. |
 | `PredictionReady=False`, `DataUnavailable`, "the history is being loaded from the metrics store: 6 of 15 days so far" | The forecasting service reads the history for the first time, or again after its restart or a changed query. | Expected for a few minutes; decisions are reactive meanwhile. If the number does not grow, the message says why. Usually the query is too expensive for the store: use a recording rule ([configuration.md](configuration.md#what-the-statistical-service-reads-from-the-metrics-store)). |
 | `PredictionReady=False`, `HistoryInsufficient` | The rate of one day earlier is missing. The metrics are younger than a day, or have a gap of more than five minutes there. The message names the time. | Wait until a whole day is recorded, or until the gap has passed; decisions are reactive meanwhile. If it comes back every day, look for the gap in your metrics store. If there is none, the store had no data when the service read that day: the service reads it again after an hour, or at once when you restart it. |

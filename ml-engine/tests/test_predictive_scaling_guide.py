@@ -19,7 +19,7 @@ import textwrap
 from collections import Counter
 from datetime import date as day
 from datetime import datetime, timedelta
-from functools import partial
+from functools import partial, reduce
 from pathlib import Path
 
 import pytest
@@ -704,8 +704,12 @@ def test_the_page_keeps_the_status_statement():
 
 # --- the way to it -------------------------------------------------------------------------------------------------
 
+def anchor_of(heading):
+    return re.sub(r"[^\w\- ]", "", heading.lstrip("# ").lower()).replace(" ", "-")
+
+
 def anchors(path):
-    return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in re.findall(r"^#+ (.+)$", prose(path), re.M)}
+    return {anchor_of(h) for h in re.findall(r"^#+ .+$", prose(path), re.M)}
 
 
 @pytest.mark.parametrize("name", sorted(p.name for p in DOCS.glob("*.md")))
@@ -733,9 +737,9 @@ def paragraph(text, start):
 def test_an_upgrade_begins_with_what_changed_and_ends_with_a_look_at_the_pods():
     # Some revisions of the CRD need something first. The tag must change: the images of a source build are not pulled again
     # under the old one, and no pod is replaced. What the chart refuses shows before anything is changed.
-    first = UPGRADING.read_text().split("\n## ")[1]
+    first = section(UPGRADING, "## Every upgrade")
     commands = "\n".join(code(first, "sh")).replace("\\\n", " ")
-    steps = [commands.index(c) for c in ("/crd-revision", "TAG=$(git rev-parse --short=12 HEAD)", "docker build ", "docker push ", " --dry-run=server",
+    steps = [commands.index(c) for c in ("cp my-values.yaml my-values-before.yaml", " > autoscalers-before.yaml", "helm template pa ", "/crd-revision", "TAG=$(git rev-parse --short=12 HEAD)", "docker build ", "docker push ", " --dry-run=server",
                                          " apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/", " --wait ", " get pods ")]
     assert steps == sorted(steps) and ".image" in commands
     assert "for the two images that you built" in paragraph(first, "**Write the new tag**")     # not for the other engine's
@@ -1042,13 +1046,17 @@ ENGINE_NOTE = "## The statistical engine is the default (CRD revision 11)"
 def test_the_upgrade_to_the_new_engine_names_what_the_old_values_do_not_have():
     """The image, and for the new volume and more autoscalers what was set for the older service or needed no setting."""
     note = section(UPGRADING, ENGINE_NOTE)
-    values = paragraph(note, "In `my-values.yaml`, name its image")
-    named = [v for v in re.findall(r"`([\w.]+)`", values) if "." in v and v != "my-values.yaml"]
-    assert named == ["images.statisticalForecaster", "training.targets", "forecaster.statistical.persistence.storageClass",
-                     "forecaster.statistical.maxAutoscalers"] and not [v for v in named if not chart_value(v)]
+    values = re.search(r"\*\*To take the new one\*\*, in `my-values.yaml`:(.*?)\n4\. ", note, re.S)[1]
+    named = [v.split(":")[0] for v in re.findall(r"`([\w.]+(?:: \w+)?)`", values)]
+    assert named == ["images.statisticalForecaster", "training.targets", "operator.useCentralForecast", "forecaster.statistical.persistence.storageClass",
+                     "forecaster.statistical.maxAutoscalers", "forecaster.persistence.retain"] and not [v for v in named if not chart_value(v)]
     # The old CRD refuses a central forecast without the fields that have a default now, and 300 is stored.
-    own = paragraph(note, "[Predictive scaling](predictive-scaling.md) says")
-    assert "after the upgrade" in own and "`updateIntervalSeconds: 60`" in own
+    own = " ".join(section(UPGRADING, "### Allow the forecast").split())
+    assert own.startswith("After the upgrade, for the old CRD refuses these fields.") and "`updateIntervalSeconds: 60`" in own
+    (patch,) = [json.loads(x) for x in re.findall(r"-p '(\{.*?\})'", own)]
+    assert patch["spec"]["prediction"]["updateIntervalSeconds"] == 60 and all(crd_field("spec." + f) for f in leaves(patch["spec"]))
+    # Without a word about it an owner finds out by a missing pod.
+    assert "**With the new engine no forecast adds a pod until you allow it.**" in note
 
 
 def test_the_upgrade_note_of_revision_10_says_what_the_defaults_change():
@@ -1064,13 +1072,46 @@ def test_the_upgrade_note_of_revision_10_says_what_the_defaults_change():
     assert "in Active mode the forecast may then act" in named and "set `mode: Recommend` before you upgrade" in named
     assert "the default since revision 11" in " ".join(section(UPGRADING, "## Central forecast, preview (CRD revision 10)").split())
     # The operator of before has other defaults for what the CRD does not write.
-    back = " ".join(note.split("**Rolling back:**")[1].split())
-    assert families in back and lead in back and "Delete the forecasting service's Deployment" in back
+    back = " ".join(section(UPGRADING, "## Going back").split())
+    assert families in back and lead in back and "delete the Deployment of the forecasting service" in back
 
 
 def test_the_model_volume_is_kept_only_where_it_is_said_to_be():
-    for name, about in (("upgrading.md", "The model volume stays"), ("legacy-engine.md", "Each engine keeps its volume"), ("helm.md", "**Switching:**")):
-        assert re.search(r"retain[^.]*`?false`?[^.]*deletes it", paragraph((DOCS / name).read_text(), about)), name
+    for name, about in (("upgrading.md", "**Only with `forecaster.persistence.retain: false`:**"), ("legacy-engine.md", "Each engine keeps its volume"), ("helm.md", "**Switching:**")):
+        assert re.search(r"retain[^.]*`?false`?[^.]*deletes (?:it|the volume)", paragraph((DOCS / name).read_text(), about)), name
+    assert "**The volume with the trained models stays**" in section(UPGRADING, "### What stays and what goes") and VALUES["forecaster"]["persistence"]["retain"] is True
+
+
+def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
+    """By revisions: who has the one before a change needs what the change asks for. The sections stand in that order, too."""
+    page, table = UPGRADING.read_text(), section(UPGRADING, "## What your version needs")
+    rows = [(r, when, set(re.findall(r"\]\(#([\w-]+)\)", what))) for r, when, what in re.findall(r"^\| (.*?) \| (.*?) \| (.*) \|$", table, re.M)[1:] if r != "---"]
+    engine, capacity, store = (anchor_of(h) for h in (ENGINE_NOTE, "## capacityPerReplica replaces the hidden defaults (CRD revision 3)",
+                                                       "## Access to the metrics store (no new CRD revision)"))
+    assert [(r, links) for r, _, links in rows] == [("4 to 10", {engine}), ("3 or older", {engine}), ("10 or older", {engine}), ("5 or older", {store}),
+                                                    ("2 or older", {capacity}), ("10 or older", {"allow-the-forecast"}), ("2 or older", {capacity}),
+                                                    ("no such CRD, but `predictiveautoscalers.autoscaler.example.com`", {"from-the-legacy-api-group-autoscalerexamplecom-to-autoscalingdevkubancom"})]
+    # The field that has to be written first came with revision 4. Before that nobody can write it.
+    assert "## Forecast contract v2 settings (CRD revision 4)" in page and "`spec.prediction.engine`" in said(UPGRADING, "## Forecast contract v2 settings (CRD revision 4)")
+    fixtures = ROOT / "k8s-operator/controllers/testdata"
+    of = {n: yaml.safe_load((fixtures / f"crd-revision-{n}.yaml").read_text())["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"] for n in (2, 10)}
+    assert "engine" not in of[2]["prediction"]["properties"] and "default" not in of[10]["prediction"]["properties"]["engine"]
+    assert "capacityPerReplica" not in of[2]["metrics"]["properties"]["requests"]["properties"]
+    # Whatever else tells an owner to do something is said to be of no concern, or a choice.
+    order = [page.index(h) for h in ("## Demand memory for scale-down (CRD revision 6)", "## Access to the metrics store (no new CRD revision)", "## Forecast families (CRD revision 5)")]
+    assert order == sorted(order)
+
+
+def test_every_way_back_is_one_list():
+    """There were four, each for itself, and none said which comes first."""
+    page, back = UPGRADING.read_text(), section(UPGRADING, "## Going back")
+    assert not re.search(r"\*\*Rolling back|Before you go back", page) and page.count("](#going-back)") == 5
+    values, crd = back.index("my-values-before.yaml"), back.index("**The CRD stays as it is.**")
+    assert crd < back.index("**First the autoscalers.**") < values < back.index("delete deployment") < back.index(" upgrade pa ")
+    (patch,) = [json.loads(x) for x in re.findall(r"-p '(\{.*?\})'", back)]
+    gone = {f for f in leaves(patch["spec"]) if reduce(lambda n, k: n[k], f.split("."), patch["spec"]) is None}
+    assert gone == {"behavior.centralForecast", "metrics.requests.capacityPerReplica"} and all(crd_field("spec." + f) for f in leaves(patch["spec"]))
+    assert "20,000 requests a minute" in back and "round down (12.5 becomes 12" in back
 
 
 def test_the_engine_is_changed_and_not_only_left_out():
@@ -1081,7 +1122,7 @@ def test_the_engine_is_changed_and_not_only_left_out():
 def test_the_central_forecast_is_one_revision_in_the_notes_for_an_upgrade():
     page = (DOCS / "upgrading.md").read_text()
     revisions = [int(n) for n in re.findall(r"^## .*\(CRD revision (\d+)\)$", page, re.M)]
-    assert revisions == [12, 11, 10, 6, 5, 4]                               # 7 to 9 were never released
+    assert revisions == [12, 11, 10, 6, 5, 4, 3]                            # 7 to 9 were never released
     note = said(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 10)")
     assert "Revisions 7 to 9 were previews of it: a cluster that ran one of them begins its evidence anew." in note
     assert "Nothing changes for an autoscaler that does not set `behavior.centralForecast`." in note

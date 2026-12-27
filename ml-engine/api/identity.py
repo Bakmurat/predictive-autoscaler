@@ -156,15 +156,21 @@ def valid_name(v) -> bool:
     return isinstance(v, str) and len(v) <= 253 and bool(_DNS_SUBDOMAIN.match(v))
 
 
+def api_server() -> str:
+    """The Kubernetes API's URL from the pod's environment; "" outside a cluster. A cluster with IPv6 gives the bare address (fd00::1), and a URL needs
+    brackets around it."""
+    host, port = os.getenv("KUBERNETES_SERVICE_HOST", ""), os.getenv("KUBERNETES_SERVICE_PORT", "443")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"https://{host}:{port}" if host else ""
+
+
 class KubeReader:
     """GET JSON objects from the Kubernetes API with the pod's service account (bounded exchange). None only for the
     API server's NotFound about the requested object itself (definite_not_found); any other 404 is LookupFailed."""
 
     def __init__(self, host: Optional[str] = None, sa_dir: str = SA_DIR, fetch: Callable = bounded_get):
-        if host is None:
-            h, p = os.getenv("KUBERNETES_SERVICE_HOST"), os.getenv("KUBERNETES_SERVICE_PORT", "443")
-            host = f"https://{h}:{p}" if h else ""
-        self.host, self.sa_dir, self.fetch = host.rstrip("/"), sa_dir, fetch
+        self.host, self.sa_dir, self.fetch = (api_server() if host is None else host).rstrip("/"), sa_dir, fetch
 
     def get(self, path: str) -> Optional[dict]:
         if not self.host:

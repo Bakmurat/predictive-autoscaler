@@ -268,6 +268,9 @@ func (out *v2Outcome) readiness(capacityOK bool, mode string) (bool, string, str
 		return false, "DataUnavailable", "no forecast"
 	case out.central != nil:
 		return out.central.readiness(mode)
+	case out.Response.TrustState != "Trusted": // nothing is wrong, and waiting changes nothing
+		return false, out.Verdict.Reason, "a forecast is published, and no decision uses it, because spec.behavior.centralForecast is not set (its upper bound: " +
+			out.Verdict.Detail + ")"
 	case !out.Verdict.Eligible:
 		return false, out.Verdict.Reason, out.Verdict.Detail
 	case mode != autoscalerv1alpha1.ModeActive:

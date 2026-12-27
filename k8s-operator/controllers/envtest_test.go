@@ -719,10 +719,10 @@ func TestEnvtestTheCRDRevisionGateReadsTheInstalledCRD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckCRDRevision(context.Background(), c, RequiredCRDRevision); err != nil {
+	if _, err := CheckCRDRevision(context.Background(), c, RequiredCRDRevision); err != nil {
 		t.Fatalf("the generated CRD must satisfy this operator: %v", err)
 	}
-	if err := CheckCRDRevision(context.Background(), c, RequiredCRDRevision+1); err == nil || !strings.Contains(err.Error(), "needs") {
+	if _, err := CheckCRDRevision(context.Background(), c, RequiredCRDRevision+1); err == nil || !strings.Contains(err.Error(), "needs") {
 		t.Fatalf("a newer operator must refuse this CRD: %v", err)
 	}
 }

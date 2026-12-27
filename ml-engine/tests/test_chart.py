@@ -2,6 +2,7 @@
 r23–r27). Rendering cannot prove permissions, storage or connectivity: the kind install smoke test does that. These
 tests pin what the chart promises in its rendered objects."""
 
+import base64
 import json
 import os
 import re
@@ -853,6 +854,16 @@ def test_authentication_is_on_by_default_with_tls(render):
     token = vols["forecaster-token"]["projected"]["sources"][0]["serviceAccountToken"]
     assert token == {"audience": "predictive-autoscaler-forecaster", "expirationSeconds": 3600, "path": "token"}
     assert vols["forecaster-ca"]["secret"]["items"] == [{"key": "ca.crt", "path": "ca.crt"}]   # never the private key
+
+
+def test_the_charts_own_certificate_outlives_the_installation(render, tmp_path):
+    """Nothing renews it, and when it expires no forecast arrives any more."""
+    (secret,) = [d for d in by_kind(render(), "Secret") if "tls.crt" in (d.get("data") or {})]
+    for name in ("tls.crt", "ca.crt"):
+        (tmp_path / name).write_bytes(base64.b64decode(secret["data"][name]))
+        for years, valid in ((9, True), (11, False)):
+            p = subprocess.run(["openssl", "x509", "-noout", "-checkend", str(years * 365 * 86400), "-in", str(tmp_path / name)], capture_output=True)
+            assert (p.returncode == 0) == valid, (name, years)
 
 
 def test_a_forecaster_route_keeps_certificate_verification(render):

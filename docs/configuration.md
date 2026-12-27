@@ -513,16 +513,13 @@ has the evidence, a calibrated **upper bound** `U` of that peak, in requests per
    exist in the last 7 days, otherwise `behavior.startup.fallbackDelaySeconds`; at least `minimumDelaySeconds`; and a
    start still pending for longer than the budget becomes the budget. A measured start is **pod creation to Ready** of a
    pod of the target's current ReplicaSet (controlled by the Deployment, at its revision, with its pod template) that
-   never restarted **and that the operator watched start**: it saw the pod while it had not been Ready yet, and then
-   Ready. A pod that is already Ready when the operator first sees it (after an operator restart or a leadership change,
-   or a pod that started between two reconciles) gives no sample, and neither does a pod that lost readiness and
-   recovered: a pod's `Ready` condition keeps only its latest transition, which says nothing reliable about the first.
-   So samples accumulate more slowly than pods start, slow starts are more likely to be watched than fast ones, and
-   until 20 watched starts exist the configured fallback applies. The newest 40 of them are the measure, and
-   `status.prediction.startup.starts` lists them, so another operator process goes on from them. The samples are
-   **observed starts only** (pods the operator watched from never Ready to Ready), not an unbiased sample of the startup
-   distribution: they skew towards slow starts, so the measured budget tends to be longer than the typical start, never
-   a fair estimate of it. Only Ready pods count as serving, and pods of other owners or older ReplicaSets that share the
+   never restarted **and that the operator watched start**: at its look before, usually a minute ago, the pod had not been
+   Ready yet, or was not there. So a pod that is Ready within seconds counts too. A pod that was there already when this
+   process first looked (after an operator restart or a leadership change) gives no sample, and neither does a pod that
+   lost readiness and recovered: a pod's `Ready` condition keeps only its latest transition, which says nothing reliable
+   about the first. A sample can be too long, by less than the time between two looks, and never too short. Until 20
+   watched starts exist the configured fallback applies. The newest 40 of them are the measure, and
+   `status.prediction.startup.starts` lists them, so another operator process goes on from them. Only Ready pods count as serving, and pods of other owners or older ReplicaSets that share the
    selector are ignored. It does not include the time from the scale request to the pod's creation, which the actuation
    allowance `A` covers (`status.prediction.startup.measures: podCreationToReady`); the configured fallback should cover
    the whole scale request to Ready. When the current ReplicaSet cannot be identified with certainty, nothing is
