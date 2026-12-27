@@ -305,8 +305,8 @@ and `ScaledDown` (each applied change); `TelemetryUnavailable` / `TelemetryResto
 warning only for `ForecastRejected`, `RequestRefused`, `SettingsInvalid` and `AutoscalerLimitReached`);
 `ReconcileFailed` / `ReconcileRecovered`; `RecommendMode`, `Disabled`, `TargetPaused` and the central forecast's
 `EvidenceCollecting`, `NoNetBenefit`, `NotReleased`, `NotEvaluated` and `CadenceTooSlow` (configured or normal states,
-type Normal); and for coexistence `ConflictDetected`, `ConflictResolved`, `ConflictCheckFailed`, `VPAInterference` and
-`VPAInterferenceCleared`.
+type Normal); and for coexistence `ConflictDetected` (a warning only in Active mode), `ConflictResolved`,
+`ConflictCheckFailed`, `VPAInterference` and `VPAInterferenceCleared`.
 
 ## 7. Get forecasts
 
@@ -516,7 +516,7 @@ removes them, so an old value is never shown as current.
 | `predictive_autoscaler_condition_reason{type, reason}` | One series with value 1 per condition, labelled with its current reason (for example `type="ScalingActive", reason="TargetNotAllowed"`). |
 | `predictive_autoscaler_decision_action{action}` | One series with value 1: what the last decision did (`scale_up`, `hold_stabilizing`, `recommend`, `conflict_hold`, ...), the `action` of the decision record. |
 | `predictive_autoscaler_last_decision_timestamp_seconds` | When the last decision was completed, whatever it was: a write, a hold or a recommendation. A reconcile that ends before its decision leaves it as it is, so its age is the time without a decision. |
-| `predictive_autoscaler_calculated_replicas` | Stage 1: the calculated count, in any mode. |
+| `predictive_autoscaler_calculated_replicas` | Stage 1: the calculated count, in any mode. An HPA can [use it as a metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda). |
 | `predictive_autoscaler_requested_replicas` | Stage 2: the count the write path intended: the target of a write attempt, or the held count. A final guard may still have prevented the write (see `scale_writes_total`). Active mode only; absent when nothing was intended (Recommend, a paused target, a conflict, a target that is not allowed). |
 | `predictive_autoscaler_applied_replicas`, `predictive_autoscaler_applied_timestamp_seconds` | Stage 3: the last write the API server confirmed, and when. Absent until this operator process has written once, and removed when the Deployment or the autoscaler is replaced by another object; a switch to Recommend keeps it. |
 | `predictive_autoscaler_target_replicas`, `predictive_autoscaler_target_ready_replicas` | Stages 4 and 5: the Deployment's desired and Ready replicas as the last reconcile read them. |

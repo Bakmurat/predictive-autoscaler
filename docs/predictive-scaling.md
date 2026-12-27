@@ -14,7 +14,7 @@ nothing changes in your workload. The same way in short: [getting started](getti
 [5. Read the status](#5-read-the-status) ·
 [6. Switch to Active](#6-switch-to-active) ·
 [7. When something fails](#7-when-something-fails) ·
-[8. Coming from an HPA or KEDA](#8-coming-from-an-hpa-or-keda) ·
+[8. When you have an HPA or KEDA](#8-when-you-have-an-hpa-or-keda) ·
 [9. Stop or go back](#9-stop-or-go-back) ·
 [10. Limits](#10-limits)
 
@@ -513,7 +513,100 @@ The alerts named here are the ones from section 6.
 | You roll out another pod template | The start times of your pods are measured anew: `fallbackDelaySeconds` applies until 20 of them are known, so keep it close to what they take. |
 | Someone creates an HPA for the same Deployment | The operator stops writing and names it in `status.conflicts`. `ConflictDetected=True`, and an alert after five minutes. |
 
-## 8. Coming from an HPA or KEDA
+## 8. When you have an HPA or KEDA
+
+You can keep it and give it the forecast, or let this autoscaler take its place.
+
+### Keep it, and give it the forecast
+
+An HPA runs as many pods as the highest of its metrics asks for. The operator publishes the number of pods that it would
+run itself, in Recommend mode too. Add this number to your HPA as one more metric, and the HPA has the pods before the
+daily rise. Its own metrics go on working: they add pods when something happens that yesterday did not show, or when a
+release makes every request more expensive. The operator writes nothing.
+
+1. **Leave the autoscaler in Recommend mode**, with the `minReplicas` and `maxReplicas` of your HPA.
+   `ConflictDetected=True` names the HPA then. That is as it should be, and raises no alert.
+2. **Let your store read the operator's metrics**: the values are in [section 6](#6-switch-to-active). The operator needs no
+   right to change a replica count here, so you can set `operator.rbac.scaleWrite: false`.
+3. **Add the number as a metric.** With KEDA it is one more trigger. The first one here stands for what you have:
+
+   ```yaml
+   apiVersion: keda.sh/v1alpha1
+   kind: ScaledObject
+   metadata: {name: web, namespace: shop}
+   spec:
+     scaleTargetRef: {name: web}
+     minReplicaCount: 2
+     maxReplicaCount: 20
+     triggers:
+       - type: cpu
+         metricType: Utilization
+         metadata: {value: "70"}
+       - type: prometheus
+         metadata:
+           serverAddress: http://prometheus-operated.monitoring.svc:9090
+           query: >-
+             max(predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler="web-pa"}
+             and on (namespace, autoscaler) time() - predictive_autoscaler_last_decision_timestamp_seconds < 300)
+           threshold: "1"                  # the number is a count of pods
+           ignoreNullValues: "false"       # no number does not mean no pods
+   ```
+
+   Without KEDA, the [Prometheus Adapter](https://github.com/kubernetes-sigs/prometheus-adapter) can hand the number to
+   your HPA. Its chart needs one more rule:
+
+   ```yaml
+   rules:
+     external:
+       - seriesQuery: 'predictive_autoscaler_calculated_replicas{autoscaler!=""}'
+         resources: {overrides: {namespace: {resource: namespace}}}
+         metricsQuery: >-
+           max by (autoscaler) (<<.Series>>{<<.LabelMatchers>>}
+           and on (namespace, autoscaler) time() - predictive_autoscaler_last_decision_timestamp_seconds < 300)
+   ```
+
+   And your HPA one more metric:
+
+   ```yaml
+   apiVersion: autoscaling/v2
+   kind: HorizontalPodAutoscaler
+   metadata: {name: web, namespace: shop}
+   spec:
+     scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: web}
+     minReplicas: 2
+     maxReplicas: 20
+     metrics:
+       - type: Resource
+         resource: {name: cpu, target: {type: Utilization, averageUtilization: 70}}
+       - type: External
+         external:
+           metric:
+             name: predictive_autoscaler_calculated_replicas
+             selector: {matchLabels: {autoscaler: web-pa}}
+           target: {type: AverageValue, averageValue: "1"}
+   ```
+
+4. **Look at both ends.** Asked by hand, your store answers the query with the number that `kubectl get pa` shows under
+   `Calculated`. `kubectl describe hpa` lists the new metric with a value, not `<unknown>`, and `ScalingActive` is `True`.
+   The value there is the number divided by the present pods: `1500m / 1` with four pods means that six are wanted.
+
+What to know about it:
+
+- **On days on which the forecast may not be used**, the number is what the measured requests need (`PredictionReady`).
+- **Your HPA removes the pods**, by its own `behavior.scaleDown`. The number falls with the demand at once: the waits and
+  holds of Active mode are not in it.
+- **When the number is missing**, because the operator or its metrics are gone, the HPA adds pods by its other metrics, but
+  removes none until the number is back. Then it removes what is too many at once, without its usual wait.
+  `PredictiveAutoscalerOperatorDown` tells you. If your ScaledObject has a `fallback`, its `replicas` take the place of the
+  missing number.
+- **An HPA ignores small differences**, 10 % by default: with eleven pods it does not follow a wish for twelve. From
+  Kubernetes 1.35 on, an HPA that you write yourself can have a smaller `tolerance` in its `behavior`, for all of its
+  metrics (KEDA 2.21 has no field for it).
+- **Not with a minimum of 0.** For the operator a Deployment at 0 replicas is paused, and in an outage.
+- **The evidence is about the operator's own rule**: the measured requests, divided by `capacityPerReplica`. It says whether
+  the forecast would have paid there, not what your HPA saves with it.
+
+### Let this autoscaler take its place
 
 1. **Keep what you have.** Create the autoscaler in Recommend mode beside it. `ConflictDetected=True` is expected then
    and raises no alert: nothing is written in this mode.

@@ -24,6 +24,7 @@ import (
 func TestEnvtestTheDocumentedAutoscalersAndTheirPatchesAreAccepted(t *testing.T) {
 	const statistical, legacy = autoscalerv1alpha1.EngineStatistical, autoscalerv1alpha1.EngineLegacyLSTM
 	f, ctx, strict := envHarness(t, autoscalerv1alpha1.ModeRecommend), context.Background(), client.FieldValidation(metav1.FieldValidationStrict)
+	hpas := 0
 	for _, source := range []struct {
 		file, engine         string
 		autoscalers, patches int
@@ -43,8 +44,8 @@ func TestEnvtestTheDocumentedAutoscalersAndTheirPatchesAreAccepted(t *testing.T)
 		text, objects := string(raw), strings.Split(string(raw), "\n---\n")
 		if strings.HasSuffix(source.file, ".md") {
 			objects = nil
-			for _, block := range regexp.MustCompile("(?ms)^```yaml\n(.*?)^```$").FindAllStringSubmatch(text, -1) {
-				objects = append(objects, block[1])
+			for _, block := range regexp.MustCompile("(?ms)^( *)```yaml\n(.*?)^ *```$").FindAllStringSubmatch(text, -1) {
+				objects = append(objects, strings.ReplaceAll("\n"+block[2], "\n"+block[1], "\n")) // one in a list is indented
 			}
 		}
 		var created []*unstructured.Unstructured
@@ -53,11 +54,17 @@ func TestEnvtestTheDocumentedAutoscalersAndTheirPatchesAreAccepted(t *testing.T)
 			if err := yaml.Unmarshal([]byte(object), &m); err != nil {
 				t.Fatalf("%s: %v in\n%s", source.file, err, object)
 			}
+			u := &unstructured.Unstructured{Object: m}
+			u.SetNamespace(f.req.Namespace)
+			if m["kind"] == "HorizontalPodAutoscaler" { // the one that stays, and reads the calculated count
+				if err := f.c.Create(ctx, u, strict); err != nil {
+					t.Fatalf("%s: %v", source.file, err)
+				}
+				hpas++
+			}
 			if m["kind"] != "PredictiveAutoscaler" {
 				continue
 			}
-			u := &unstructured.Unstructured{Object: m}
-			u.SetNamespace(f.req.Namespace)
 			if err := unstructured.SetNestedField(u.Object, f.req.Namespace, "spec", "targetDeployment", "namespace"); err != nil {
 				t.Fatal(err)
 			}
@@ -100,5 +107,8 @@ func TestEnvtestTheDocumentedAutoscalersAndTheirPatchesAreAccepted(t *testing.T)
 				t.Fatal(err)
 			}
 		}
+	}
+	if hpas != 1 {
+		t.Errorf("%d HPAs found, want 1", hpas)
 	}
 }

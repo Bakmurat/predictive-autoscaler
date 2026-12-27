@@ -18,7 +18,8 @@ production-ready. Known limits, most important first:
    query, restricted to `{{ .Namespace }}` and `{{ .Name }}` substitutions, that returns exactly one series in requests
    per second. Only request rate is supported; CPU and memory are not. Active mode needs the HPA removed, and after that
    nothing reacts to CPU: a release that makes each request more expensive gets no more pods until `capacityPerReplica`
-   is measured again.
+   is measured again. An HPA that has to go on reacting to CPU can stay and
+   [get the forecast as one more metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 4. **No cloud request signing for the metrics store.** A bearer token, basic authentication, plain headers and a
    private CA work (helm.md). Amazon, Google and Azure managed Prometheus sign requests or use short-lived cloud
    credentials: they need a signing proxy in front. Client certificates (mutual TLS) are not supported.

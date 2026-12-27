@@ -78,7 +78,8 @@ def autoscaler(path=PAGE):
 
 
 def values_blocks(path=PAGE):
-    return [m for m in manifests(path) if "kind" not in m]
+    """The values for this chart; section 8 has some for the chart of the Prometheus Adapter, which begin with `rules`."""
+    return [m for m in manifests(path) if "kind" not in m and "rules" not in m]
 
 
 def installed(values, tmp_path):
@@ -425,7 +426,7 @@ def sample_queries(path):
         if isinstance(node, dict):
             for k, v in node.items():
                 yield from [v] if k == "query" else queries(v)
-    found = [q for m in manifests(path) for q in queries(m)] + [b for b in blocks(path, "promql") if "rate(" in b]
+    found = [q for m in manifests(path) if m.get("kind") != "ScaledObject" for q in queries(m)] + [b for b in blocks(path, "promql") if "rate(" in b]
     return [re.sub(r"\s+", " ", q).strip() for q in found]
 
 
@@ -575,6 +576,56 @@ def test_what_the_reference_says_of_replayable_queries_is_true_for_victoriametri
         pytest.skip("vmalert-tool not found")
     p = subprocess.run(["vmalert-tool", "unittest", "--files", str(tmp_path / "t.yaml")], capture_output=True, text=True, timeout=120)
     assert p.returncode == 0, p.stdout + p.stderr
+
+
+# --- an HPA that stays ----------------------------------------------------------------------------------------------
+
+def kept():
+    """Section 8: KEDA's object, the rule of the Prometheus Adapter, and an HPA that reads what the rule serves."""
+    of = {m.get("kind", "rules" if "rules" in m else None): m for m in manifests()}
+    return of["ScaledObject"], of["rules"]["rules"]["external"][0], of["HorizontalPodAutoscaler"]
+
+
+def count_query():
+    (trigger,) = [t for t in kept()[0]["spec"]["triggers"] if t["type"] == "prometheus"]
+    return trigger["metadata"]
+
+
+def test_an_hpa_that_stays_scales_the_deployment_of_the_page_within_its_bounds():
+    pa, (scaled, _, hpa) = autoscaler(), kept()
+    want = (pa["metadata"]["namespace"], pa["spec"]["targetDeployment"]["name"], pa["spec"]["minReplicas"], pa["spec"]["maxReplicas"])
+    assert (scaled["metadata"]["namespace"], scaled["spec"]["scaleTargetRef"]["name"], scaled["spec"]["minReplicaCount"], scaled["spec"]["maxReplicaCount"]) == want
+    assert (hpa["metadata"]["namespace"], hpa["spec"]["scaleTargetRef"]["name"], hpa["spec"]["minReplicas"], hpa["spec"]["maxReplicas"]) == want
+    assert len(scaled["spec"]["triggers"]) == len(hpa["spec"]["metrics"]) == 2      # what the reader has, and the count
+
+
+def test_an_hpa_that_stays_reads_the_count_and_takes_nothing_for_nothing():
+    """The same question through KEDA and through the adapter: the calculated count, of the page's autoscaler, while it is fresh."""
+    pa, (_, rule, hpa), trigger = autoscaler(), kept(), count_query()
+    assert (trigger["threshold"], trigger["ignoreNullValues"]) == ("1", "false")
+    (metric,) = [m["external"] for m in hpa["spec"]["metrics"] if m["type"] == "External"]
+    assert metric["target"] == {"type": "AverageValue", "averageValue": "1"}
+    series, label = re.fullmatch(r'(\w+)\{(\w+)!=""\}', rule["seriesQuery"]).groups()
+    assert metric["metric"] == {"name": series, "selector": {"matchLabels": {label: pa["metadata"]["name"]}}}
+    matchers = f'namespace="{pa["metadata"]["namespace"]}",{label}="{pa["metadata"]["name"]}"'
+    served = rule["metricsQuery"].replace("<<.Series>>", series).replace("<<.LabelMatchers>>", matchers)
+    assert served == trigger["query"].replace("max(", f"max by ({label}) (")
+    published = re.findall(r'Name: "(predictive_autoscaler_\w+)",\n.*\n\t\}, stageLabels\)', (CONTROLLERS / "stage_metrics.go").read_text())
+    assert set(re.findall(r"predictive_autoscaler_\w+", trigger["query"])) <= set(published)
+
+
+@pytest.mark.parametrize("tool", ["promtool", "vmalert-tool"])
+def test_the_count_for_an_hpa_is_there_while_the_operator_decides_and_gone_afterwards(tmp_path, tool):
+    """Two operators during an upgrade, the first one gone after five minutes; the second one hangs after the tenth: it is scraped as before."""
+    count, last = ("predictive_autoscaler_" + n for n in ("calculated_replicas", "last_decision_timestamp_seconds"))
+    of = lambda pod: f'{{namespace="shop",autoscaler="web-pa",pod="{pod}"}}'      # noqa: E731
+    other = '{namespace="shop",autoscaler="other",pod="b"}'
+    query, zero = count_query()["query"], {"promtool": 0, "vmalert-tool": 946684800}[tool]      # what time() is at the start
+    engine(tool, tmp_path, 60, {
+        count + of("a"): "3x5 stale", last + of("a"): f"{zero}+60x5 stale",
+        count + of("b"): "_x3 5x40", last + of("b"): f"_x3 {zero + 240}+60x6 {zero + 600}x34",
+        count + other: "9x40", last + other: f"{zero}+60x40"},
+        [(query, 120, [3]), (query, 300, [5]), (query, 600, [5]), (query, 899, [5]), (query, 900, []), (query, 1500, [])])
 
 
 def test_the_reference_gives_each_store_its_own_form():

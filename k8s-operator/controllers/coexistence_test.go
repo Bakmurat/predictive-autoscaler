@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -563,8 +564,9 @@ func TestTwoActiveAutoscalersOnOneTargetBothRefuse(t *testing.T) {
 	}
 }
 
+// Beside an HPA for good: the HPA reads the calculated count as one of its metrics (docs/predictive-scaling.md, section 8).
 func TestRecommendModeReportsConflictsAndChangesNothing(t *testing.T) {
-	r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "3000")
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "3000")
 	if err := r.Create(context.Background(), hpaObj("web-hpa", req.Namespace, "Deployment", "apps/v1", req.Name)); err != nil {
 		t.Fatal(err)
 	}
@@ -573,11 +575,31 @@ func TestRecommendModeReportsConflictsAndChangesNothing(t *testing.T) {
 		t.Fatalf("Recommend mode records the decision and the conflict: %+v", d)
 	}
 	nn := req.NamespacedName
-	if c := condition(t, r, nn, "ConflictDetected"); c.Status != metav1.ConditionTrue {
+	if c := condition(t, r, nn, "ConflictDetected"); c.Status != metav1.ConditionTrue || !strings.HasSuffix(c.Message, "HorizontalPodAutoscaler/web-hpa; they may stay, for Recommend mode writes nothing") {
 		t.Fatalf("ConflictDetected: %+v", c)
 	}
 	if c := condition(t, r, nn, "ScalingActive"); c.Reason != "RecommendMode" {
 		t.Fatalf("ScalingActive: %+v", c)
+	}
+	if got := testutil.ToFloat64(calculatedReplicasGauge.WithLabelValues(req.Namespace, req.Name)); got != 5 || replicasOf(t, r, nn) != 1 {
+		t.Fatalf("the HPA reads %v and the Deployment has %d replicas, want 5 and 1", got, replicasOf(t, r, nn))
+	}
+	if ev := drain(rec); !hasEvent(ev, "Normal ConflictDetected") || hasEvent(ev, "Warning ConflictDetected") {
+		t.Fatalf("an HPA beside Recommend mode is nothing to warn of: %v", ev)
+	}
+	a := getPA(t, r, req)
+	a.Spec.Mode = autoscalerv1alpha1.ModeActive // now it is, and the event says so
+	if err := r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if d := runRPMReconcile(t, r, req, path); d.Action != "conflict_hold" {
+		t.Fatalf("%+v", d)
+	}
+	if c := condition(t, r, nn, "ConflictDetected"); strings.Contains(c.Message, "may stay") {
+		t.Fatalf("ConflictDetected: %+v", c)
+	}
+	if ev := drain(rec); !hasEvent(ev, "Warning ScalingInactive") {
+		t.Fatalf("%v", ev)
 	}
 }
 

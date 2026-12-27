@@ -2020,7 +2020,11 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	case in.checkError != "":
 		setStatus("ConflictDetected", metav1.ConditionUnknown, "CheckFailed", in.checkError)
 	case len(in.conflicts) > 0:
-		setStatus("ConflictDetected", metav1.ConditionTrue, "ReplicaWriter", "other replica writers on the target: "+strings.Join(in.conflicts, ", "))
+		msg := "other replica writers on the target: " + strings.Join(in.conflicts, ", ")
+		if in.mode != autoscalerv1alpha1.ModeActive {
+			msg += "; they may stay, for Recommend mode writes nothing"
+		}
+		setStatus("ConflictDetected", metav1.ConditionTrue, "ReplicaWriter", msg)
 	default:
 		setStatus("ConflictDetected", metav1.ConditionFalse, "NoConflict", "no other replica writer targets the Deployment")
 	}
@@ -2195,6 +2199,8 @@ func (r *PredictiveAutoscalerReconciler) transitionEvents(a *autoscalerv1alpha1.
 				continue
 			}
 			switch {
+			case c.Status == metav1.ConditionTrue && c.Type == "ConflictDetected" && a.Spec.EffectiveMode() != autoscalerv1alpha1.ModeActive:
+				r.event(a, "Normal", c.Type, c.Message) // it may stay
 			case c.Status == metav1.ConditionTrue:
 				r.event(a, "Warning", c.Type, c.Message)
 			case c.Status == metav1.ConditionUnknown:

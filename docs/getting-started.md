@@ -15,7 +15,8 @@ not pay on the last days stays out.
 
 - **Kubernetes** 1.33 to 1.35 (tested; later versions are not), Helm, and a default storage class for one 2 GiB volume
   (ReadWriteOnce). Start on a test cluster.
-- **A Deployment**, and nothing else that scales it. An HPA may stay while you only look.
+- **A Deployment**, and nothing else that scales it. An HPA may stay while you only look, or for good:
+  [it can use the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 - **A metrics store with the Prometheus query API**, and in it a **counter of the requests** that arrive at the
   Deployment. A store that needs a token, a tenant header or a private CA has
   [its own values](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca).
@@ -211,7 +212,7 @@ deletes every autoscaler in the cluster.
 - **The days after**: [what the evidence says](predictive-scaling.md#5-read-the-status),
   [alerts](predictive-scaling.md#6-switch-to-active), which you want before you rely on it,
   [what happens when something fails](predictive-scaling.md#7-when-something-fails), and
-  [coming from an HPA or KEDA](predictive-scaling.md#8-coming-from-an-hpa-or-keda).
+  [when you have an HPA or KEDA](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 - **What it cannot do**: [limitations.md](limitations.md). This is a research prototype, tested only in test
   environments.
 - **An upgrade**: [upgrading.md](upgrading.md#every-upgrade).

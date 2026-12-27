@@ -42,9 +42,10 @@ sync and the workload flaps between their answers.
   only the VPA's recommendations. When the check could not complete, the condition is `Unknown` (reason `CheckFailed`)
   rather than `False`.
 - **Recommend mode** (the default) reports conflicts in the same conditions and writes nothing anyway. A
-  PredictiveAutoscaler in Recommend mode can therefore run next to an existing HPA or KEDA object, so you can compare the
-  two before a hand-over. The alert `PredictiveAutoscalerConflict` fires only for an autoscaler in `Active` mode. The
-  hand-over, step by step: [Coming from an HPA or KEDA](predictive-scaling.md#8-coming-from-an-hpa-or-keda).
+  PredictiveAutoscaler in Recommend mode can therefore run next to an existing HPA or KEDA object: to compare the two
+  before a hand-over, or for good, as the source of one more metric for the HPA. The alert `PredictiveAutoscalerConflict`
+  fires only for an autoscaler in `Active` mode. Both ways, step by step:
+  [When you have an HPA or KEDA](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 - **Last-moment guard:** immediately before a write, the operator re-reads the PredictiveAutoscaler and the Deployment
   (uncached). It aborts the write if the PredictiveAutoscaler was deleted, re-created, edited (a new generation) or
   switched out of `Active`, if another operator process has decided for it meanwhile (noticed with
