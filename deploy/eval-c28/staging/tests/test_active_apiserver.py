@@ -137,7 +137,7 @@ class Cluster:
     def start(self, command, *args):
         p = subprocess.Popen(
             [sys.executable, "-B", os.path.join(STAGING, "active.py"), "--record", self.path, command, *args],
-            env=self.server.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env=dict(self.server.env, **{A.LIFTED: "yes"}), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             preexec_fn=apiserver.die_with_me)
         self.kids.append(p)
         return p
