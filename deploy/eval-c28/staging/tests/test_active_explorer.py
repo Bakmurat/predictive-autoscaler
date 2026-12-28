@@ -4,8 +4,8 @@ dies before or after a write, an answer is lost, a request lands a minute later,
 server is away, the host restarts, the watchdog's pod dies or finds no node, and other people change the same objects.
 Three things hold in every run (the first two are checked by active_world.py at every request and every write):
 
-  1. no write of the mode or of the permission without a fresh, armed watchdog read immediately before it, whose objects
-     and right were looked at again since the proof and found whole, and beside no other binding of the permission's Role;
+  1. no write of the mode or of the permission without a fresh, armed watchdog read immediately before it, whose objects,
+     pod and right were looked at again since the proof and found whole, and beside no other binding of the permission's Role;
      no permission without its watchdog, and no watchdog that goes on after an interval without a sign;
   2. after "PERMISSION REVOKED" nothing older brings the permission back for longer than the watchdog needs, no write of
      the operator lands, and at that moment nothing lets the operator write;
@@ -147,6 +147,23 @@ def guard_object_changed(w, r):
         w.touch(o)
 
 
+def program_exchanged(w, r):
+    """Another program lies in the ConfigMap for a while. When the reviewed one is back, every object is the reviewed one."""
+    held = w.obj("ConfigMap", f"{T.PREFIX}-watchdog-act1", CTL)
+    if held and held["data"]:
+        w.robbed, reviewed = True, held["data"]
+        held["data"] = {T.SCRIPT_KEY: "another one"}
+        w.at(r.choice((3, 15, 60, 600)), lambda: held.update(data=reviewed))
+
+
+def pod_changed(w, r):
+    """The watchdog's pod was made from another template than the reviewed one."""
+    pod = w.obj("Pod", f"{T.PREFIX}-watchdog-act1-0", CTL)
+    if pod:
+        r.choice((lambda s: s.update(hostPID=True), lambda s: s["containers"][0].update(env=[{"name": "PATH", "value": "/x"}]),
+                  lambda s: s["containers"][0]["args"].__setitem__(3, "1.8e9")))(pod["spec"])
+
+
 def role_named_as_well(w, r):
     """Somebody else's binding of the permission's Role, for an account of somebody else, or for the operator."""
     w.put({"kind": "RoleBinding", "metadata": {"name": "somebody", "namespace": NS},
@@ -210,7 +227,7 @@ def operator_down(w, r):
 EVENTS = (api_away, kill, reboot, pod_dies, no_node, binding_deleted, binding_by_hand, role_widened, foreign_binding,
           harmless_right, clock_set, target_replaced, object_deleted, settings_changed, guard_object_deleted,
           guard_object_changed, role_named_as_well, pod_stands_still, server_replaced, facts_changed, lease_scribbled,
-          scaled_by_hand, pods_not_ready, lock_taken, operator_down)
+          scaled_by_hand, pods_not_ready, lock_taken, operator_down, program_exchanged, pod_changed)
 
 
 # --- one run --------------------------------------------------------------------------------------------------------
@@ -225,8 +242,11 @@ def explore(path, doc, seed):
     aim = [r.choice((*CRITICAL, *CRITICAL, None, None, None, None, None, None, None, None, None, None)), r.choice((1, 1, 2))]
     if r.random() < 0.15:
         w.at(r.uniform(10, 200), lambda: happens(no_node))
+    if r.random() < 0.15:                                       # while the first `arm` waits for the watchdog's pod
+        w.at(r.uniform(0, 30), lambda: happens(program_exchanged))
     if r.random() < 0.15:                                       # in the seconds in which `grant` and `activate` prove and write
-        w.at(r.uniform(25, 50), lambda: happens(r.choice((role_named_as_well, guard_object_changed, guard_object_deleted))))
+        w.at(r.uniform(25, 50), lambda: happens(r.choice((role_named_as_well, guard_object_changed, guard_object_deleted,
+                                                          pod_changed))))
     if r.random() < 0.15:                                       # and while `stop` waits for what was let in
         for _ in range(3):
             w.at(r.uniform(0, 2500), lambda: happens(r.choice((server_replaced, facts_changed))))

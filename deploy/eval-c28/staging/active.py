@@ -19,16 +19,19 @@ There: arm, watch, grant, activate. So the guard is there before the permission,
 the binding when `watch` is silent for three decision intervals, at the deadline, when it reads "triggered" in its Lease,
 and when its own pod restarts: do not drain its node. From then on it deletes one that appears again, until `back` removes
 it. `grant` and `activate` look at all of the watchdog again right before every write, because their proof takes a while:
-its objects, its pod, what the API server lets it do, its Lease. `watch` compares its objects twice in every interval, and
-proves every hour that the operator may write this one count and nothing else, and that the watchdog could take that away.
-Another RoleBinding that names the permission's Role is wrong as well: its subjects would have the right too, and the
+its objects, its pod, what the API server lets it do, its Lease. Every field is compared, and one that somebody added is a
+difference. The pod's command names its program by the sha256: it runs the reviewed one or none, whatever was in the
+ConfigMap when it started. `watch` compares the objects twice in every interval, and proves every hour that the operator may
+write this one count and nothing else, that the pod is the reviewed one, and that the watchdog could take the permission
+away. Another RoleBinding that names the permission's Role is wrong as well: its subjects would have the right too, and the
 watchdog deletes only the one. When something is wrong, or when the watchdog has ended the period, `watch` does what `stop`
-does.
+does. All this finds what was changed. It holds back no administrator who means harm: that person could give the right too.
 
 The deadline is two hours after a UTC midnight, at most nine days after `arm` made the watchdog's Lease, the first of its
-objects. The API server has written that time into the Lease and lets nobody change it. So an `arm` that was interrupted and
-is typed again has the same deadline, and a Deployment that says another one is not the reviewed one. A watchdog that lets
-its deadline pass is no guard: `watch` ends the period then, three intervals later.
+objects, by the clock of the API server, which has written that time into the Lease and lets nobody change it. So an `arm`
+that was interrupted and is typed again has the same deadline, and a Deployment that says another one is not the reviewed
+one. On a later day, when seven whole UTC days no longer fit, arm, grant and activate refuse: `back`, then `arm`. A watchdog
+that lets its deadline pass is no guard: `watch` ends the period then, three intervals later.
 
 Interrupted, or an answer lost: type the same command again. The cluster is the state; there is nothing to unlock and
 nothing to recover, and `status` names the next command. arm, grant, activate and back hold one lock of this host, named
@@ -103,6 +106,7 @@ import sys
 import time
 import traceback
 
+import calibrate as K                   # its strict comparisons
 import common_records as C
 import execlib as X
 import permissions as P
@@ -211,11 +215,12 @@ def holder(lease):
 
 
 def differences(want, live):
-    """Where a live object is not the reviewed one. A rule, a role or a subject MORE differs too; a Lease is in use."""
+    """Where a live object is not the reviewed one. What it has MORE differs too, a rule or a field, unless it is a default
+    that the API server fills in; a Lease is in use."""
     if live is None:
         return ["everything: it is not there"]
     want = {k: v for k, v in want.items() if want["kind"] != "Lease" or k != "spec"}
-    return X.subset_diff(want, live) + [k for k in ("rules", "roleRef", "subjects") if k in want and live.get(k) != want[k]]
+    return list(dict.fromkeys(X.subset_diff(want, live) + K.object_problems(want["kind"], want, live)))
 
 
 def settings_sha256(spec):
@@ -359,8 +364,8 @@ class Active:
         fd = self.host_lock()
         if fd is None:
             raise C.StagingError("another arm, grant, activate or back is at work, or a helper of the evaluation lock "
-                                 "(release.py, or a Helm that outlived it: let it finish), or a kubectl that outlived one (half "
-                                 "a minute at most). One that was stopped with Ctrl-Z counts too: `ss -xap | grep "
+                                 "(release.py, or a Helm that outlived it: let it finish), or a kubectl that outlived one (a "
+                                 "minute or so). One that was stopped with Ctrl-Z counts too: `ss -xap | grep "
                                  f"{self.r['cluster_uid']}` shows its PID; `fg`, or kill it. `stop` works at any time")
         write = self.write
 
@@ -696,7 +701,7 @@ class Active:
                 say(t, f"{s[t]['spec'].get('replicas')} replicas, {ready} ready, {mode}")
         proofs = sorted(glob.glob(os.path.join(self.r["evidence_dir"], "active-proof-*.json")))
         say("last proof", os.path.basename(proofs[-1])[13:-5] if proofs else "none")
-        for what, texts in (("NOT READ", s["unread"]), ("WRONG", self.wrong(s))):
+        for what, texts in (("NOT READ", s["unread"]), ("WRONG", self.wrong(s)), ("TOO LATE", self.too_late(s))):
             for text in texts:
                 say(what, text)
         command = self.next(s)
@@ -713,13 +718,20 @@ class Active:
         made = ((s.get("trigger") or {}).get("metadata") or {}).get("creationTimestamp")
         return (seconds(made) + LONGEST_S - SPARE_S) // 86400 * 86400 + SPARE_S if made else 0.0
 
+    def too_late(self, s):
+        """Why nothing may begin in the period that is open, when nothing has begun in it. Nobody can move its deadline."""
+        begun = ((s.get("target autoscaler") or {}).get("spec") or {}).get("mode") == "Active"
+        near = holder(s.get("trigger"))[0] in ("unarmed", "armed") and whole_days_end(self.now()) > self.deadline(s)
+        why = "the watchdog's deadline no longer covers seven whole UTC days: `back`, then `arm`"
+        return [why] if near and not begun else []
+
     def next(self, s):
         """The command that leads on from what was read; None: there is nothing left to do."""
         if s["unread"]:
             return "status"
         pa, dep = s["target autoscaler"], s["target"]
         active = bool(pa) and pa["spec"].get("mode") == "Active"
-        good = holder(s["trigger"])[0] == "armed" and not self.wrong(s)
+        good = holder(s["trigger"])[0] == "armed" and not self.wrong(s) and not self.too_late(s)
         if s["binding"]:
             return "stop" if not good else "watch" if self.unguarded(s) else None if active else "activate"
         if good:
@@ -730,7 +742,8 @@ class Active:
 
     def arm(self):
         """The watchdog's objects, one after the other, and then its first signs of life and a look at all of it. An object
-        that is there and is the reviewed one counts as made; so the deadline of an `arm` that was interrupted stays."""
+        that is there and is the reviewed one counts as made; so the deadline of an `arm` that was interrupted stays, for as
+        long as it is far enough away."""
         def armed():
             state, word = holder(self.get("Lease", self.n["trigger"], self.ctl))
             if state not in ("unarmed", "armed"):
@@ -744,16 +757,18 @@ class Active:
                                              f"keeps a write that it has let in is {why}"])
             if holder(s["trigger"])[0] not in ("absent", "unarmed", "armed"):
                 raise C.StagingError(f"the last period is still open ({':'.join(holder(s['trigger']))}): `back` first")
-            if s["trigger"] and self.deadline(s) <= self.now():
-                raise C.StagingError("the last period is still open, and its deadline has passed: `back` first")
+            self.refuse(self.too_late(s))
             self.refuse([f"Lease/{m['name']} is another activation's, whose watchdog would delete this permission: `back` "
                          "with its record first" for m in (o["metadata"] for o in C.list_items(self.api, "leases", self.ctl))
                          if (m.get("labels") or {}).get(T.ROLE_LABEL) == T.WATCHDOG and m["name"] not in self.n.values()])
             self.prove()
-            s = {"trigger": self.copied(lambda: self.ensure(self.guard()[0]))}
+            before, s = s["trigger"], {"trigger": self.copied(lambda: self.ensure(self.guard()[0]))}
             if self.deadline(s) > self.now() + LONGEST_S + SIGN_S:
+                if not before:                                # its time stays wrong, and later nothing would show that
+                    with contextlib.suppress(C.ApiError):
+                        self.write("delete", "Lease", self.n["trigger"], self.ctl, uid_of(s["trigger"]))
                 raise C.StagingError("the watchdog would run for more than nine days: the API server's clock is ahead of this "
-                                     "host's. `back`, and look at both clocks")
+                                     "host's. Look at both clocks first")
             for o in self.reviewed(s)[1:]:
                 self.ensure(o)
             self.note(f"waiting for the watchdog's pod, {ARM_S // 60} minutes at most")
@@ -790,13 +805,11 @@ class Active:
         return pods, [c for p in pods for c in (p.get("status") or {}).get("containerStatuses") or []]
 
     def not_the_watchdog(self, s):
-        """Why what runs is not the reviewed watchdog: its one pod, which was made from the reviewed Deployment, and what the
-        API server lets it do with the binding. Its objects: not_the_guard()."""
-        (pods, status), out = self.watchdogs(), []
-        what = [[{k: c.get(k) for k in ("image", "command", "args")} for c in spec.get("containers") or []]
-                for spec in (self.reviewed(s)[-1]["spec"]["template"]["spec"], *(p["spec"] for p in pods))]
-        if any(runs != what[0] for runs in what[1:]):
-            out.append("the watchdog's pod does not run what its reviewed Deployment says")
+        """Why what runs is not the reviewed watchdog: its one pod, which has to be what the reviewed Deployment makes, field
+        by field, the sha256 of its program among them; and what the API server lets it do with the binding. Its objects:
+        not_the_guard()."""
+        (pods, status), template = self.watchdogs(), self.reviewed(s)[-1]["spec"]["template"]
+        out = [w for p in pods for w in K.pod_problems("the watchdog's pod", template, p)]
         if len(pods) != 1 or len(status) != 1 or status[0].get("ready") is not True or status[0].get("restartCount") != 0 \
                 or pods[0]["spec"].get("nodeName") in (None, *self.r["reserved_nodes"]):
             out.append("not exactly one watchdog pod, one container, ready, never restarted, off the reserved nodes")
@@ -817,7 +830,7 @@ class Active:
         there a refusal changes nothing; whatever else happens after the first write ends in `stop`."""
         with self.alone():
             s = self.look()
-            self.refuse(self.unready(s) or self.unguarded(s) or self.not_the_watchdog(s))
+            self.refuse(self.unready(s) or self.unguarded(s) or self.too_late(s) or self.not_the_watchdog(s))
             if s["binding"] is None:
                 self.prove()
             there = s["role"] or s["binding"]
@@ -851,9 +864,7 @@ class Active:
             again = s["target autoscaler"]["spec"].get("mode") == "Active"
             if not again:
                 self.refuse(self.unready(s) + not_deciding(s["target autoscaler"], t["uid"], interval, self.now())
-                            + not_quiet(self.pinned("schedule"), self.now())
-                            + ([] if whole_days_end(self.now()) <= self.deadline(s) else [
-                                "the watchdog's deadline no longer covers seven whole UTC days: `back`, then `arm`"])
+                            + not_quiet(self.pinned("schedule"), self.now()) + self.too_late(s)
                             or self.not_the_watchdog(s))
             try:
                 if not again:

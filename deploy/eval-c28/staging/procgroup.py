@@ -29,7 +29,8 @@ What it guarantees, each covered by a test with harmless local commands:
   Failures of the runner itself, an interrupt included, come back as `Result.runner_error` (the first exception's
   class name, never a message that could quote output); termination, reaping and the final group check still run, and
   an attempt that is interrupted is followed by another, which goes on to SIGKILL. `started` is set before the gate is
-  written, so an interrupted write is never reported as "never executed".
+  written, so an interrupted write is never reported as "never executed". One case is certain: the shell that waits at the
+  gate was killed meanwhile, and nobody is left who could have read the line.
 
 `group_state(identity)` answers later, from the recorded identity alone, whether that group can still hold a live
 process: "empty", "alive" or "unknown" (another host or boot, an unreadable /proc). Recovery uses it: the shared
@@ -59,7 +60,7 @@ _TRAMPOLINE = 'IFS= read -r _ || exit %d; unset PWD OLDPWD; exec "$@" </dev/null
 @dataclass
 class Result:
     started: bool = False                    # the identity was recorded and the gate MAY have been opened: the
-    #                                          command may have run. False only when the gate was provably never opened
+    #                                          command may have run. False only when it was provably never let through
     identity: Optional[Dict] = None          # {pid, pgid, start, host, boot_id}
     exit_kind: Optional[str] = None          # "exited" | "signaled" | None (never reaped)
     exit_status: Optional[int] = None        # the exit status, or the signal number
@@ -225,7 +226,11 @@ def run(argv: List[str], *, env: Dict[str, str], cwd: str, deadline_s: float, re
         res.identity = ident
         record(dict(ident))                                    # durable BEFORE the gate opens; raising keeps it closed
         res.started = True                                     # from here on the command MAY run: set before the write,
-        os.write(gate_w, b"go\n")                              # so an interrupted write is never "never executed"
+        try:                                                   # so an interrupted write is never "never executed"
+            os.write(gate_w, b"go\n")
+        except BrokenPipeError:                                # nobody reads: the shell has ended, and read no line
+            res.started = False
+            raise
     except BaseException as e:                                 # before `started`: the gate stays closed, nothing ran
         res.runner_error = type(e).__name__
     finally:

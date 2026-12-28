@@ -17,6 +17,7 @@ import active_world as AW
 import common_records as C
 import execlib as X
 import transition_objects as T
+import transition_watchdog as W
 from active_world import CTL, N, NS, OP, R, T0
 
 BINDING, PERMISSION = f"/{NS}/rolebindings", f"/{NS}/rolebindings/{T.PERMISSION}"
@@ -151,7 +152,24 @@ def dog_args(change):
     return dog("Deployment", CTL, lambda o: change(o["spec"]["template"]["spec"]["containers"][0]["args"]))
 
 
-ANOTHER_POD = "the watchdog's pod does not run what its reviewed Deployment says"
+ANOTHER_POD = "the watchdog's pod differs from its reviewed template at"
+MORE = "(not in the reviewed rendering)"
+# Fields that nobody reviewed, each at a place where it can change what runs: (of the pod's spec: change, where it shows)
+FIELDS = {
+    "another ConfigMap": (lambda s: s["volumes"][0]["configMap"].update(name="somebody"), "/volumes/0/configMap/name"),
+    "another mount": (lambda s: s["containers"][0]["volumeMounts"][0].update(subPath="x"), f"/volumeMounts/0/subPath {MORE}"),
+    "another program": (lambda s: s["containers"][0]["command"].__setitem__(5, "0" * 64), "/containers/0/command/5"),
+    "a variable": (lambda s: s["containers"][0].update(env=[{"name": "PATH", "value": "/x"}]), f"/containers/0/env {MORE}"),
+    "variables": (lambda s: s["containers"][0].update(envFrom=[{"configMapRef": {"name": "x"}}]), f"/containers/0/envFrom {MORE}"),
+    "something before it": (lambda s: s.update(initContainers=[{"name": "x", "image": "x"}]), f"/initContainers {MORE}"),
+    "something beside it": (lambda s: s["containers"].append({"name": "x", "image": "x"}), "/containers"),
+    "something at its start": (lambda s: s["containers"][0].update(lifecycle={"postStart": {"exec": {"command": ["x"]}}}),
+                               f"/containers/0/lifecycle {MORE}"),
+    "another account": (lambda s: s.update(serviceAccountName="somebody"), "/serviceAccountName"),
+    "the processes of the node": (lambda s: s.update(hostPID=True), f"/hostPID {MORE}"),
+    "the token of another cluster": (lambda s: s["volumes"][1]["projected"]["sources"][1]["configMap"].update(name="somebody"),
+                                     "/volumes/1/projected/sources/1/configMap/name"),
+}
 # guards that could not take the permission away, or that nobody has reviewed: it shows in their objects
 OBJECTS = {
     "its Role beside the target is gone": dog("Role", NS, None),
@@ -167,6 +185,9 @@ OBJECTS = {
     "another account may do the same": dog("RoleBinding", NS, lambda o: o["subjects"].append({"kind": "Group", "name": "x"})),
     "another program": dog("ConfigMap", CTL, lambda o: o["data"].update({T.SCRIPT_KEY: "pass"})),
     "another image": dog("Deployment", CTL, lambda o: o["spec"]["template"]["spec"]["containers"][0].update(image="x")),
+    "somebody's variables": dog("Deployment", CTL, lambda o: o["spec"]["template"]["spec"]["containers"][0].update(
+        envFrom=[{"configMapRef": {"name": "somebody"}}])),
+    "nothing of it is carried out": dog("Deployment", CTL, lambda o: o["spec"].update(paused=True)),
     "it watches another Lease": dog_args(lambda args: args.__setitem__(args.index("--trigger-lease-uid") + 1, "x")),
     "no deadline": dog_args(lambda args: args.clear()),
     "no pod is wanted": dog("Deployment", CTL, lambda o: o["spec"].update(replicas=0)),
@@ -376,8 +397,12 @@ def test_the_deadline_covers_seven_whole_days_from_any_hour():
 def test_an_object_with_more_than_the_reviewed_one_is_another_one():
     role, binding = T.permission("run", NS, N, CTL, OP, "act1")
     assert A.differences(role, AW.clone(role)) == [] and A.differences(role, None)
-    assert "rules" in A.differences(role, dict(role, rules=[*role["rules"], {"apiGroups": ["*"]}]))
-    assert "subjects" in A.differences(binding, dict(binding, subjects=[*binding["subjects"], {"kind": "Group"}]))
+    assert A.differences(role, dict(role, rules=[*role["rules"], {"apiGroups": ["*"]}])) == ["/rules"]
+    assert A.differences(binding, dict(binding, subjects=[*binding["subjects"], {"kind": "Group"}])) == ["/subjects"]
+    account, config = {"kind": "ServiceAccount", "metadata": {}}, {"kind": "ConfigMap", "metadata": {}, "data": {"a": "b"}}
+    assert A.differences(account, dict(account, imagePullSecrets=[{"name": "x"}])) == [f"/imagePullSecrets {MORE}"]
+    assert A.differences(config, dict(config, data={"a": "b", "c": "d"})) == ["/data"]
+    assert A.differences(config, dict(config, binaryData={"c": "ZA=="})) == ["/data"]
     assert A.differences(binding, dict(binding, roleRef=dict(binding["roleRef"], name="x")))
     lease = T.leases("run", CTL, "act1")[1]
     assert A.differences(lease, dict(lease, spec={"holderIdentity": "armed:x"})) == []
@@ -513,12 +538,30 @@ def test_arm_takes_the_longest_deadline_that_a_person_can_name(w, hour, days):
     assert A.whole_days_end(T0 + w.t) <= at <= T0 + w.t + 9 * 86400
 
 
-def test_arm_typed_again_on_another_day_keeps_the_deadline_of_the_watchdog_that_is_there(w):
+TOO_LATE = "the watchdog's deadline no longer covers seven whole UTC days: `back`, then `arm`"
+
+
+def test_arm_typed_again_keeps_the_deadline_of_the_watchdog_that_is_there(w):
+    """On a later day, when seven whole days no longer fit, nothing may begin with it any more."""
     first = next(x for x in w.run("arm").said if "ARMED" in x)
     w.there("watch")
-    w.sleep(86400)
+    w.sleep(3 * 3600)
     p = w.run("arm")
-    assert p.code == 0 and first[21:] == next(x for x in p.said if "ARMED" in x)[21:]
+    assert p.code == 0 and first[21:] == next(x for x in p.said if "ARMED" in x)[21:] and w.next()[0] == "grant"
+    w.sleep(86400)
+    for command in ("arm", "grant"):
+        refused(w, command, TOO_LATE)
+    command, p = w.next()
+    assert command == "back" and f"TOO LATE    {TOO_LATE}" in said(p)
+    assert w.run("back").code == 0 and w.shadow() == [] and "TOO LATE" not in said(w.next()[1])
+
+
+def test_a_later_day_ends_no_period_that_is_active(w):
+    unit = w.there()
+    w.sleep(86400)
+    command, p = w.next()
+    assert command is None and "TOO LATE" not in said(p) and w.binding and not unit.gone
+    assert w.run("activate").code == 0
 
 
 def interrupted_arm(w):
@@ -582,6 +625,44 @@ def test_a_pod_that_was_made_from_another_deployment_is_not_the_watchdog(w):
     assert p.code == 3 and ANOTHER_POD in said(p) and w.run("back").code == 0 and w.shadow() == []
 
 
+@pytest.mark.parametrize("what", FIELDS)
+def test_a_pod_with_a_field_that_nobody_reviewed_is_not_the_watchdog(w, what):
+    """The pod of the reviewed Deployment has these fields and no others, but for what every cluster adds."""
+    change, where = FIELDS[what]
+    w.there("arm", "watch")
+    change(w.obj("Pod", f"{DOG}-0", CTL)["spec"])
+    p = refused(w, "grant", ANOTHER_POD)
+    assert where in said(p), said(p)
+
+
+@pytest.mark.parametrize("what", FIELDS)
+def test_a_deployment_with_such_a_field_is_not_the_reviewed_one(w, what):
+    change, where = FIELDS[what]
+    w.there("arm", "watch")
+    dep = w.obj("Deployment", DOG, CTL)
+    change(dep["spec"]["template"]["spec"])
+    w.touch(dep)
+    p = refused(w, "grant", f"Deployment/{DOG} in {CTL} is not the reviewed one: it differs at /spec/template/spec/")
+    assert where in said(p), said(p)
+
+
+def test_a_program_that_was_exchanged_and_put_back_is_never_the_watchdog(w):
+    """The objects are the reviewed ones again, and no field of a pod says what a ConfigMap held when it started. That program
+    ran for a month longer, or did not look at the heartbeat; `arm`, `grant` and `activate` accepted it."""
+    interrupted_arm(w)
+    data = w.obj("ConfigMap", DOG, CTL)["data"]
+    reviewed = data[T.SCRIPT_KEY]
+    data[T.SCRIPT_KEY] = reviewed.replace("float(deadline)", "float(deadline) + 30 * 86400", 1)
+    w.no_pods = False
+    w.sleep(61)
+    assert not w.armed and w.starts                            # the command does not start it
+    data[T.SCRIPT_KEY] = reviewed
+    w.sleep(61)
+    assert w.armed and w.pods[DOG].deadline == A.Active.deadline({"trigger": w.trigger})
+    refused(w, "arm", "never restarted")
+    assert w.next()[0] == "watch" and w.run("back").code == 0 and w.shadow() == []
+
+
 @pytest.mark.parametrize("nth", range(2, 10))
 @pytest.mark.parametrize("days", [0, 1, 5])
 def test_the_nine_days_begin_with_the_first_object_whenever_arm_is_typed_again(w, nth, days):
@@ -590,19 +671,21 @@ def test_the_nine_days_begin_with_the_first_object_whenever_arm_is_typed_again(w
     w.fault = lambda *_a: None
     made = w.trigger["metadata"]["creationTimestamp"]
     w.sleep(days * 86400 + 61)
+    if days:                                                   # seven whole days are not left
+        refused(w, "arm", TOO_LATE)
+        assert w.next()[0] == "back" and w.run("back").code == 0
     p = w.run("arm")
     args = w.obj("Deployment", DOG, CTL)["spec"]["template"]["spec"]["containers"][0]["args"]
-    at = float(args[args.index("--deadline-epoch") + 1])
-    assert p.code == 0 and "ARMED until 2027-01-09T02:00:00Z" == next(x for x in p.said if "ARMED" in x)[21:53]
-    assert C.utc_now(lambda: at) == "2027-01-09T02:00:00Z" and w.trigger["metadata"]["creationTimestamp"] == made
+    until, at = f"2027-01-{9 + days:02}T02:00:00Z", float(args[args.index("--deadline-epoch") + 1])
+    assert p.code == 0 and f"ARMED until {until}" == next(x for x in p.said if "ARMED" in x)[21:53]
+    assert C.utc_now(lambda: at) == until and (w.trigger["metadata"]["creationTimestamp"] == made) == (not days)
     w.there("watch", "grant")
-    if days:                                                   # seven whole days are not left
-        refused(w, "activate", "the watchdog's deadline no longer covers seven whole UTC days: `back`, then `arm`")
 
 
-def test_the_host_ends_the_period_when_the_watchdog_lets_its_deadline_pass(w):
-    """Another program runs in its pod than its arguments say, or it hangs and goes on renewing its Lease: nobody else looked
-    at the deadline, and `watch` was content for a month."""
+def test_the_host_ends_the_period_when_the_watchdog_lets_its_deadline_pass(w, monkeypatch):
+    """Its program hangs and goes on renewing its Lease: nobody else looked at the deadline, and `watch` was content for a
+    month. (A period that begins on its last day is refused; here it does, because the week before takes too long.)"""
+    monkeypatch.setattr(A.Active, "too_late", lambda *_a: [])
     once(w, "create", "/", "died", 2)                          # its Lease is of the first day, all the rest of the eighth
     w.run("arm")
     w.fault = lambda *_a: None
@@ -626,8 +709,36 @@ def test_the_clock_of_the_api_server_makes_no_longer_period(w, ahead, code):
     w.ahead = ahead
     p = w.run("arm")
     assert p.code == code and ("the API server's clock is ahead of this host's" in said(p)) == bool(code), said(p)
-    if code:
-        assert w.next()[0] == "back" and w.run("back").code == 0
+    if code:                                                   # the Lease with the wrong time is gone: a later `arm` would
+        assert w.next()[0] is None and w.shadow() == []        # take it up, and nothing would show that it is wrong
+        w.ahead = 0
+        w.sleep(86400)
+        assert w.run("arm").code == 0 and A.Active.deadline({"trigger": w.trigger}) <= T0 + w.t + 9 * 86400
+
+
+def test_the_clocks_are_what_arm_speaks_about_when_the_lease_cannot_be_deleted_either(w):
+    w.ahead = 86400
+    always(w, "delete", TRIGGER, 500)
+    p = w.run("arm")
+    assert p.code == 2 and "the API server's clock is ahead of this host's" in p.said[-1], said(p)
+    assert w.next()[0] == "back" and f"delete Lease/{TRIGGER}: refused 500" in said(p)
+    w.fault = lambda *_a: None
+    assert w.run("back").code == 0 and w.shadow() == []
+
+
+def test_a_grant_that_slept_writes_beside_a_watchdog_that_revokes_already(w):
+    """Somebody moves the deadline meanwhile, and the new pod finds the Lease armed by another process: that is revocation,
+    whatever its deadline is. It deletes the binding in its next pass."""
+    w.there("arm", "watch")
+
+    def meanwhile(p):
+        later_deadline(w, 30)
+        w.kill_pod(DOG, 3)
+        w.wait(p, 400)
+    once(w, "create", BINDING, meanwhile, command="grant")
+    assert w.run("grant").code == 2 and w.pods[DOG].mode == W.REVOCATION
+    w.sleep(6)
+    assert not w.binding
 
 
 @pytest.mark.parametrize("late, code", [(2, 0), (20, 0), (300, 2)])
@@ -643,7 +754,7 @@ def test_arm_refuses_a_period_whose_deadline_has_passed(w):
     w.run("arm")
     w.fault = lambda *_a: None
     w.sleep(9 * 86400)
-    refused(w, "arm", "the last period is still open, and its deadline has passed: `back` first")
+    refused(w, "arm", TOO_LATE)
     assert w.next()[0] == "back" and w.run("back").code == 0 and w.run("arm").code == 0
 
 

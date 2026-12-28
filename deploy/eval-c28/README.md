@@ -758,10 +758,10 @@ clean executing checkout.
 - **The call** is journalled with the shared intent protocol (unsafe, the intent, the launch identity, then the
   release of the command), so every other helper's "no open intent" gate sees it.
 - **The last look.** The apply makes the plan again, but the proofs in it take minutes, and Helm acts on what is there when it
-  runs. So when Helm's process exists and waits at its gate, all is asked once more but for two things: the files that Helm
-  reads of this host, the conditions in the namespaces, an Active period, the live release, and last the history and the
-  storage Secrets. When anything has changed the gate stays closed: nothing was executed, and the journal says why. Not asked
-  again are the release's pods and the permission proof, which takes the minutes: whether an identity may write replicas does
+  runs. So when Helm's process exists and waits at its gate, this is asked once more: the other helpers' safety conditions, an
+  Active period, the live release, the history and the storage Secrets, and last the files of this host that Helm opens next.
+  When anything has changed the gate stays closed: nothing was executed, and the journal says why. Two things are not asked
+  again: the release's pods, and the permission proof, which takes the minutes. Whether an identity may write replicas does
   not depend on Helm, and no rendering brings such a right.
 - **The outcome is read, not inferred from the exit status.** `applied` needs revision from+1 as the newest,
   `deployed`, with a storage Secret that carries this operation's identifier (a Helm release label) and the UID
@@ -883,8 +883,9 @@ whoever comes second is refused and has done nothing, and `ss -xap | grep <uid>`
 it, and `stop` and `watch` never ask for it. A helper that stops a load (`session.py`, `bounded.py`, `calibrate.py`) takes
 only its lock file, because `back` can hold the host lock for half an hour and a load must not run on for that. Only
 `bounded.py restore`, which brings the target back as well, takes it like the others. A crashed helper leaves its lock file:
-`arm`, `grant` and `activate` refuse while it is there, and `back` goes past it. Where that file is they read in the helpers'
-own record, which theirs names by its sha256. The legacy scope, whose readers work for hours, does not take the host lock.
+`arm`, `grant` and `activate` refuse while it is there, and `back` goes past it. The record of `active.py` names the helpers'
+own record by path and sha256, and the folder of the lock file is read there. The legacy scope, whose readers work for hours,
+does not take the host lock.
 
 ## Restore to the common starting count
 

@@ -19,8 +19,8 @@ Every helper (inventory, archive, sanitize-render, legacy; reserve, prepare, fre
     scope, lock_sha256) (exclusive, owner proven terminated) and writes reconciled-<n> only for outcomes it can
     decide; anything else stays unresolved and keeps the lock. recovery_guard.release_stale() refuses while ANY
     journal of the owning record (unresolved_intents: every tool that wrote under the lock) has an unresolved intent.
-    host_lock() is the one exclusion of this host for a cluster's evaluation scope: its lock file comes and goes under it,
-    and active.py takes it too.
+    host_lock() is the one exclusion of this host for a cluster's evaluation scope, and active.py takes it too. The lock file
+    of that scope comes and goes under it, except when a helper stops a load: that one asks only for the file.
   * SANITIZING: sanitize_object() turns any API object into a reviewable record: no Secret data (Secrets are reduced
     to a stub), no ConfigMap contents (per-key sha256 only), no managedFields, no last-applied configuration, no
     literal credential env values or credential flags, no URL user-info. assert_clean() is the last guard on every
@@ -791,7 +791,6 @@ class recovery_guard:
     def _body(self) -> Dict:
         """This recovery's guard record. It is only made when this process can describe itself verifiably: the same
         check that will later judge the record must read it back, now, as a live process."""
-        import socket
         body = {"schema": GUARD_SCHEMA, "token": secrets.token_hex(16), "pid": os.getpid(),
                 "pid_start": process_start(os.getpid()), "host": socket.gethostname(), "boot_id": _boot_id(),
                 "at": utc_now(), "scope": self.scope, "run_id": self.rec["run_id"],

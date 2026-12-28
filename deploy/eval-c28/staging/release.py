@@ -40,11 +40,11 @@ the TLS Secret's metadata, the release's pods with their restarts (not for a rol
 may be crashing), the safety conditions, the operation identifier and the exact argument array.
 
 The apply makes the plan again and compares. But the proofs in it take minutes, and Helm acts on what is there when it runs.
-So when Helm's process exists and waits at its gate, all is asked once more but for two things: the files that Helm reads of
-this host, the safety conditions, an Active period, the live release, and last the history and the storage Secrets. Helm goes
-on only when nothing has changed. Not asked again are the release's pods and the permission proof, which is what takes the
-minutes: whether one of the release's identities may write replicas does not depend on Helm, and no rendering of this release
-brings such a right.
+So when Helm's process exists and waits at its gate, this is asked once more: the safety conditions, an Active period, the
+live release, the history and the storage Secrets, and last the files of this host that Helm opens next. Helm goes on only
+when nothing has changed. Two things are not asked again: the release's pods, and the permission proof, which is what takes
+the minutes. Whether one of the release's identities may write replicas does not depend on Helm, and no rendering of this
+release brings such a right.
 
 Helm runs once, through procgroup.py (its own process group, recorded durably before it can execute; a deadline, TERM,
 KILL; the group proven empty; output only counted and hashed). The call is journalled with the shared intent protocol:
@@ -66,13 +66,12 @@ Rollback (`helm rollback <release> <from revision>`, a NEW revision that restore
 write gate stays closed after it) has two forms. After an applied upgrade it is an ordinary reviewed operation. For a
 failed or pending upgrade it runs under the recovery guard, with the stale lock retained and only that upgrade's own
 intent open. What Helm does depends on two storage Secrets, that of the revision it returns to and that of the revision it
-leaves, and nothing here reads them. So the plan binds both by name, UID and version, and both are looked at again: right
-before Helm runs, when any change stops it, and when it has ended, when replaced is foreign and gone is unknown. The first
-must be the one that this operation's upgrade recorded before it ran, the second the one that was there when the upgrade's
-outcome was first read (while nobody has read it, only its label says whose it is). A destination that Helm has pruned
-(--history-max) refuses the plan. Helm copies the destination's labels and writes a generic description, so a rollback is
-ours only when our own Helm process ended cleanly AND the expected revision number appeared as "Rollback to <n>",
-`deployed`; an interrupted rollback stays unresolved.
+leaves, and nothing here reads them. So the plan binds both by name, UID and version, and both are looked at again: in the
+last look, and when Helm has ended (replaced: foreign; gone: unknown). The first must be the one that this operation's
+upgrade recorded before it ran, the second the one that was there when the upgrade's outcome was first read (while nobody has
+read it, only its label says whose it is). A destination that Helm has pruned (--history-max) refuses the plan. Helm copies
+the destination's labels and writes a generic description, so a rollback is ours only when our own Helm process ended cleanly
+AND the expected revision number appeared as "Rollback to <n>", `deployed`; an interrupted rollback stays unresolved.
 
 The application read-back (pods, certificate, PredictiveAutoscalers, ledger, permissions) is a separate reviewed step:
 `applied` means "Helm recorded our revision as deployed", nothing about the application."""
@@ -756,7 +755,8 @@ def config_problems(c: Ctx) -> List[str]:
 
 
 def conditions(c: Ctx) -> List[str]:
-    """What must hold in the namespaces of the run whenever Helm is about to change the release. It takes seconds."""
+    """What must hold in the cluster whenever Helm is about to change the release: in the run's namespaces, on its two nodes,
+    and among all that could write to the targets. It takes seconds."""
     import bounded
     # The operator's change sets are made while this run's own demand serves the targets (history and the Active period
     # need it). The forecaster's was made before any demand and stays as it was reviewed.
@@ -1024,16 +1024,21 @@ class _Retained:
 
 def _changes(c: Ctx, plan: Dict, read: Callable[[], Tuple[Dict, List[str]]]) -> List[str]:
     """Why Helm may not run after all: what has changed while the plan was proven. What is asked again, and what is not, says
-    the module's text."""
+    the module's text. What takes seconds comes first, then what Helm finds in the cluster, and at the very end the files that
+    it opens next."""
     try:
-        for chart in plan["charts"].values():
-            if c.charts(chart["commit"]) != chart:
-                raise X.StagingError(f"the chart of {chart['commit'][:12]} is another one")
-        why = config_problems(c) + conditions(c) + period_problems(c)
+        others = {k: v for k, v in C.unresolved_intents(c.record.doc).items() if k != HELPER}
+        why = [f"intents with unknown outcomes {others}: recover first"] if others else []
+        why += conditions(c) + period_problems(c)
         live, more = read()
-        return why + more + [f"{k}: it is not what the plan has bound" for k in sorted(live) if live[k] != plan[k]]
+        why += more + [f"{k}: it is not what the plan has bound" for k in sorted(live) if live[k] != plan[k]]
+        for chart in plan["charts"].values():
+            why += [] if c.charts(chart["commit"]) == chart else [f"the chart of {chart['commit'][:12]} is another one"]
+        return why + config_problems(c)
     except X.StagingError as e:
         return [f"the last look has no answer: {e}"]
+    except Exception as e:                                 # an answer that is no object: its text is not shown
+        return [f"the last look has no answer: {type(e).__name__}"]
 
 
 def _submit(c: Ctx, lock, plan: Dict, plan_digest: str, pre: Dict, judge: Callable, read: Callable) -> Dict:
@@ -1360,7 +1365,8 @@ def plan_dispose(c: Ctx) -> Dict:
         problems.append(ANOTHER)
     bound_uid = next((it["data"]["pre"].get("storage_uid") for it in open_ if it["data"]["op"] == UPGRADE_OP), None)
     live_from, d_from = live_release(c, frm_r["raw"])
-    _live_to, d_to = live_release(c, to_r["raw"])
+    live_to, d_to = live_release(c, to_r["raw"])
+    problems += [] if live_to == live_from else ["the live release changed while it was read: plan again"]
     back = cur["description_class"] == f"Rollback to {frm_rev}"
     to, tp = returned_to(c, frm_rev, op) if back else (None, [])
     problems += tp

@@ -2,6 +2,8 @@
 permission it guards."""
 import os
 import re
+import subprocess
+import sys
 
 import pytest
 
@@ -75,7 +77,8 @@ def test_the_trigger_lease_starts_in_the_state_the_watchdog_arms_from():
 def test_the_deployment_passes_arguments_the_watchdog_accepts():
     d = dep()
     (c,) = d["spec"]["template"]["spec"]["containers"]
-    assert c["command"] == ["python", "/watchdog/transition_watchdog.py"]
+    assert c["command"] == ["python", "-I", "-u", "-c", O.LOADER, O.script_sha256(SCRIPT), "/watchdog/transition_watchdog.py"]
+    assert not {"env", "envFrom"} & set(c) and "$" not in "".join(c["command"] + c["args"])       # $(NAME) would be expanded
     flags = dict(zip(c["args"][::2], c["args"][1::2]))
     assert len(c["args"]) % 2 == 0 and len(flags) == len(c["args"]) // 2
     declared = dict(re.findall(r'add_argument\("(--[a-z-]+)"((?:(?!add_argument).)*)', SCRIPT, flags=re.S))
@@ -109,7 +112,7 @@ def test_the_deployment_runs_one_unprivileged_pod_off_the_reserved_nodes_without
     assert "activeDeadlineSeconds" not in pod and pod["restartPolicy"] == "Always"
     assert spec["selector"]["matchLabels"] == O.labels(RUN, ACT)
     assert spec["template"]["metadata"]["labels"] == {**O.labels(RUN, ACT), "sidecar.istio.io/inject": "false"}
-    assert pod["serviceAccountName"] == "c28-transition-watchdog-reh1" and pod["automountServiceAccountToken"] is True
+    assert pod["serviceAccountName"] == "c28-transition-watchdog-reh1" and pod["automountServiceAccountToken"] is False
     assert pod["securityContext"] == {"runAsNonRoot": True, "runAsUser": 10001, "runAsGroup": 10001,
                                       "seccompProfile": {"type": "RuntimeDefault"}}
     # The traffic observer (it lives elsewhere) passes over exactly this role beside the operator: another word stops the
@@ -124,9 +127,14 @@ def test_the_deployment_runs_one_unprivileged_pod_off_the_reserved_nodes_without
     # By node NAME: one single-value NotIn field requirement per reserved node, in ONE term; no label is consulted.
     assert term == {"matchFields": [{"key": "metadata.name", "operator": "NotIn", "values": ["kg699-2nsgd"]},
                                     {"key": "metadata.name", "operator": "NotIn", "values": ["kg699-8vnbw"]}]}
-    (vol,) = pod["volumes"]
-    assert vol["configMap"]["name"] == "c28-transition-watchdog-reh1"
-    assert c["volumeMounts"] == [{"name": "script", "mountPath": "/watchdog", "readOnly": True}]
+    script, token = pod["volumes"]
+    assert script["configMap"]["name"] == "c28-transition-watchdog-reh1"
+    # The token and the certificate where the program looks for them, as Kubernetes would mount them by itself.
+    assert token["projected"]["sources"] == [
+        {"serviceAccountToken": {"path": "token", "expirationSeconds": 3607}},
+        {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}]
+    assert c["volumeMounts"] == [{"name": "script", "mountPath": "/watchdog", "readOnly": True},
+                                 {"name": "token", "mountPath": W.SA_DIR, "readOnly": True}]
 
 
 def admits(deployment, node_name, node_labels):
@@ -178,6 +186,38 @@ def test_the_script_is_pinned_by_its_sha256_everywhere():
     assert d["spec"]["template"]["metadata"]["annotations"] == {"c28.devkuban.com/script-sha256": sha}
     other = dep(script=SCRIPT + "\n# changed\n")
     assert other["spec"]["template"]["metadata"]["annotations"] != d["spec"]["template"]["metadata"]["annotations"]
+
+
+def run(tmp_path, text, *args, **env):
+    """The container's command, with this text in the file that is mounted."""
+    command, path = dep()["spec"]["template"]["spec"]["containers"][0]["command"], tmp_path / O.SCRIPT_KEY
+    path.write_text(text)
+    assert command[0] == "python" and command[-1] == f"/watchdog/{O.SCRIPT_KEY}"
+    p = subprocess.run([sys.executable, *command[1:-1], str(path), *args], env=env, capture_output=True, text=True, timeout=60)
+    return p.returncode, p.stdout + p.stderr
+
+
+def test_the_container_starts_the_reviewed_program_or_none(tmp_path):
+    """What the ConfigMap held when the pod started is in no field of the pod: the command looks for itself."""
+    code, out = run(tmp_path, SCRIPT, "--help")
+    assert code == 0 and "The in-cluster watchdog of the Active period" in out and "--deadline-epoch" in out, out
+    args = dep()["spec"]["template"]["spec"]["containers"][0]["args"]
+    code, out = run(tmp_path, SCRIPT, *args)                               # it takes its arguments, and looks for the API server
+    assert code == 1 and "KeyError: 'KUBERNETES_SERVICE_HOST'" in out and "usage" not in out, out
+    for other in (SCRIPT + "\n", SCRIPT.replace("float(deadline)", "float(deadline) + 30 * 86400", 1), "print('it ran')", ""):
+        assert other != SCRIPT
+        code, out = run(tmp_path, other, "--help")
+        assert code == 1 and out.strip() == "this is not the reviewed program", out
+
+
+def test_nothing_around_the_program_decides_what_python_loads(tmp_path):
+    """A module of the standard library that lies in the environment's path, or beside the program, is not the one it gets."""
+    planted = tmp_path / "planted"
+    planted.mkdir()
+    for folder in (planted, tmp_path):
+        (folder / "argparse.py").write_text("raise SystemExit('planted')")
+    code, out = run(tmp_path, SCRIPT, "--help", PYTHONPATH=str(planted), PYTHONHOME="", PYTHONSTARTUP=str(planted / "argparse.py"))
+    assert code == 0 and "planted" not in out, out
 
 
 def test_two_activations_share_no_object_name_and_no_allowed_lease():

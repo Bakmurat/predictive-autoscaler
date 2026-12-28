@@ -127,6 +127,12 @@ def objects():
     return out
 
 
+# What a cluster adds to a pod that has nothing of its own to say about it (read from pods of prod).
+ADMITTED = {"nodeName": "worker-other", "priority": 0, "preemptionPolicy": "PreemptLowerPriority", "tolerations": [
+    {"key": f"node.kubernetes.io/{k}", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}
+    for k in ("not-ready", "unreachable")]}
+
+
 class Died(BaseException):
     """The process was killed. Nothing it does afterwards reaches anything."""
 
@@ -280,6 +286,7 @@ class World:
         self.revoked_at, self.restarts, self.keep, self.demand = None, True, None, lambda: 4
         self.pods, self.operator_down, self.confirming, self.no_pods, self.landed = {}, False, True, False, []
         self.ready_limit, self.claims, self.foreign_at, self.robbed = None, 0, -100.0, False
+        self.starts = {}                                   # how often a pod's program was refused by the command that starts it
         self.server, self.keeps, self.lands_until = 0, 60, 0.0     # so long it keeps a request; and the last of them lands
         self.frozen_until, self.made = 0.0, {}             # the watchdog's process stands still; its objects as `arm` made them
         self.clock, self.ask, self.telemetry = 0.0, None, "True"      # this host's clock is ahead by; seconds of a question
@@ -483,17 +490,27 @@ class World:
         self.landed.append((self.t, want))
 
     def _pod(self, name, dep_uid):
-        """The watchdog's pod: one process of the real program, until its Deployment is gone or it is killed."""
+        """The watchdog's pod: one process of the real program, until its Deployment is gone or it is killed. What the
+        ConfigMap holds at this moment is started, if the command takes it: T.LOADER does not take another program (it runs
+        in test_transition_objects.py). Another program ends a month later, and nobody sees that."""
         dep = self.obj("Deployment", name, CTL)
         if dep is None or dep["metadata"]["uid"] != dep_uid or self.pods.get(name) or self.no_pods:
             if self.no_pods and dep is not None:
                 self.at(10, lambda: self._pod(name, dep_uid))
             return
         template = dep["spec"]["template"]
-        args = template["spec"]["containers"][0]["args"]
-        a = dict(zip(args[::2], args[1::2]))
+        c = template["spec"]["containers"][0]
+        held = self.obj("ConfigMap", template["spec"]["volumes"][0]["configMap"]["name"], CTL)
+        sha = T.script_sha256(((held or {}).get("data") or {}).get(T.SCRIPT_KEY, ""))
+        if held is None or T.LOADER in c["command"] and sha not in c["command"]:
+            self.starts[dep_uid] = self.starts.get(dep_uid, 0) + (held is not None)
+            self.at(10, lambda: self._pod(name, dep_uid))
+            return
+        another = sha != template["metadata"]["annotations"]["c28.devkuban.com/script-sha256"]
+        a = dict(zip(c["args"][::2], c["args"][1::2]))
         dog = W.Watchdog(PodApi(self, (CTL, template["spec"]["serviceAccountName"])), activation=a["--activation"],
-                         deadline=float(a["--deadline-epoch"]), binding_ns=a["--binding-namespace"], binding=a["--binding"],
+                         deadline=float(a["--deadline-epoch"]) + 30 * 86400 * another,
+                         binding_ns=a["--binding-namespace"], binding=a["--binding"],
                          lease_ns=a["--lease-namespace"], trigger_lease=a["--trigger-lease"],
                          trigger_uid=a["--trigger-lease-uid"], heartbeat_lease=a["--heartbeat-lease"],
                          interval=float(a["--interval-seconds"]),
@@ -501,9 +518,11 @@ class World:
                          now=lambda: T0 + self.t, mono=lambda: self.t, log=lambda _r: None)
         self.pods[name] = dog
         self.put({"kind": "Pod", "metadata": {
-            "name": f"{name}-0", "namespace": CTL, "labels": dict(template["metadata"]["labels"])},
-                  "spec": dict(clone(template["spec"]), nodeName="worker-other"), "status": {"containerStatuses": [
-                      {"name": "watchdog", "ready": not self.ready_after, "restartCount": 0}]}})
+            "name": f"{name}-0", "namespace": CTL, "labels": {**template["metadata"]["labels"], "pod-template-hash": "x"},
+            "annotations": dict(template["metadata"]["annotations"])},
+                  "spec": {**clone(template["spec"]), **ADMITTED, "serviceAccount": template["spec"]["serviceAccountName"]},
+                  "status": {"containerStatuses": [
+                      {"name": "watchdog", "ready": not self.ready_after, "restartCount": self.starts.get(dep_uid, 0)}]}})
         if self.ready_after:
             said = self.obj("Pod", f"{name}-0", CTL)["status"]["containerStatuses"][0]
             self.at(self.ready_after, lambda: said.update(ready=True))
@@ -715,9 +734,16 @@ class World:
                 self.fail(f"{p.command} wrote {verb} and had not looked at {path} again")
         if len(self.made) != 9 or any(bare(fresh[path][1]) != bare(o) for path, o in self.made.items() if path in fresh):
             self.fail(f"{p.command} wrote {verb} beside a guard that is not whole")
-        made = A.seconds(self.trigger["metadata"]["creationTimestamp"]) - self.ahead if self.trigger else 0
-        if any(d.deadline > made + 9 * 86400 + A.SIGN_S for d in self.pods.values()):
-            self.fail(f"{p.command} wrote {verb} beside a watchdog that runs for more than nine days")
+        trigger, dep = (self.made.get(X.path(kind, CTL, f"{T.PREFIX}-{what}-act1"))
+                        for kind, what in (("Lease", "trigger"), ("Deployment", "watchdog")))
+        if trigger:
+            latest = A.seconds(trigger["metadata"]["creationTimestamp"]) - self.ahead + 9 * 86400 + A.SIGN_S
+            if any(d.mode == W.MONITORING and d.deadline > latest for d in self.pods.values()):
+                self.fail(f"{p.command} wrote {verb} beside a watchdog that runs for more than nine days")
+        pods = [o["spec"] for o in fresh.get(X.path("Pod", CTL), (0, {"items": []}))[1]["items"]]
+        if dep and [{k: v for k, v in s.items() if k not in (*ADMITTED, "serviceAccount")} for s in pods] != [
+                dep["spec"]["template"]["spec"]]:
+            self.fail(f"{p.command} wrote {verb} beside a pod that is not the reviewed watchdog's")
         if any(b["roleRef"]["kind"] == "Role" and b["roleRef"]["name"] == T.PERMISSION != b["metadata"]["name"]
                for b in fresh.get(X.path("RoleBinding", NS), (0, {"items": []}))[1]["items"]):
             self.fail(f"{p.command} wrote {verb} beside another binding of the permission's Role")

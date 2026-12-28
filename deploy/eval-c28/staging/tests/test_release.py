@@ -12,6 +12,7 @@ import re
 import shutil
 import threading
 import time
+from pathlib import Path
 
 import pytest
 import yaml
@@ -57,7 +58,8 @@ class FakeHelm:
       leftover      deployed, but the group could not be proven empty
       unrecorded    the gate is never opened (the identity could not be made durable)
       storage-swap  deployed, but the installed revision's storage Secret was replaced meanwhile
-      storage-gone  deployed, but the installed revision's storage Secret is gone"""
+      storage-gone  deployed, but the installed revision's storage Secret is gone
+      killed at the gate   its process ended while the last look ran: nothing was executed"""
 
     def __init__(self, w, from_docs, to_docs):
         self.w, self.docs, self.mode, self.calls, self.identity_seen = w, {"from": from_docs, "to": to_docs}, "ok", [], []
@@ -102,8 +104,11 @@ class FakeHelm:
             return P.Result(started=False, runner_error="OSError", exit_kind="never-executed")
         try:
             record(dict(IDENT))
-        except X.StagingError as e:                              # its gate stays closed (procgroup.run)
+        except Exception as e:                                   # its gate stays closed (procgroup.run)
             return P.Result(started=False, runner_error=type(e).__name__, exit_kind="never-executed")
+        if self.mode == "killed at the gate":                    # by somebody, during the last look (procgroup.run)
+            return P.Result(started=False, runner_error="BrokenPipeError", exit_kind="signaled", exit_status=9,
+                            group_empty=True)
         self.identity_seen.append(dict(IDENT))
         if self.at_launch:
             self.at_launch()
@@ -695,6 +700,7 @@ def by_hand(w):
     """Somebody edits the forecaster's Deployment."""
     dep = w.api.obj("Deployment", w.from_docs[-1]["metadata"]["name"], w.control_ns)
     dep["spec"]["template"]["spec"]["containers"][0]["env"] = [{"name": "LOG_LEVEL", "value": "debug"}]
+    dep["metadata"]["generation"] = dep["metadata"].get("generation", 1) + 1      # as every API server does
 
 
 # what may change while a plan is proven: (the change, what is said of it, the ways to Helm that it stops)
@@ -707,7 +713,7 @@ MEANWHILE = {
     "the storage Secret of revision 2 is edited": (storage_object(2, version="8"), f"storage: {BOUND}", WAYS[1:]),
     "the storage Secret of revision 2 is gone": (storage_object(2, gone=True), "does not carry this record's operation", WAYS[1:]),
     "somebody else runs Helm": (foreign_revision, "the newest revision is [23]", WAYS),
-    "the forecaster is edited": (by_hand, "the live forecaster differs from the rendering", WAYS[:2]),
+    "the forecaster is edited": (by_hand, f"(the live forecaster differs from the rendering|forecaster: {BOUND})", WAYS),
     "its certificate is replaced": (lambda w: w.helm.tls.update(uid="tls-uid-2"), f"tls: {BOUND}", WAYS[:1]),
     "a period is opened on another host": (period_elsewhere, "an Active period is open", WAYS),
     "an autoscaler goes to Active": (goes_active, "c28-demo-pa-n is Active, not Recommend", WAYS),
@@ -717,6 +723,8 @@ MEANWHILE = {
     "the extracted chart is edited": (lambda w: setattr(w, "tree_edited", True), "does not equal the chart tree", WAYS),
     "the chart is another one": (lambda w: w.trees.update(to="9" * 40), "the chart of .* is another one", WAYS),
     "the checkout is not clean": (lambda w: w.checkout.append("the checkout is dirty"), "the checkout is dirty", WAYS),
+    "another helper leaves an intent open": (
+        lambda w: X.receipt(w.ctx().record, "legacy", "intent-7", {"op": "x"}), r"unknown outcomes {'legacy': \['7'\]}", WAYS),
     "the history cannot be read": (lambda w: w.helm.fail_reads.add("history"), "the last look has no answer: helm history", WAYS),
     "no Secret can be read": (lambda w: w.helm.fail_reads.add("meta"), "the last look has no answer: the Secret metadata", WAYS)}
 
@@ -741,6 +749,86 @@ def test_helm_does_not_run_on_what_has_changed_while_the_plan_was_proven(rec, mo
     assert len(w.helm.identity_seen) == runs and outcome["result"] == "not-applied"
     assert re.search(why, outcome["post"]["runner"])         # and the journal says why
     assert bool(w.lock()) == (way == "guarded rollback")     # nothing is open but the upgrade that failed before
+
+
+def at_the_last_look(w, monkeypatch, then):
+    """then() runs when the plan was made again and accepted, and the intent is written."""
+    step, real = str(len(X._steps(X.receipts(w.ctx().record, R.HELPER))) + 1), X.receipt
+
+    def receipt(record, helper, event, data):
+        if event == f"intent-{step}":
+            then()
+        return real(record, helper, event, data)
+    monkeypatch.setattr(X, "receipt", receipt)
+    return step
+
+
+@pytest.mark.parametrize("what", ["the values", "helm itself", "the chart"])
+@pytest.mark.parametrize("way", WAYS)
+def test_the_files_that_helm_opens_next_are_looked_at_last(rec, monkeypatch, way, what):
+    """They came first, before some fifty requests to the cluster: Helm was given what somebody wrote in those seconds. Here
+    it is written when the last of these requests, that of a storage Secret, is on its way."""
+    w = rec
+    saved, runs, meta = ready_for(w, way), len(w.helm.identity_seen), w.helm.meta
+
+    def edited():
+        if what == "the chart":
+            w.tree_edited = True
+        else:
+            path = w.tmp / "values-2.yaml" if what == "the values" else Path(w.ctx().cfg["helm"]["binary"])
+            path.chmod(0o700)
+            path.write_text("another one\n")
+
+    def on_its_way(argv, sink):
+        edited()
+        return meta(argv, sink)
+    at_the_last_look(w, monkeypatch, lambda: setattr(w.helm, "meta", on_its_way))
+    with pytest.raises(X.StagingError, match=r"the Helm command was never released \(.*(sha256|chart).*\): nothing was executed"):
+        applied(w, way.split()[-1], saved)
+    assert len(w.helm.identity_seen) == runs and bool(w.lock()) == (way == "guarded rollback")
+
+
+def test_an_answer_that_is_no_object_is_a_reason_that_people_can_read(rec, monkeypatch):
+    """The gate stayed closed, and the journal said only "KeyError"."""
+    w, saved = rec, ready_for(rec, "upgrade")
+
+    def nonsense(_c):
+        raise KeyError("somebody's words")
+    step = at_the_last_look(w, monkeypatch, lambda: monkeypatch.setattr(R, "period_problems", nonsense))
+    with pytest.raises(X.StagingError, match=r"never released \(the last look has no answer: KeyError\): nothing was executed"):
+        applied(w, "upgrade", saved)
+    entry = X._steps(X.receipts(w.ctx().record, R.HELPER))[step]["outcome"]
+    assert entry["post"]["runner"] == "the last look has no answer: KeyError" and not w.helm.identity_seen and not w.lock()
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_helm_that_was_killed_at_its_gate_leaves_nothing_to_settle(rec, way):
+    """Its launch is on record, and it was not let through: that is no Helm that ran and left no revision."""
+    w = rec
+    saved, mode = ready_for(w, way), w.helm.mode
+    w.helm.mode = "killed at the gate"
+    with pytest.raises(X.StagingError, match=r"never released \(BrokenPipeError\): nothing was executed"):
+        applied(w, way.split()[-1], saved)
+    assert w.events()[-2].startswith("helm-launch") and bool(w.lock()) == (way == "guarded rollback")
+    w.helm.mode = mode
+    if w.lock():
+        PF.crash_owner(w.ctx().record)
+    assert applied(w, way.split()[-1], saved_plan(w, way.split()[-1]))["result"] == "applied" and not w.lock()
+
+
+def test_a_disposition_is_of_one_state_and_not_of_two(rec, monkeypatch):
+    """The Deployment is read once for each of the two renderings, and somebody edits it in between."""
+    w, real, seen = rec, R.live_release, []
+    ready_for(w, "dispose")
+
+    def live_release(c, docs):
+        if len(seen) == 1:
+            by_hand(w)
+        seen.append(1)
+        return real(c, docs)
+    monkeypatch.setattr(R, "live_release", live_release)
+    problems = R.plan_dispose(w.ctx())["problems"]
+    assert problems == ["the live release changed while it was read: plan again"], problems
 
 
 @pytest.mark.parametrize("anew", [False, True], ids=["the same pod", "another pod"])

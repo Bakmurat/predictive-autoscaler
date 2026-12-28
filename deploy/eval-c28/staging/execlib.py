@@ -208,8 +208,9 @@ class alone:
     """The host lock: the one exclusion of this host for the record's cluster, which active.py's arm, grant, activate and
     back take as well (common_records.host_lock). A helper holds it from before it creates or judges anything until its
     outcome is known and its lock file is dealt with; only who stops a load goes past it (mutating). The second of two is
-    refused, and has done nothing. After a crash it is free, and the lock FILE is what is left. Of all that a helper starts only
-    Helm gets a share in it (release.py, record.host_fd): the lock is taken for as long as one of the two lives."""
+    refused, and has done nothing. Of all that a helper starts only Helm gets a share in it (release.py, record.host_fd): the
+    lock is taken for as long as one of the two lives. After a crash it is free as soon as Helm has ended too, and the lock FILE
+    is what is left."""
 
     def __init__(self, record: "Record"):
         self.record = record
@@ -218,8 +219,8 @@ class alone:
         fd = C.host_lock(self.record.cluster_uid)
         if fd is None:
             raise StagingError("nothing was done: another helper is at work on this host, or an arm, grant, activate or back "
-                               "of active.py, or what outlived one of these: a Helm (let it finish) or a kubectl (half a "
-                               f"minute at most): `ss -xap | grep {self.record.cluster_uid}` shows its PID")
+                               "of active.py, or what outlived one of these: a Helm (let it finish) or a kubectl (a minute "
+                               f"or so): `ss -xap | grep {self.record.cluster_uid}` shows its PID")
         self.record.host_fd = fd
         return self
 

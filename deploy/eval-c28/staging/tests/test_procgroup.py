@@ -127,6 +127,20 @@ def test_an_interrupted_gate_write_is_never_reported_as_never_executed(tmp_path,
     assert res.runner_error == "KeyboardInterrupt" and res.group_empty is True
 
 
+def test_a_shell_that_was_killed_at_the_gate_has_executed_nothing(tmp_path):
+    """release.py lets it wait for some seconds. "Started" said that Helm may have run, and nobody could settle that."""
+    ran = tmp_path / "ran"
+
+    def record(identity):
+        os.kill(identity["pid"], signal.SIGKILL)
+        end = time.time() + 20
+        while P.group_state(identity) != "empty" and time.time() < end:
+            time.sleep(0.01)
+    res, _ = run(["/usr/bin/touch", str(ran)], record=record)
+    assert not ran.exists() and res.started is False and res.runner_error == "BrokenPipeError"
+    assert (res.exit_kind, res.exit_status, res.group_empty) == ("signaled", signal.SIGKILL, True)
+
+
 def test_a_gate_write_that_fails_outright_is_still_possibly_started(tmp_path, monkeypatch):
     real = os.write
 
