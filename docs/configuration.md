@@ -668,7 +668,9 @@ coverage trust does not apply to the central value. It has evidence of its own:
   remove a pod.
 - A day is **known** when it was measured for at least 90 % (77,760 seconds). It is **evidence** when it is known and had a
   forecast for at least half of the day (43,200 seconds). The first day of a new workload is no evidence: there is no day
-  before it to forecast from.
+  before it to forecast from. A rate of zero is a measured one: when the counter was already there for a week and the first
+  requests come today, the days before are evidence too. Then the forecast can be in use on the third day of traffic instead
+  of the fifth, after one day on which it was compared with real requests.
 - **The verdict of a UTC day** comes from the seven days before it, in this order:
 
   1. Fewer than three of them are evidence: `EvidenceCollecting`.

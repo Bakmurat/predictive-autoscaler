@@ -241,6 +241,64 @@ operator:
 - This is an operator-side check, not a permission. Keep `scaleTargets` and `watchNamespaces` as the RBAC bound: the
   allowlist narrows what the operator does within it.
 
+### A permission that ends by itself
+
+For a trial, such as one evening of scaling in a cluster that others use too, the chart can leave the permission out
+(`operator.rbac.scaleWrite: false`), and you give it for a limited time. Nobody has to remember to take it away: a Job
+without a pod owns it, and when the Job's deadline has passed, Kubernetes deletes the Job and what belongs to it. For two
+hours:
+
+```sh
+kubectl --kubeconfig <file> --context <context> -n shop create -f - <<'EOF'
+apiVersion: batch/v1
+kind: Job
+metadata: {name: pa-trial}
+spec:
+  parallelism: 0
+  activeDeadlineSeconds: 7200
+  ttlSecondsAfterFinished: 0
+  template:
+    spec:
+      restartPolicy: Never
+      securityContext: {runAsNonRoot: true, seccompProfile: {type: RuntimeDefault}}
+      containers:
+        - name: never-started
+          image: registry.k8s.io/pause:3.10
+          securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
+EOF
+uid=$(kubectl --kubeconfig <file> --context <context> -n shop get job pa-trial -o jsonpath='{.metadata.uid}')
+kubectl --kubeconfig <file> --context <context> -n shop create -f - <<EOF
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pa-trial
+  ownerReferences: [{apiVersion: batch/v1, kind: Job, name: pa-trial, uid: $uid}]
+rules:
+  - {apiGroups: [apps], resources: [deployments/scale], resourceNames: [web], verbs: [update]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pa-trial
+  ownerReferences: [{apiVersion: batch/v1, kind: Job, name: pa-trial, uid: $uid}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pa-trial}
+subjects:
+  - {kind: ServiceAccount, name: <release>-operator, namespace: <release namespace>}
+EOF
+```
+
+With `parallelism: 0` no pod is started; the API wants a template all the same. `activeDeadlineSeconds` is the two hours, and
+`ttlSecondsAfterFinished: 0` deletes the Job right after them. For a Rollout the rule has `apiGroups: [argoproj.io]` and
+`resources: [rollouts/scale]`. Then write `mode: Active` into the autoscaler.
+
+- **To end it earlier:** `kubectl -n shop delete rolebinding,job pa-trial`. The RoleBinding is the permission. Name it, and
+  not the Job alone: a tool that deletes a Job without saying what becomes of the rest leaves the permission there.
+- **Afterwards** the count stays where the last write left it. While the autoscaler is still `Active`, each change that it
+  wants to make fails with Forbidden, and `Ready` is `False` for that reason. So set `mode: Recommend` again, and the count
+  that you want.
+- **What ends it** are the Job controller and the garbage collector of your cluster, both in `kube-controller-manager`.
+  While that is down, the permission stays until it is back.
+
 ## The CRD
 
 - Helm installs `crds/` once and never upgrades or deletes it. Before `helm upgrade` to a release with a newer CRD,
