@@ -77,7 +77,7 @@ func TestRecommendIsTheDefaultAndWritesNothing(t *testing.T) {
 			if err := r.Get(context.Background(), req.NamespacedName, &dep); err != nil || *dep.Spec.Replicas != 1 {
 				t.Fatalf("the target was written: %v %v", dep.Spec.Replicas, err)
 			}
-			st := r.scaleStates[req.NamespacedName.String()]
+			st := r.of(req.NamespacedName.String()).scale
 			if !st.lastScaleUp.IsZero() || !st.lastScaleDown.IsZero() || !st.belowCurrentSince.IsZero() {
 				t.Fatalf("Recommend advanced the scale history: %+v", st)
 			}
@@ -115,7 +115,7 @@ func TestModeChangeAndTargetRecreationResetTheScaleState(t *testing.T) {
 	runRPMReconcile(t, r, req, path)
 	key := req.NamespacedName.String()
 	stale := time.Now().Add(-time.Minute)
-	r.scaleStates[key].lastScaleUp, r.scaleStates[key].belowCurrentSince, r.scaleStates[key].overrideActive = stale, stale, true
+	r.of(key).scale.lastScaleUp, r.of(key).scale.belowCurrentSince, r.of(key).scale.overrideActive = stale, stale, true
 	a := getPA(t, r, req)
 	a.Spec.Mode = autoscalerv1alpha1.ModeActive
 	if err := r.Update(context.Background(), a); err != nil {
@@ -123,7 +123,7 @@ func TestModeChangeAndTargetRecreationResetTheScaleState(t *testing.T) {
 	}
 	switched := time.Now()
 	runRPMReconcile(t, r, req, path) // at target: no write
-	st := r.scaleStates[key]
+	st := r.of(key).scale
 	// No Recommend-mode (hypothetical) history carries over; the fresh Active state counts as a write at the switch
 	// (the startup floor of restart_continuity_test.go), so the stale hypothetical timestamps are gone.
 	if st.mode != "Active" || st.lastScaleUp.Before(switched) || st.overrideActive || !st.belowCurrentSince.IsZero() {
@@ -141,7 +141,7 @@ func TestModeChangeAndTargetRecreationResetTheScaleState(t *testing.T) {
 	}
 	recreated := time.Now()
 	runRPMReconcile(t, r, req, path)
-	if st := r.scaleStates[key]; st.targetUID != "re-created" || st.lastScaleUp.Before(recreated) {
+	if st := r.of(key).scale; st.targetUID != "re-created" || st.lastScaleUp.Before(recreated) {
 		t.Fatalf("a re-created target must reset the state: %+v", st)
 	}
 }

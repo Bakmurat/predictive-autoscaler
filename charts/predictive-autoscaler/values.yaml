@@ -5,12 +5,12 @@ images:
     repository: ghcr.io/bakmurat/predictive-autoscaler-operator
     tag: ""        # default: the chart's appVersion
     digest: ""     # sha256:... ; preferred over the tag when set
-  forecaster:      # the forecasting service; the trainer runs the same image
-    repository: ghcr.io/bakmurat/predictive-autoscaler-ml-api
+  statisticalForecaster:   # the forecasting service (forecaster.engine: statistical)
+    repository: ghcr.io/bakmurat/predictive-autoscaler-forecaster-statistical
     tag: ""
     digest: ""
-  statisticalForecaster:   # the light statistical forecaster (forecaster.engine: statistical): no TensorFlow
-    repository: ghcr.io/bakmurat/predictive-autoscaler-forecaster-statistical
+  forecaster:      # the older engine's service and trainer, with TensorFlow (forecaster.engine: legacyLstm)
+    repository: ghcr.io/bakmurat/predictive-autoscaler-ml-api
     tag: ""
     digest: ""
   pullPolicy: IfNotPresent
@@ -31,6 +31,9 @@ prometheus:
 
 operator:
   replicas: 1                # more replicas only add standby leaders (leader election is always on)
+  # How many autoscalers are decided at the same time, 1 to 16. More helps when the metrics store takes long to answer
+  # (docs/helm.md, "How many autoscalers"). The forecasting service gets two places for requests for each (at least 8).
+  workers: 8
   watchNamespaces: []        # empty: every namespace. The forecaster gets the same list and refuses a request that
                              # names an autoscaler or target namespace outside it, before reading anything.
   rbac:
@@ -38,30 +41,36 @@ operator:
     # change any replica count even if an autoscaler is set to Active (that write fails with Forbidden). Status,
     # events and the leader-election Lease are unchanged.
     scaleWrite: true
-    # With scaleWrite true: the Deployments, by name, the operator may write through deployments/scale. Empty: every
-    # Deployment where the write role is bound (each of watchNamespaces, or the whole cluster). The names apply in
-    # every bound namespace, so pair them with watchNamespaces to limit writes to named Deployments in named
-    # namespaces. Reading /scale stays unrestricted. Not allowed with scaleWrite false. RBAC binds the name, not
-    # the object: a Deployment recreated under a listed name can be scaled after the operator's next reconcile.
+    # With scaleWrite true: the targets, by name, the operator may write through deployments/scale (and rollouts/scale,
+    # with argoRollouts). Empty: every target where the write role is bound (each of watchNamespaces, or the whole
+    # cluster). The names apply in every bound namespace, so pair them with watchNamespaces to limit writes to named
+    # targets in named namespaces. Reading the scale of any target stays allowed. Not allowed with scaleWrite false. RBAC
+    # binds the name, not the object: a target recreated under a listed name can be scaled after the operator's next
+    # reconcile.
     scaleTargets: []
-  # The reviewed Deployments the operator may scale, each with the UID it has now (kubectl get deployment <name>
-  # -o jsonpath='{.metadata.uid}'): entries of namespace, name and uid. Empty: no such restriction. With entries,
-  # every replica write, reactive ones included, is refused for a Deployment that is not listed or whose UID differs
+    # true: an autoscaler may name an Argo Rollout as its target (spec.scaleTargetRef). The operator, where it scales, and
+    # the forecasting service may then read rollouts (get), and with scaleWrite the operator may also read and update
+    # rollouts/scale, under the names of scaleTargets if there are any. false: such an autoscaler reports RolloutUnreadable.
+    argoRollouts: false
+  # The reviewed targets the operator may scale, each with the UID it has now (kubectl get deployment <name>
+  # -o jsonpath='{.metadata.uid}', or rollout <name>): entries of namespace, name and uid. Empty: no such restriction. With
+  # entries, every replica write, reactive ones included, is refused for a target that is not listed or whose UID differs
   # (it was deleted and created again): its autoscaler reports ScalingActive=False, reason TargetNotAllowed, and
   # keeps publishing its decisions. This closes what scaleTargets cannot (RBAC binds names); use both. It grants
   # nothing: with scaleWrite false no write is authorized, and the list only stands ready for a permission given
   # outside this chart. Each entry must be within watchNamespaces and scaleTargets when those are set. After a
-  # reviewed replacement, update the uid here: the operator restarts with the new list.
+  # reviewed replacement, update the uid here: the operator restarts with the new list. A Deployment and a Rollout of
+  # one name are two entries.
   writeAllowlist: []
   # true releases central forecasts (spec.behavior.centralForecast) for decisions, on the days for which the evidence of
-  # the week before says that they pay. false (default): the operator collects and publishes that evidence, and no
-  # decision uses it. Preview: the method was tuned offline on public traces and is not validated for any release.
+  # the week before says that they pay. false: the operator collects and publishes that evidence, and no decision uses
+  # it. Preview: the method was tuned offline on public traces and is not validated for any release.
   useCentralForecast: false
   # host:port the operator dials instead of the forecaster Service (empty: the Service). For an evaluation-owned route
   # in front of the forecaster (C2.8's scheduled forecast outages). With authentication on, the host must be listed in
   # forecaster.tls.extraDNSNames, so certificate verification stays on.
   forecasterAddress: ""
-  forecastLedger:            # the append-only forecast/decision evidence log; off by default
+  forecastLedger:            # one line for every decision, never rotated; off by default (docs/helm.md, "The decision ledger")
     enabled: false
     persistence:
       existingClaim: ""      # empty: an emptyDir (lost on restart); a claim needs replicas: 1 (the chart uses Recreate)
@@ -75,12 +84,13 @@ operator:
   affinity: {}
 
 forecaster:
-  # legacyLstm: the TensorFlow forecasting service, its model volume and the training CronJobs (the default).
-  # statistical: the light, TensorFlow-free forecaster (forecast contract v2) with its own state volume and no trainers
-  # (a preview). Its central forecast may raise a decision where operator.useCentralForecast and the autoscaler's
-  # behavior.centralForecast allow it (docs/predictive-scaling.md); its upper bound may not before its release gates
-  # pass. The default changes only after that evaluation.
-  engine: legacyLstm
+  # Which forecasting service is installed. Without a value (engine: null, or nothing behind the colon) it is statistical.
+  # statistical: a small service without training. It reads the request history from the metrics store and keeps a journal
+  # on its own volume. Its central forecast may raise a decision where operator.useCentralForecast and the autoscaler's
+  # behavior.centralForecast allow it (docs/predictive-scaling.md); its upper bound may not before its release gates pass.
+  # legacyLstm: the older service, with TensorFlow, a model volume and a training CronJob per autoscaler
+  # (docs/legacy-engine.md). Its autoscalers name it too: spec.prediction.engine: legacyLstm.
+  engine: statistical
   statistical:
     resources:
       requests: {cpu: 250m, memory: 256Mi}
@@ -93,9 +103,9 @@ forecaster:
     stateQuota: 1536Mi       # the journal's own budget inside the volume (database + WAL): at most 80 % of
                              # persistence.size (checked); with an existingClaim, of that claim's capacity (not checked)
     # The autoscalers (namespace/name) the service registers at once; one more is refused with 503
-    # AutoscalerLimitReached and that autoscaler stays reactive. The resources and stateQuota above are sized for 8
-    # (hack/statistical-envelope.py): raise them with it. A registration is released when the Kubernetes API says its
-    # autoscaler is deleted (404) or replaced (another UID), never because a lookup failed. See docs/helm.md
+    # AutoscalerLimitReached and that autoscaler stays reactive. More than 20 also need a larger stateQuota and
+    # persistence.size (docs/helm.md, "How many autoscalers"). A registration is released when the Kubernetes API says its
+    # autoscaler is deleted (404) or replaced (another UID), never because a lookup failed.
     maxAutoscalers: 8
     # ... and when no request arrived for it for this many hours (0: never). Its journal evidence is kept either way.
     autoscalerIdleReleaseHours: 24
@@ -132,14 +142,14 @@ forecaster:
       duration: 2160h
       renewBefore: 360h
     selfSigned:
-      validityDays: 365      # renewal: delete the Secret, then helm upgrade
+      validityDays: 3650     # ten years, for nothing renews it: delete the Secret, then helm upgrade
     # More names in the certificate (selfSigned, certManager), e.g. operator.forecasterAddress's host. selfSigned keeps an
     # existing Secret on upgrade, so new names need a rotation: delete the Secret, then helm upgrade (docs/helm.md).
     extraDNSNames: []
-  resources:
+  resources:                 # of the older engine's service (statistical.resources: the other's)
     requests: {cpu: 500m, memory: 1Gi}
     limits: {memory: 4Gi}
-  persistence:               # the model volume, shared with the trainer
+  persistence:               # the older engine's model volume, shared with the trainer
     existingClaim: ""        # a claim managed outside the chart: ReadWriteOnce or ReadWriteMany, never ReadWriteOncePod
     storageClass: ""         # empty: the cluster default
     size: 5Gi
@@ -152,7 +162,7 @@ forecaster:
   tolerations: []
   affinity: {}
 
-training:
+training:                    # of the older engine (forecaster.engine: legacyLstm); the statistical one has none
   # One CronJob per autoscaler to train for: {namespace, name, schedule}. Empty: no training (Recommend mode still
   # reports reactive recommendations).
   targets: []
@@ -199,15 +209,16 @@ metrics:
     labels: {}                         # added to every alert, e.g. {team: platform}
     notReadyFor: 15m                   # Ready=False (reconcile failing)
     telemetryFor: 10m                  # TelemetryAvailable=False (the operator holds the replica count)
-    forecastFor: 2h                    # ForecastAvailable=False; expected during the legacy engine's training warm-up
+    forecastFor: 2h                    # ForecastAvailable=False; expected on a workload's first day (no yesterday to look at)
     conflictFor: 5m                    # Active and ConflictDetected=True (another replica writer; nothing is written)
     notScalingFor: 10m                 # Active and ScalingActive=False (a failed check, a target that is not allowed, ...)
     scaleOutBlockedFor: 10m            # ScaleOutBlocked=True (unschedulable pods, a quota); longer than a node takes to join
     atMaximumFor: 10m                  # ScalingLimited=True half of the last ten minutes (needs more than maxReplicas)
-    modelStaleHours: 26                # served model's training cutoff older than this
+    modelStaleHours: 26                # served model's training cutoff older than this (engine legacyLstm)
     decisionStaleMinutes: 10           # the operator is up, its last decision older than this (keep above updateIntervalSeconds)
     absentFor: 10m                     # a scrape target down or missing
     journalFor: 15m                    # the statistical forecaster's journal unhealthy (it retries by itself first)
+    unansweredFor: 15m                 # requests of the operator without an answer in time: a slow or silent service
 
 # The optional Grafana "Help & Overview" dashboard (dashboards/overview.json): a walkthrough, what every panel and
 # alert means, and panels on the operator's metrics. Rendered as a ConfigMap for the Grafana dashboard sidecar.

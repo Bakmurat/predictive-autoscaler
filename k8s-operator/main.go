@@ -89,6 +89,7 @@ func main() {
 		RetryPeriod:             &leaderRetryPeriod,
 		// The manager exits right after it stops, so releasing the Lease on shutdown is safe and hands over at once.
 		LeaderElectionReleaseOnCancel: true,
+		MapperProvider:                controllers.NewRESTMapper,
 	}
 	if raw := strings.TrimSpace(os.Getenv("WATCH_NAMESPACES")); raw != "" {
 		var namespaces []string
@@ -109,7 +110,7 @@ func main() {
 		os.Exit(1)
 	}
 	if writeAllowlist != nil {
-		setupLog.Info("Replica writes are limited to the write allowlist", "deployments", writeAllowlist.Len())
+		setupLog.Info("Replica writes are limited to the write allowlist", "targets", writeAllowlist.Len())
 	}
 	centralUse, err := controllers.CentralForecastUseFromEnv()
 	if err != nil {
@@ -117,6 +118,12 @@ func main() {
 		os.Exit(1)
 	}
 	setupLog.Info("Central forecasts", "usedInDecisions", centralUse)
+	workers, err := controllers.WorkersFromEnv()
+	if err != nil {
+		setupLog.Error(err, "unable to read how many autoscalers are decided at the same time")
+		os.Exit(1)
+	}
+	setupLog.Info("Autoscalers decided at the same time", "workers", workers)
 	restConfig := ctrl.GetConfigOrDie()
 
 	// The CRD revision gate runs BEFORE the manager exists: ctrl.NewManager already binds the probe and metrics ports
@@ -160,6 +167,7 @@ func main() {
 
 		CentralForecastUse: centralUse,
 		WriteAllowlist:     writeAllowlist,
+		Workers:            workers,
 	}
 	if err := reconciler.SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "PredictiveAutoscaler")

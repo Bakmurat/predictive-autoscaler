@@ -71,7 +71,7 @@ func attemptFixture(t *testing.T) (*PredictiveAutoscalerReconciler, *autoscalerv
 	}
 	a.Status.MetricSource = &autoscalerv1alpha1.MetricSourceStatus{Query: compiled.Query, SHA256: compiled.SHA256,
 		Contract: metricContract}
-	return &PredictiveAutoscalerReconciler{Log: logr.Discard(), predictionCache: map[string]*cachedPrediction{}}, a, path
+	return &PredictiveAutoscalerReconciler{Log: logr.Discard()}, a, path
 }
 
 func TestForecastAttemptLedgerFreshCacheAndStale(t *testing.T) {
@@ -95,7 +95,7 @@ func TestForecastAttemptLedgerFreshCacheAndStale(t *testing.T) {
 	if err != nil || hit != first || atomic.LoadInt32(&calls) != 1 {
 		t.Fatal("cache behavior changed")
 	}
-	r.predictionCache["k"].fetchedAt = time.Now().Add(-6 * time.Minute)
+	r.of("k").prediction.fetchedAt = time.Now().Add(-6 * time.Minute)
 	atomic.StoreInt32(&status, 502)
 	stale, err := r.getCachedPrediction(context.Background(), a, "k")
 	if err != nil || stale != first || atomic.LoadInt32(&calls) != 2 {
@@ -236,7 +236,7 @@ func TestForecastAttemptLedgerTimeoutStagesPreserveCacheClass(t *testing.T) {
 			})
 			defer func() { http.DefaultTransport = oldTransport }()
 			cached := &MLPredictionResponse{Predictions: []float64{1, 2}}
-			r.predictionCache["k"] = &cachedPrediction{response: cached, fetchedAt: time.Now().Add(-6 * time.Minute), binding: forecastBinding(a)}
+			r.of("k").prediction = &cachedPrediction{response: cached, fetchedAt: time.Now().Add(-6 * time.Minute), binding: forecastBinding(a)}
 			p, err, lookup := r.getCachedPredictionObserved(context.Background(), a, "k")
 			if status == 422 {
 				if p != nil || !isForecastRefusal(err) || lookup.Resolution != "unavailable" {
@@ -313,7 +313,7 @@ func TestForecastAttemptLedgerWriterFailuresAreObservedOnly(t *testing.T) {
 			defer srv.Close()
 			t.Setenv("ML_API_URL", srv.URL)
 			p, err := r.getCachedPrediction(context.Background(), a, "k")
-			if err != nil || p == nil || len(p.Predictions) != 2 || r.predictionCache["k"].response != p {
+			if err != nil || p == nil || len(p.Predictions) != 2 || r.of("k").prediction.response != p {
 				t.Fatal("logging changed prediction/cache", err)
 			}
 			if count == 0 {
@@ -400,7 +400,7 @@ func TestForecastAttemptLedgerRequestIdentityAndSyntheticFixture(t *testing.T) {
 	t.Setenv("ML_API_URL", srv.URL)
 	runRPMReconcile(t, r, req, path)
 	runRPMReconcile(t, r, req, path)
-	r.predictionCache[req.NamespacedName.String()].fetchedAt = time.Now().Add(-6 * time.Minute)
+	r.of(req.NamespacedName.String()).prediction.fetchedAt = time.Now().Add(-6 * time.Minute)
 	atomic.StoreInt32(&status, 502)
 	runRPMReconcile(t, r, req, path)
 	atomic.StoreInt32(&status, 422)

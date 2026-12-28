@@ -5,6 +5,9 @@
 # Combines predictive (ML) and reactive (current metrics) into one decision:
 #   desired = max(predicted_baseline, reactive_needed, minReplicas)
 #
+# It uses the older engine, legacyLstm, which this example was made for and k8s-manifests/base installs: every autoscaler
+# needs a training (docs/legacy-engine.md). The default engine needs none.
+#
 # - Predicted baseline: LSTM predicts RPM within leadTimeMinutes window
 # - Reactive floor: current RPM from VictoriaMetrics (catches under-prediction)
 # - Scale-up: immediate
@@ -43,6 +46,7 @@ spec:
       capacityPerReplica: "300"  # requests per second one ready replica serves (same threshold as the KEDA fallback)
 
   prediction:
+    engine: legacyLstm          # the engine of the installed ml-api; without it the operator would ask for a statistical forecast
     horizonMinutes: 60          # ML API predicts 1 hour ahead (full context)
     leadTimeMinutes: 20         # Use predictions within 20-min window for scaling
     updateIntervalSeconds: 60   # Reconcile every 60s (reactive needs fast cycles)

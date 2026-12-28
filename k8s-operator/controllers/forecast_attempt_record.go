@@ -21,8 +21,8 @@ import (
 
 const forecastAttemptSchema = "forecast-attempt-v1"
 
-// Only the log is serialized here. The existing single reconcile worker remains
-// responsible for the prediction cache and scale state; this is not their lock.
+// Only the log is serialized here. The prediction cache and the scale state belong
+// to the reconcile of their autoscaler (memory.go); this is not their lock.
 type forecastLedgerState struct {
 	mu                  sync.Mutex
 	initialized         bool
@@ -99,7 +99,8 @@ func predictionRequest(a *autoscalerv1alpha1.PredictiveAutoscaler) MLPredictionR
 	if horizon == 0 {
 		horizon = defaultHorizonMinutes
 	}
-	req := MLPredictionRequest{Application: a.Spec.TargetDeployment.Name, Namespace: a.Spec.TargetDeployment.Namespace,
+	target := targetRef(a)
+	req := MLPredictionRequest{Application: target.Name, Namespace: target.Namespace,
 		MetricType: metric, HorizonMinutes: horizon,
 		AutoscalerName: a.Name, AutoscalerNamespace: a.Namespace, AutoscalerUID: string(a.UID), AutoscalerGeneration: a.Generation}
 	if ms := a.Status.MetricSource; ms != nil {

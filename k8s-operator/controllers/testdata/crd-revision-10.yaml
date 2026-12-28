@@ -1,0 +1,843 @@
+# The PredictiveAutoscaler CRD of revision 10, without its descriptions: the last one whose default was not the statistical
+# engine. A fixture for envtest (stored_autoscaler_envtest_test.go): autoscalers are stored under it and read under the
+# current CRD. It is never edited.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,ServerSideApply=true
+    argocd.argoproj.io/sync-wave: '-1'
+    controller-gen.kubebuilder.io/version: v0.20.1
+  labels:
+    autoscaling.devkuban.com/crd-revision: '10'
+  name: predictiveautoscalers.autoscaling.devkuban.com
+spec:
+  group: autoscaling.devkuban.com
+  names:
+    kind: PredictiveAutoscaler
+    listKind: PredictiveAutoscalerList
+    plural: predictiveautoscalers
+    shortNames:
+    - pa
+    singular: predictiveautoscaler
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetDeployment.name
+      name: Target
+      type: string
+    - jsonPath: .spec.minReplicas
+      name: Min
+      type: integer
+    - jsonPath: .spec.maxReplicas
+      name: Max
+      type: integer
+    - jsonPath: .status.mode
+      name: Mode
+      type: string
+    - jsonPath: .status.currentReplicas
+      name: Current
+      type: integer
+    - jsonPath: .status.calculatedReplicas
+      name: Calculated
+      type: integer
+    - jsonPath: .status.appliedReplicas
+      name: Applied
+      type: integer
+    - jsonPath: .status.readyReplicas
+      name: Ready
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              behavior:
+                properties:
+                  centralForecast:
+                    properties:
+                      shortageCost:
+                        format: int32
+                        maximum: 100000
+                        minimum: 1
+                        type: integer
+                    required:
+                    - shortageCost
+                    type: object
+                  scaleDown:
+                    properties:
+                      demandMemorySeconds:
+                        format: int32
+                        maximum: 3600
+                        minimum: 0
+                        type: integer
+                      headroomPercent:
+                        default: 10
+                        format: int32
+                        maximum: 99
+                        minimum: 0
+                        type: integer
+                    type: object
+                  startup:
+                    properties:
+                      actuationAllowanceSeconds:
+                        format: int32
+                        maximum: 300
+                        minimum: 0
+                        type: integer
+                      fallbackDelaySeconds:
+                        format: int32
+                        maximum: 3600
+                        minimum: 1
+                        type: integer
+                      minimumDelaySeconds:
+                        format: int32
+                        maximum: 3600
+                        minimum: 0
+                        type: integer
+                    type: object
+                type: object
+              maxReplicas:
+                format: int32
+                minimum: 1
+                type: integer
+              metrics:
+                properties:
+                  cpu:
+                    properties:
+                      enabled:
+                        default: true
+                        type: boolean
+                      targetPercent:
+                        default: 70
+                        format: int32
+                        maximum: 100
+                        minimum: 1
+                        type: integer
+                    type: object
+                  memory:
+                    properties:
+                      enabled:
+                        default: true
+                        type: boolean
+                      targetPercent:
+                        default: 60
+                        format: int32
+                        maximum: 100
+                        minimum: 1
+                        type: integer
+                    type: object
+                  requests:
+                    properties:
+                      capacityPerReplica:
+                        anyOf:
+                        - type: integer
+                        - type: string
+                        pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                        x-kubernetes-int-or-string: true
+                      enabled:
+                        default: false
+                        type: boolean
+                      source:
+                        properties:
+                          preset:
+                            default: istio
+                            enum:
+                            - istio
+                            - prometheus
+                            type: string
+                          query:
+                            maxLength: 2048
+                            type: string
+                        type: object
+                        x-kubernetes-validations:
+                        - message: query is required with preset prometheus and not allowed otherwise
+                          rule: 'self.preset == ''prometheus'' ? (has(self.query) && size(self.query) > 0) : !has(self.query)'
+                      targetRPS:
+                        format: int32
+                        minimum: 1
+                        type: integer
+                    type: object
+                    x-kubernetes-validations:
+                    - message: set capacityPerReplica or the deprecated targetRPS, not both
+                      rule: '!(has(self.capacityPerReplica) && has(self.targetRPS))'
+                    - message: capacityPerReplica must be greater than 0 and at most 1000000 requests per second
+                      rule: '!has(self.capacityPerReplica) || (isQuantity(string(self.capacityPerReplica)) && quantity(string(self.capacityPerReplica)).isGreaterThan(quantity(''0''))
+                        && quantity(string(self.capacityPerReplica)).compareTo(quantity(''1000000'')) <= 0)'
+                type: object
+              minReplicas:
+                format: int32
+                minimum: 1
+                type: integer
+              mode:
+                default: Recommend
+                enum:
+                - Recommend
+                - Active
+                type: string
+              prediction:
+                properties:
+                  calibration:
+                    properties:
+                      etaBps:
+                        format: int32
+                        maximum: 1000
+                        minimum: 1
+                        type: integer
+                      maxMiscoverageBps:
+                        format: int32
+                        maximum: 5000
+                        minimum: 1
+                        type: integer
+                      maxScores:
+                        format: int32
+                        maximum: 4096
+                        minimum: 16
+                        type: integer
+                      minMiscoverageBps:
+                        format: int32
+                        maximum: 5000
+                        minimum: 1
+                        type: integer
+                      minWindows:
+                        format: int32
+                        maximum: 4096
+                        minimum: 16
+                        type: integer
+                      retentionDays:
+                        format: int32
+                        maximum: 28
+                        minimum: 1
+                        type: integer
+                    type: object
+                  enabled:
+                    default: true
+                    type: boolean
+                  engine:
+                    enum:
+                    - statistical
+                    - legacyLstm
+                    type: string
+                  families:
+                    items:
+                      enum:
+                      - seasonalNaive
+                      - statistical
+                      type: string
+                    maxItems: 2
+                    minItems: 1
+                    type: array
+                    x-kubernetes-list-type: set
+                  historyDays:
+                    format: int32
+                    maximum: 28
+                    minimum: 1
+                    type: integer
+                  horizonMinutes:
+                    default: 60
+                    format: int32
+                    minimum: 5
+                    type: integer
+                  leadTimeMinutes:
+                    default: 15
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  minLeadSeconds:
+                    format: int32
+                    maximum: 3600
+                    minimum: 0
+                    type: integer
+                  outcomeGraceSeconds:
+                    format: int32
+                    maximum: 3600
+                    minimum: 0
+                    type: integer
+                  predictiveExtra:
+                    properties:
+                      maxPercent:
+                        format: int32
+                        maximum: 1000
+                        minimum: 0
+                        type: integer
+                      maxReplicas:
+                        format: int32
+                        maximum: 1000
+                        minimum: 0
+                        type: integer
+                    type: object
+                  risk:
+                    properties:
+                      miscoverageBps:
+                        format: int32
+                        maximum: 2500
+                        minimum: 100
+                        type: integer
+                    type: object
+                  sampleIntervalSeconds:
+                    enum:
+                    - 60
+                    - 120
+                    - 180
+                    - 240
+                    - 300
+                    - 360
+                    - 480
+                    - 600
+                    format: int32
+                    type: integer
+                  seasonality:
+                    enum:
+                    - daily
+                    type: string
+                  settlementSeconds:
+                    format: int32
+                    maximum: 900
+                    minimum: 0
+                    type: integer
+                  trust:
+                    properties:
+                      acuteConsecutiveMisses:
+                        format: int32
+                        maximum: 1000
+                        minimum: 1
+                        type: integer
+                      acuteRecentWindows:
+                        format: int32
+                        maximum: 4096
+                        minimum: 1
+                        type: integer
+                      challengerCostRatioBps:
+                        format: int32
+                        maximum: 20000
+                        minimum: 10000
+                        type: integer
+                      challengerExitLossRatioBps:
+                        format: int32
+                        maximum: 20000
+                        minimum: 1
+                        type: integer
+                      challengerLossRatioBps:
+                        format: int32
+                        maximum: 10000
+                        minimum: 1
+                        type: integer
+                      challengerMinHours:
+                        format: int32
+                        maximum: 672
+                        minimum: 1
+                        type: integer
+                      challengerMinPairs:
+                        format: int32
+                        maximum: 4096
+                        minimum: 1
+                        type: integer
+                      coverageToleranceBps:
+                        format: int32
+                        maximum: 2500
+                        minimum: 0
+                        type: integer
+                      maxFitAgeHours:
+                        format: int32
+                        maximum: 24
+                        minimum: 1
+                        type: integer
+                      minAvailabilityBps:
+                        format: int32
+                        maximum: 10000
+                        minimum: 0
+                        type: integer
+                      minProspectiveWindows:
+                        format: int32
+                        maximum: 4096
+                        minimum: 1
+                        type: integer
+                      minShadowHours:
+                        format: int32
+                        maximum: 672
+                        minimum: 1
+                        type: integer
+                      repromotionHours:
+                        format: int32
+                        maximum: 672
+                        minimum: 0
+                        type: integer
+                      repromotionWindows:
+                        format: int32
+                        maximum: 4096
+                        minimum: 1
+                        type: integer
+                      worstDayMinOutcomes:
+                        format: int32
+                        maximum: 1440
+                        minimum: 1
+                        type: integer
+                    type: object
+                  updateIntervalSeconds:
+                    default: 300
+                    format: int32
+                    minimum: 60
+                    type: integer
+                type: object
+                x-kubernetes-validations:
+                - message: historyDays must be at least 2 with engine statistical (the calibration scale is fitted from residuals one day apart)
+                  rule: '!has(self.engine) || self.engine != ''statistical'' || !has(self.historyDays) || self.historyDays >= 2'
+              resources:
+                properties:
+                  baselineRPM:
+                    default: 10000
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  cpuRequestMillicores:
+                    default: 100
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  memoryRequestMB:
+                    default: 128
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
+              targetDeployment:
+                properties:
+                  container:
+                    type: string
+                  name:
+                    minLength: 1
+                    type: string
+                  namespace:
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
+            required:
+            - maxReplicas
+            - minReplicas
+            - targetDeployment
+            type: object
+            x-kubernetes-validations:
+            - message: minReplicas must not exceed maxReplicas
+              rule: self.minReplicas <= self.maxReplicas
+            - message: behavior.centralForecast needs prediction.engine statistical
+              rule: '!has(self.behavior) || !has(self.behavior.centralForecast) || (has(self.prediction) && has(self.prediction.engine) && self.prediction.engine
+                == ''statistical'')'
+            - message: behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120 (both are 300 when
+                not set)
+              rule: '!has(self.behavior) || !has(self.behavior.centralForecast) || (has(self.prediction) && has(self.prediction.sampleIntervalSeconds) && self.prediction.sampleIntervalSeconds
+                <= 120 && has(self.prediction.updateIntervalSeconds) && self.prediction.updateIntervalSeconds <= 120)'
+          status:
+            properties:
+              appliedReplicas:
+                format: int32
+                type: integer
+              calculatedReplicas:
+                format: int32
+                type: integer
+              centralForecast:
+                properties:
+                  basis:
+                    type: string
+                  days:
+                    items:
+                      properties:
+                        date:
+                          type: string
+                        extraReplicaSeconds:
+                          format: int64
+                          type: integer
+                        forecastSeconds:
+                          format: int64
+                          type: integer
+                        measuredSeconds:
+                          format: int64
+                          type: integer
+                        replicaSeconds:
+                          format: int64
+                          type: integer
+                        shortageSavedSeconds:
+                          format: int64
+                          type: integer
+                      required:
+                      - date
+                      - extraReplicaSeconds
+                      - forecastSeconds
+                      - measuredSeconds
+                      - replicaSeconds
+                      - shortageSavedSeconds
+                      type: object
+                    maxItems: 7
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - date
+                    x-kubernetes-list-type: map
+                  history:
+                    properties:
+                      days:
+                        items:
+                          properties:
+                            date:
+                              type: string
+                            forecastUsedSeconds:
+                              format: int64
+                              type: integer
+                            measuredSeconds:
+                              format: int64
+                              type: integer
+                            reason:
+                              type: string
+                            replicaSeconds:
+                              format: int64
+                              type: integer
+                            replicaWithForecastSeconds:
+                              format: int64
+                              type: integer
+                            shortageSeconds:
+                              format: int64
+                              type: integer
+                            shortageWithForecastSeconds:
+                              format: int64
+                              type: integer
+                          required:
+                          - date
+                          - forecastUsedSeconds
+                          - measuredSeconds
+                          - reason
+                          - replicaSeconds
+                          - replicaWithForecastSeconds
+                          - shortageSeconds
+                          - shortageWithForecastSeconds
+                          type: object
+                        maxItems: 28
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - date
+                        x-kubernetes-list-type: map
+                      from:
+                        format: date-time
+                        type: string
+                      shortageCost:
+                        format: int32
+                        type: integer
+                      startupDelaySeconds:
+                        format: int32
+                        type: integer
+                      summary:
+                        type: string
+                      to:
+                        format: date-time
+                        type: string
+                    required:
+                    - from
+                    - shortageCost
+                    - startupDelaySeconds
+                    - summary
+                    - to
+                    type: object
+                  inOutage:
+                    type: boolean
+                  inUse:
+                    type: boolean
+                  lastLook:
+                    format: date-time
+                    type: string
+                  live:
+                    items:
+                      properties:
+                        date:
+                          type: string
+                        extraReplicaSeconds:
+                          format: int64
+                          type: integer
+                        forecastSeconds:
+                          format: int64
+                          type: integer
+                        measuredSeconds:
+                          format: int64
+                          type: integer
+                        replicaSeconds:
+                          format: int64
+                          type: integer
+                        shortageSavedSeconds:
+                          format: int64
+                          type: integer
+                      required:
+                      - date
+                      - extraReplicaSeconds
+                      - forecastSeconds
+                      - measuredSeconds
+                      - replicaSeconds
+                      - shortageSavedSeconds
+                      type: object
+                    maxItems: 2
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - date
+                    x-kubernetes-list-type: map
+                  message:
+                    type: string
+                  outages:
+                    items:
+                      properties:
+                        from:
+                          format: date-time
+                          type: string
+                        until:
+                          format: date-time
+                          type: string
+                      required:
+                      - from
+                      - until
+                      type: object
+                    maxItems: 50
+                    type: array
+                    x-kubernetes-list-type: atomic
+                  publishedBy:
+                    type: string
+                  reason:
+                    type: string
+                  servedReplicas:
+                    format: int32
+                    type: integer
+                  virtualReplicas:
+                    format: int32
+                    type: integer
+                  virtualReplicasWithForecast:
+                    format: int32
+                    type: integer
+                required:
+                - basis
+                - inUse
+                - reason
+                type: object
+              conditions:
+                items:
+                  properties:
+                    lastTransitionTime:
+                      format: date-time
+                      type: string
+                    message:
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      enum:
+                      - 'True'
+                      - 'False'
+                      - Unknown
+                      type: string
+                    type:
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              conflicts:
+                items:
+                  properties:
+                    group:
+                      type: string
+                    kind:
+                      type: string
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                    reason:
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  - namespace
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              currentReplicas:
+                format: int32
+                type: integer
+              forecastReplicas:
+                format: int32
+                type: integer
+              lastPrediction:
+                format: date-time
+                type: string
+              lastScaleTime:
+                format: date-time
+                type: string
+              metricSource:
+                properties:
+                  contract:
+                    type: string
+                  observedGeneration:
+                    format: int64
+                    type: integer
+                  query:
+                    type: string
+                  sha256:
+                    type: string
+                  targetUID:
+                    type: string
+                type: object
+              mode:
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              predictedReplicas:
+                format: int32
+                type: integer
+              prediction:
+                properties:
+                  baseWindowMaxRPS:
+                    type: string
+                  calibrationWindows:
+                    format: int32
+                    type: integer
+                  capBinding:
+                    type: boolean
+                  cappedReplicas:
+                    format: int32
+                    type: integer
+                  decisionOrigin:
+                    format: date-time
+                    type: string
+                  eligible:
+                    type: boolean
+                  engine:
+                    type: string
+                  frozenLeadSeconds:
+                    format: int32
+                    type: integer
+                  gateCoverageBps:
+                    format: int32
+                    type: integer
+                  issuanceID:
+                    type: string
+                  lead:
+                    properties:
+                      actuationAllowanceSeconds:
+                        format: int32
+                        type: integer
+                      method:
+                        enum:
+                        - configured
+                        - measured
+                        type: string
+                      observedGeneration:
+                        format: int64
+                        type: integer
+                      sampleCount:
+                        format: int32
+                        type: integer
+                      seconds:
+                        format: int32
+                        type: integer
+                      startupDelaySeconds:
+                        format: int32
+                        type: integer
+                    required:
+                    - actuationAllowanceSeconds
+                    - method
+                    - observedGeneration
+                    - sampleCount
+                    - seconds
+                    - startupDelaySeconds
+                    type: object
+                  leadBasis:
+                    type: string
+                  model:
+                    type: string
+                  phase:
+                    type: string
+                  predictiveReplicas:
+                    format: int32
+                    type: integer
+                  prospectiveWindows:
+                    format: int32
+                    type: integer
+                  reason:
+                    type: string
+                  settingsSHA256:
+                    type: string
+                  startup:
+                    properties:
+                      delaySeconds:
+                        format: int32
+                        type: integer
+                      measuredP90Seconds:
+                        format: int32
+                        type: integer
+                      measures:
+                        type: string
+                      method:
+                        type: string
+                      observable:
+                        type: boolean
+                      pendingEvidence:
+                        enum:
+                        - neverReady
+                        - uncertain
+                        type: string
+                      pendingSeconds:
+                        format: int32
+                        type: integer
+                      sampleCount:
+                        format: int32
+                        type: integer
+                    required:
+                    - observable
+                    - sampleCount
+                    type: object
+                  upperWindowMaxRPS:
+                    type: string
+                  validUntil:
+                    format: date-time
+                    type: string
+                required:
+                - calibrationWindows
+                - capBinding
+                - eligible
+                - prospectiveWindows
+                type: object
+              readyReplicas:
+                format: int32
+                type: integer
+              stabilizedReplicas:
+                format: int32
+                type: integer
+              targetUID:
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

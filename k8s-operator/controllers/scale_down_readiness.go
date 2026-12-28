@@ -11,8 +11,8 @@ import (
 
 // lostReadiness counts the pods of these ReplicaSets that were Ready and are not now (classifyNotReady). They need not be
 // recent, nor of the current ReplicaSet: an outage takes a fleet of any age, and it can stop a rollout half way. Terminating
-// and terminal pods are no longer part of the fleet. served: the pods this process has seen Ready; seen is that set after
-// this look, of the listed pods only.
+// and terminal pods are no longer part of the fleet. served: the pods that the operator has seen Ready (startupTracker); seen is
+// that set after this look, of the listed pods only.
 func lostReadiness(pods []corev1.Pod, sets map[types.UID]bool, served map[types.UID]struct{}) (lost int32, seen map[types.UID]struct{}) {
 	seen = map[types.UID]struct{}{}
 	for i := range pods {

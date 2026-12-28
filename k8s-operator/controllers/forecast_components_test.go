@@ -236,7 +236,7 @@ func TestForecastComponentCacheAndIdentity(t *testing.T) {
 	server := httptest.NewServer(echoProvenance(func(w http.ResponseWriter, _ *http.Request) { calls.Add(1); fmt.Fprint(w, response.Load().(string)) }))
 	defer server.Close()
 	t.Setenv("ML_API_URL", server.URL)
-	r := &PredictiveAutoscalerReconciler{Log: logr.Discard(), predictionCache: map[string]*cachedPrediction{}}
+	r := &PredictiveAutoscalerReconciler{Log: logr.Discard()}
 	a := &autoscalerv1alpha1.PredictiveAutoscaler{Spec: autoscalerv1alpha1.PredictiveAutoscalerSpec{TargetDeployment: autoscalerv1alpha1.TargetDeployment{Name: "hybrid", Namespace: "demo"}, Prediction: autoscalerv1alpha1.PredictionConfig{HorizonMinutes: 60}}}
 	path := filepath.Join(t.TempDir(), "forecasts.jsonl")
 	t.Setenv("FORECAST_LOG", path)
@@ -248,7 +248,7 @@ func TestForecastComponentCacheAndIdentity(t *testing.T) {
 	if calls.Load() != 1 || len(componentRows(t, path)) != 1 {
 		t.Fatal("cache reuse recorded/requested another issuance")
 	}
-	r.predictionCache["demo/hybrid"].fetchedAt = time.Now().Add(-6 * time.Minute)
+	r.of("demo/hybrid").prediction.fetchedAt = time.Now().Add(-6 * time.Minute)
 	b["model_version"] = "hybrid@new"
 	b["artifact_sha256"] = strings.Repeat("b", 64)
 	response.Store(componentBody(t, b))

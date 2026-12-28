@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"fmt"
 	"maps"
 	"math/rand"
 	"reflect"
@@ -14,6 +15,7 @@ import (
 
 // What the operator sees itself: the forecasts that really came, in its own comparison, which can only keep the forecast out, and the outages of the
 // target. And that a restart changes no verdict, and a wrong clock takes one only when it goes back, or when it shows a time at which the verdict has ended.
+// And that after a wrong clock the forecast costs no more on a day than it may.
 
 // verdictClock lets a minute go by, in which somebody sets the clock by so much. The monotonic reading of the clock knows nothing of that.
 func verdictClock(v *evidenceRun, by time.Duration) {
@@ -233,7 +235,7 @@ func TestTheVerdictAfterALossThatTheOperatorSaw(t *testing.T) {
 		"a second less":                        {pays, 1, centralRecord{extra: 60000, measured: 77759}, 120, benefit, ""},
 		"there was hardly a forecast":          {pays, 1, centralRecord{extra: 5001, forecast: 1}, 120, loss, own},
 		"it was the day before yesterday":      {pays, 2, centralRecord{extra: 60000}, 120, benefit, ""},
-		"it is today":                          {pays, 0, centralRecord{extra: 60000}, 120, benefit, ""},
+		"it is today":                          {pays, 0, centralRecord{extra: 5001}, 120, benefit, ""},
 		"it was on a clock that was ahead":     {pays, -1, centralRecord{extra: 60000}, 120, benefit, ""},
 		"it saved a lot, but not in a replay":  {loses, 1, centralRecord{saved: 1e6}, 120, loss, "0 replica-minutes of shortage saved"},
 		"it saved a lot, two days of evidence": {pays[1:], 1, centralRecord{saved: 1e6}, 120, collecting, "2 of the last 7"},
@@ -262,8 +264,115 @@ func TestTheVerdictAfterALossThatTheOperatorSaw(t *testing.T) {
 	}
 }
 
-// Every night a replay says that the forecast pays. But on the second day the forecasts that come are too high, and all day long the operator sees a
-// pod too many. So the forecast is out on the third day, from its first decision to its last one, also for another process, and on the fourth it is
+// Since midnight the forecast may have cost 5 % of yesterday's replica-time more than it saved, 8,640 replica-seconds here, at the present price and in
+// the numbers that are published. Above that it is out, however little of the day the operator has seen, until it has saved enough. It lets no
+// forecast in, and no other day matters. Until the replay of the night comes, yesterday is the last day that the replay before it has shown.
+func TestTheVerdictWhenTheForecastCostsTooMuchToday(t *testing.T) {
+	const benefit, loss, collecting = "NetBenefit", "NoNetBenefit", "EvidenceCollecting"
+	const own = "but on 2026-12-25 it has cost too much so far in the operator's own comparison"
+	now := time.Date(2026, 12, 25, 0, 40, 0, 0, time.UTC)
+	pays, loses, smaller := goodDays(now, 600, 60000), goodDays(now, 0, 60000), goodDays(now, 600, 60000)
+	smaller[2].replicaTime = 100000
+	for name, tc := range map[string]struct {
+		replay []centralDay
+		before time.Duration // the replay ended so long before now
+		ago    int           // days before now
+		seen   centralRecord
+		price  int32
+		reason string
+		text   string
+	}{
+		"as much as it may cost":              {pays, 0, 0, centralRecord{extra: 8640}, 120, benefit, ""},
+		"more":                                {pays, 0, 0, centralRecord{extra: 8641}, 120, loss, own + " (0 saved, 144 extra; the limit is 5 % of the 2880 replica-minutes of 2026-12-24), so it stays out until it has saved enough or the day is over"},
+		"it has made the shortage worse":      {pays, 0, 0, centralRecord{saved: -73}, 120, loss, own},
+		"it has saved enough":                 {pays, 0, 0, centralRecord{saved: 72, extra: 17280}, 120, benefit, ""},
+		"nearly enough":                       {pays, 0, 0, centralRecord{saved: 72, extra: 17281}, 120, loss, own},
+		"the same at a higher price":          {pays, 0, 0, centralRecord{saved: 72, extra: 17281}, 121, benefit, ""},
+		"in whole numbers not enough":         {pays, 0, 0, centralRecord{saved: 72.9, extra: 17280.1}, 120, loss, own},
+		"hardly a minute was seen":            {pays, 0, 0, centralRecord{extra: 8641, measured: 1}, 120, loss, own},
+		"without a forecast now":              {pays, 0, 0, centralRecord{extra: 8641, forecast: 1}, 120, loss, own},
+		"yesterday was smaller":               {smaller, 0, 0, centralRecord{extra: 5001}, 120, loss, "5 % of the 1667 replica-minutes"},
+		"and it is no more than it may":       {smaller, 0, 0, centralRecord{extra: 5000}, 120, benefit, ""},
+		"the replay of the night is not here": {smaller, time.Hour, 0, centralRecord{extra: 5001}, 120, loss, "5 % of the 1667 replica-minutes of 2026-12-23"},
+		"nor has it cost too much":            {smaller, time.Hour, 0, centralRecord{extra: 5000}, 120, benefit, ""},
+		"it was the day before yesterday":     {pays, 0, 2, centralRecord{extra: 60000}, 120, benefit, ""},
+		"it was on a clock that was ahead":    {pays, 0, -1, centralRecord{extra: 60000}, 120, benefit, ""},
+		"it was yesterday":                    {pays, 0, 1, centralRecord{extra: 60000}, 120, loss, "but on 2026-12-24 it lost in the operator's own comparison"},
+		"it saves a lot, but not in a replay": {loses, 0, 0, centralRecord{saved: 1e6}, 120, loss, "0 replica-minutes of shortage saved"},
+		"two days of evidence":                {pays[1:], 0, 0, centralRecord{extra: 60000}, 120, collecting, "2 of the last 7"},
+		"no replay":                           {nil, 0, 0, centralRecord{extra: 60000}, 120, collecting, "there is no evidence yet"},
+	} {
+		if tc.seen.measured == 0 {
+			tc.seen.measured = 2400
+		}
+		if tc.ago == 1 {
+			tc.seen.measured = 86340
+		}
+		if tc.seen.forecast == 0 {
+			tc.seen.forecast = tc.seen.measured
+		}
+		tc.seen.replicaTime = 2 * tc.seen.measured
+		e := &centralEvidence{last: now, live: []centralDay{{utcDate(now.AddDate(0, 0, -tc.ago)), tc.seen}}}
+		if tc.replay != nil {
+			days := tc.replay
+			if tc.before > 0 { // the same days one day earlier: 2026-12-23 is the last one
+				days = goodDays(now.Add(-tc.before), 600, 60000)
+				for i := range days {
+					days[i].centralRecord = tc.replay[i].centralRecord
+				}
+			}
+			e.know(now.Add(-tc.before), days)
+		}
+		for when, e := range map[string]*centralEvidence{"": e, ", after a restart": publishedEvidence(e.status(false, "", ""), now)} {
+			use, reason, detail := e.verdict(now, tc.price)
+			if use != (tc.reason == benefit) || reason != tc.reason || !strings.Contains(detail, tc.text) || use && strings.Contains(detail, own) {
+				t.Errorf("%s%s: %v %s (%s), want %s and %q", name, when, use, reason, detail, tc.reason, tc.text)
+			}
+		}
+	}
+}
+
+// The forecast is right until noon. Then it is too high, and the fleet that uses it has the one pod too many that the cap allows. Yesterday took 172,800
+// replica-seconds without the forecast, so it may cost 8,640 of them: 144 minutes of this pod. In the evening comes a rise. The pod that the virtual fleet
+// still has saves two minutes of shortage then, which pays for the day, and the forecast is in use again, until it has cost as much once more. A restart
+// takes a minute away from the comparison and changes nothing else.
+func TestAForecastThatCostsTooMuchTodayIsOutUntilItHasSavedEnough(t *testing.T) {
+	first := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	for every, want := range map[int]string{
+		1440: "in from minute 1, out from minute 865, in from minute 1202, out from minute 1213",
+		205:  "in from minute 1, out from minute 866, in from minute 1202, out from minute 1214", // at 14:17 and 17:42, too
+	} {
+		v, turns, used := newEvidenceRun(first, 120), []string{}, "out"
+		v.every(time.Minute, first.AddDate(0, 0, 1), func() {
+			minute, rpm, forecast := int(v.now.Sub(first)/time.Minute), 1200.0, 20.0
+			if minute >= 720 {
+				forecast = 80
+			}
+			if minute >= 1200 && minute < 1230 {
+				rpm = 2400
+			}
+			if minute%every == 37 {
+				v.restart()
+			}
+			c, now := v.decide(&rpm, &forecast, false), "out"
+			if e := v.evidence(); e.report == nil {
+				e.know(v.now, goodDays(v.now, 600, 60000))
+			}
+			if c.Use {
+				now = "in"
+			}
+			if now != used {
+				used, turns = now, append(turns, fmt.Sprintf("%s from minute %d", now, minute))
+			}
+		})
+		if got := strings.Join(turns, ", "); got != want {
+			t.Errorf("a restart every %d minutes: %s, want %s", every, got, want)
+		}
+	}
+}
+
+// Every night a replay says that the forecast pays. But on the second day the forecasts that come are too high for a hundred minutes, and the operator sees a
+// pod too many: 3.5 % of the day's pod time, less than would take the forecast out at once. So the forecast is out on the third day, from its first decision to its last one, also for another process, and on the fourth it is
 // in use again. When the operator missed more than a tenth of the second day nothing follows from the rest. And with other settings what it saw is
 // forgotten.
 func TestALossThatTheOperatorSawCostsTheNextDay(t *testing.T) {
@@ -287,7 +396,7 @@ func TestALossThatTheOperatorSawCostsTheNextDay(t *testing.T) {
 			switch {
 			case day == 1 && minute >= 600 && minute < 600+tc.away:
 				return
-			case day == 1:
+			case day == 1 && minute >= 1300 && minute < 1400:
 				forecast = tc.forecast
 			case day == 2 && minute == 0:
 				v.restart()
@@ -394,7 +503,8 @@ func TestRestartsDoNotMakeTheForecastLookCheaper(t *testing.T) {
 // The clock of the operator is wrong for a while: ahead, or behind. A clock that goes back by more than three minutes takes the last replay along, for it was
 // wrong before or is wrong now, and so does one that shows a time before the end of that replay, by however little it went back. So a replay that was made on a
 // wrong clock does not outlive that clock. It is so for every reconcile, and for another process, and the next forecast asks for the recording at once. Seconds
-// change nothing. A clock that is so far ahead that the verdict has ended keeps the forecast out meanwhile. The outages stay in every case.
+// change nothing. The outages stay in every case. The forecast stays out after every jump of more than three minutes, whatever is replayed, for as long as
+// TestAfterAJumpOfTheClockTheForecastStaysOut says. Only a process that begins on a clock that is ahead does not know that this has jumped, and goes by the replay.
 func TestAClockThatGoesBackTakesTheReplay(t *testing.T) {
 	const hour, benefit, collecting = time.Hour, "NetBenefit", "EvidenceCollecting"
 	noon := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
@@ -432,7 +542,11 @@ func TestAClockThatGoesBackTakesTheReplay(t *testing.T) {
 				} else {
 					v.every(time.Minute, v.now.Add(time.Duration(looks)*time.Minute), decide)
 				}
-				if reason := v.verdict(); reason != tc.wrong {
+				wrong, jumps := tc.wrong, max(tc.by, -tc.by) > 3*time.Minute
+				if jumps && !(tc.by > 0 && restart == 1) {
+					wrong = collecting
+				}
+				if reason := v.verdict(); reason != wrong {
 					t.Errorf("%+v, restart %d, after %d looks on the wrong clock: %s", tc, restart, looks, reason)
 				}
 				if restart == 2 {
@@ -441,9 +555,10 @@ func TestAClockThatGoesBackTakesTheReplay(t *testing.T) {
 				verdictClock(v, -tc.by)
 				decide()
 				want := *before
+				want.InUse = !jumps && !tc.forgotten
 				// Two minutes have passed between the two looks, so a process that has just begun sees only three of the five.
 				if tc.forgotten && (tc.by != 5*time.Minute || restart < 2) {
-					if want.InUse, want.Days, want.History = false, nil, nil; !v.evidence().asked.IsZero() {
+					if want.Days, want.History = nil, nil; !v.evidence().asked.IsZero() {
 						t.Errorf("%+v, restart %d, after %d looks on the wrong clock: the next request waits", tc, restart, looks)
 					}
 				}
@@ -484,6 +599,296 @@ func TestAStatusThatWasRefusedLosesNothing(t *testing.T) {
 			}
 		}
 	}
+}
+
+// On 2026-12-25 the forecast has cost 9,000 replica-seconds more than it saved, and it may cost 8,640. So it is out until midnight. Then the clock of the
+// operator is wrong for some minutes or hours: ahead or behind, over midnight or by a year. It is put right on the same day. The recording lets the forecast in
+// whenever it is asked for. But on this day the forecast is not used any more, neither on the wrong clock nor afterwards, wherever the operator is restarted,
+// and whether it decides or only looks. Nor is it on the day after it, because of what it lost or because of the jump, but on the next one it is. Only a process that begins
+// on a clock that is ahead does not know of the jump: to it this was a time in which it was away. Until the clock is put right it goes by the day that this clock
+// shows. And up to three minutes are no jump, or four when a process begins a minute later: for so long the operator may go by the other day.
+func TestNoWrongClockForgetsWhatTheDayHasCost(t *testing.T) {
+	calculates(t)
+	const day, hour = 24 * time.Hour, time.Hour
+	first := time.Date(2026, 12, 25, 0, 0, 0, 0, time.UTC)
+	restarts := map[string][2]int{"never": {-1, -1}, "at the first look on the wrong clock": {0, -1}, "at the last look on it": {1, -1},
+		"at the first look on the right clock": {2, -1}, "at the first look on either": {0, 2}}
+	seen := map[string]int{}
+	for _, by := range []time.Duration{2 * time.Minute, 4 * time.Minute, 3 * hour, 23 * hour, day, 49 * hour, 365 * day} {
+		for _, wrong := range []time.Duration{by, -by} {
+			// The minutes of the day at which the clock jumps. The first of them with three hours back is the case that was reported: two decisions on that clock.
+			for _, times := range [][2]int{{120, 122}, {1, 3}, {120, 700}, {700, 1390}, {1320, 1322}, {1320, 1439}, {1438, 1439}} {
+				for when, restart := range restarts {
+					if times[0] == 1 && by < 5*time.Minute { // the day before is asked, for it is no jump, and so soon the day cannot have cost as much as is said here
+						continue
+					}
+					v, jumps := newEvidenceRun(first, 120), []int{times[0], times[1] - 1, times[1]}
+					looks := append([]int{0, times[0] + 1, times[1] + 1}, jumps...)
+					for m := 2; m <= 2890; m += 2 { // the time between two decisions counts when it is no more than 150 seconds
+						looks = append(looks, m)
+					}
+					slices.Sort(looks)
+					for _, minute := range slices.Compact(looks) {
+						right := first.Add(time.Duration(minute) * time.Minute)
+						today, onWrong := minute < 1440, minute >= times[0] && minute < times[1]
+						if v.now = withMonotonic(right, right.Sub(first)); onWrong {
+							v.now = withMonotonic(right.Add(wrong), right.Sub(first))
+						}
+						if at := slices.Index(jumps, minute); at >= 0 && (at == restart[0] || at == restart[1]) {
+							v.restart()
+						}
+						reason := "NotEvaluated"
+						if onWrong && minute%60 == 30 { // there is no lead
+							v.skip(false)
+						} else {
+							reason = v.decide(f64(1200), map[bool]*float64{true: f64(80), false: f64(20)}[today], false).Reason
+							if e := v.evidence(); e.report == nil || utcDate(e.report.To.Time) != utcDate(v.now) { // it is asked for the recording
+								e.know(v.now, goodDays(v.now, 600, 60000))
+								reason = v.verdict()
+							}
+						}
+						if minute == 0 { // it was too high for two and a half hours
+							v.evidence().live = []centralDay{{"2026-12-25", centralRecord{extra: 9000, measured: 9000, forecast: 9000, replicaTime: 18000}}}
+							v.publish(&centralOutcome{evidence: v.evidence()})
+							continue
+						}
+						st, name := v.a.Status.CentralForecast, fmt.Sprintf("wrong by %s from minute %d to %d, a restart %s", wrong, times[0], times[1], when)
+						if (st.ClockJumped != nil) != (reason == "EvidenceCollecting") && reason != "NotEvaluated" {
+							t.Fatalf("%s: %s in minute %d, and the clock has jumped at %s", name, reason, minute, st.ClockJumped)
+						}
+						deceived := onWrong && (wrong > 0 && restart[0] == 0 || by < 5*time.Minute && v.now.UTC().Day() != 25 && st.ClockJumped == nil)
+						if minute == times[1] && (by > 4*time.Minute && st.ClockJumped == nil || by <= 3*time.Minute && st.ClockJumped != nil) {
+							t.Fatalf("%s: put right in minute %d: the clock has jumped at %s", name, minute, st.ClockJumped)
+						}
+						switch {
+						case minute < 2880 && reason == "NetBenefit" && !deceived:
+							t.Fatalf("%s: in use in minute %d: %+v", name, minute, st.Live)
+						case minute >= 2880 && reason != "NetBenefit":
+							t.Fatalf("%s: %s (%s) in minute %d", name, reason, st.Message, minute)
+						case today:
+							seen[fmt.Sprintf("%s, a process that does not know of the wrong clock %v", reason, deceived)]++
+						}
+					}
+				}
+			}
+		}
+	}
+	for _, reason := range []string{"NoNetBenefit", "EvidenceCollecting"} { // it has cost too much, or the clock has jumped
+		if n := seen[reason+", a process that does not know of the wrong clock false"]; n < 10000 {
+			t.Errorf("setup: %s %d times on this day: %v", reason, n, seen)
+		}
+	}
+	if seen["NetBenefit, a process that does not know of the wrong clock true"] == 0 {
+		t.Errorf("setup: a process that begins on a clock that is ahead goes by the day that this clock shows: %v", seen)
+	}
+}
+
+// clockWorld is what happens to an operator and its clock, minute by minute of the right time. On the last four days nothing does.
+type clockWorld struct {
+	wrong                 []int64 // so many seconds more the clock shows than the right time
+	restart, away, asleep []bool  // another process begins, there is none, or its machine sleeps: that is time which its monotonic clock does not count
+	noLead, other         []bool  // the forecast is not judged; the settings are others from now on
+	tooHigh, pays         []bool  // the forecast asks for a pod that nobody needs, or for one that is needed at once
+	last                  int     // the minute in which the last of it is over
+}
+
+func newClockWorld(seed int64, days int) *clockWorld {
+	const day = 1440
+	rng, n := rand.New(rand.NewSource(seed)), days*day
+	w := &clockWorld{wrong: make([]int64, n)}
+	for _, on := range []*[]bool{&w.restart, &w.away, &w.asleep, &w.noLead, &w.other, &w.tooHigh, &w.pays} {
+		*on = make([]bool, n)
+	}
+	some := func(on []bool, from, minutes int) {
+		for i := max(0, from); i < min(from+minutes, n); i++ {
+			on[i], w.last = true, max(w.last, i+1)
+		}
+	}
+	one := func(of ...int) int { return of[rng.Intn(len(of))] }
+	jumps, end := []int{}, (days-4)*day
+	for at := day/2 + rng.Intn(day); at < end; at += 1 + rng.Intn(one(1000, 4000)) {
+		if seed%3 == 0 { // the machine sleeps, and its clock is always right
+			minutes := min(one(1, 4, 10, 60, 300), end-at)
+			some(w.asleep, at, minutes)
+			jumps, at = append(jumps, at), at+minutes
+			continue
+		}
+		// The clock is wrong for some time, by up to three amounts one after the other.
+		lasts, parts := min(one(1, 2, 5, 60, 300, 900, 1300), end-at), one(1, 1, 1, 2, 3)
+		for part := range parts {
+			by := int64(one(2, 30, 120, 180, 200, 600, 3600, 10800, 36000, 80000, 86400, 90000, 200000, 365*86400) * one(-1, 1))
+			from := at + lasts*part/parts
+			for i := from; i < at+lasts*(part+1)/parts; i++ {
+				w.wrong[i] = by
+			}
+			jumps = append(jumps, from)
+		}
+		at += lasts
+		jumps, w.last = append(jumps, at), max(w.last, at+1)
+	}
+	near := func() int { // often right when the clock jumps
+		if rng.Intn(3) > 0 {
+			return jumps[rng.Intn(len(jumps))] + one(0, 0, 0, 1, 2, -1)
+		}
+		return rng.Intn(end)
+	}
+	for range one(0, 4, 10) {
+		some(w.restart, near(), 1)
+	}
+	for range one(0, 0, 1, 3) {
+		from := near() - one(0, 1, 10, 100)
+		some(w.away, from, min(one(2, 5, 20, 300, 1500), end-from))
+	}
+	for range one(0, 0, 1, 3) {
+		some(w.noLead, near(), one(1, 5, 60, 400))
+	}
+	for range one(0, 0, 0, 1) {
+		some(w.other, near(), 1)
+	}
+	for d := range days - 4 { // on most days the forecast is too high from some time on, and on some, whatever it is otherwise, it saves something
+		if from := d*day + rng.Intn(1000); rng.Intn(3) > 0 {
+			some(w.tooHigh, from, (d+1)*day-from)
+		}
+		if rng.Intn(3) == 0 {
+			some(w.pays, d*day+rng.Intn(day-30), 30)
+		}
+	}
+	return w
+}
+
+// A model that knows the right time. For four days the operator's clock is wrong at times: ahead or behind, by seconds or by a year, by several amounts one
+// after the other. Or its machine sleeps. And the operator is restarted, is away, has no lead, or gets other settings, often just when the clock jumps. On most days the
+// forecast costs more than it may, and the recording lets it in at every replay. The model books what the operator compares under the right day. Whenever the
+// forecast is in use, it has cost no more than it may on that day. And when the operator has seen the forecast lose on nine tenths of a day, on a clock that was right
+// on that day and is right on the next one, it is not in use on the next one. Two days after the last of all this nothing of it is left.
+//
+// Only a process that begins on a wrong clock, and one whose clock is wrong by no more than three minutes, does not know that it may show another day than the right
+// one. What the forecast costs then is missing in its record of the right day, and what it saves is too much in that of the other day, until the clock jumps. The model
+// allows for that much.
+func TestTheForecastCostsNoMoreOnTheRightDayThanItMay(t *testing.T) {
+	calculates(t)
+	const worlds, days = 40, 8
+	first := time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC)
+	seen := map[string]int{}
+	for _, seed := range twinSeeds(worlds) {
+		w := newClockWorld(seed, days)
+		v, s, awake, asleep := newEvidenceRun(first, 120), newRuledEvidence(seen), int64(0), int64(0)
+		cost, passed := map[int]float64{}, map[int]bool{} // by day: what the forecast has cost more than it saved, and whether that was too much
+		missing, credit := map[int]float64{}, map[int]float64{}
+		watched, wrongOn := map[int]float64{}, map[int]bool{} // by day: for so long the operator compared it, and whether its clock was wrong at a look
+		wrong, begins := int64(0), true
+		for minute := range days * 1440 {
+			day, right := minute/1440, first.Add(time.Duration(minute)*time.Minute)
+			begins = begins || w.restart[minute] || w.away[minute] // the next look is another process's
+			if w.asleep[minute] {
+				asleep += 60
+				continue
+			}
+			if awake += 60; w.away[minute] {
+				continue
+			}
+			if begins {
+				v.restart()
+			}
+			if w.other[minute] { // what the operator has compared for the former settings says nothing about these
+				v.p.Max++
+				cost[day], passed[day], credit, watched = 0, false, map[int]float64{}, map[int]float64{}
+			}
+			wrongOn[day] = wrongOn[day] || w.wrong[minute] != 0
+			clock := right.Add(time.Duration(w.wrong[minute]) * time.Second)
+			v.now = withMonotonic(clock, time.Duration(awake)*time.Second)
+
+			// Whether this process can know that its clock has jumped.
+			back := wrong - w.wrong[minute] - asleep
+			if begins || max(back, -back) <= 180 {
+				back = 0
+			}
+			if back != 0 || s.last-clock.Unix() > 180 {
+				seen[map[bool]string{true: "a process that begins on a clock from before the last look", false: "the clock has jumped"}[begins]]++
+				credit = map[int]float64{}
+			}
+			s.last, wrong, asleep, begins = clock.Unix(), w.wrong[minute], 0, false
+			shown := int((s.last-first.Unix()+400*ruledDaySeconds)/ruledDaySeconds) - 400
+
+			before := map[string]centralRecord{}
+			if e := v.evidence(); e != nil {
+				for _, d := range e.live {
+					before[d.date] = d.centralRecord
+				}
+			} else if st := v.a.Status.CentralForecast; st != nil {
+				for _, d := range knownDays(st.Live) {
+					before[d.date] = d.centralRecord
+				}
+			}
+			var c *centralOutcome
+			if w.noLead[minute] {
+				v.skip(false)
+			} else {
+				rate, forecast := f64(1200), f64(20)
+				if w.tooHigh[minute] {
+					forecast = f64(80)
+				}
+				if w.pays[minute] {
+					rate = f64(2400)
+				}
+				c = v.decide(rate, forecast, false)
+				if e := v.evidence(); e.report == nil || utcDate(e.report.To.Time) != utcDate(v.now) { // it is asked for the recording
+					e.know(v.now, goodDays(v.now, 600, 60000))
+				}
+			}
+			e, st := v.evidence(), v.a.Status.CentralForecast
+			out := st.ClockJumped != nil
+			deceived := !out && shown != day
+			for _, d := range e.live {
+				gain := d.gain(120) - before[d.date].gain(120)
+				watched[day] += d.measured - before[d.date].measured
+				if cost[day] -= gain; deceived {
+					missing[day] += max(-gain, 0)
+					credit[shown] += max(gain, 0)
+				}
+			}
+			name := fmt.Sprintf("seed %d, minute %d of day %d, the clock %s", seed, minute%1440, day, v.now.UTC().Format(time.DateTime))
+			if len(st.Live) > 2 || len(st.Live) == 2 && st.Live[0].Date >= st.Live[1].Date {
+				t.Fatalf("%s: the status: %+v", name, st.Live)
+			}
+			if c == nil {
+				continue
+			}
+			const most = 8640 // 5 % of the replica-time of goodDays
+			if known := cost[day] - missing[day] - credit[day]; c.Use && (out || !deceived && known > most) {
+				t.Fatalf("%s: in use, and on this day it has cost %.0f replica-seconds more than it saved, %.0f of them are missing, and there is a credit of %.0f; %+v", name,
+					cost[day], missing[day], credit[day], st.Live)
+			}
+			if yesterday := day - 1; watched[yesterday] >= 77760 && !wrongOn[yesterday] && !wrongOn[day] && 100*cost[yesterday] > 2*watched[yesterday] { // two pods without it
+				if seen["it lost yesterday, and the clock has jumped "+fmt.Sprint(out)]++; c.Use {
+					t.Fatalf("%s: in use, and yesterday it has cost %.0f replica-seconds more than it saved in %.0f s; %+v", name, cost[yesterday], watched[yesterday], st.Live)
+				}
+			}
+			switch {
+			case deceived:
+				seen["on another day than the right one, and it cannot know that"]++
+			case c.Use && passed[day]:
+				seen["in use again when it has saved enough"]++
+			case cost[day] > most:
+				passed[day] = true
+				seen[fmt.Sprintf("it has cost too much, and the clock has jumped %v", out)]++
+			}
+			switch {
+			case minute >= w.last+2*1440 && out:
+				t.Fatalf("%s: two days after the last of it: %+v", name, st.ClockJumped)
+			case minute > (days-1)*1440:
+				own := recordOf(e.live, utcDate(right))
+				if !c.Use || own.measured != float64(minute%1440*60) || own.extra != 0 {
+					t.Fatalf("%s: as if nothing had happened: %s (%s), %+v", name, c.Reason, c.Detail, e.live)
+				}
+				seen["as if nothing had happened"]++
+			}
+		}
+	}
+	ruledHappened(t, worlds, seen, map[string]int{"the clock has jumped": 100, "a process that begins on a clock from before the last look": 10,
+		"it lost yesterday, and the clock has jumped false": 1000, "it has cost too much, and the clock has jumped true": 1000,
+		"it has cost too much, and the clock has jumped false": 1000, "in use again when it has saved enough": 10,
+		"on another day than the right one, and it cannot know that": 20, "as if nothing had happened": 1000})
 }
 
 // An outage is written down by every look, whatever it is about, from the look before it to the look after it. It lasts while a quarter of

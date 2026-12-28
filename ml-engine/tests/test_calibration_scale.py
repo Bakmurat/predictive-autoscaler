@@ -259,9 +259,11 @@ def legacy_identity(pa, lead_seconds):
 
 
 def test_the_method_is_in_the_fingerprint_and_the_evidence_key():
+    # LEGACY_FINGERPRINT was computed for a five-minute grid and both families (min_lead_seconds is not in it).
     default = c.resolve_settings({"spec": {"prediction": {"engine": "statistical", "enabled": True,
                                                           "horizonMinutes": 60, "leadTimeMinutes": 15,
-                                                          "updateIntervalSeconds": 300}}})
+                                                          "updateIntervalSeconds": 300, "sampleIntervalSeconds": 300,
+                                                          "families": ["seasonalNaive", "statistical"]}}})
     canon = default.canonical()
     assert canon["settings"]["calibration"]["method"] == c.CALIBRATION_POLICY_REVISION == \
         "normalized-window-score/two-part-scale/v1"

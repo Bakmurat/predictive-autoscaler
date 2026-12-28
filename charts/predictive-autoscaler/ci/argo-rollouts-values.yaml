@@ -1,0 +1,12 @@
+# Argo Rollouts may be targets (operator.rbac.argoRollouts): the operator reads them where it scales and writes their /scale,
+# and the forecasting service reads them.
+prometheus:
+  url: http://prometheus-server.monitoring.svc.cluster.local:80
+networkPolicy:
+  prometheus:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: monitoring
+operator:
+  rbac:
+    argoRollouts: true

@@ -239,7 +239,7 @@ func TestReconcileHoldsWhenTheCurrentRateIsUnavailable(t *testing.T) {
 			t.Setenv("ML_API_URL", ml.URL)
 			if tc.forecast != nil {
 				now := time.Now()
-				r.predictionCache[req.NamespacedName.String()] = &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: now, response: &MLPredictionResponse{
+				r.of(req.NamespacedName.String()).prediction = &cachedPrediction{binding: reconcileBinding(t, r, req), fetchedAt: now, response: &MLPredictionResponse{
 					Predictions: tc.forecast, Confidence: 0.9, anchorAt: now.Add(-time.Minute), issuedAt: now,
 				}}
 			}

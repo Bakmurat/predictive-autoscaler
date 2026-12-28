@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -554,7 +555,7 @@ func TestTwoActiveAutoscalersOnOneTargetBothRefuse(t *testing.T) {
 	}
 	twinReq := req
 	twinReq.Name = other.Name
-	delete(r.lastReconcileMap, twinReq.NamespacedName.String())
+	r.of(twinReq.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), twinReq); err != nil {
 		t.Fatal(err)
 	}
@@ -563,8 +564,9 @@ func TestTwoActiveAutoscalersOnOneTargetBothRefuse(t *testing.T) {
 	}
 }
 
+// Beside an HPA for good: the HPA reads the calculated count as one of its metrics (docs/predictive-scaling.md, section 8).
 func TestRecommendModeReportsConflictsAndChangesNothing(t *testing.T) {
-	r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "3000")
+	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "3000")
 	if err := r.Create(context.Background(), hpaObj("web-hpa", req.Namespace, "Deployment", "apps/v1", req.Name)); err != nil {
 		t.Fatal(err)
 	}
@@ -573,11 +575,72 @@ func TestRecommendModeReportsConflictsAndChangesNothing(t *testing.T) {
 		t.Fatalf("Recommend mode records the decision and the conflict: %+v", d)
 	}
 	nn := req.NamespacedName
-	if c := condition(t, r, nn, "ConflictDetected"); c.Status != metav1.ConditionTrue {
+	if c := condition(t, r, nn, "ConflictDetected"); c.Status != metav1.ConditionTrue || !strings.HasSuffix(c.Message, "HorizontalPodAutoscaler/web-hpa; they may stay, for Recommend mode writes nothing") {
 		t.Fatalf("ConflictDetected: %+v", c)
 	}
 	if c := condition(t, r, nn, "ScalingActive"); c.Reason != "RecommendMode" {
 		t.Fatalf("ScalingActive: %+v", c)
+	}
+	if got := testutil.ToFloat64(calculatedReplicasGauge.WithLabelValues(req.Namespace, req.Name)); got != 5 || replicasOf(t, r, nn) != 1 {
+		t.Fatalf("the HPA reads %v and the Deployment has %d replicas, want 5 and 1", got, replicasOf(t, r, nn))
+	}
+	if ev := drain(rec); !hasEvent(ev, "Normal ConflictDetected") || hasEvent(ev, "Warning ConflictDetected") {
+		t.Fatalf("an HPA beside Recommend mode is nothing to warn of: %v", ev)
+	}
+	a := getPA(t, r, req)
+	a.Spec.Mode = autoscalerv1alpha1.ModeActive // now it is, and the event says so
+	if err := r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	if d := runRPMReconcile(t, r, req, path); d.Action != "conflict_hold" {
+		t.Fatalf("%+v", d)
+	}
+	if c := condition(t, r, nn, "ConflictDetected"); strings.Contains(c.Message, "may stay") {
+		t.Fatalf("ConflictDetected: %+v", c)
+	}
+	if ev := drain(rec); !hasEvent(ev, "Warning ScalingInactive") {
+		t.Fatalf("%v", ev)
+	}
+}
+
+// docs/helm.md says what many autoscalers in one namespace cost: every decision reads all of them, and all HorizontalPodAutoscalers
+// of the namespace, also when nothing is to be written. So twice as many read four times as much. Those of another namespace add nothing.
+func TestEveryDecisionReadsAllAutoscalersOfTheNamespace(t *testing.T) {
+	const want = "At every decision the operator looks for other writers of the same target, and for that it lists all autoscalers and HorizontalPodAutoscalers of the namespace."
+	if !strings.Contains(strings.Join(strings.Fields(guide(t, "helm.md")), " "), want) {
+		t.Errorf("docs/helm.md does not say: %s", want)
+	}
+	for _, n := range []int{3, 6} {
+		r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "3000")
+		reqs := fleet(t, r, req, n)
+		for i := range n {
+			name := fmt.Sprintf("other-%d", i)
+			for _, o := range []client.Object{hpaObj(name, req.Namespace, "StatefulSet", "apps/v1", "db"), hpaObj(name, "elsewhere", "Deployment", "apps/v1", req.Name),
+				paObj(name, "elsewhere", req.Name, autoscalerv1alpha1.ModeActive)} {
+				if err := r.Create(context.Background(), o); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		read := map[string]int{}
+		r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				err := c.List(ctx, list, opts...)
+				read[listKind(list)] += meta.LenList(list)
+				return err
+			},
+		})
+		for round := 1; round <= 2; round++ {
+			clear(read)
+			for _, q := range reqs {
+				if d := runRPMReconcile(t, r, q, path); d.Action != "recommend" || len(d.Conflicts) != 0 {
+					t.Fatalf("%s: %+v", q.Name, d)
+				}
+			}
+			if a, h := read["PredictiveAutoscalerList"], read["HorizontalPodAutoscalerList"]; a != n*n || h != n*n {
+				t.Errorf("round %d of %d autoscalers read %d autoscalers and %d HorizontalPodAutoscalers, want %d of each", round, n, a, h, n*n)
+			}
+		}
 	}
 }
 
@@ -782,7 +845,7 @@ func TestCrossNamespaceTargetIsRejected(t *testing.T) {
 	if err := r.Update(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -808,7 +871,7 @@ func TestAConflictHoldStopsTheScaleDownTimer(t *testing.T) {
 	if dec := runRPMReconcile(t, r, req, path); dec.Action != "hold_stabilizing" {
 		t.Fatalf("precondition: %+v", dec)
 	}
-	st := r.scaleStates[req.NamespacedName.String()]
+	st := r.of(req.NamespacedName.String()).scale
 	// The fresh Active state's startup floor holds first; once it has passed, the below-current timer starts.
 	st.lastScaleUp, st.lastScaleDown = time.Now().Add(-time.Hour), time.Now().Add(-time.Hour)
 	if dec := runRPMReconcile(t, r, req, path); dec.Action != "hold_stabilizing" {
@@ -824,7 +887,7 @@ func TestAConflictHoldStopsTheScaleDownTimer(t *testing.T) {
 	if dec := runRPMReconcile(t, r, req, path); dec.Action != "conflict_hold" {
 		t.Fatalf("conflict: %+v", dec)
 	}
-	if !r.scaleStates[req.NamespacedName.String()].belowCurrentSince.IsZero() {
+	if !r.of(req.NamespacedName.String()).scale.belowCurrentSince.IsZero() {
 		t.Fatal("a conflict hold must stop the scale-down timer")
 	}
 }

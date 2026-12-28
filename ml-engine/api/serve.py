@@ -5,7 +5,7 @@ TensorFlow-free statistical service (api.statistical:app). The app is chosen fro
 argument is refused, so nothing else can be loaded through the entrypoint.
 
 With FORECASTER_TLS_CERT and FORECASTER_TLS_KEY set it serves HTTPS on FORECASTER_PORT (default 8443), otherwise
-plain HTTP on FORECASTER_PORT (default 8000). Authentication (api/auth.py) refuses requests that did not arrive over
+plain HTTP on FORECASTER_PORT (default 8000), on every address of the pod, IPv4 and IPv6. Authentication (api/auth.py) refuses requests that did not arrive over
 TLS on its own, whatever starts the process.
 
 Certificate rotation: a cert-manager renewal or a replaced Secret updates the mounted files, but a running server keeps
@@ -61,7 +61,7 @@ def config_from_env(env=os.environ):
     cert, key = env.get("FORECASTER_TLS_CERT", ""), env.get("FORECASTER_TLS_KEY", "")
     tls = bool(cert and key)
     port = int(env.get("FORECASTER_PORT", "8443" if tls else "8000"))
-    kwargs = {"host": "0.0.0.0", "port": port, "proxy_headers": False, "forwarded_allow_ips": ""}
+    kwargs = {"host": "", "port": port, "proxy_headers": False, "forwarded_allow_ips": ""}
     if tls:
         kwargs.update(ssl_certfile=cert, ssl_keyfile=key)
     return kwargs, ([cert, key] if tls else [])

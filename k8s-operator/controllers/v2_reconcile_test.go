@@ -35,7 +35,7 @@ import (
 // The forecast v2 path through Reconcile, against a stub statistical forecasting service that answers like the real
 // one: it reads the autoscaler (settings, published lead) and echoes a coherent window for the requested origin.
 
-// v2Origin is a grid origin on the default 300 s cadence; the test clock starts 10 s into it.
+// v2Origin is a grid origin on a 300 s cadence; the test clock starts 10 s into it.
 var v2Origin = time.Date(2026, 11, 6, 12, 0, 0, 0, time.UTC)
 
 // v2Mode is what the stub service answers.
@@ -191,6 +191,14 @@ type v2Fixture struct {
 
 func (f *v2Fixture) at(sec int) { f.now = v2Origin.Add(time.Duration(sec) * time.Second) }
 
+// fiveMinuteSettings is engine statistical with both families on a 300 s grid and no minimum lead: a window of three steps,
+// long enough for a test to move its clock within one.
+func fiveMinuteSettings() autoscalerv1alpha1.ForecastV2Settings {
+	grid, none := int32(300), int32(0)
+	return autoscalerv1alpha1.ForecastV2Settings{Engine: autoscalerv1alpha1.EngineStatistical, SampleIntervalSeconds: &grid,
+		MinLeadSeconds: &none, Families: []string{"seasonalNaive", "statistical"}}
+}
+
 // v2Harness: Active or Recommend, 1 replica, capacity 10 rps (600 rpm) per replica, the rate `rpm`, engine statistical
 // on the 300 s grid, a configured startup budget of 120 s (lead L = 900 s, valid until origin + 285 s), clock at
 // origin + 10 s.
@@ -203,9 +211,9 @@ func v2Harness(t *testing.T, mode, rpm string) *v2Fixture {
 	a := getPA(t, r, req)
 	capacity := resource.MustParse("10")
 	a.Spec.Metrics.Requests = &autoscalerv1alpha1.RequestsMetric{Enabled: true, CapacityPerReplica: &capacity}
-	a.Spec.Prediction.Engine = autoscalerv1alpha1.EngineStatistical
+	a.Spec.Prediction.ForecastV2Settings = fiveMinuteSettings()
 	fallback := int32(120)
-	a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{Startup: &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: &fallback}}
+	a.Spec.Behavior.Startup = &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: &fallback}
 	if err := r.Update(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
@@ -271,8 +279,32 @@ func TestV2ColdStartIsReactiveAndSaysWhy(t *testing.T) {
 	if c := f.cond(t, "ForecastAvailable"); c.Reason != "NotTrusted" {
 		t.Fatalf("ForecastAvailable: %+v", c)
 	}
-	if ev := strings.Join(f.events(), "\n"); strings.Contains(ev, "Warning PredictionNotReady") {
-		t.Fatalf("collecting history is not a warning: %s", ev)
+	if ev := strings.Join(f.events(), "\n"); strings.Contains(ev, "Warning") || !strings.Contains(ev, "Normal NotTrusted") ||
+		!strings.Contains(ev, " from 1 to 5: the measured rate asks for 5") {
+		t.Fatalf("collecting history is not a warning, and an autoscaler that asks for no forecast has no fault: %s", ev)
+	}
+	if st := f.pa(t).Status; st.LastPrediction != nil {
+		t.Fatalf("no forecast was used, and the status names one: %s", st.LastPrediction)
+	}
+}
+
+// The event of a higher count names what asked for it, and nothing that did not.
+func TestWhyUp(t *testing.T) {
+	for want, c := range map[string]struct {
+		desired, forecast, measured int32
+		used, known                 bool
+	}{
+		"the forecast asks for 7, the measured rate for 5":  {7, 7, 5, true, true},
+		"the forecast asks for 20, the measured rate for 5": {12, 20, 5, true, true}, // maxReplicas 12
+		"the measured rate asks for 6":                      {6, 5, 6, true, true},
+		"the measured rate asks for 5":                      {5, 5, 5, true, true}, // it would have been written without the forecast
+		"the measured rate asks for 8":                      {8, 9, 8, false, true},
+		"minReplicas is 3":                                  {3, 2, 1, true, true},
+		"the need is not known, and minReplicas is 2":       {2, 0, 0, false, false},
+	} {
+		if got := whyUp(c.desired, c.forecast, c.measured, c.used, c.known); got != want {
+			t.Errorf("%+v: %q, want %q", c, got, want)
+		}
 	}
 }
 
@@ -305,7 +337,7 @@ func TestV2ForecastAvailableSaysWhatWentWrong(t *testing.T) {
 		"an outage":          {"status:503", nil, "Unavailable", []string{"forecast status: unavailable", "status 503", "stub"}},
 		"a refusal":          {"status:422", nil, "Unavailable", []string{"status 422", "stub"}},
 		"a malformed answer": {"malformed", nil, "Rejected", []string{"field autoscaler_namespace is missing"}},
-		"an untrusted bound": {"shadow", nil, "NotTrusted", []string{"ShadowInsufficient"}},
+		"an untrusted bound": {"shadow", nil, "NotTrusted", []string{"no decision uses it, because spec.behavior.centralForecast is not set", "ShadowInsufficient"}},
 		"no lead": {"eligible", func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Behavior = nil }, "LeadInsufficient",
 			[]string{"spec.behavior.startup.fallbackDelaySeconds"}},
 		"invalid settings": {"eligible", func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Prediction.HorizonMinutes = 7 }, "SettingsInvalid",
@@ -340,40 +372,32 @@ func TestV2ForecastAvailableSaysWhatWentWrong(t *testing.T) {
 	}
 }
 
-// The same on the legacy path, for both ways to select it. A 404 there means that the chart installed the statistical
-// service, which has no /predict.
+// The same on the legacy path. A 404 there means that the chart installed the statistical service, which has no /predict.
 func TestLegacyForecastAvailableSaysWhatWentWrong(t *testing.T) {
-	for _, engine := range []string{"", autoscalerv1alpha1.EngineLegacyLSTM} {
-		for code, want := range map[int][]string{
-			422: {"status 422", "no compatible model"},
-			503: {"status 503", "no compatible model"},
-			404: {"runs engine statistical", "this autoscaler needs legacyLstm", "spec.prediction.engine: statistical", "no compatible model"},
-		} {
-			r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
-			a := getPA(t, r, req)
-			a.Spec.Prediction.Engine = engine
-			if err := r.Update(context.Background(), a); err != nil {
-				t.Fatal(err)
+	for code, want := range map[int][]string{
+		422: {"status 422", "no compatible model"},
+		503: {"status 503", "no compatible model"},
+		404: {"runs engine statistical", "this autoscaler needs legacyLstm", "spec.prediction.engine: statistical", "no compatible model"},
+	} {
+		r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+		ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(`{"detail":"no compatible model"}`))
+		}))
+		t.Cleanup(ml.Close)
+		t.Setenv("ML_API_URL", ml.URL)
+		d := runRPMReconcile(t, r, req, path)
+		c := condition(t, r, req.NamespacedName, "ForecastAvailable")
+		if d.ForecastStatus != "unavailable" || d.AppliedReplicas != 5 || c.Reason != "Unavailable" {
+			t.Fatalf("%d: %+v, ForecastAvailable %+v", code, d, c)
+		}
+		for _, w := range append(want, "forecast status: unavailable: ") {
+			if !strings.Contains(c.Message, w) {
+				t.Errorf("%d: %q does not say %q", code, c.Message, w)
 			}
-			ml := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				w.WriteHeader(code)
-				_, _ = w.Write([]byte(`{"detail":"no compatible model"}`))
-			}))
-			t.Cleanup(ml.Close)
-			t.Setenv("ML_API_URL", ml.URL)
-			d := runRPMReconcile(t, r, req, path)
-			c := condition(t, r, req.NamespacedName, "ForecastAvailable")
-			if d.ForecastStatus != "unavailable" || d.AppliedReplicas != 5 || c.Reason != "Unavailable" {
-				t.Fatalf("engine %q, %d: %+v, ForecastAvailable %+v", engine, code, d, c)
-			}
-			for _, w := range append(want, "forecast status: unavailable: ") {
-				if !strings.Contains(c.Message, w) {
-					t.Errorf("engine %q, %d: %q does not say %q", engine, code, c.Message, w)
-				}
-			}
-			if code != 404 && strings.Contains(c.Message, "forecaster.engine") {
-				t.Errorf("engine %q, %d: %q blames the engine", engine, code, c.Message)
-			}
+		}
+		if code != 404 && strings.Contains(c.Message, "forecaster.engine") {
+			t.Errorf("%d: %q blames the engine", code, c.Message)
 		}
 	}
 }
@@ -433,6 +457,12 @@ func TestV2EligibleForecastRaisesTheDecisionWithinTheCap(t *testing.T) {
 	if st.CalculatedReplicas != 7 || st.ForecastReplicas != 7 {
 		t.Fatalf("status: %+v", st)
 	}
+	if st.LastPrediction == nil || st.LastPrediction.Time.Before(st.Prediction.DecisionOrigin.Time) || !st.LastPrediction.Time.Before(st.Prediction.ValidUntil.Time) {
+		t.Fatalf("lastPrediction is %v, and the forecast in use is of %v", st.LastPrediction, st.Prediction.DecisionOrigin)
+	}
+	if ev := strings.Join(f.events(), "\n"); !strings.Contains(ev, " from 1 to 7: the forecast asks for 7, the measured rate for 5") {
+		t.Fatalf("the event does not say that it was the forecast: %s", ev)
+	}
 	if c := f.cond(t, "PredictionReady"); c.Status != "True" || c.Reason != "Ready" {
 		t.Fatalf("PredictionReady: %+v", c)
 	}
@@ -476,7 +506,7 @@ func TestV2HasNoConfidenceOrOverestimateInfluence(t *testing.T) {
 			t.Fatalf("reconcile %d: v1 forecast fields on the v2 path: %+v", i, d)
 		}
 	}
-	if st := f.r.scaleStates[f.req.NamespacedName.String()]; st.overestimateStreak != 0 || st.overrideActive {
+	if st := f.r.of(f.req.NamespacedName.String()).scale; st.overestimateStreak != 0 || st.overrideActive {
 		t.Fatalf("overestimate state on the v2 path: %+v", st)
 	}
 }
@@ -587,7 +617,7 @@ func TestV2KeepsHeadroomAndRestartSafeguards(t *testing.T) {
 		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "600") // R = 1
 		setReplicas(t, f.r, f.req, 6)
 		f.stub.set("eligible", 10) // P = 1
-		f.r.scaleStates = map[string]*scaleState{}
+		f.r.of(f.req.String()).scale = nil
 		if d := f.reconcile(t); d.AppliedReplicas != 6 || d.Action != "hold_stabilizing" {
 			t.Fatalf("a fresh Active state must not scale down at once: %+v", d)
 		}
@@ -608,8 +638,13 @@ func TestV2LeadIsFrozenAndNeedsABudget(t *testing.T) {
 	if d.ForecastStatus != "lead_insufficient" || f.stub.requests.Load() != before || f.pa(t).Status.Prediction.Lead != nil {
 		t.Fatalf("without a budget: %+v", d)
 	}
-	if c := f.cond(t, "PredictionReady"); c.Reason != "LeadInsufficient" || !strings.Contains(c.Message, "fallbackDelaySeconds") {
-		t.Fatalf("PredictionReady: %+v", c)
+	// The message names the engine too: an autoscaler that was written for the older one has no startup budget, and it became a
+	// statistical one with the CRD, without a word in it.
+	c := f.cond(t, "PredictionReady")
+	for _, want := range []string{"engine statistical, the default", "spec.behavior.startup.fallbackDelaySeconds", "spec.prediction.engine: legacyLstm"} {
+		if c.Reason != "LeadInsufficient" || !strings.Contains(c.Message, want) {
+			t.Fatalf("PredictionReady: %+v, want %q in it", c, want)
+		}
 	}
 	// A budget whose lead exceeds the horizon: no lead either.
 	big := int32(3500)
@@ -630,7 +665,7 @@ func TestV2LeadIsFrozenAndNeedsABudget(t *testing.T) {
 	}
 	serveCurrentReplicaSet(t, f)
 	f.reconcile(t)
-	tr := f.r.startupTrackers[f.req.NamespacedName.String()]
+	tr := f.r.of(f.req.NamespacedName.String()).startup
 	if tr.rsUID == "" {
 		t.Fatal("precondition: the current ReplicaSet is resolved")
 	}
@@ -860,7 +895,7 @@ func TestV2SchedulingIsAnchoredToTheDecisionOrigin(t *testing.T) {
 			f.stub.set("eligible", 100)
 			f.at(c.start)
 			f.stub.after = func() { f.at(c.start + c.took) }
-			delete(f.r.lastReconcileMap, f.req.NamespacedName.String())
+			f.r.of(f.req.NamespacedName.String()).lastReconcile = time.Time{}
 			res, err := f.r.Reconcile(context.Background(), f.req)
 			if err != nil {
 				t.Fatal(err)
@@ -1115,7 +1150,7 @@ func TestV2ReadinessLossAndDeadPodsKeepTheLeadAndTheEpoch(t *testing.T) {
 	serve(flap, evicted, terminating)
 	for i, at := range []int{301, 601, 901, 1201, 1501, 1801, 3301, 6901} {
 		if i == 3 {
-			f.r.startupTrackers = nil // an operator restart: only the pod objects say what the pods were
+			f.r.of(f.req.String()).startup = nil // an operator restart: only the pod objects say what the pods were
 		}
 		f.at(at)
 		before := f.stub.requests.Load()

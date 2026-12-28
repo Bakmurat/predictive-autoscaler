@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -34,7 +36,7 @@ func v2EnvFixture(t *testing.T, mode string) (*envFixture, *v2Stub, func()) {
 	capacity := resource.MustParse("10")
 	fallback := int32(120)
 	pa.Spec.Metrics.Requests = &autoscalerv1alpha1.RequestsMetric{Enabled: true, CapacityPerReplica: &capacity}
-	pa.Spec.Prediction.Engine = autoscalerv1alpha1.EngineStatistical
+	pa.Spec.Prediction.ForecastV2Settings = fiveMinuteSettings()
 	pa.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{Startup: &autoscalerv1alpha1.StartupBehavior{FallbackDelaySeconds: &fallback}}
 	if err := f.c.Update(ctx, &pa); err != nil {
 		t.Fatal(err)
@@ -94,9 +96,8 @@ func TestEnvtestV2ActiveWritesOnlyAVerifiedForecast(t *testing.T) {
 	}
 }
 
-// The CRD's rule on spec.prediction and the operator's resolver decide historyDays alike: engine statistical needs two
-// days (the calibration scale is fitted from residuals one day apart), the legacy engine keeps one. An absent engine
-// is the v1 path: admitted, and the v2 resolver is never consulted for it.
+// The CRD's rule on spec.prediction and the operator's resolver decide historyDays alike: engine statistical, also as the
+// default, needs two days (the calibration scale is fitted from residuals one day apart), the legacy engine keeps one.
 func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -104,12 +105,12 @@ func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 		name     string
 		pred     map[string]interface{}
 		admitted bool
-		v2Path   bool
 	}{
-		{"hist-statistical-1", map[string]interface{}{"engine": "statistical", "historyDays": int64(1)}, false, true},
-		{"hist-statistical-2", map[string]interface{}{"engine": "statistical", "historyDays": int64(2)}, true, true},
-		{"hist-legacy-1", map[string]interface{}{"engine": "legacyLstm", "sampleIntervalSeconds": int64(600), "historyDays": int64(1)}, true, true},
-		{"hist-no-engine-1", map[string]interface{}{"historyDays": int64(1)}, true, false},
+		{"hist-statistical-1", map[string]interface{}{"engine": "statistical", "historyDays": int64(1)}, false},
+		{"hist-statistical-2", map[string]interface{}{"engine": "statistical", "historyDays": int64(2)}, true},
+		{"hist-legacy-1", map[string]interface{}{"engine": "legacyLstm", "sampleIntervalSeconds": int64(600), "historyDays": int64(1)}, true},
+		{"hist-no-engine-1", map[string]interface{}{"historyDays": int64(1)}, false},
+		{"hist-no-engine-2", map[string]interface{}{"historyDays": int64(2)}, true},
 	} {
 		u := &unstructured.Unstructured{Object: map[string]interface{}{
 			"apiVersion": autoscalerv1alpha1.GroupVersion.String(), "kind": "PredictiveAutoscaler",
@@ -123,9 +124,6 @@ func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 		if err != nil && !strings.Contains(err.Error(), "historyDays must be at least 2 with engine statistical") {
 			t.Errorf("%s: the refusal does not name the rule: %v", c.name, err)
 		}
-		if !c.v2Path {
-			continue
-		}
 		raw, _ := json.Marshal(c.pred)
 		var spec autoscalerv1alpha1.PredictiveAutoscalerSpec
 		if jerr := json.Unmarshal(raw, &spec.Prediction); jerr != nil {
@@ -137,13 +135,15 @@ func TestEnvtestV2HistoryDaysAdmissionMatchesResolver(t *testing.T) {
 	}
 }
 
-// The CRD's rules on spec and the operator's own check agree on which settings let the central forecast's evidence grow.
-// Both intervals are 300 s when they are not set, so leaving one out is refused as well. The rules concern only an
-// autoscaler that sets centralForecast.
+// The CRD's rules on spec and the operator's own check agree on which settings let the central forecast's evidence grow. What
+// is left out has a default that fits: nothing of spec.prediction is needed. The rules concern only an autoscaler that sets
+// centralForecast.
 func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 	f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
+	// The interval may be one that nobody wrote: the CRD of earlier revisions stored 300 in every autoscaler with a prediction.
 	const engine, cadence = "behavior.centralForecast needs prediction.engine statistical",
-		"behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120"
+		"behavior.centralForecast needs prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120 " +
+			"(60 is the default of both, but an autoscaler from before CRD revision 11 has updateIntervalSeconds 300 stored: write 60)"
 	create := func(name string, prediction, behavior map[string]interface{}) (*unstructured.Unstructured, error) {
 		spec := map[string]interface{}{"targetDeployment": map[string]interface{}{"name": "web", "namespace": f.req.Namespace},
 			"minReplicas": int64(1), "maxReplicas": int64(3)}
@@ -176,13 +176,17 @@ func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 		"grid-60-update-120":  {statistical(60, 120), ""},
 		"grid-120-update-60":  {statistical(120, 60), ""},
 		"grid-120-update-120": {statistical(120, 120), ""},
-		"grid-default":        {statistical(0, 60), cadence},
+		"grid-default":        {statistical(0, 60), ""},
 		"grid-180":            {statistical(180, 60), cadence},
-		"update-default":      {statistical(60, 0), cadence},
+		"grid-300-no-engine":  {map[string]interface{}{"sampleIntervalSeconds": int64(300)}, cadence},
+		"update-default":      {statistical(60, 0), ""},
 		"update-121":          {statistical(60, 121), cadence},
-		"no-prediction":       {nil, engine},
-		"no-engine":           {map[string]interface{}{"sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, engine},
+		"update-300-alone":    {statistical(0, 300), cadence},
+		"no-prediction":       {nil, ""},
+		"empty-prediction":    {map[string]interface{}{}, ""},
+		"no-engine":           {map[string]interface{}{"sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, ""},
 		"legacy-engine":       {map[string]interface{}{"engine": "legacyLstm", "sampleIntervalSeconds": int64(60), "updateIntervalSeconds": int64(60)}, engine},
+		"legacy-engine-alone": {map[string]interface{}{"engine": "legacyLstm"}, engine},
 	} {
 		_, err := create(name, c.prediction, map[string]interface{}{"centralForecast": map[string]interface{}{"shortageCost": int64(120)}})
 		if (err == nil) != (c.refusal == "") || (err != nil && !strings.Contains(err.Error(), c.refusal)) {
@@ -210,8 +214,8 @@ func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 }
 
 // What the operator publishes about the central forecast is accepted by the API server and stored whole: what it saw while there
-// is no lead, and so no basis, the days after the clock stepped back over midnight, and the longest lists. It keys the days by date,
-// so a date in the list twice would cost the autoscaler its whole status.
+// is no lead, and so no basis, the days after the clock stepped back over midnight, when it has jumped, and the longest lists. It keys the
+// days by date, so a date in the list twice would cost the autoscaler its whole status.
 func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	f, _, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -272,7 +276,11 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		return st
 	}
 	if st := accepted("after the clock stepped back"); len(st.Days) != 3 || len(st.Live) != 2 || st.Live[1].MeasuredSeconds != 300 || st.VirtualReplicas != 2 ||
-		!st.InOutage || len(st.Outages) != 1 || !st.LastLook.Time.Equal(now) {
+		!st.InOutage || len(st.Outages) != 1 || st.ClockJumped != nil || !st.LastLook.Time.Equal(now) {
+		t.Fatalf("%+v", st)
+	}
+	step(-10, podCount{ready: 2, current: 2})
+	if st := accepted("after the clock has jumped"); st.ClockJumped == nil || !st.ClockJumped.Time.Equal(now) || len(st.Live) != 0 {
 		t.Fatalf("%+v", st)
 	}
 	for range 2 * centralMaxOutages { // an outage every five hours, after which some minutes are compared
@@ -296,6 +304,72 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	st.Days[2].Date = st.Days[3].Date
 	if err := update(st); err == nil {
 		t.Fatal("precondition: the API server must reject a date that is listed twice")
+	}
+}
+
+// Another process goes on from the starts that the API server has stored. So the CRD has all of a start, with the UID of its pod, which would be dropped
+// without a word otherwise, and it lets in as many as the operator keeps. A start without a UID, as an operator from before the UIDs writes it, is
+// let in as well: it must cost neither that operator its whole status, nor anybody a change of an autoscaler that has one stored.
+func TestEnvtestTheMeasuredStartsAreStored(t *testing.T) {
+	f, _, next := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
+	ctx := context.Background()
+	read := func() *autoscalerv1alpha1.PredictiveAutoscaler {
+		t.Helper()
+		var pa autoscalerv1alpha1.PredictiveAutoscaler
+		if err := f.c.Get(ctx, f.req.NamespacedName, &pa); err != nil {
+			t.Fatal(err)
+		}
+		return &pa
+	}
+	reconcileOnce(t, f.r, f.req)
+	for i := range startupMaxSamples + 1 { // ten of each second
+		f.r.of(f.req.String()).startup.samples[types.UID(fmt.Sprintf("0b7a9c1e-5d1f-4c7a-9f5e-%012d", i))] = startupSample{
+			created: f.r.now().Add(time.Duration(i/10-600) * time.Second), seconds: int64(10 + i)}
+	}
+	next()
+	reconcileOnce(t, f.r, f.req)
+	kept := f.r.observePods(ctx, f.req.String(), deploymentWorkload(f.deployment(t)), nil, f.r.now()).Starts
+	if got := read().Status.Prediction.Startup.Starts; len(got) != startupMaxSamples || got[0].UID == "" || !equality.Semantic.DeepEqual(got, kept) {
+		t.Fatalf("stored are\n%+v\nwant\n%+v", got, kept)
+	}
+	f.r.memories = nil // another process
+	next()
+	reconcileOnce(t, f.r, f.req)
+	if got := read().Status.Prediction.Startup.Starts; !equality.Semantic.DeepEqual(got, kept) {
+		t.Fatalf("after a restart\n%+v\nwant\n%+v", got, kept)
+	}
+
+	pa := read()
+	pa.Status.Prediction.Startup.Starts = append(kept, autoscalerv1alpha1.PodStart{UID: "one-more", CreatedAt: kept[0].CreatedAt, Seconds: 1})
+	if err := f.c.Status().Update(ctx, pa); err == nil {
+		t.Error("the CRD lets in more starts than the operator keeps")
+	}
+	pa = read()
+	for i := range pa.Status.Prediction.Startup.Starts {
+		pa.Status.Prediction.Startup.Starts[i].UID = ""
+	}
+	if err := f.c.Status().Update(ctx, pa); err != nil {
+		t.Fatalf("starts without a UID: %v", err)
+	}
+	if err := f.c.Patch(ctx, read(), client.RawPatch(types.MergePatchType, []byte(`{"spec":{"maxReplicas":11}}`))); err != nil {
+		t.Errorf("a patch of an autoscaler that has starts without a UID stored: %v", err)
+	}
+	whole := client.ApplyConfigurationFromUnstructured(&unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": autoscalerv1alpha1.GroupVersion.String(), "kind": "PredictiveAutoscaler",
+		"metadata": map[string]interface{}{"name": f.req.Name, "namespace": f.req.Namespace},
+		"spec": map[string]interface{}{"targetDeployment": map[string]interface{}{"name": "web", "namespace": f.req.Namespace},
+			"minReplicas": int64(1), "maxReplicas": int64(10)}}})
+	if err := f.c.Apply(ctx, whole, client.FieldOwner("ci"), client.ForceOwnership); err != nil {
+		t.Errorf("a server-side apply of an autoscaler that has starts without a UID stored: %v", err)
+	}
+	if got := read(); got.Spec.MaxReplicas != 10 || len(got.Status.Prediction.Startup.Starts) != startupMaxSamples {
+		t.Errorf("after both changes: maxReplicas %d, %+v", got.Spec.MaxReplicas, got.Status.Prediction.Startup)
+	}
+	f.r.memories = nil
+	next()
+	reconcileOnce(t, f.r, f.req)
+	if got := read().Status.Prediction.Startup.Starts; len(got) != 0 {
+		t.Errorf("another process goes on from starts without a UID: %+v", got)
 	}
 }
 
@@ -386,7 +460,7 @@ func TestEnvtestCentralHistoryIsStored(t *testing.T) {
 		reconcileOnce(t, f.r, f.req)
 		now = now.Add(time.Minute)
 	}
-	e := f.r.central[f.req.NamespacedName.String()]
+	e := f.r.of(f.req.NamespacedName.String()).central
 	if e == nil || e.report == nil {
 		t.Fatal("no replay")
 	}

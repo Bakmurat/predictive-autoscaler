@@ -122,14 +122,24 @@
         "replicas": {"type": "integer", "minimum": 1},
         "watchNamespaces": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$"}},
         "useCentralForecast": {"type": "boolean"},
+        "workers": {
+          "type": "integer",
+          "description": "How many autoscalers the operator decides at the same time; the forecasting service gets two places for requests for each (at least 8).",
+          "minimum": 1,
+          "maximum": 16
+        },
         "rbac": {
           "type": "object",
           "additionalProperties": false,
           "properties": {
             "scaleWrite": {"type": "boolean"},
+            "argoRollouts": {
+              "type": "boolean",
+              "description": "Whether an Argo Rollout may be a target: the operator and the forecasting service may read rollouts, and with scaleWrite the operator may write rollouts/scale."
+            },
             "scaleTargets": {
               "type": "array",
-              "description": "Deployment names the operator may write through deployments/scale (needs scaleWrite true); empty: every Deployment where the write role is bound.",
+              "description": "Names of the targets the operator may write through deployments/scale, and rollouts/scale with argoRollouts (needs scaleWrite true); empty: every one where the write role is bound.",
               "uniqueItems": true,
               "maxItems": 64,
               "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$", "minLength": 1, "maxLength": 253}
@@ -138,7 +148,7 @@
         },
         "writeAllowlist": {
           "type": "array",
-          "description": "Reviewed Deployments the operator may scale, each at one UID (a restriction, never a grant: with rbac.scaleWrite false nothing is written); empty: no restriction by UID.",
+          "description": "Reviewed targets the operator may scale, each at one UID (a restriction, never a grant: with rbac.scaleWrite false nothing is written); empty: no restriction by UID.",
           "maxItems": 64,
           "items": {
             "type": "object",
@@ -173,7 +183,7 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "engine": {"enum": ["legacyLstm", "statistical"], "description": "statistical: the TensorFlow-free forecaster (a preview, docs/predictive-scaling.md); no trainers."},
+        "engine": {"enum": ["legacyLstm", "statistical"], "description": "The forecasting service to install. statistical: no training (docs/predictive-scaling.md). legacyLstm: the older one, with a training per autoscaler (docs/legacy-engine.md)."},
         "statistical": {
           "type": "object",
           "additionalProperties": false,
@@ -182,6 +192,7 @@
             "persistence": {
               "type": "object",
               "additionalProperties": false,
+              "required": ["retain"],
               "properties": {
                 "existingClaim": {"type": "string"},
                 "storageClass": {"type": "string"},
@@ -190,7 +201,7 @@
               }
             },
             "stateQuota": {"type": "string", "pattern": "^[0-9]+(Mi|Gi)$"},
-            "maxAutoscalers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Autoscalers the statistical forecaster registers at once; one more is refused (503 AutoscalerLimitReached). Resources and stateQuota are sized for 8."},
+            "maxAutoscalers": {"type": "integer", "minimum": 1, "maximum": 64, "description": "Autoscalers the statistical forecaster registers at once; one more is refused (503 AutoscalerLimitReached). More than 20 need a larger stateQuota and persistence.size (docs/helm.md)."},
             "autoscalerIdleReleaseHours": {"type": "integer", "minimum": 0, "maximum": 8760, "description": "A registration without a request for this many hours is released (its journal evidence is kept); 0: never."},
             "labQualification": {
               "type": "object",
@@ -224,6 +235,7 @@
         "tls": {
           "type": "object",
           "additionalProperties": false,
+          "required": ["source"],
           "properties": {
             "source": {"enum": ["selfSigned", "certManager", "existingSecret"]},
             "existingSecret": {"type": "string"},
@@ -236,7 +248,7 @@
                 "renewBefore": {"type": "string"}
               }
             },
-            "selfSigned": {"type": "object", "additionalProperties": false, "properties": {"validityDays": {"type": "integer", "minimum": 1, "maximum": 3650}}},
+            "selfSigned": {"type": "object", "additionalProperties": false, "required": ["validityDays"], "properties": {"validityDays": {"type": "integer", "minimum": 1, "maximum": 3650}}},
             "extraDNSNames": {"type": "array", "items": {"type": "string", "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"}}
           }
         },
@@ -244,6 +256,7 @@
         "persistence": {
           "type": "object",
           "additionalProperties": false,
+          "required": ["retain"],
           "properties": {
             "existingClaim": {"type": "string"},
             "storageClass": {"type": "string"},
@@ -289,6 +302,7 @@
     "networkPolicy": {
       "type": "object",
       "additionalProperties": false,
+      "required": ["enabled"],
       "properties": {
         "enabled": {"type": "boolean"},
         "dns": {
@@ -325,7 +339,7 @@
           "prometheusRule": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}}},
           "vmRule": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}}},
           "labels": {"type": "object", "additionalProperties": {"type": "string"}},
-          "notReadyFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "telemetryFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "forecastFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "conflictFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "notScalingFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "scaleOutBlockedFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "atMaximumFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "absentFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "journalFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"},
+          "notReadyFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "telemetryFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "forecastFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "conflictFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "notScalingFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "scaleOutBlockedFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "atMaximumFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "absentFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "journalFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"}, "unansweredFor": {"type": "string", "pattern": "^[0-9]+(ms|s|m|h|d)$"},
           "modelStaleHours": {"type": "integer", "minimum": 1}, "decisionStaleMinutes": {"type": "integer", "minimum": 1}}}
       }
     },

@@ -49,7 +49,7 @@ func lastDecision(t *testing.T, path string) decisionRecord {
 
 func reconcileOnce(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request) ctrl.Result {
 	t.Helper()
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	res, err := r.Reconcile(context.Background(), req)
 	if err != nil {
 		t.Fatal(err)
@@ -124,7 +124,7 @@ func TestAStaleDecisionIsNotWrittenAndIsRetriedSoon(t *testing.T) {
 	if res.RequeueAfter != staleDecisionRetry {
 		t.Fatalf("requeue after %v, want %v", res.RequeueAfter, staleDecisionRetry)
 	}
-	if _, throttled := r.lastReconcileMap[req.NamespacedName.String()]; throttled {
+	if throttled := !r.of(req.NamespacedName.String()).lastReconcile.IsZero(); throttled {
 		t.Fatal("the retry must not be throttled to the reconcile interval")
 	}
 	if c := condition(t, r, req.NamespacedName, "ScalingActive"); c.Reason != "GuardAborted" || !strings.Contains(c.Message, "decided from 1, now 3") {
@@ -255,7 +255,7 @@ func TestAStalledScaleRequestEndsAtTheDeadline(t *testing.T) {
 	}
 }
 
-// So does the status write that follows a failed one: there is one for every retry, and one worker for all autoscalers.
+// So does the status write that follows a failed one: there is one for every retry, and there are only a few workers.
 func TestAStalledStatusWriteAfterAFailedOneEndsAtTheDeadline(t *testing.T) {
 	old := scaleWriteTimeout
 	scaleWriteTimeout = 50 * time.Millisecond
@@ -413,7 +413,7 @@ func TestAFailedScaleDownIsDecidedAgainWithinSeconds(t *testing.T) {
 		attempts int
 	}{{failedWriteRetry, "hold_cooldown", 10, 1}, {scaleDownCooldown, "scale_down", 8, 2}} {
 		f.now = f.now.Add(step.after)
-		delete(f.r.lastReconcileMap, f.req.NamespacedName.String())
+		f.r.of(f.req.NamespacedName.String()).lastReconcile = time.Time{}
 		if _, err := f.r.Reconcile(context.Background(), f.req); err != nil {
 			t.Fatal(err)
 		}

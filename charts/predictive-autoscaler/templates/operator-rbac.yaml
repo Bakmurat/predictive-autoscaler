@@ -56,9 +56,10 @@ subjects:
 # replica write itself (update on deployments/scale) is the separate <release>-operator-scale role further down, with
 # its own binding(s): deleting them removes this chart's grant of the replica write and leaves status and events
 # working. It does not remove a grant made outside this chart or recall a request the API server already authorized.
+# What an Argo Rollout as the target needs is granted with operator.rbac.argoRollouts only, in the scale and targets roles.
 {{- /*
-With operator.rbac.scaleTargets (Deployment names) the write verb is granted only on those names: for a subresource the
-resourceNames entry is the parent object's name, so the scale role's rule names the Deployments. The names apply in
+With operator.rbac.scaleTargets (names of targets) the write verb is granted only on those names: for a subresource the
+resourceNames entry is the parent object's name, so the scale role's rules name the Deployments and the Rollouts. The names apply in
 every namespace the role is bound in (each of operator.watchNamespaces, or every namespace when none is set). get stays
 in the write role, without names. RBAC binds the NAME, not the object: a Deployment recreated under an allowed name is authorized here.
 The operator refuses a replaced target only within the reconcile that read the old one (the fresh Scale read and the
@@ -79,6 +80,7 @@ skipped): Kubernetes' DNS-1123 subdomain, label by label, at most 253 characters
 {{- end }}
 {{- if ne (len $scaleTargets) (len ($scaleTargets | uniq)) }}{{ fail "operator.rbac.scaleTargets must list each Deployment name once" }}{{ end }}
 {{- if gt (len $scaleTargets) 64 }}{{ fail "operator.rbac.scaleTargets lists more than 64 names" }}{{ end }}
+{{- $argoRollouts := eq (toString .Values.operator.rbac.argoRollouts) "true" }}{{/* the string "false" is no permission either */}}
 {{- if and $scaleTargets (not .Values.operator.rbac.scaleWrite) }}
 {{- fail "operator.rbac.scaleTargets names Deployments the operator may scale, but operator.rbac.scaleWrite is false (no replica write at all): set scaleWrite true or empty scaleTargets" }}
 {{- end }}
@@ -99,7 +101,7 @@ rules:
     verbs: ["create", "patch"]
 {{- if .Values.operator.rbac.scaleWrite }}
 ---
-# The operator, the replica write: update on deployments/scale and nothing else, bound exactly like the write role
+# The operator, the replica write: update on the targets' /scale and nothing else, bound exactly like the write role
 # above. With operator.rbac.scaleWrite false (a shadow, Recommend-only install) neither this role nor its binding is
 # rendered: no replica write is authorized at all, and an autoscaler set to Active fails its write with Forbidden
 # instead of scaling. To withdraw this chart's grant without touching anything else, delete the binding(s) named
@@ -118,10 +120,19 @@ rules:
     resourceNames: {{ toJson $scaleTargets }}
     {{- end }}
     verbs: ["update"]
+  {{- if $argoRollouts }}
+  - apiGroups: ["argoproj.io"]
+    resources: ["rollouts/scale"]
+    {{- if $scaleTargets }}
+    resourceNames: {{ toJson $scaleTargets }}
+    {{- end }}
+    verbs: ["get", "update"]
+  {{- end }}
 {{- end }}
 ---
 # The operator, reads of the targets' own workload objects: the pods of a target's current ReplicaSet and the
-# ReplicaSets that resolve them (the startup-delay measurement and ScaleOutBlocked; uncached lists, so no watch). Bound
+# ReplicaSets that resolve them (the startup-delay measurement and ScaleOutBlocked; uncached lists, so no watch), and an
+# Argo Rollout that is a target (one read per decision; no list, no watch). Bound
 # like the writes: only where the operator scales. Pod objects carry their spec (environment values included), so this
 # read is not cluster-wide unless every namespace is watched.
 apiVersion: rbac.authorization.k8s.io/v1
@@ -136,6 +147,11 @@ rules:
   - apiGroups: ["apps"]
     resources: ["replicasets"]
     verbs: ["get", "list"]
+{{- if $argoRollouts }}
+  - apiGroups: ["argoproj.io"]
+    resources: ["rollouts"]
+    verbs: ["get"]
+{{- end }}
 {{- $watch := .Values.operator.watchNamespaces }}
 {{- range $role := (.Values.operator.rbac.scaleWrite | ternary (list "write" "scale" "targets") (list "write" "targets")) }}
 {{- if not $watch }}

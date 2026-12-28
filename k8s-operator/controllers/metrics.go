@@ -44,6 +44,16 @@ var (
 		[]string{"application", "namespace"},
 	)
 
+	// decisionRequestsTotal counts the requests that the wait allowances account (forecast_wait.go). It is about the operator, not
+	// about one autoscaler: whose request is not sent depends on the order of the queue.
+	decisionRequestsTotal = prometheus.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "predictive_autoscaler_decision_requests_total",
+			Help: "Requests of the operator for its decisions, by request (rate: from the metrics store; forecast and recorded_demand: from the forecasting service) and outcome: answered, failed, timeout, or not_sent because the time set aside for answers was used up",
+		},
+		[]string{"request", "outcome"},
+	)
+
 	overestimateOverridesTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "predictive_autoscaler_overestimate_overrides_total",
@@ -190,14 +200,20 @@ var targetMetrics = []interface{ DeletePartialMatch(prometheus.Labels) int }{pre
 	forecastIssuedTsGauge, forecastStepMinutesGauge, modelTrainedTsGauge, modelTrainingCutoffTsGauge, modelInfoGauge,
 	scaleEventsTotal, desiredReplicasGauge}
 
-// targetOfAutoscaler remembers every autoscaler's target ("namespace/autoscaler" -> types.NamespacedName): once the
+// targetOfAutoscaler remembers every autoscaler's target ("namespace/autoscaler" -> metricTarget): once the
 // autoscaler is gone, or has another target, nothing else says whose series targetMetrics still hold.
 var targetOfAutoscaler sync.Map
 
+// metricTarget is a target. The series carry its namespace and name only, so targets of two kinds with one name share them.
+type metricTarget struct {
+	types.NamespacedName
+	kind string
+}
+
 // recordTarget removes the targetMetrics series of the target the autoscaler had before, if it has another one now
 // (target "": the autoscaler is gone) and no other autoscaler publishes them too.
-func recordTarget(ns, name, target string) {
-	key, now := ns+"/"+name, types.NamespacedName{Namespace: ns, Name: target}
+func recordTarget(ns, name, kind, target string) {
+	key, now := ns+"/"+name, metricTarget{types.NamespacedName{Namespace: ns, Name: target}, kind}
 	before, had := targetOfAutoscaler.Swap(key, now)
 	if target == "" {
 		targetOfAutoscaler.Delete(key)
@@ -206,13 +222,14 @@ func recordTarget(ns, name, target string) {
 		return
 	}
 	shared := false
-	targetOfAutoscaler.Range(func(_, other any) bool {
-		shared = other == before
+	former := before.(metricTarget).NamespacedName
+	targetOfAutoscaler.Range(func(autoscaler, other any) bool {
+		shared = autoscaler != any(key) && other.(metricTarget).NamespacedName == former
 		return !shared
 	})
 	if !shared {
 		for _, m := range targetMetrics {
-			m.DeletePartialMatch(prometheus.Labels{"namespace": ns, "application": before.(types.NamespacedName).Name})
+			m.DeletePartialMatch(prometheus.Labels{"namespace": ns, "application": former.Name})
 		}
 	}
 }
@@ -252,7 +269,7 @@ func recordConditionMetrics(ns, name, mode string, forecasting bool, conds []met
 // forgetConditionMetrics removes every series of a deleted autoscaler: those that carry its name (conditions,
 // forecasting-enabled, the forecast v2 series and the stage series) and those of its target.
 func forgetConditionMetrics(ns, name string) {
-	recordTarget(ns, name, "")
+	recordTarget(ns, name, "", "")
 	conditionGauge.DeletePartialMatch(prometheus.Labels{"namespace": ns, "autoscaler": name})
 	forecastingEnabledGauge.DeleteLabelValues(ns, name)
 	forgetV2Metrics(ns, name)
@@ -262,6 +279,12 @@ func forgetConditionMetrics(ns, name string) {
 func init() {
 	metrics.Registry.MustRegister(forecastRpmGauge, forecastTargetTsGauge, forecastIssuedTsGauge, forecastStepMinutesGauge, modelTrainedTsGauge, modelTrainingCutoffTsGauge, modelInfoGauge, scaleEventsTotal, desiredReplicasGauge, conditionGauge, forecastingEnabledGauge)
 	metrics.Registry.MustRegister(predictiveExtraReplicasGauge, predictiveCappedGauge, predictionGateGauge)
+	metrics.Registry.MustRegister(decisionRequestsTotal)
+	for _, request := range []string{"rate", "forecast", "recorded_demand"} { // from the start, so that the first one counts as an increase
+		for _, outcome := range []string{"answered", "failed", "timeout", "not_sent"} {
+			decisionRequestsTotal.WithLabelValues(request, outcome)
+		}
+	}
 	metrics.Registry.MustRegister(
 		predictedReplicasGauge,
 		actualNeededReplicasGauge,

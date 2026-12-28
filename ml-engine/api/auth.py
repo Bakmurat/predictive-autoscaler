@@ -45,6 +45,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, FrozenSet, Optional
 
+from api.identity import api_server
 from data.bounded_http import BodyTooLarge, TransportFailure, bounded_request
 
 logger = logging.getLogger(__name__)
@@ -183,10 +184,7 @@ class TokenReviewer:
     def __init__(self, config: AuthConfig, host: Optional[str] = None, sa_dir: str = SA_DIR,
                  request: Callable = bounded_request, monotonic: Callable[[], float] = time.monotonic,
                  wall: Callable[[], float] = time.time, max_entries: int = 1024):
-        if host is None:
-            h, p = os.getenv("KUBERNETES_SERVICE_HOST"), os.getenv("KUBERNETES_SERVICE_PORT", "443")
-            host = f"https://{h}:{p}" if h else ""
-        self.config, self.host, self.sa_dir, self.request = config, host.rstrip("/"), sa_dir, request
+        self.config, self.host, self.sa_dir, self.request = config, (api_server() if host is None else host).rstrip("/"), sa_dir, request
         self.monotonic, self.wall, self.max_entries = monotonic, wall, max_entries
         self._cache: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()
         self._lock = threading.Lock()

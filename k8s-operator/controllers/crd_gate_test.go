@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
@@ -49,7 +50,10 @@ func TestCheckCRDRevision(t *testing.T) {
 			if tc.crd != nil {
 				b = b.WithObjects(tc.crd)
 			}
-			err := CheckCRDRevision(context.Background(), b.Build(), tc.required)
+			found, err := CheckCRDRevision(context.Background(), b.Build(), tc.required)
+			if want := map[string]int{"current": 1, "newer": 3, "older": 1}[tc.name]; found != want {
+				t.Errorf("revision %d, want %d", found, want)
+			}
 			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
 				t.Fatalf("err = %v, want %q", err, tc.wantErr)
 			}
@@ -59,9 +63,10 @@ func TestCheckCRDRevision(t *testing.T) {
 
 // The message is a command to copy. Where Helm installed the CRD, kubectl apply without --force-conflicts stops on a conflict
 // with the field manager "helm" and leaves the old revision; somebody who installed the released chart has no charts/ folder.
+// Whoever reads it is about to apply the CRD, and some revisions have something to do before that.
 func TestTheGateNamesACommandThatWorks(t *testing.T) {
 	for name, labels := range map[string]map[string]string{"older": {CRDRevisionLabel: "1"}, "without a label": nil} {
-		err := CheckCRDRevision(context.Background(), fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(crdObj(labels)).Build(), 2)
+		_, err := CheckCRDRevision(context.Background(), fake.NewClientBuilder().WithScheme(runtime.NewScheme()).WithObjects(crdObj(labels)).Build(), 2)
 		if err == nil {
 			t.Fatal(name, "passes the gate")
 		}
@@ -73,6 +78,9 @@ func TestTheGateNamesACommandThatWorks(t *testing.T) {
 		}
 		if strings.Count(err.Error(), "kubectl apply") != strings.Count(err.Error(), "--force-conflicts") {
 			t.Errorf("%s: a command without --force-conflicts: %v", name, err)
+		}
+		if before, _, _ := strings.Cut(err.Error(), "kubectl apply"); !strings.Contains(before, "docs/upgrading.md") {
+			t.Errorf("%s: the command comes before the page that says what to do first: %v", name, err)
 		}
 	}
 }
@@ -107,7 +115,9 @@ func TestWaitForCRDRevisionHoldsUnreadyUntilTheCRDIsCompatible(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
-	go func() { done <- WaitForCRDRevision(ctx, c, 2, addr, logr.Discard()) }()
+	var said []string
+	log := funcr.New(func(_, args string) { said = append(said, args) }, funcr.Options{})
+	go func() { done <- WaitForCRDRevision(ctx, c, 2, addr, log) }()
 
 	deadline := time.Now().Add(5 * time.Second)
 	var code int
@@ -145,6 +155,9 @@ func TestWaitForCRDRevisionHoldsUnreadyUntilTheCRDIsCompatible(t *testing.T) {
 		}
 	case <-time.After(10 * time.Second):
 		t.Fatal("the gate did not pass after the CRD was applied")
+	}
+	if last := said[len(said)-1]; !strings.Contains(last, `"found"=2 "required"=2`) {
+		t.Errorf("the log does not say which revision was found: %s", last)
 	}
 	ln, err := net.Listen("tcp", addr) // the manager can bind the probe address now
 	if err != nil {
@@ -186,7 +199,7 @@ func TestAnUnreachableAPIIsNamedAsSuch(t *testing.T) {
 			t.Fatal(name, err)
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-		err = CheckCRDRevision(ctx, c, 1)
+		_, err = CheckCRDRevision(ctx, c, 1)
 		cancel()
 		if err == nil || strings.Contains(err.Error(), "cannot be reached") != tc.want || strings.Contains(err.Error(), "kubeAPI.cidrs") != tc.want {
 			t.Errorf("%s: %v", name, err)

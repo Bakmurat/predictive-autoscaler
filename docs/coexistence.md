@@ -1,18 +1,20 @@
 # Coexistence with other autoscalers
 
-A Deployment's replica count must have exactly **one owner**. Kubernetes does not arbitrate between controllers: if two
-of them write `spec.replicas` (or the `/scale` subresource) for the same Deployment, each overwrites the other on its next
-sync and the workload flaps between their answers.
+The replica count of a Deployment or an Argo Rollout must have exactly **one owner**. Kubernetes does not arbitrate between
+controllers: if two of them write `spec.replicas` (or the `/scale` subresource) of the same one, each overwrites the other on
+its next sync and the workload flaps between their answers.
 
 ## What the operator does (this version)
 - **It refuses to share the replica count.** On every reconcile, and therefore before every write, the operator reads
-  straight from the API server (no cache) every other object that can own the target's replica count:
-  - a HorizontalPodAutoscaler whose `scaleTargetRef` is the Deployment, whatever its name (KEDA's generated HPA is
+  straight from the API server (no cache) every other object that can own the target's replica count. The target is one
+  object, by kind, API group and name: an HPA on a Deployment is no conflict for an autoscaler of the Rollout with the same
+  name, and the other way round.
+  - a HorizontalPodAutoscaler whose `scaleTargetRef` is the target, whatever its name (KEDA's generated HPA is
     `keda-hpa-<scaledobject>` unless the ScaledObject sets a custom name);
-  - a KEDA ScaledObject on the Deployment, unless it is paused with `autoscaling.keda.sh/paused: "true"`.
+  - a KEDA ScaledObject on the target, unless it is paused with `autoscaling.keda.sh/paused: "true"`.
     `autoscaling.keda.sh/paused-replicas` makes KEDA hold that count, so it is a writer; the directional pauses
     (`paused-scale-in`, `paused-scale-out`) are not a pause;
-  - another PredictiveAutoscaler in `Active` mode on the same Deployment (both refuse; neither wins);
+  - another PredictiveAutoscaler in `Active` mode on the same target (both refuse; neither wins);
   - any PredictiveAutoscaler of the legacy API group `autoscaler.example.com` (before v0.1.0) that targets the
     Deployment, in any namespace and whatever its spec says: the legacy operator has no Recommend mode and writes on
     every reconcile. The check runs only while the legacy CRD is installed, and is how the
@@ -42,18 +44,21 @@ sync and the workload flaps between their answers.
   only the VPA's recommendations. When the check could not complete, the condition is `Unknown` (reason `CheckFailed`)
   rather than `False`.
 - **Recommend mode** (the default) reports conflicts in the same conditions and writes nothing anyway. A
-  PredictiveAutoscaler in Recommend mode can therefore run next to an existing HPA or KEDA object, so you can compare the
-  two before a hand-over. The alert `PredictiveAutoscalerConflict` fires only for an autoscaler in `Active` mode. The
-  hand-over, step by step: [Coming from an HPA or KEDA](predictive-scaling.md#8-coming-from-an-hpa-or-keda).
-- **Last-moment guard:** immediately before a write, the operator re-reads the PredictiveAutoscaler and the Deployment
+  PredictiveAutoscaler in Recommend mode can therefore run next to an existing HPA or KEDA object: to compare the two
+  before a hand-over, or for good, as the source of one more metric for the HPA. The alert `PredictiveAutoscalerConflict`
+  fires only for an autoscaler in `Active` mode. Both ways, step by step:
+  [When you have an HPA or KEDA](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
+- **Last-moment guard:** immediately before a write, the operator re-reads the PredictiveAutoscaler and the target
   (uncached). It aborts the write if the PredictiveAutoscaler was deleted, re-created, edited (a new generation) or
   switched out of `Active`, if another operator process has decided for it meanwhile (noticed with
-  `behavior.centralForecast`), or if the Deployment was replaced. The abort is recorded in the decision ledger as
+  `behavior.centralForecast`), if the target was replaced, or if a Rollout
+  [takes no count any more](configuration.md#an-argo-rollout). The abort is recorded in the decision ledger as
   `action: guard_abort`, and a fresh reconcile follows within about 5 s. The status shows it as `ScalingActive=False` with
   reason `GuardAborted`, but not when the PredictiveAutoscaler itself has changed: then the API server refuses this
   status, too.
 - **Same namespace only:** `targetDeployment.namespace` must equal the PredictiveAutoscaler's namespace. Otherwise the
-  status shows `Ready=False` with reason `CrossNamespaceTarget`, and nothing is written.
+  status shows `Ready=False` with reason `CrossNamespaceTarget`, and nothing is written. A `scaleTargetRef` has no
+  namespace: it always means the autoscaler's own.
 - **Limits:**
   - The check is not atomic across objects. A scaler created between the check and the write is caught at the next
     reconcile, not before that write; if it has already changed the replica count, the write itself is refused (see
@@ -62,12 +67,12 @@ sync and the workload flaps between their answers.
     `updateIntervalSeconds`).
   - Writers of other kinds are not detected: a CI job, someone running `kubectl scale`, or a GitOps tool applying
     `replicas`.
-- **Writing:** the replica count is written only through the Deployment's `/scale` subresource; no other field is
+- **Writing:** the replica count is written only through the target's `/scale` subresource; no other field is
   touched. The operator reads a fresh Scale and writes only if its replica count is still the one the decision was
   computed from. The update carries the Scale's resourceVersion, so a change in between is rejected. In both cases
   nothing is written (`action: guard_abort`, `ScalingActive=False` with reason `GuardAborted`), the old decision is
   never retried, and a fresh reconcile, with all checks, follows within about 5 s.
-- **GitOps:** tools that own the Deployment manifest (Argo CD, Flux) will see drift on `spec.replicas`. Exclude that
+- **GitOps:** tools that own the target's manifest (Argo CD, Flux) will see drift on `spec.replicas`. Exclude that
   field from their comparison: for example, use Argo CD `ignoreDifferences` on `/spec/replicas`, or omit `replicas`
   from the managed manifest.
 - **Leader election** is on by default (`--leader-elect`, Lease `predictive-autoscaler.autoscaling.devkuban.com` in the operator's
@@ -89,7 +94,8 @@ Keep a KEDA ScaledObject for the same Deployment, **paused**, as a ready-made re
 3. **Hand-over to KEDA:** first stop the PredictiveAutoscaler from writing:
    - set `mode: Recommend` (or delete the CR);
    - wait one reconcile interval;
-   - check that `ScalingActive` shows `RecommendMode` and that the ledger shows no further writes.
+   - check that `ScalingActive` shows `RecommendMode` and that nothing is written any more: `status.lastScaleTime` stays, and
+     no new event `ScaledUp` or `ScaledDown` appears.
 
    Then remove the annotation and confirm that KEDA's HPA (`keda-hpa-<scaledobject>`) exists and is active. Had you
    skipped the first step, the operator would have refused to scale once KEDA became active (`ConflictDetected`). It

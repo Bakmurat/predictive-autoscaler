@@ -15,7 +15,7 @@
 #   hack/release-gate-kind.sh           build the operator image, create the cluster, run, delete the cluster
 #   KEEP=1 hack/release-gate-kind.sh    keep the cluster for inspection (never after a memory-floor stop)
 # CLUSTER (default pa-gate-<pid>): the run refuses a name that already exists and deletes only a cluster it created.
-# OPERATOR_IMAGE / FORECASTER_IMAGE skip the builds (the forecaster is not under test here; any build of it will do).
+# OPERATOR_IMAGE / FORECASTER_IMAGE skip the builds (the forecaster is not under test here; any image will do).
 # MIN_AVAILABLE_MIB (default 2000): a background monitor stops the run (and deletes the cluster) as soon as the host's
 #   available memory falls below it, from before the builds to the end (shared test hosts). Long commands (builds,
 #   cluster creation, image loads, helm, rollout waits) run supervised, so the stop interrupts them at once: their
@@ -277,7 +277,7 @@ for t in docker "$KIND" kubectl helm python3 pgrep timeout; do command -v "$t" >
 sup timeout --kill-after=10s 60 "$KIND" get clusters > "$WORK/clusters-before.txt" 2>/dev/null || { echo "gate: kind get clusters failed" >&2; exit 2; }
 if grep -qx -- "$CLUSTER" "$WORK/clusters-before.txt"; then echo "gate: a kind cluster named $CLUSTER already exists; refusing (it is not this run's)" >&2; exit 2; fi
 if [ -z "$OPERATOR_IMAGE" ]; then OPERATOR_IMAGE=pa-gate/operator:dev; sup docker build -q -t "$OPERATOR_IMAGE" "$ROOT/k8s-operator" >/dev/null; fi
-if [ -z "$FORECASTER_IMAGE" ]; then FORECASTER_IMAGE=pa-gate/ml-api:dev; sup docker build -q -t "$FORECASTER_IMAGE" "$ROOT/ml-engine" >/dev/null; fi
+if [ -z "$FORECASTER_IMAGE" ]; then FORECASTER_IMAGE=pa-gate/forecaster:dev; sup docker build -q -t "$FORECASTER_IMAGE" -f "$ROOT/ml-engine/Dockerfile.statistical" "$ROOT/ml-engine" >/dev/null; fi
 log "creating kind cluster $CLUSTER (kubeconfig $KCFG)"
 CREATED=1   # from here a partial creation is this run's too
 sup "$KIND" create cluster --name "$CLUSTER" --image "$NODE_IMAGE" --kubeconfig "$KCFG" --wait 120s >/dev/null
@@ -306,14 +306,11 @@ api_port="$(k get endpoints kubernetes -o jsonpath='{.subsets[0].ports[0].port}'
 cat > "$WORK/values.yaml" <<EOF
 images:
   operator: {repository: ${OPERATOR_IMAGE%:*}, tag: ${OPERATOR_IMAGE##*:}}
-  forecaster: {repository: ${FORECASTER_IMAGE%:*}, tag: ${FORECASTER_IMAGE##*:}}
+  statisticalForecaster: {repository: ${FORECASTER_IMAGE%:*}, tag: ${FORECASTER_IMAGE##*:}}
   pullPolicy: Never
 prometheus: {url: "http://vm.monitoring.svc:8428"}
 operator: {replicas: 2}
-forecaster: {resources: {requests: {cpu: 100m, memory: 256Mi}, limits: {memory: 2Gi}}, persistence: {size: 1Gi}}
-training:
-  targets: [{namespace: ns-a, name: web-pa, schedule: "0 0 1 1 *"}]
-  epochs: 1
+forecaster: {statistical: {resources: {requests: {cpu: 100m}}}}
 networkPolicy:   # the chart's required values, as in the smoke test (enforcement is not tested here)
   kubeAPI: {cidrs: ["$api_ep/32"], ports: [$api_port]}
   prometheus:

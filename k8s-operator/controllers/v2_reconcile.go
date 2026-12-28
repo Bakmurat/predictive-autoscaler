@@ -8,7 +8,6 @@ import (
 	"net/http"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
@@ -86,6 +85,7 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 	if out.SettingsErr == nil {
 		s := out.Settings
 		want.SettingsSHA256 = s.fingerprint()
+		want.DecisionIntervalSeconds = int32(v2DecisionInterval(reconcileInterval, s.SampleIntervalSeconds))
 		c := v2LeadDecisionInterval(reconcileInterval, s.SampleIntervalSeconds)
 		fallback := int64(-1)
 		if cfg.Fallback != nil {
@@ -106,8 +106,10 @@ func (r *PredictiveAutoscalerReconciler) prepareV2(ctx context.Context, a *autos
 		want.FrozenLeadSeconds = int32(frozen)
 		switch {
 		case !ok:
-			out.leadProblem = "no startup budget: set spec.behavior.startup.fallbackDelaySeconds until enough " +
-				fmt.Sprintf("starts are measured (%d completed starts of the current pod template)", startupMinSamples)
+			// Also what an autoscaler of the older engine shows that does not name it: nothing else would tell its owner.
+			out.leadProblem = fmt.Sprintf("engine statistical, the default, has to know how long a new pod takes until it is Ready: set "+
+				"spec.behavior.startup.fallbackDelaySeconds until enough starts are measured (%d completed starts of the current pod "+
+				"template); for the older engine set spec.prediction.engine: legacyLstm", startupMinSamples)
 		default:
 			// The larger of what startup, decision interval and allowance need and the configured minimum lead, on the
 			// grid. The startup budget d is published as measured or configured: the minimum never alters it.
@@ -167,17 +169,17 @@ func leadEqual(a, b *autoscalerv1alpha1.PredictionLead) bool {
 // runV2 asks for the forecast of the current grid origin (or reuses the verified answer for it) and records the
 // operator's verdict. Nothing here writes.
 func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler,
-	dep *appsv1.Deployment, out *v2Outcome, now time.Time) {
+	target *workload, out *v2Outcome, now time.Time) {
 	lead := out.published.Lead
 	ms := a.Status.MetricSource
 	if out.SettingsErr != nil || lead == nil || ms == nil {
-		delete(r.v2Cache, key)
+		r.of(key).v2 = nil
 		return
 	}
 	s := out.Settings
 	dt := s.SampleIntervalSeconds
 	b := v2Binding{AutoscalerNamespace: a.Namespace, AutoscalerName: a.Name, AutoscalerUID: string(a.UID),
-		Generation: a.Generation, TargetNamespace: dep.Namespace, TargetName: dep.Name, TargetUID: ms.TargetUID,
+		Generation: a.Generation, TargetNamespace: target.Namespace, TargetName: target.Name, TargetUID: ms.TargetUID,
 		QuerySHA: ms.SHA256, Settings: s, SettingsSHA: out.published.SettingsSHA256, Origin: now.Unix() / dt * dt,
 		Lead: *lead}
 	b.EvidenceKey = v2EvidenceKey(b.AutoscalerUID, b.TargetUID, b.QuerySHA, s, int64(lead.Seconds))
@@ -187,7 +189,7 @@ func (r *PredictiveAutoscalerReconciler) runV2(ctx context.Context, key string, 
 		var refused *forecastRefusedError
 		if stderrors.Is(out.Err, errV2Refused) || (stderrors.As(out.Err, &refused) &&
 			(refused.status == http.StatusUnauthorized || refused.status == http.StatusForbidden)) {
-			delete(r.v2Cache, key)
+			r.of(key).v2 = nil
 		}
 		return
 	}
@@ -266,6 +268,9 @@ func (out *v2Outcome) readiness(capacityOK bool, mode string) (bool, string, str
 		return false, "DataUnavailable", "no forecast"
 	case out.central != nil:
 		return out.central.readiness(mode)
+	case out.Response.TrustState != "Trusted": // nothing is wrong, and waiting changes nothing
+		return false, out.Verdict.Reason, "a forecast is published, and no decision uses it, because spec.behavior.centralForecast is not set (its upper bound: " +
+			out.Verdict.Detail + ")"
 	case !out.Verdict.Eligible:
 		return false, out.Verdict.Reason, out.Verdict.Detail
 	case mode != autoscalerv1alpha1.ModeActive:

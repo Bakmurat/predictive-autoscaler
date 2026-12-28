@@ -118,7 +118,7 @@ print(json.dumps({
     "images": {"operator": image(sys.argv[1]), "forecaster": image(sys.argv[2]), "pullPolicy": "Never"},
     "prometheus": {"url": "http://vm.monitoring.svc:8428"},
     "operator": {"watchNamespaces": ["pa-soak"], "replicas": int(sys.argv[5])},
-    "forecaster": {"resources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "3Gi"}},
+    "forecaster": {"engine": "legacyLstm", "resources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "3Gi"}},
                    "persistence": {"size": "2Gi"}},
     # serialized training: staggered schedules, 20 minutes apart
     "training": {"targets": [{"namespace": "pa-soak", "name": "active-pa", "schedule": "0 */6 * * *"},
@@ -152,7 +152,7 @@ spec:
       source:
         preset: prometheus
         query: 'sum(rate(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}",origin="soak"}[2m]))'
-  prediction: {enabled: true, updateIntervalSeconds: 60, horizonMinutes: 60, leadTimeMinutes: 15}
+  prediction: {engine: legacyLstm, horizonMinutes: 60, leadTimeMinutes: 15}
 EOF
 done
 k -n pa-soak get pa,deploy

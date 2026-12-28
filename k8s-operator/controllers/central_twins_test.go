@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"math/rand"
 	"os"
 	"reflect"
@@ -42,10 +43,10 @@ func table(a, b *centralEvidence) (text string) {
 	return text
 }
 
-// ruledReplayed is an evidence without the operator's own comparison: what is left comes from the recording and from the outages.
+// ruledReplayed is an evidence without the operator's own comparison, and whose clock has not jumped: what is left comes from the recording and the outages.
 func ruledReplayed(e *centralEvidence) *centralEvidence {
 	c := *e
-	c.live = nil
+	c.live, c.jumped = nil, time.Time{}
 	return &c
 }
 
@@ -180,7 +181,7 @@ func TestHoursThatTheOperatorMissesDecideNothing(t *testing.T) {
 				seen["a wrong clock"]++
 			}
 			if forgets[i] {
-				other.r.central, other.a.Status.CentralForecast = nil, nil
+				other.r.of("shop/web").central, other.a.Status.CentralForecast = nil, nil
 				seen["everything forgotten"]++
 			}
 			one.minute(i)
@@ -265,8 +266,8 @@ func TestAnOutageCanOnlyKeepTheForecastOut(t *testing.T) {
 	}
 }
 
-// Section 5 of docs/predictive-scaling.md prints the days with one command, yesterday as the operator saw it itself with the same one for "live", and
-// says in words how to add them up. Whoever does that when the replay of today is there finds what the operator decides, whatever happened to these
+// Section 5 of docs/predictive-scaling.md prints the days with one command, yesterday and today as the operator saw them itself with the same one for
+// "live", and says in words how to add them up. Whoever does that when the replay of today is there finds what the operator decides, whatever happened to these
 // days, and at every price: nothing else of the status is needed.
 func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 	calculates(t)
@@ -298,10 +299,10 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 		return lines
 	}
 	seen := map[string]int{}
-	sum := func(days, live [][]string, yesterday string, price float64) string {
+	sum := func(days, live [][]string, yesterday, today string, price float64) string {
 		n := func(m []string, i int) float64 { v, _ := strconv.ParseFloat(m[i], 64); return v }
 		tooMuch := func(m []string) bool { return n(m, 3)-price*n(m, 2) > n(m, 6)/100 }
-		saved, extra, evidence, known, much, itself := 0.0, 0.0, 0, false, false, false
+		saved, extra, evidence, known, much, itself, soFar, pods := 0.0, 0.0, 0, false, false, false, 0.0, 0.0
 		for _, m := range days {
 			counts, lost := n(m, 4) >= 77760 && n(m, 5) >= 43200, n(m, 3) > price*n(m, 2)
 			if counts {
@@ -314,11 +315,14 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 				seen["a loss on a day that does not count otherwise"]++
 			}
 			if m[1] == yesterday {
-				known, much = n(m, 4) >= 77760, tooMuch(m)
+				known, much, pods = n(m, 4) >= 77760, tooMuch(m), n(m, 6)
 			}
 		}
 		for _, m := range live {
 			itself = itself || m[1] == yesterday && n(m, 4) >= 77760 && tooMuch(m)
+			if m[1] == today {
+				soFar = n(m, 3) - price*n(m, 2)
+			}
 		}
 		switch {
 		case evidence < 3 || !known:
@@ -327,6 +331,9 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 			return "NoNetBenefit"
 		case itself:
 			seen["only what the operator saw itself keeps the forecast out"]++
+			return "NoNetBenefit"
+		case 100*soFar > 5*pods:
+			seen["only what today has cost keeps the forecast out"]++
 			return "NoNetBenefit"
 		}
 		return "NetBenefit"
@@ -339,14 +346,15 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 			if v.minute(i); w.away[i] || i%120 != 30 || !v.replayedToday() {
 				continue
 			}
-			yesterday, own := utcDate(v.now.AddDate(0, 0, -1)), *v.evidence()
+			yesterday, today, own, much := utcDate(v.now.AddDate(0, 0, -1)), utcDate(v.now), *v.evidence(), *v.evidence()
 			own.live = []centralDay{{yesterday, centralRecord{extra: 4321, measured: 77760, forecast: 77760, replicaTime: 432000}}} // just more than 1 %
-			for _, e := range []*centralEvidence{v.evidence(), &own} {
+			much.live = []centralDay{{today, centralRecord{extra: math.Floor(recordOf(much.days, yesterday).replicaTime/20) + float64(i/120%2), measured: 3600}}}
+			for _, e := range []*centralEvidence{v.evidence(), &own, &much} {
 				st := e.status(false, "", "")
 				days, live := print(st, "days"), print(st, "live")
 				for _, price := range ruledPrices(v.now, ruledReplayed(e)) {
 					_, want, _ := e.verdict(v.now, price)
-					if got := sum(days, live, yesterday, float64(price)); got != want {
+					if got := sum(days, live, yesterday, today, float64(price)); got != want {
 						t.Fatalf("seed %d at %s, price %d: by the guide %s, the operator says %s: %+v, live %+v", seed, v.now, price, got, want, e.days, e.live)
 					}
 					seen[want]++
@@ -355,35 +363,45 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 		}
 	}
 	ruledHappened(t, worlds, seen, map[string]int{"NetBenefit": 1000, "NoNetBenefit": 1000, "EvidenceCollecting": 100,
-		"a loss on a day that does not count otherwise": 1000, "only what the operator saw itself keeps the forecast out": 1000})
+		"a loss on a day that does not count otherwise": 1000, "only what the operator saw itself keeps the forecast out": 1000,
+		"only what today has cost keeps the forecast out": 1000})
 }
 
 // What the operator keeps under an autoscaler's name has to know whose it is, for another object may have that name by now. A map that is
 // not listed here needs an answer to that question first: the evidence for the central forecast had none.
 func TestWhatIsKeptUnderANameKnowsWhoseItIs(t *testing.T) {
 	kept := map[string]string{
-		"central":           "begins again for another autoscaler (evidenceOf)",
-		"scaleStates":       "begins again for another autoscaler or target",
-		"predictionCache":   "is bound to the autoscaler, the target and the signal (forecastBinding)",
-		"v2Cache":           "is bound to the request, which names the autoscaler and the target (v2Binding.key)",
-		"startupTrackers":   "is about the target's pods, whoever scales it, and begins again for another target",
-		"lastReconcileMap":  "only spaces reconciles",
-		"v2LastOrigin":      "only spaces reconciles",
-		"writeRetryAt":      "only spaces reconciles",
-		"limitedEventAt":    "only spaces events",
-		"forecastWait.keys": "only spaces requests",
-		"metricsWait.keys":  "only spaces requests",
-		"historyWait.keys":  "only spaces requests",
+		"memories":                "see its fields",
+		"memories.central":        "begins again for another autoscaler (evidenceOf)",
+		"memories.scale":          "begins again for another autoscaler or target",
+		"memories.prediction":     "is bound to the autoscaler, the target and the signal (forecastBinding)",
+		"memories.v2":             "is bound to the request, which names the autoscaler and the target (v2Binding.key)",
+		"memories.startup":        "is about the pods of one ReplicaSet, whoever scales it, and begins again for another one",
+		"memories.lastReconcile":  "only spaces reconciles",
+		"memories.v2LastOrigin":   "only spaces reconciles",
+		"memories.retryAt":        "only spaces reconciles",
+		"memories.askAgain":       "is asked only to hear whether the store answers",
+		"memories.usualAt":        "only spaces reconciles",
+		"memories.limitedEventAt": "only spaces events",
+		"forecastWait.keys":       "only spaces requests",
+		"metricsWait.keys":        "only spaces requests",
+		"historyWait.keys":        "only spaces requests",
+		"busy.since":              "is there only while a reconcile for the name runs, and never two of them run",
 	}
 	var walk func(prefix string, typ reflect.Type)
 	walk = func(prefix string, typ reflect.Type) {
 		for i := 0; i < typ.NumField(); i++ {
 			f := typ.Field(i)
 			switch name := prefix + f.Name; {
-			case f.Type.Kind() == reflect.Map && kept[name] == "":
+			case (f.Type.Kind() == reflect.Map || typ == reflect.TypeFor[memory]()) && kept[name] == "":
 				t.Errorf("%s: what does it do when another object has the name?", name)
+			case typ == reflect.TypeFor[memory]():
+				delete(kept, name)
 			case f.Type.Kind() == reflect.Map:
 				delete(kept, name)
+				if f.Type.Elem() == reflect.TypeFor[*memory]() {
+					walk(name+".", reflect.TypeFor[memory]())
+				}
 			case f.Type.Kind() == reflect.Struct && f.Type.PkgPath() == typ.PkgPath():
 				walk(name+".", f.Type)
 			}
@@ -400,7 +418,7 @@ func TestWhatIsKeptUnderANameKnowsWhoseItIs(t *testing.T) {
 // And what is published is there again after a restart: another process publishes the same.
 func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 	published := map[reflect.Type][]string{
-		reflect.TypeFor[centralEvidence](): {"basis", "report", "days", "live", "outages", "fleets", "last", "served", "outage"},
+		reflect.TypeFor[centralEvidence](): {"basis", "report", "days", "live", "outages", "jumped", "fleets", "last", "served", "outage"},
 		reflect.TypeFor[centralDay]():      {"date", "centralRecord"},
 		reflect.TypeFor[centralRecord]():   {"saved", "extra", "measured", "forecast", "replicaTime"},
 		reflect.TypeFor[shadowPair]():      {"without", "with"},
@@ -413,10 +431,11 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 		"centralEvidence.retry":   "so it may after a failure",
 		"centralEvidence.note":    "the next decision says what is due then",
 		"centralEvidence.process": "another process is another one: the status names the one that has published it",
-		"centralEvidence.clock":   "after a restart the pods start anew as they do on a clock that was set",
+		"centralEvidence.clock":   "after a restart the pods start anew as they do on a clock that was set, and one far behind the last look has jumped",
 		"centralEvidence.decided": "the time over a restart is not compared",
 		"centralRecord.shortage":  "it is the report's",
 		"shadowPair.hadForecast":  "the time over a restart is not compared",
+		"shadowPair.leave":        "it is the report's: live the target itself is there",
 		"shadowPair.measured":     "nobody knows which pods of the two were starting, as after a long time without a rate",
 		"shadowFleet.ready":       "all pods are, but for those that the fleet with the forecast has more: they start anew",
 		"shadowFleet.starting":    "the same",
@@ -441,6 +460,7 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 		ShortageCost: 7, StartupDelaySeconds: 90, Summary: "s"}, last: at(1), served: 5, outage: true,
 		fleets:  shadowPair{without: newShadowFleet(now, 3), with: newShadowFleet(now, 4)},
 		outages: timeSpans{{at(-200), at(-190)}, {at(-20), at(1)}},
+		jumped:  at(700),
 		days:    []centralDay{{"2026-12-24", centralRecord{saved: -1, extra: 2, measured: 3, forecast: 4, replicaTime: 5}}},
 		live:    []centralDay{{date: "2026-12-25", centralRecord: centralRecord{saved: 11.5, extra: -12.5, measured: 13, forecast: 14, replicaTime: 15.5}}}}
 	first := e.status(true, "NetBenefit", "why")

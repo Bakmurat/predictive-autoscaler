@@ -158,7 +158,7 @@ def test_the_answering_cluster_must_be_the_recorded_one():
 
 # --- all three identities against the chart's RENDERED roles (a small RBAC evaluator answers can-i) ----------------------
 
-def rendered_rbac():
+def rendered_rbac(engine="statistical"):
     import shutil
     import subprocess
     import os
@@ -168,7 +168,7 @@ def rendered_rbac():
     chart = os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "charts", "predictive-autoscaler")
     out = subprocess.run(["helm", "template", "pa-eval", chart, "-n", SA_NS, "--set", "operator.rbac.scaleWrite=false",
                           "--set", "operator.watchNamespaces={demo}", "--set", "prometheus.url=http://vm.invalid:8481",
-                          "--set", "networkPolicy.enabled=false"],
+                          "--set", "networkPolicy.enabled=false", "--set", f"forecaster.engine={engine}"],
                          capture_output=True, text=True, check=True).stdout
     docs = [d for d in yaml.safe_load_all(out) if d and d.get("kind") in
             ("ClusterRole", "Role", "ClusterRoleBinding", "RoleBinding")]
@@ -217,7 +217,7 @@ def authorizer(docs, sa):
 
 @pytest.mark.parametrize("role", P.ROLES)
 def test_each_identity_passes_against_its_rendered_roles(role):
-    docs = rendered_rbac()
+    docs = rendered_rbac("legacyLstm" if role == "trainer" else "statistical")          # only the older engine has a trainer
     sa = f"pa-eval-predictive-autoscaler-{role}"
     v = P.verdict(P.collect(authorizer(docs, sa), SA_NS, sa, NS, T, role), SA_NS, sa, T, "cluster-uid-1")
     assert v["verdict"] == "pass", (role, v["refused"], v["unproven"])

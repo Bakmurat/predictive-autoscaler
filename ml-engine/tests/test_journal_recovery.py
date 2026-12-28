@@ -14,7 +14,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from forecasting.clock import ManualClock  # noqa: E402
-from forecasting.store import ForecastStore, StoreCorrupt, StoreFull, StoreUnavailable  # noqa: E402
+from forecasting.store import CORRECTIONS_KEPT, ForecastStore, StoreCorrupt, StoreFull, StoreUnavailable  # noqa: E402
 from tests.test_forecast_store import DT, EK, MODELS, SRC, T0, bundle, key  # noqa: E402
 
 DAY = 86400
@@ -173,7 +173,7 @@ def test_a_tampered_record_keeps_the_journal_failed_across_reopen(tmp_path):
     with pytest.raises(StoreCorrupt):
         s.get_issuance(key())
     for _ in range(3):
-        with pytest.raises(StoreCorrupt):                          # quick_check passes; the record checksums do not
+        with pytest.raises(StoreCorrupt):                          # SQLite's check passes; the record checksums do not
             s.reopen()
         assert not s.healthy and "checksum" in s.problem
     with pytest.raises(StoreUnavailable):
@@ -494,6 +494,37 @@ def test_a_recovered_service_continues_exactly_like_a_restarted_one(tmp_path):
     ek = c.response_from_wire(got[-1]).calibration_epoch
     assert svc.store.latest_checkpoint(ek).state == restarted.store.latest_checkpoint(ek).state
     assert c.response_from_wire(got[-1]).calibration_windows >= 12         # 60 origins of evidence: kept, not rebuilt
+
+
+def test_after_a_recovery_the_whole_history_is_compared_with_the_journal(tmp_path):
+    """The journal that is opened again can lack what the one before had taken: a volume that lost its last writes. What was
+    noted as a correction before is not noted again."""
+    import shutil
+    changed, journal = {}, tmp_path / "journal.sqlite"
+    svc, clock = S.make(tmp_path, backend=S.Backend(value=lambda ts: changed.get(ts, S.rps(ts))), store_id="journal-1")
+    S.run(svc, clock, 12)
+    series, point = S.observed(svc), S.T0 + 9 * S.DT
+    changed[point] = 77.0
+    S.ask(svc, clock, S.T0 + 12 * S.DT)
+    noted = svc.store.corrections(series)
+    assert [(ts, v) for ts, v, _ in noted] == [(point, 77.0)]
+    svc.store._db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    shutil.copy(journal, tmp_path / "earlier")
+    S.run(svc, clock, 3, start=S.T0 + 13 * S.DT)
+    taken = svc.store.observations(series, 0, 10 ** 11)
+    repair = broken(svc)
+    unavailable(svc, clock, S.T0 + 16 * S.DT)
+    repair()
+    os.replace(tmp_path / "earlier", journal)
+    for name in ("journal.sqlite-wal", "journal.sqlite-shm"):
+        (tmp_path / name).unlink(missing_ok=True)
+    assert tick(svc, clock, 5) == 1 and svc.ready()
+    assert len(svc.store.observations(series, 0, 10 ** 11)) == len(taken) - 3
+    asked, corrections = [], svc.store.corrections                       # a table that can be long, and has no index for this
+    svc.store.corrections = lambda series, newest: (asked.append(newest), corrections(series, newest))[1]
+    S.ask(svc, clock, S.T0 + 16 * S.DT)
+    assert svc.store.observations(series, 0, 10 ** 11)[:len(taken)] == taken       # with the receipts that they had
+    assert corrections(series) == noted and asked == [CORRECTIONS_KEPT]
 
 
 def test_a_volume_that_stays_broken_is_a_visible_permanent_failure_without_a_hot_loop(tmp_path):

@@ -21,10 +21,10 @@ no error quotes the answer (data.metrics_store says why): a sample is named by i
 RollingHistory gives the same grid without reading it again for every request: two requests one grid step apart differ
 by one point. It keeps what it read, per UTC day, and no query of it asks for more than a day of points. It asks for:
   - each day it does not have, in one query, the newest first. A first read that runs into its deadline keeps the days
-    it got and the next request goes on with the rest. Until all are there the history is unavailable, and the error
-    says how many are. A day without a series is an answer: that day is there, and empty. A request that got not one
+    it got and the next one goes on with the rest. Until all are there the history is unavailable, and the error
+    says how many are. A day without a series is an answer: that day is there, and empty. A read that got not one
     day is not repeated for REST_FACTOR times as long as it took, or as the deadline when the store refused it: a query
-    that never works must not keep the store busy;
+    that never works must not keep the store busy. No request of the service does this itself (FirstReads);
   - the tail, in one query per new watermark (two after a pause of almost a day). It begins a little before the newest
     point asked for so far, because a sample can come later than the settlement time. The caller says for how long that
     still matters to it (overlap_s): for the service, as long as the sample counts as the truth of an issued window
@@ -42,8 +42,11 @@ later request journals.
 
 from __future__ import annotations
 
+import concurrent.futures
 import hashlib
+import itertools
 import json
+import logging
 import math
 import sys
 import threading
@@ -61,6 +64,7 @@ from data.history import HistoryRefused, HistoryUnavailable
 from data.metrics_store import status_problem, store_get
 from forecasting.contracts import ALLOWED_INTERVALS, MAX_HISTORY_DAYS
 
+logger = logging.getLogger("forecasting.history")
 DEFAULT_SETTLEMENT_S = 120
 DEADLINE_S = 20.0                 # the whole read, every chunk included
 MAX_CHUNK_BYTES = 8 << 20
@@ -118,10 +122,11 @@ class RpsGrid:
     read_completed_ms: int
     response_sha256: str                        # over the chunk bodies, in order
     chunks: int                                 # queries of this read
+    beginning: int = 0                          # RollingHistory: of which one this is. With another one every point was received anew
 
     @property
-    def timestamps(self) -> Tuple[int, ...]:
-        return tuple(self.start + i * self.interval_seconds for i in range(len(self.values)))
+    def timestamps(self) -> range:
+        return range(self.start, self.start + len(self.values) * self.interval_seconds, self.interval_seconds)
 
     @property
     def observed_count(self) -> int:
@@ -303,6 +308,8 @@ class RollingHistory:
     """One signal's history on one grid, kept between requests (module docstring). One request at a time asks the
     store; the others for the same history wait for it and find what it got."""
 
+    _beginnings = itertools.count(1)                    # each one that begins with nothing gets the next number
+
     def __init__(self, base_url: str, signal: ResolvedSignal, *, interval_s: int, history_seconds: int,
                  settlement_s: int, fetch: Fetch):
         _check(signal, interval_s, history_seconds, settlement_s)
@@ -312,6 +319,7 @@ class RollingHistory:
         self._days: Dict[int, _Day] = {}                # the day's first grid time -> what is kept of it
         self._newest: Optional[int] = None              # the newest grid time asked for; None: nothing is kept
         self._latest_s = 0.0                            # the latest wall time of a request
+        self._beginning = next(self._beginnings)
         self._load_from_s = 0.0                         # no first read before this wall time (the last one got no day)
         self._again: Optional[Tuple[int, int]] = None   # what repeat() asks for: the first and last time of a day
         self._digest = hashlib.sha256()
@@ -332,6 +340,24 @@ class RollingHistory:
         far = f"the history is being loaded from the metrics store: {self._total - missing} of {self._total} days so far"
         return HistoryUnavailable(far) if problem is None else type(problem)(f"{problem}; {far}")
 
+    def there(self, now) -> bool:
+        """Whether every day that a read at `now` needs is kept, so that it asks for the tail only."""
+        now_s, newest = _epoch_s(now), self._newest
+        end = watermark(now_s, self.interval_s, self.settlement_s)
+        if newest is None or self._starts_again(now_s, end):
+            return False
+        return not self._not_kept(end - self.history_seconds + self.interval_s, newest)
+
+    def _starts_again(self, now_s: float, end: int) -> bool:
+        """After a clock step nothing kept can be dated; after a pause of more than a day every kept day is due for its
+        repeat. Either way the history starts again."""
+        return now_s < self._latest_s - CLOCK_STEP_S or (self._newest is not None and end - self._newest > DAY)
+
+    def _not_kept(self, start: int, newest: int) -> List[int]:
+        """The days of start..newest that are not kept from their first point of it on, the newest first."""
+        days = range(newest // DAY * DAY, start // DAY * DAY - 1, -DAY)
+        return [d for d, kept in ((d, self._days.get(d)) for d in days) if kept is None or kept.since > max(d, start)]
+
     def read(self, *, now, overlap_s: int, deadline_s: float = DEADLINE_S,
              monotonic: Callable[[], float] = time.monotonic,
              receipt_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000) -> RpsGrid:
@@ -347,12 +373,14 @@ class RollingHistory:
             first = start // DAY * DAY
             days = [self._days[d] for d in range(first, end + 1, DAY)]
             window = slice((start - first) // dt, (end - first) // dt + 1)
-            values = np.concatenate([d.values for d in days])[window].tolist()
-            received = np.concatenate([d.received for d in days])[window].tolist()
+            values = np.concatenate([d.values for d in days])[window]
+            missing = np.flatnonzero(np.isnan(values)).tolist()
+            values, received = values.tolist(), np.concatenate([d.received for d in days])[window].tolist()
+            for i in missing:
+                values[i] = received[i] = None
             return RpsGrid(query_sha256=self.signal.sha256, interval_seconds=dt, start=start, end=end,
-                           values=tuple(None if v != v else v for v in values),
-                           received_at_ms=tuple(None if v != v else at for v, at in zip(values, received)),
-                           read_completed_ms=receipt_ms(), response_sha256=self._digest.hexdigest(), chunks=queries)
+                           values=tuple(values), received_at_ms=tuple(received), read_completed_ms=receipt_ms(), response_sha256=self._digest.hexdigest(), chunks=queries,
+                           beginning=self._beginning)
         finally:
             self._lock.release()
 
@@ -360,6 +388,8 @@ class RollingHistory:
                receipt_ms: Callable[[], int] = lambda: time.time_ns() // 1_000_000) -> None:
         """Read the day again that the last request found due, if there is one. Requests go on meanwhile: what is asked
         for here ends before their tails begin. An error names the day, and leaves it as it is."""
+        if self._again is None:                     # nothing is due, or a first read holds the lock
+            return
         with self._lock:
             again, self._again = self._again, None
             if again is None:
@@ -385,11 +415,9 @@ class RollingHistory:
     def _update(self, ask, start: int, end: int, now_s: float, overlap: int, monotonic: Callable[[], float]) -> int:
         """Ask for what start..end needs (module docstring); the number of queries."""
         first, self._again = start // DAY * DAY, None
-        if now_s < self._latest_s - CLOCK_STEP_S or (self._newest is not None and end - self._newest > DAY):
-            # After a clock step nothing kept can be dated; after a pause of more than a day every kept day is due for
-            # its repeat. Either way the history starts again.
+        if self._starts_again(now_s, end):
             self._days.clear()
-            self._newest, self._latest_s, self._load_from_s = None, now_s, 0.0
+            self._newest, self._latest_s, self._load_from_s, self._beginning = None, now_s, 0.0, next(self._beginnings)
         self._latest_s = max(self._latest_s, now_s)
         for day in [d for d in self._days if d < first]:
             del self._days[day]
@@ -406,9 +434,8 @@ class RollingHistory:
 
     def _load(self, ask, start: int, newest: int, now_s: float, monotonic: Callable[[], float]) -> int:
         """Ask for the days of start..newest that are not kept; the number of queries."""
-        days = range(newest // DAY * DAY, start // DAY * DAY - 1, -DAY)
-        missing = [d for d in days if d not in self._days or self._days[d].since > max(d, start)]
-        self._total, self._missing, began = len(days), len(missing), monotonic()
+        missing = self._not_kept(start, newest)
+        self._total, self._missing, began = (newest // DAY - start // DAY) + 1, len(missing), monotonic()
         if missing and now_s < self._load_from_s:
             raise self.loading()
         try:
@@ -457,3 +484,74 @@ class RollingHistory:
             if now_s - day.asked_s >= (REPEAT_S if there.all() else GAP_REPEAT_S):
                 due.append((day.asked_s, -d, lo, hi))
         return min(due)[2:] if due else None
+
+
+class FirstReads:
+    """Reads histories that are not there yet: AT_ONCE of them at the same time, in the order in which they were asked for.
+    No request does that itself. A first read takes seconds, and longer with a slow store; a request that did it would
+    hold its place meanwhile, and those whose history is there would find none. What a request asked for is read whether or
+    not anybody asks again, unless its autoscaler goes (drop)."""
+
+    AT_ONCE = 4                     # queries at the same time: as many as when requests did it, in their four places
+    ANSWER_SECONDS = 0.5            # a request waits this long for a read that has begun or begins now; no longer for others
+
+    def __init__(self):
+        self._pool = concurrent.futures.ThreadPoolExecutor(self.AT_ONCE, thread_name_prefix="first-read")
+        self._lock, self._closed = threading.Lock(), False
+        self._jobs: Dict[RollingHistory, concurrent.futures.Future] = {}       # in the order in which they were asked for
+
+    def wait_for(self, history: RollingHistory, **read) -> None:
+        """Return when the history is there. Otherwise it is read from now on, if it is not already, and the error says how far
+        that is, or why it stopped. `read` are the arguments of RollingHistory.read."""
+        if history.there(read["now"]):
+            return
+        with self._lock:
+            if self._closed:
+                raise HistoryUnavailable("the service is stopping")
+            job = self._jobs.get(history)
+            if job is None:
+                job = self._jobs[history] = self._pool.submit(self._read, history, read, time.monotonic())
+            before = list(self._jobs).index(history)
+        job.add_done_callback(lambda _job: self._done(history, _job))          # at once when it is done already
+        try:
+            job.result(self.ANSWER_SECONDS if before < self.AT_ONCE else 0)
+        except concurrent.futures.TimeoutError:
+            raise history.loading() or self.waiting(history) or HistoryUnavailable("the history is being loaded") from None
+        except concurrent.futures.CancelledError:
+            raise HistoryUnavailable("the history is not loaded any more: the autoscaler was changed or deleted, or the "
+                                     "service is stopping") from None
+
+    @staticmethod
+    def _read(history: RollingHistory, read: Dict, asked: float) -> None:
+        """In its turn, which can be minutes after it was asked for: the store's time to rest counts from now."""
+        history.read(**{**read, "now": _epoch_s(read["now"]) + int(time.monotonic() - asked)})
+
+    def waiting(self, history: Optional[RollingHistory]) -> Optional[HistoryUnavailable]:
+        """The error of a request whose history waits for its turn to be read, or is not known yet (None) and would come after all
+        others. None when it does not wait."""
+        with self._lock:
+            asked = list(self._jobs)
+        before = asked.index(history) if history in asked else len(asked) if history is None else 0
+        return HistoryUnavailable(f"the history is loaded after those of other autoscalers ({before})") if before else None
+
+    def drop(self, history: RollingHistory) -> None:
+        """Nobody wants it any more. A read that has begun ends by itself."""
+        with self._lock:
+            job = self._jobs.get(history)
+        if job is not None:
+            job.cancel()                                                       # its callback takes the lock
+
+    def _done(self, history: RollingHistory, job: concurrent.futures.Future) -> None:
+        with self._lock:
+            if self._jobs.get(history) is not job:
+                return
+            del self._jobs[history]
+        if not job.cancelled() and not isinstance(job.exception(), (type(None), HistoryRefused, HistoryUnavailable)):
+            logger.error("a history could not be read", exc_info=job.exception())         # those two the next request hears
+
+    def close(self) -> None:
+        with self._lock:                                                       # nothing is asked for any more
+            self._closed, waiting = True, list(self._jobs.values())
+        for job in waiting:                                                    # the pool would do it with its own lock held,
+            job.cancel()                                                       # which wait_for takes inside ours: a deadlock
+        self._pool.shutdown(wait=False)

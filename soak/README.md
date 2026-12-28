@@ -28,6 +28,7 @@ evidence. A check is never redefined after its result is seen.
 
 - **Traffic:** a 24-hour diurnal cycle with two short spikes per day, at a demonstration capacity (`capacityPerReplica`). Its
   purpose is to exercise scale-up and scale-down repeatedly, not to model a real service.
+- **Engine:** the older one, `legacyLstm`: training, retraining and the served model are part of the checks.
 - **Training:** serialized and at most one at a time. Models live on the chart's PVC.
 
 ## Recorded throughout

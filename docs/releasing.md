@@ -28,18 +28,26 @@ Each run uploads a `release-inventory-X.Y.Z` artifact (version, source commit, i
    checks them on the tagged commit itself).
 
    **For the first release**, these pages still say that nothing is published and that images are built from source:
-   `README.md`, `docs/getting-started.md`, `docs/helm.md`, `docs/limitations.md`, `docs/predictive-scaling.md` and
-   `docs/user-guide.md`. Give the `helm install oci://...` command [below](#installing-a-release) there instead, in the
-   same change: a newcomer reads the pages at the tag. The first section of `docs/upgrading.md` builds images as well.
+   `README.md`, `docs/getting-started.md`, `docs/helm.md`, `docs/legacy-engine.md`, `docs/limitations.md`,
+   `docs/predictive-scaling.md` and `docs/user-guide.md`. Give the `helm upgrade --install` command
+   [below](#installing-a-release) there instead, in the same change: a newcomer reads the pages at the tag. The first
+   section of `docs/upgrading.md` builds images as well.
 2. Optional dry run: run the `release` workflow by hand with `version: X.Y.Z`. It runs the gate, builds the three images
    and checks the packaged chart, and pushes nothing.
-3. Tag and push: `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
-4. If a release fails half-way (for example one image pushed), that version is **abandoned**: never delete its packages
+3. Look for known vulnerabilities in what the images contain. The Go of `k8s-operator/Dockerfile` has to be a version that still
+   gets security fixes (the two newest minor versions do), and the same one as in `.github/workflows/ci.yml`:
+
+   ```bash
+   (cd k8s-operator && go run golang.org/x/vuln/cmd/govulncheck@latest .)
+   pipx run pip-audit --no-deps -r ml-engine/requirements-statistical.txt
+   ```
+4. Tag and push: `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
+5. If a release fails half-way (for example one image pushed), that version is **abandoned**: never delete its packages
    to reuse the number, and never rerun it (the preflight refuses). Fix the cause and release the next patch version.
 
 ## Installing a release
 ```bash
-helm install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z \
+helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z \
   -n predictive-autoscaler --create-namespace -f my-values.yaml
 ```
 
@@ -51,4 +59,4 @@ cosign verify ghcr.io/bakmurat/predictive-autoscaler-operator@sha256:<digest fro
 ```
 The same command verifies both forecaster images and the chart (`ghcr.io/bakmurat/charts/predictive-autoscaler@sha256:…`).
 To pin an installation to the verified chart, install by digest:
-`helm install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler@sha256:<chart digest> -n predictive-autoscaler -f my-values.yaml`.
+`helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler@sha256:<chart digest> -n predictive-autoscaler -f my-values.yaml`.

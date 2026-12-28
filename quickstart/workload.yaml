@@ -10,7 +10,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: web
-          image: pa-quickstart/ml-api:dev
+          image: pa-quickstart/forecaster:dev
           imagePullPolicy: Never
           command: [python3, /demo/app.py]
           ports: [{containerPort: 8000}]

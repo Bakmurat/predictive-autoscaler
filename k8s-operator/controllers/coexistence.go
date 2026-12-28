@@ -6,7 +6,6 @@ import (
 	"sort"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -19,13 +18,13 @@ import (
 
 // Coexistence (plan item #3, user decision 2026-10-09: another scaler on the same target → REFUSE).
 //
-// Exactly one controller may own a Deployment's replica count. Before every write the operator re-reads, through an
-// uncached reader, every other replica writer that can target the Deployment and refuses to write while one exists:
-//   - a HorizontalPodAutoscaler whose scaleTargetRef is the Deployment (KEDA's generated HPA included, whatever its name);
-//   - a KEDA ScaledObject on the Deployment, unless it is paused with autoscaling.keda.sh/paused: "true" (a
+// Exactly one controller may own the replica count of a target. Before every write the operator re-reads, through an
+// uncached reader, every other replica writer that can have the same target, of its kind and group, and refuses to write while one exists:
+//   - a HorizontalPodAutoscaler whose scaleTargetRef is the target (KEDA's generated HPA included, whatever its name);
+//   - a KEDA ScaledObject on the target, unless it is paused with autoscaling.keda.sh/paused: "true" (a
 //     paused-replicas annotation makes KEDA set that count: a writer). The generated HPA of a paused ScaledObject is
 //     removed by KEDA; while it still exists the HPA check above reports it;
-//   - another PredictiveAutoscaler in Active mode on the same Deployment (both refuse; no ownership policy is implied);
+//   - another PredictiveAutoscaler in Active mode on the same target (both refuse; no ownership policy is implied);
 //   - any PredictiveAutoscaler of the legacy API group (autoscaler.example.com, before v0.1.0) on the Deployment, in any
 //     namespace: no released legacy operator has a Recommend mode (it writes on every reconcile and may target another
 //     namespace), so whatever its spec says it is a writer (Codex task-08 r23/r24; see docs/upgrading.md).
@@ -153,18 +152,20 @@ func apiServed(ctx context.Context, d APIDiscovery, groups *metav1.APIGroupList,
 	return false, nil // the group/version is served without this resource
 }
 
-func targetsDeployment(kind, apiVersion, name string, dep *appsv1.Deployment) bool {
-	if name != dep.Name {
-		return false
+// isNamedBy says whether another object's reference is to this workload: the same name, kind and group. A ScaledObject may leave
+// the kind out, which means a Deployment, and a reference without a version is taken for one to the workload's group.
+func (w *workload) isNamedBy(kind, apiVersion, name string) bool {
+	if kind == "" {
+		kind = deploymentKind
 	}
-	if kind != "" && kind != "Deployment" {
+	if name != w.Name || kind != w.Kind {
 		return false
 	}
 	if apiVersion == "" {
 		return true
 	}
 	gv, err := schema.ParseGroupVersion(apiVersion)
-	return err == nil && gv.Group == "apps"
+	return err == nil && gv.Group == w.Group
 }
 
 func listOptional(ctx context.Context, rd client.Reader, a optionalAPI, ns string) (*unstructured.UnstructuredList, error) {
@@ -176,11 +177,11 @@ func listOptional(ctx context.Context, rd client.Reader, a optionalAPI, ns strin
 	return l, nil
 }
 
-// checkReplicaWriters lists the replica writers on dep through rd (an uncached reader in production) after a fresh
+// otherReplicaWriters lists the replica writers on the target through rd (an uncached reader in production) after a fresh
 // discovery of the optional APIs through d.
-func checkReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, pa *autoscalerv1alpha1.PredictiveAutoscaler, dep *appsv1.Deployment) (out writerCheck, err error) {
+func otherReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, pa *autoscalerv1alpha1.PredictiveAutoscaler, target *workload) (out writerCheck, err error) {
 	defer out.finish() // also on a failed check: the writers found before the failure are reported
-	ns := client.InNamespace(dep.Namespace)
+	ns := client.InNamespace(target.Namespace)
 
 	served, err := servedAPIs(ctx, d, kedaScaledObjects, vpaObjects, legacyAutoscalers)
 	if err != nil {
@@ -193,13 +194,13 @@ func checkReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 	}
 	for _, h := range hpas.Items {
 		ref := h.Spec.ScaleTargetRef
-		if targetsDeployment(ref.Kind, ref.APIVersion, ref.Name, dep) {
+		if target.isNamedBy(ref.Kind, ref.APIVersion, ref.Name) {
 			out.Writers = append(out.Writers, autoscalerv1alpha1.ReplicaWriter{Group: "autoscaling", Kind: "HorizontalPodAutoscaler", Namespace: h.Namespace, Name: h.Name})
 		}
 	}
 
 	if served[kedaScaledObjects] {
-		sos, err := listOptional(ctx, rd, kedaScaledObjects, dep.Namespace)
+		sos, err := listOptional(ctx, rd, kedaScaledObjects, target.Namespace)
 		if err != nil {
 			return out, err
 		}
@@ -207,7 +208,7 @@ func checkReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 			kind, _, _ := unstructured.NestedString(so.Object, "spec", "scaleTargetRef", "kind")
 			apiVersion, _, _ := unstructured.NestedString(so.Object, "spec", "scaleTargetRef", "apiVersion")
 			name, _, _ := unstructured.NestedString(so.Object, "spec", "scaleTargetRef", "name")
-			if !targetsDeployment(kind, apiVersion, name, dep) {
+			if !target.isNamedBy(kind, apiVersion, name) {
 				continue
 			}
 			ann := so.GetAnnotations()
@@ -228,11 +229,11 @@ func checkReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 		if o.UID == pa.UID && o.Name == pa.Name {
 			continue
 		}
-		tns := o.Spec.TargetDeployment.Namespace
-		if tns == "" {
-			tns = o.Namespace
+		ref := targetRef(&o)
+		if ref.Namespace == "" {
+			ref.Namespace = o.Namespace
 		}
-		if o.Spec.TargetDeployment.Name == dep.Name && tns == dep.Namespace && o.Spec.EffectiveMode() == autoscalerv1alpha1.ModeActive {
+		if target.isNamedBy(targetKind(&o), "", ref.Name) && ref.Namespace == target.Namespace && o.Spec.EffectiveMode() == autoscalerv1alpha1.ModeActive {
 			out.Writers = append(out.Writers, autoscalerv1alpha1.ReplicaWriter{Group: autoscalerv1alpha1.GroupVersion.Group, Kind: "PredictiveAutoscaler", Namespace: o.Namespace, Name: o.Name})
 		}
 	}
@@ -248,7 +249,7 @@ func checkReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 			if tns == "" {
 				tns = o.GetNamespace()
 			}
-			if name == dep.Name && tns == dep.Namespace {
+			if target.isNamedBy(deploymentKind, "", name) && tns == target.Namespace { // that group knows no other kind
 				out.Writers = append(out.Writers, autoscalerv1alpha1.ReplicaWriter{Group: autoscalerv1alpha1.LegacyGroup, Kind: "PredictiveAutoscaler", Namespace: o.GetNamespace(), Name: o.GetName(),
 					Reason: autoscalerv1alpha1.WriterReasonLegacyAPIGroup})
 			}
@@ -256,7 +257,7 @@ func checkReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 	}
 
 	if served[vpaObjects] {
-		vpas, err := listOptional(ctx, rd, vpaObjects, dep.Namespace)
+		vpas, err := listOptional(ctx, rd, vpaObjects, target.Namespace)
 		if err != nil {
 			return out, err
 		}
@@ -268,7 +269,7 @@ func checkReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 			if mode == "" {
 				mode = "Auto"
 			}
-			if targetsDeployment(kind, apiVersion, name, dep) && mode != "Off" {
+			if target.isNamedBy(kind, apiVersion, name) && mode != "Off" {
 				out.Warnings = append(out.Warnings, "VerticalPodAutoscaler/"+v.GetName()+" ("+mode+")")
 			}
 		}

@@ -31,7 +31,7 @@ spec:
       securityContext: {runAsNonRoot: true, runAsUser: 10001, seccompProfile: {type: RuntimeDefault}}
       containers:
         - name: traffic
-          image: pa-quickstart/ml-api:dev
+          image: pa-quickstart/forecaster:dev
           imagePullPolicy: Never
           command: [python3, /demo/traffic.py]
           resources: {requests: {cpu: 50m, memory: 32Mi}, limits: {memory: 128Mi}}

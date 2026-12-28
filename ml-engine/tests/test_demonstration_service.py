@@ -30,7 +30,7 @@ N = 118                                        # requests of the shared run: tru
 LAST = T0 + (N - 1) * G
 BUILD = Q.BuildInfo(H.TREE, True)
 PREDICTION = {"horizonMinutes": 60, "sampleIntervalSeconds": G, "historyDays": 2, "updateIntervalSeconds": 60,
-              "families": ["seasonalNaive"], "trust": base.FAST_TRUST,
+              "minLeadSeconds": 0, "families": ["seasonalNaive"], "trust": base.FAST_TRUST,
               "calibration": {"minWindows": 16, "maxScores": 64, "minMiscoverageBps": 600}}
 from api.identity import CLUSTER_WIDE  # noqa: E402
 

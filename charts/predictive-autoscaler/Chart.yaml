@@ -1,6 +1,6 @@
 apiVersion: v2
 name: predictive-autoscaler
-description: Forecast-driven replica recommendations and scaling for Kubernetes Deployments (operator, forecasting service, trainer).
+description: Forecast-driven replica recommendations and scaling for Kubernetes Deployments and Argo Rollouts (operator and forecasting service).
 type: application
 # The chart and the images are released together; the image tag defaults to appVersion.
 version: 0.1.0

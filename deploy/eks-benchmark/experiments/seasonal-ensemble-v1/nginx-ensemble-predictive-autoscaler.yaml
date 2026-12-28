@@ -39,6 +39,7 @@ spec:
       targetPercent: 70
 
   prediction:
+    engine: legacyLstm          # the engine it ran with; the default is another one since CRD revision 10
     horizonMinutes: 60          # ML API predicts 1 hour ahead (full context)
     leadTimeMinutes: 20         # Use predictions within 20-min window for scaling
     updateIntervalSeconds: 60   # Reconcile every 60s (reactive needs fast cycles)

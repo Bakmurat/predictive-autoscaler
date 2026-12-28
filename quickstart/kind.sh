@@ -13,9 +13,9 @@ usage() {
   cat <<'EOF'
 Usage: quickstart/kind.sh up [--predictive | --synthetic-history] | status | active | compare [--check] | stop | down
   up      Build/load images, create a private kind cluster; verify Recommend leaves one replica.
-          --predictive runs the light statistical engine on two copies of one application with the same demand, one
-          of them allowed to act on the forecast (quickstart/predictive/, about 5 minutes; then "active", "compare").
-          --synthetic-history explicitly imports generated history, trains, and verifies a forecast.
+          --predictive runs two copies of one application with the same demand, one of them allowed to act on the
+          forecast (quickstart/predictive/, about 5 minutes; then "active", "compare").
+          --synthetic-history runs the older engine, legacyLstm: imports generated history, trains, verifies a forecast.
   active  Opt in to /scale writes on this demo; wait for healthy scaled replicas.
   compare With --predictive: what each copy did in every traffic wave so far (failed and slow requests, pods, cost).
           --check waits for the next complete wave and fails unless the copy with the forecast had enough pods by the end
@@ -68,7 +68,7 @@ diagnose() {
   k get pods -A -o wide || true
   k -n demo get pa -o yaml || true
   local c components="operator forecaster"
-  [ "$(cat "$STATE/predictive" 2>/dev/null)" = 1 ] || components+=" trainer"      # the statistical engine has none
+  [ "$(cat "$STATE/synthetic" 2>/dev/null)" != 1 ] || components+=" trainer"      # only the older engine has one
   for c in $components; do
     log "Last lines of the $c:"
     k -n "$NS" logs -l "app.kubernetes.io/component=$c" --tail=30 || true
@@ -139,8 +139,8 @@ printf '%s\n' "$PREDICTIVE" > "$STATE/predictive"
 date -u +%Y-%m-%dT%H:%M:%SZ > "$STATE/started-at"
 log "State: $STATE; cluster: $CLUSTER. Failures leave resources for inspection."
 OPERATOR_IMAGE="${OPERATOR_IMAGE:-pa-quickstart/operator:dev}"
-if [ "$PREDICTIVE" = 1 ]; then FORECASTER_IMAGE="${FORECASTER_IMAGE:-pa-quickstart/forecaster:dev}"; fi
-FORECASTER_IMAGE="${FORECASTER_IMAGE:-pa-quickstart/ml-api:dev}"
+if [ "$SYNTHETIC" = 1 ]; then FORECASTER_IMAGE="${FORECASTER_IMAGE:-pa-quickstart/ml-api:dev}"; fi
+FORECASTER_IMAGE="${FORECASTER_IMAGE:-pa-quickstart/forecaster:dev}"
 for img in "$OPERATOR_IMAGE" "$FORECASTER_IMAGE"; do
   [[ "$img" == *:* && "$img" != *@* && "${img##*:}" != */* ]] || {
     echo "Expected local repository:tag image: $img" >&2; exit 2;
@@ -178,7 +178,7 @@ render() {
   python3 - "$ROOT/quickstart/$1" "$FORECASTER_IMAGE" <<'PYRENDER'
 import pathlib, re, sys
 assert re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]*:[a-zA-Z0-9_][a-zA-Z0-9_.-]*", sys.argv[2]), "invalid image"
-print(pathlib.Path(sys.argv[1]).read_text().replace("pa-quickstart/ml-api:dev", sys.argv[2]))
+print(pathlib.Path(sys.argv[1]).read_text().replace("pa-quickstart/forecaster:dev", sys.argv[2]))
 PYRENDER
 }
 render workload.yaml | k apply -f -
@@ -195,26 +195,29 @@ if [ "$SYNTHETIC" = 1 ]; then
 fi
 api_ep="$(k get endpoints kubernetes -o jsonpath='{.subsets[0].addresses[0].ip}')"
 api_port="$(k get endpoints kubernetes -o jsonpath='{.subsets[0].ports[0].port}')"
-python3 - "$OPERATOR_IMAGE" "$FORECASTER_IMAGE" "$api_ep" "$api_port" > "$STATE/values.json" <<'PY'
+python3 - "$OPERATOR_IMAGE" "$FORECASTER_IMAGE" "$api_ep" "$api_port" "$SYNTHETIC" > "$STATE/values.json" <<'PY'
 import json, sys
 def image(value):
     repository, tag = value.rsplit(":", 1)
     return {"repository": repository, "tag": tag}
-print(json.dumps({
-    "images": {"operator": image(sys.argv[1]), "forecaster": image(sys.argv[2]), "pullPolicy": "Never"},
+legacy = sys.argv[5] == "1"
+values = {
+    "images": {"operator": image(sys.argv[1]), "forecaster" if legacy else "statisticalForecaster": image(sys.argv[2]), "pullPolicy": "Never"},
     "prometheus": {"url": "http://vm.monitoring.svc:8428"},
     "operator": {"watchNamespaces": ["demo"]},
-    "forecaster": {"resources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "3Gi"}}, "persistence": {"size": "1Gi"}},
-    "training": {"targets": [{"namespace": "demo", "name": "web-pa", "schedule": "0 */6 * * *"}], "epochs": 2,
-                 "resources": {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "3Gi"}}},
     "networkPolicy": {"kubeAPI": {"cidrs": [sys.argv[3] + "/32"], "ports": [int(sys.argv[4])]},
                       "prometheus": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}},
                                      "podSelector": {"matchLabels": {"app": "vm"}}, "ports": [8428]}}
-}))
+}
+if legacy:                                        # the older engine: a model volume, and a training for the autoscaler
+    resources = {"requests": {"cpu": "200m", "memory": "512Mi"}, "limits": {"memory": "3Gi"}}
+    values["forecaster"] = {"engine": "legacyLstm", "resources": resources, "persistence": {"size": "1Gi"}}
+    values["training"] = {"targets": [{"namespace": "demo", "name": "web-pa", "schedule": "0 */6 * * *"}], "epochs": 2, "resources": resources}
+print(json.dumps(values, indent=1))
 PY
 h install pa "$ROOT/charts/predictive-autoscaler" -n "$NS" --create-namespace -f "$STATE/values.json" --wait --timeout 6m
-origin=demo
-[ "$SYNTHETIC" = 0 ] || origin=synthetic
+origin=demo prediction=""                         # no word about the forecast: every default, no training
+[ "$SYNTHETIC" = 0 ] || { origin=synthetic; prediction="prediction: {engine: legacyLstm, horizonMinutes: 60, leadTimeMinutes: 15}"; }
 k apply -f - <<EOF
 apiVersion: autoscaling.devkuban.com/v1alpha1
 kind: PredictiveAutoscaler
@@ -231,7 +234,7 @@ spec:
       source:
         preset: prometheus
         query: 'sum(rate(demo_requests_total{namespace="{{ .Namespace }}",service="{{ .Name }}",origin="$origin"}[2m]))'
-  prediction: {enabled: true, updateIntervalSeconds: 60, horizonMinutes: 60, leadTimeMinutes: 15}
+  $prediction
 EOF
 wait_for 240 "current telemetry, reactive recommendation, one unchanged replica" outcome recommend
 if [ "$SYNTHETIC" = 1 ]; then
@@ -240,7 +243,7 @@ if [ "$SYNTHETIC" = 1 ]; then
   wait_for 1500 "first training completes" k -n "$NS" wait --for=condition=complete job/first-training --timeout=5s
   wait_for 420 "fresh forecast is used while Recommend leaves one replica" outcome forecast "$(cat "$STATE/started-at")"
 else
-  log "No model yet: reactive recommendations only. Forecasting needs about a week of history and successful training."
+  log "No forecast yet: it is the demand of one day earlier, and this cluster is new. Until then the recommendations are reactive."
 fi
 status
 log "Ready. Opt in to scaling with quickstart/kind.sh active; stop with quickstart/kind.sh stop."

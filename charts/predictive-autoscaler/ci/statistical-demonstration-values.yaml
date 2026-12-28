@@ -4,7 +4,6 @@
 prometheus:
   url: http://prometheus:9090
 forecaster:
-  engine: statistical
   statistical:
     demonstrationQualification:
       configMap: pa-demonstration-qualification

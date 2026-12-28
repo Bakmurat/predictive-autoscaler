@@ -2,6 +2,7 @@ package v1alpha1
 
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // Forecast contract v2 (window-max-rps/v1, design C2): the settings the statistical forecasting service resolves from
@@ -10,22 +11,39 @@ import (
 // the operator hashes the resolved values exactly as the service does (controllers/forecast_v2.go).
 
 const (
-	// EngineStatistical selects forecast contract v2 (the statistical forecasting service, POST /v2/predict).
+	// EngineStatistical selects forecast contract v2 (the statistical forecasting service, POST /v2/predict). No training.
 	EngineStatistical = "statistical"
-	// EngineLegacyLSTM keeps the v1 forecast path (POST /predict). An absent engine also keeps it.
+	// EngineLegacyLSTM keeps the v1 forecast path (POST /predict): a neural network with a training per autoscaler.
 	EngineLegacyLSTM = "legacyLstm"
+	// DefaultEngine is the engine of an autoscaler that names none. The CRD has the same default, but the API server fills
+	// it in only where spec.prediction is present.
+	DefaultEngine = EngineStatistical
 )
+
+// ForecastEngine is the engine the autoscaler's forecasts come from (DefaultEngine when the field is absent).
+func (s PredictiveAutoscalerSpec) ForecastEngine() string {
+	if s.Prediction.Engine == "" {
+		return DefaultEngine
+	}
+	return s.Prediction.Engine
+}
 
 // ForecastV2Settings are the v2 keys of spec.prediction. The forecasting service refuses any other key there.
 type ForecastV2Settings struct {
-	// Engine selects the forecast path. statistical uses forecast contract v2: a calibrated upper bound of the peak
-	// request rate in the lead window, used only when the operator verifies it as trusted. legacyLstm, or no engine,
-	// keeps the v1 path.
+	// Engine selects where the forecasts come from. statistical, the default, needs no training: the forecast is the
+	// demand of the day before, read from the metrics store, and the operator uses it only where its evidence allows it.
+	// legacyLstm is the older engine, a neural network: it needs a training for every autoscaler, and a chart installed
+	// with forecaster.engine legacyLstm.
 	// +kubebuilder:validation:Enum=statistical;legacyLstm
+	// +kubebuilder:default=statistical
 	// +optional
 	Engine string `json:"engine,omitempty"`
 
-	// SampleIntervalSeconds is the forecast grid (default 300): a minute multiple that divides a day.
+	// SampleIntervalSeconds is the forecast grid: a minute multiple that divides a day. Every decision, the reactive part
+	// included, is made on a step of this grid: with 300 the operator decides every five minutes, also when
+	// updateIntervalSeconds is 60. status.prediction.decisionIntervalSeconds says how often it decides. Engine legacyLstm
+	// does not use it.
+	// +kubebuilder:default=60
 	// +kubebuilder:validation:Enum=60;120;180;240;300;360;480;600
 	// +optional
 	SampleIntervalSeconds *int32 `json:"sampleIntervalSeconds,omitempty"`
@@ -42,12 +60,12 @@ type ForecastV2Settings struct {
 	// +optional
 	HistoryDays *int32 `json:"historyDays,omitempty"`
 
-	// MinLeadSeconds is the shortest lead the operator selects (default 0: no minimum). The lead is the larger of this
-	// and what the startup budget, the decision interval and the actuation allowance need, rounded up to the forecast
-	// grid; a minimum beyond the horizon is refused, and the measured startup delay is never changed by it. The
-	// forecast covers the window from the next grid step to the lead: a longer lead extends that window, it does not
-	// promise scaling exactly that long before a rise. Predictive eligibility is granted only for validated
-	// configurations (grid, lead, risk and family set); see the user guide.
+	// MinLeadSeconds is the shortest lead the operator selects (default 600, or the horizon when that is shorter; 0: no
+	// minimum). The lead is the larger of this and what the startup budget, the decision interval and the actuation
+	// allowance need, rounded up to the forecast grid; a minimum beyond the horizon is refused, and the measured startup
+	// delay is never changed by it. The forecast covers the window from the next grid step to the lead: a longer lead
+	// extends that window, it does not promise scaling exactly that long before a rise. Predictive eligibility is granted
+	// only for validated configurations (grid, lead, risk and family set); see the user guide.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=3600
 	// +optional
@@ -75,9 +93,9 @@ type ForecastV2Settings struct {
 	// +optional
 	PredictiveExtra *PredictiveExtra `json:"predictiveExtra,omitempty"`
 
-	// Families restricts the forecast families the service issues and may select (default both). [seasonalNaive]
-	// removes E1-product as a candidate (for example a naive-only evaluation arm). seasonalNaive is always required:
-	// the statistical family is selected only over a trusted seasonal-naive forecast.
+	// Families lists the forecast families the service issues and may select. The default, [seasonalNaive], is the demand of
+	// the day before. [seasonalNaive, statistical] adds a fitted model (E1-product), selected only over a trusted
+	// seasonal-naive forecast, so seasonalNaive is always required.
 	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=2
 	// +kubebuilder:validation:items:Enum=seasonalNaive;statistical
@@ -250,6 +268,18 @@ type PredictionLead struct {
 	ObservedGeneration int64 `json:"observedGeneration"`
 }
 
+// PodStart is one start of a pod that the operator watched.
+type PodStart struct {
+	// UID is that of the pod. No pod has more than one start in the list, whichever operator process saw it. After a restart the
+	// operator leaves out a start without a UID.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
+	// CreatedAt is the time at which the pod was created.
+	CreatedAt metav1.Time `json:"createdAt"`
+	// Seconds is the time from then until the pod was Ready.
+	Seconds int32 `json:"seconds"`
+}
+
 // StartupStatus is the operator's startup-delay measurement for the target.
 type StartupStatus struct {
 	// Measures names what a measured budget covers: podCreationToReady. It excludes the time from the scale request to
@@ -262,15 +292,22 @@ type StartupStatus struct {
 	// Method is configured, measured or none.
 	// +optional
 	Method string `json:"method,omitempty"`
-	// SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days that the
-	// operator watched (it saw the pod before it was Ready, then Ready). Pods that were already Ready when first
-	// seen, for example after an operator restart, and pods that recovered readiness are not samples. The samples are
-	// therefore observed starts only, not an unbiased sample of the startup distribution: a slow start is more likely
-	// to be watched than a fast one, so they skew towards slow starts.
+	// SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days, at most the newest 40,
+	// that the operator watched: at its look before, the pod had not been Ready yet, or was not there. A pod that was there
+	// already when the operator first looked, for example after a restart, and one that recovered readiness are not samples.
 	SampleCount int32 `json:"sampleCount"`
 	// MeasuredP90Seconds is the 90th percentile of those starts (absent with fewer than 20).
 	// +optional
 	MeasuredP90Seconds *int32 `json:"measuredP90Seconds,omitempty"`
+	// ReplicaSetUID names the ReplicaSet whose pods the starts are of.
+	// +optional
+	ReplicaSetUID types.UID `json:"replicaSetUID,omitempty"`
+	// Starts are these samples, oldest first, and by UID where pods were created in the same second. After a restart the operator goes on
+	// from them while the ReplicaSet is the same.
+	// +listType=atomic
+	// +kubebuilder:validation:MaxItems=40
+	// +optional
+	Starts []PodStart `json:"starts,omitempty"`
 	// PendingSeconds is the age of the oldest pod of the current ReplicaSet that has never been Ready (absent when
 	// none); a pending start longer than the budget raises the budget, and it is never cut to fit the horizon. Pods
 	// that were Ready before (a failed readiness probe, a restarted container), terminal pods (Failed, Succeeded) and
@@ -285,7 +322,8 @@ type StartupStatus struct {
 	// +optional
 	PendingEvidence string `json:"pendingEvidence,omitempty"`
 	// Observable is false when the operator could not read the target's ReplicaSets and pods, or could not identify the
-	// current ReplicaSet with certainty (the configured budget then applies).
+	// current ReplicaSet with certainty, and while a release of an Argo Rollout is not finished (the configured budget then
+	// applies).
 	Observable bool `json:"observable"`
 }
 
@@ -297,13 +335,17 @@ type PredictionStatus struct {
 	// SettingsSHA256 is the fingerprint of the resolved v2 settings (the same hash the forecasting service computes).
 	// +optional
 	SettingsSHA256 string `json:"settingsSHA256,omitempty"`
+	// DecisionIntervalSeconds is the time from one decision to the next, for the reactive part as for the forecast:
+	// spec.prediction.updateIntervalSeconds rounded up to the forecast grid, spec.prediction.sampleIntervalSeconds.
+	// +optional
+	DecisionIntervalSeconds int32 `json:"decisionIntervalSeconds,omitempty"`
 	// Lead is the selected lead (absent when no startup budget is available, or it does not fit the horizon).
 	// +optional
 	Lead *PredictionLead `json:"lead,omitempty"`
 	// LeadBasis fingerprints what the lead was frozen for: the forecast settings (SettingsSHA256),
 	// spec.behavior.startup (fallbackDelaySeconds, minimumDelaySeconds, actuationAllowanceSeconds) and the decision
-	// interval (spec.prediction.updateIntervalSeconds on the sample grid). Without spec.behavior.centralForecast the lead
-	// never shrinks automatically while it is unchanged.
+	// interval (DecisionIntervalSeconds). Without spec.behavior.centralForecast the lead never shrinks automatically while
+	// it is unchanged.
 	// +optional
 	LeadBasis string `json:"leadBasis,omitempty"`
 	// FrozenLeadSeconds is the longest lead selected for LeadBasis. A later selection never goes below it, also after

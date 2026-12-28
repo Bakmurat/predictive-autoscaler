@@ -150,7 +150,7 @@ func (f *ruledFleets) anew(now time.Time, startup int64) (more bool) {
 func (f *ruledFleets) decide(r *PredictiveAutoscalerReconciler, p policyParams, startup int64, rpm, forecast *float64) {
 	now := r.now().Unix()
 	for i, forecast := range []*float64{nil, forecast} {
-		n := int(r.policyStep(&f.state[i], p, int32(len(f.pods[i])), rpm, forecast).Applied)
+		n := int(r.policyStep(&f.state[i], p, int32(len(f.pods[i])), rpm, forecast, nil).Applied)
 		for len(f.pods[i]) < n {
 			f.pods[i] = append(f.pods[i], now+startup)
 		}
@@ -176,6 +176,8 @@ type ruledEvidence struct {
 	tookPart bool       // it was a decision of this process with a lead
 	another  bool       // it was another process's
 	fleets   ruledFleets
+	jumped   int64 // when the clock last did, as it showed then; 0: never, or it does not matter any more
+	anew     bool  // no look since the settings changed
 	seen     map[string]int
 }
 
@@ -204,8 +206,31 @@ type ruledLook struct {
 	startup       int64 // the pod start time of now
 }
 
+// clock is rule 7, at a look: the clock went back by so many seconds since the last one (negative: ahead), as far as this process knows. When that is more than
+// three minutes, the operator forgets what it compared itself, and the forecast is out until it knows yesterday from that again. Another process only sees a last look
+// that is later than now by so much.
+func (s *ruledEvidence) clock(t, back int64) {
+	if s.anew { // the settings are others, and nothing was compared for them yet
+		back, s.anew = 0, false
+	}
+	switch {
+	case max(back, -back) > 180:
+		s.seen["the clock has jumped"]++
+	case s.last-t > 180:
+		s.seen["a process that begins on a clock from before the last look"]++
+	default:
+		if s.jumped > 0 && s.live[t/ruledDaySeconds-1].whole().known() {
+			s.seen["a day is known again after a jump"]++
+			s.jumped = 0
+		}
+		return
+	}
+	s.jumped, s.live = t, map[int64]ruledRecord{}
+}
+
 func (s *ruledEvidence) look(r *PredictiveAutoscalerReconciler, l ruledLook) {
 	now, t, before := r.now(), r.now().Unix(), s.inOutage
+	s.clock(t, l.back)
 
 	// Rule 4. No replay ends in the future, and none outlives a clock that goes back by more than three minutes: it may have been made on a wrong one.
 	switch future, back := s.replayed > t, l.back > 180 || s.last-t > 180; {
@@ -335,7 +360,7 @@ func (s *ruledEvidence) endsWhileItAsks() {
 // change is another target, another query or other settings: only the outages are still known, and what tells one.
 func (s *ruledEvidence) change() {
 	again := newRuledEvidence(s.seen)
-	again.outages, again.inOutage, again.looks, again.last = s.outages, s.inOutage, s.looks, s.last
+	again.outages, again.inOutage, again.looks, again.last, again.anew = s.outages, s.inOutage, s.looks, s.last, true
 	*s = *again
 }
 
@@ -417,11 +442,17 @@ func (s *ruledEvidence) ownLoss(at int64, price float64) bool {
 	return yesterday.known() && yesterday.lostMuch(price)
 }
 
+// overspent is rule 6: since midnight the forecast has cost more than it saved in the operator's own comparison, by more than a twentieth of the
+// replica-time without it on the day before the verdict's.
+func (s *ruledEvidence) overspent(at int64, price float64) bool {
+	return s.replayed > 0 && 20*s.live[at/ruledDaySeconds].whole().lost(price) > s.days[s.replayed/ruledDaySeconds-1].replicaTime
+}
+
 // verdict is rule 4: what the last replay says at a time, and at a price.
 func (s *ruledEvidence) verdict(at int64, price float64) string {
 	day := s.replayed / ruledDaySeconds // the verdict is about this one
 	switch {
-	case s.replayed == 0:
+	case s.jumped > 0, s.replayed == 0:
 		return "EvidenceCollecting"
 	case at >= (day+1)*ruledDaySeconds+3600:
 		s.seen["a verdict that does not hold any more"]++
@@ -476,7 +507,7 @@ func (s *ruledEvidence) turns(at int64) []int32 {
 		}
 	}
 	return ruledTurns(tried, func(price int32) string {
-		return fmt.Sprint(s.verdict(at, float64(price)), s.ownLoss(at, float64(price)))
+		return fmt.Sprint(s.verdict(at, float64(price)), s.ownLoss(at, float64(price)), s.overspent(at, float64(price)))
 	})
 }
 
@@ -714,6 +745,9 @@ func (u *ruledRun) agree(e *centralEvidence, when string) {
 	if e.outage != u.s.inOutage {
 		u.differ(when, "in an outage", e.outage, u.s.inOutage)
 	}
+	if jumped := max(e.jumped.Unix(), 0); jumped != u.s.jumped {
+		u.differ(when, "when the clock has jumped", e.jumped, time.Unix(u.s.jumped, 0).UTC())
+	}
 	if e.last.Unix() != u.s.last {
 		u.differ(when, "the last look", e.last, time.Unix(u.s.last, 0))
 	}
@@ -767,8 +801,20 @@ func (s *ruledEvidence) differs(e *centralEvidence, at int64, price int32) (what
 	what = fmt.Sprintf("the verdict at %s and a price of %d (%s)", time.Unix(at, 0).UTC().Format(time.DateTime), price, detail)
 	replay := s.verdict(at, float64(price))
 	reasons := []string{replay}
-	if s.ownLoss(at, float64(price)) { // when the replay keeps the forecast out as well, its reason is as good
+	own, today := s.ownLoss(at, float64(price)), s.overspent(at, float64(price))
+	if own {
 		s.seen["the operator's own comparison keeps the forecast out, the replay says "+replay]++
+	}
+	if today {
+		s.seen["the forecast has cost too much today, the replay says "+replay]++
+	}
+	if s.jumped > 0 { // whatever is known of the days
+		without := *s
+		without.jumped, without.seen = 0, map[string]int{}
+		if s.seen["the clock has jumped, and without that the replay says "+without.verdict(at, float64(price))]++; !strings.HasPrefix(detail, "the operator's clock jumped") {
+			return what, "the reason", "the clock has jumped"
+		}
+	} else if own || today { // when the replay keeps the forecast out as well, its reason is as good
 		if reasons = []string{"NoNetBenefit"}; replay == "EvidenceCollecting" {
 			reasons = append(reasons, replay)
 		}
@@ -903,8 +949,8 @@ func (u *ruledRun) look(ts int64) bool {
 		}
 	}
 	if now := u.now.Unix(); u.s.replayed > now {
-		if s := *u.s; true { // what the verdict would be if this replay were not forgotten
-			if s.seen = map[string]int{}; s.verdict(now, float64(u.price())) == "NetBenefit" {
+		if s := *u.s; true { // what the verdict would be if this replay were not forgotten, and if the clock had not jumped
+			if s.seen, s.jumped = map[string]int{}, 0; s.verdict(now, float64(u.price())) == "NetBenefit" {
 				u.s.seen["a forgotten replay that would let the forecast in"]++
 			}
 		}
@@ -1016,11 +1062,11 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 			}
 		}
 		offset, due, of, previous := w.rng.Int63n(60), start, "", start
-		// The rest of the world does not depend on these. In two of three worlds all clocks go ahead over midnight on every evening, for some minutes.
+		// The rest of the world does not depend on these. In two of three worlds all clocks go ahead over midnight on some evenings, for some minutes.
 		others := rand.New(rand.NewSource(seed << 20))
 		evening := func(ts int64) (by int64) {
 			minute, of := (ts%ruledDaySeconds)/60, rand.New(rand.NewSource(seed<<20+ts/ruledDaySeconds))
-			if from := 1380 + of.Int63n(45); seed%3 > 0 && minute >= from && minute < from+1+of.Int63n(1439-from) {
+			if from := 1380 + of.Int63n(45); seed%3 > 0 && of.Intn(4) == 0 && minute >= from && minute < from+1+of.Int63n(1439-from) {
 				by = (1440-from)*60 + 360 + of.Int63n(1200)
 			}
 			return by
@@ -1044,7 +1090,7 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 					}
 					u.now = withMonotonic(time.Unix(ts+u.ahead, 0), time.Duration(ts-start)*time.Second)
 				}
-				if (w.is("a restart", ts) || u.evening && others.Intn(4) == 0) && u.evidence() != nil {
+				if (w.is("a restart", ts) || u.evening && others.Intn(4) == 0 || u.ahead != u.looked && others.Intn(4) == 0) && u.evidence() != nil {
 					u.agree(u.published(), "as it is published")
 					u.restart()
 					u.s.restart()
@@ -1129,7 +1175,11 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 				next = ts + w.one(0, 1, 30, 149, 150, 151, 170)
 			}
 			wrong := 1.5
-			if u.ahead > 0 && w.is("no rate", ts) { // a gap that began on this clock goes on after it
+			if seed%3 == 0 && !u.all && u.ahead == 0 { // seldom after the second day in a third of the worlds, for the forecast stays out for long after it
+				if wrong = 0.1; ts < start+2*ruledDaySeconds {
+					wrong = 1
+				}
+			} else if u.ahead > 0 && w.is("no rate", ts) { // a gap that began on this clock goes on after it
 				wrong = 400
 			} else if u.all { // for some hours
 				wrong = 6
@@ -1168,7 +1218,9 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 		"a clock that goes back behind a replay, seen by the same process true", "a clock that is set, and the replay stays",
 		"the operator's own comparison keeps the forecast out, the replay says NetBenefit",
 		"the operator's own comparison keeps the forecast out, the replay says NoNetBenefit",
-		"the operator's own comparison keeps the forecast out, the replay says EvidenceCollecting", "a replay", "a late replay", "a failed replay",
+		"the operator's own comparison keeps the forecast out, the replay says EvidenceCollecting", "the forecast has cost too much today, the replay says NetBenefit",
+		"the forecast has cost too much today, the replay says NoNetBenefit", "the forecast has cost too much today, the replay says EvidenceCollecting",
+		"a replay", "a late replay", "a failed replay",
 		"a day that the store has lost", "a day that the store has got", "a day that is another one in the next replay", "late", "unforeseen",
 		"no forecast", "a wrong forecast", "no rate", "an invalid query", "a pause", "a restart", "an absence of minutes", "an absence of hours",
 		"an absence of a day or more", "two decisions too far apart", "two decisions with midnight between them", "an outage without a decision",
@@ -1179,8 +1231,11 @@ func TestTheEvidenceKeepsTheRules(t *testing.T) {
 		"pods that start anew in a replay",
 		"another target, another query or other settings", "another price", "another autoscaler", "an autoscaler with its status from a backup",
 		"a clock that goes ahead", "a clock that goes ahead by seconds", "a clock that goes back by seconds", "a clock that goes back by up to an hour",
-		"a clock that goes back by hours", "a clock that goes back by days", "a decision every 60 s", "a decision every 120 s"} {
+		"a clock that goes back by hours", "a clock that goes back by days", "a decision every 60 s", "a decision every 120 s",
+		"the clock has jumped", "a process that begins on a clock from before the last look", "a day is known again after a jump",
+		"the clock has jumped, and without that the replay says NetBenefit", "the clock has jumped, and without that the replay says NoNetBenefit"} {
 		least[what] = 3
 	}
+	least["a day is known again after a jump"] = 1 // a whole UTC day with its pods, its rate and no other jump is rare in these worlds
 	ruledHappened(t, worlds, seen, least)
 }

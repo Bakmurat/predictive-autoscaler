@@ -45,7 +45,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        autoscaling.devkuban.com/forecaster-engine: {{ .Values.forecaster.engine }}
+        autoscaling.devkuban.com/forecaster-engine: {{ include "pa.engine" . }}
         {{- with .Values.forecaster.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -57,9 +57,10 @@ spec:
       {{- end }}
       containers:
         - name: forecaster
+          {{- /* No command: each image starts its own service. Helm 3 compares with the last upgrade that worked, so a command
+                 set by one that failed would stay here and start the wrong service in the older engine's image. */}}
           {{- if $stat }}
           image: {{ include "pa.image" (list . .Values.images.statisticalForecaster) }}
-          command: ["python", "-m", "api.serve", "statistical"]
           {{- else }}
           image: {{ include "pa.image" (list . .Values.images.forecaster) }}
           {{- end }}
@@ -77,6 +78,8 @@ spec:
             {{- end }}
             - name: POD_NAMESPACE
               valueFrom: {fieldRef: {fieldPath: metadata.namespace}}
+            - name: FORECAST_ADMISSION         # two for each worker of the operator: a request that it gave up holds its place until it ends
+              value: {{ mul 2 (max 4 (int (.Values.operator.workers | default 8))) | quote }}
             {{- if $stat }}
             - name: FORECAST_STATE_DIR
               value: /state
@@ -119,7 +122,8 @@ spec:
             httpGet: {path: /health, port: http{{ if .Values.forecaster.auth.enabled }}, scheme: HTTPS{{ end }}}
             periodSeconds: 10
             timeoutSeconds: 10
-            failureThreshold: 30
+            {{- /* An hour for the engine statistical: after a crash it reads its whole journal before it answers. */}}
+            failureThreshold: {{ ternary 360 30 (eq $stat "true") }}
           livenessProbe:
             httpGet: {path: /health, port: http{{ if .Values.forecaster.auth.enabled }}, scheme: HTTPS{{ end }}}
             periodSeconds: 60

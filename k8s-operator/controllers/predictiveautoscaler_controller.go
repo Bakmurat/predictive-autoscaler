@@ -15,7 +15,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -82,7 +81,9 @@ type scaleState struct {
 	overrideActive     bool      // True when overestimate cap fired; bypasses stabilization (OPER-03)
 	windowDue          bool      // True after the target could not serve, or may not have: the next scale-down waits the window, override or not
 	demand             demandMemory
-	asked              []askedCount // what the decisions of the last scaleDownStabilization asked for
+	asked              []askedCount   // what the decisions of the last scaleDownStabilization asked for
+	left               int32          // the count that the last decision left, when the policy alone made it and it took effect (0: something else had a say)
+	without            *targetWithout // the target as it would be now without forecasts (nil: as it is, for none of its pods is a forecast's; tell)
 	// The state belongs to one mode and one target object: it is reset when either changes, so hypothetical
 	// (Recommend-mode) history never carries into Active mode and a re-created target starts clean. Its
 	// signal-dependent part also belongs to one compiled query (signal = its hash) and restarts when that changes.
@@ -115,14 +116,67 @@ func (s *scaleState) ask(now time.Time, n int32) {
 	}), askedCount{now, n})
 }
 
+// targetWithout is the target as it would be now if no forecast had asked for more pods.
+type targetWithout struct {
+	state         scaleState
+	count, before int32     // after the last decision, and before it
+	at            time.Time // the last decision
+	apart         time.Time // the last decision at which the two had different counts, or a forecast asked for more pods than the rate
+}
+
+// tell says how many pods the target would have now without forecasts (nil: as many as it has). What it has more is a forecast's, and nothing else is.
+//
+// It counts them beside the target, from the first decision on in which a forecast asks for more pods than the rate: the same policy goes on without
+// forecasts, from the same count, with the same waits and on the same rates. (The virtual fleet of the evidence cannot say it. It knows nothing of what
+// holds the target alone, and may have fewer pods after that without any forecast.)
+//
+// The count ends as soon as anything but the policy has a say in the target's (left): somebody who sets it, a release, another writer, the allowlist, a
+// write that fails or may have failed, a query that is invalid or another one, a target that cannot be read or is another one, a pause, Recommend mode, a
+// time without spec.behavior.centralForecast, a restart. Any of the pods may be there for that reason then. So none of them is a forecast's until one asks
+// for more again: when in doubt the headroom keeps them. Pods that are not Ready do not end it: this count holds for them by itself.
+//
+// So it is not always the count that the target would have. It takes the pods of a forecast that still start for its own, holds for them and begins its wait
+// anew. It goes down some minutes later then, or not at all when the headroom holds again before that. More rarely it goes down sooner: when pods that the rate
+// has asked for would still start, when crashed pods leave with a scale-down of the target alone, or by one decision when only this count changes (wrote).
+//
+// It also ends when the two have been alike for a quarter of an hour. The policy waits for ten minutes at the most, five after a scale-up and then five
+// below the count. So nothing that a forecast has done tells them apart any more.
+func (r *PredictiveAutoscalerReconciler) tell(s *scaleState, p policyParams, pods podCount, desired int32, rpm *float64) *int32 {
+	now, w, left := r.now(), s.without, s.left
+	s.without, s.left = nil, 0 // until this decision has taken effect
+	alike := w != nil && w.count == pods.current && w.at.Sub(w.apart) >= 3*scaleDownStabilization
+	if w == nil || left != pods.current || alike {
+		w = &targetWithout{state: *s, count: pods.current}
+		w.state.demand.samples, w.state.asked = slices.Clone(s.demand.samples), slices.Clone(s.asked)
+	}
+	d := r.policyStep(&w.state, p, w.count, rpm, nil, nil)
+	// A smaller fleet is held sooner when some pods are not Ready. Nobody knows which pods a forecast has added, so this count takes all pods that are
+	// not Ready as its own.
+	if floor := readinessFloor(w.count-pods.current+pods.ready, pods.lost, d.Reactive, w.count, p.Max); d.Desired < w.count && floor >= d.Applied {
+		d.Applied, w.state.belowCurrentSince = floor, time.Time{}
+	}
+	if desired > d.Desired || pods.current != w.count {
+		w.apart = now
+	}
+	if w.apart.IsZero() { // no forecast has asked for more
+		return nil
+	}
+	w.count, w.before, w.at, s.without = d.Applied, w.count, now, w
+	return &w.count
+}
+
 // wrote starts the timers of a write from one count to another at now: after it was applied, and also when its outcome is not
 // known (writeUnknown). It may have been applied then, and the next decision, seconds later, must not remove more pods as if
-// nothing had happened.
+// nothing had happened. A write takes time, and a wait can end one decision later for it. So the target without forecasts, if this decision changes
+// its count as well, has written in the same moment. (When this decision writes nothing, its waits begin with the decision.)
 func (s *scaleState) wrote(from, to int32, now time.Time) {
 	if to > from {
 		s.lastScaleUp, s.belowCurrentSince = now, time.Time{}
 	} else {
 		s.lastScaleDown, s.overrideActive, s.windowDue = now, false, false // the override ends with a scale-down (per D-12)
+	}
+	if w := s.without; w != nil && w.count != w.before {
+		w.state.wrote(w.before, w.count, now)
 	}
 }
 
@@ -133,12 +187,9 @@ func (s *scaleState) wrote(from, to int32, now time.Time) {
 //   - Formula: desired = max(predicted, reactive, minReplicas)
 type PredictiveAutoscalerReconciler struct {
 	client.Client
-	Log              logr.Logger
-	Scheme           *runtime.Scheme
-	lastReconcileMap map[string]time.Time
-	predictionCache  map[string]*cachedPrediction
-	forecastLedger   forecastLedgerState
-	scaleStates      map[string]*scaleState
+	Log            logr.Logger
+	Scheme         *runtime.Scheme
+	forecastLedger forecastLedgerState
 	// Recorder emits Kubernetes events on condition transitions and scaling actions (nil-safe).
 	Recorder events.EventRecorder
 	// APIReader reads straight from the API server (no cache): the autoscaler before a decision with a central forecast
@@ -154,12 +205,7 @@ type PredictiveAutoscalerReconciler struct {
 	MetricsStore     *metricsStoreClient
 	metricsStoreOnce sync.Once
 	// Clock is the time source of the forecast v2 path and the startup measurement (nil: time.Now); tests inject one.
-	Clock           func() time.Time
-	v2Cache         map[string]*v2CachedForecast
-	v2LastOrigin    map[string]int64 // the grid origin of the last v2 decision (scheduling, see Reconcile)
-	startupTrackers map[string]*startupTracker
-	writeRetryAt    map[string]time.Time // after a failed /scale write: when to decide again (failedWriteRetry)
-	limitedEventAt  map[string]time.Time // the last ScalingLimited event (limitedEventEvery)
+	Clock func() time.Time
 	// forecastWait, metricsWait and historyWait account what reconciles wait for the forecasting service, the metrics
 	// backend and the recorded demand (central_history.go), cumulatively across autoscalers (forecast_wait.go).
 	forecastWait, metricsWait, historyWait waitAllowance
@@ -169,20 +215,24 @@ type PredictiveAutoscalerReconciler struct {
 	// CentralForecastUse releases central forecasts for decisions (CENTRAL_FORECAST_USE); false collects and publishes
 	// their evidence only.
 	CentralForecastUse bool
-	central            map[string]*centralEvidence
-	process            string // processID
 
-	busy atomic.Pointer[time.Time] // since when the running reconcile has been running (nil: none is)
+	// Workers is how many autoscalers are decided at the same time (0: one).
+	Workers int
+	busy    running
+
+	mu       sync.Mutex
+	memories map[string]*memory // by autoscaler: use of()
+	process  string             // use processID()
 }
 
 // stuckAfter is far more than the deadlines of all requests of one reconcile together.
 var stuckAfter = 5 * time.Minute
 
 // Alive is the check behind /healthz. It fails when a reconcile does not end: each request in one has a deadline, so some
-// library hangs, and the one worker decides for no autoscaler any more. The Lease is still renewed then, so no other pod takes
-// over either. The kubelet restarts the container.
+// library hangs, and that worker decides for no autoscaler any more. The Lease is still renewed then, so no other pod takes over
+// either. The kubelet restarts the container.
 func (r *PredictiveAutoscalerReconciler) Alive(*http.Request) error {
-	if since := r.busy.Load(); since != nil && time.Since(*since) > stuckAfter {
+	if r.busy.longerThan(stuckAfter) {
 		return fmt.Errorf("a reconcile has not ended for more than %s", stuckAfter)
 	}
 	return nil
@@ -222,18 +272,22 @@ func (r *PredictiveAutoscalerReconciler) stored(ctx context.Context, key client.
 }
 
 // identityGuard re-reads, uncached, the target and the autoscaler immediately before a write: the write is refused when the
-// target was replaced, when the autoscaler was deleted or changed (UID, generation, mode no longer Active), or when the
-// published evidence for the central forecast is not the one that this decision has read. The autoscaler comes last: it
-// holds the right to write, and the write itself notices whatever happens to the target (its Scale's resourceVersion).
-func (r *PredictiveAutoscalerReconciler) identityGuard(ctx context.Context, pa *autoscalerv1alpha1.PredictiveAutoscaler, dep *appsv1.Deployment) string {
+// target was replaced or takes no count any more (workload.Hold), when the autoscaler was deleted or changed (UID, generation,
+// mode no longer Active), or when the published evidence for the central forecast is not the one that this decision has read.
+// The autoscaler comes last: it holds the right to write, and the write itself notices whatever happens to the target (its
+// Scale's resourceVersion).
+func (r *PredictiveAutoscalerReconciler) identityGuard(ctx context.Context, pa *autoscalerv1alpha1.PredictiveAutoscaler, target *workload) string {
 	ctx, cancel := context.WithTimeout(ctx, identityGuardTimeout)
 	defer cancel()
-	var target appsv1.Deployment
-	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: dep.Namespace, Name: dep.Name}, &target); err != nil {
+	again, err := readWorkload(ctx, r.reader(), target.Kind, types.NamespacedName{Namespace: target.Namespace, Name: target.Name})
+	if err != nil {
 		return "target re-read failed: " + err.Error()
 	}
-	if target.UID != dep.UID {
-		return "the target Deployment was replaced during the reconcile"
+	if again.UID != target.UID {
+		return "the target " + target.Kind + " was replaced during the reconcile"
+	}
+	if again.Hold != "" {
+		return "the target " + target.Kind + " changed during the reconcile: " + again.Hold
 	}
 	var fresh autoscalerv1alpha1.PredictiveAutoscaler
 	if err := r.reader().Get(ctx, types.NamespacedName{Namespace: pa.Namespace, Name: pa.Name}, &fresh); err != nil {
@@ -322,6 +376,8 @@ type VMInstantQueryResponse struct {
 //+kubebuilder:rbac:groups=autoscaling.devkuban.com,resources=predictiveautoscalers/finalizers,verbs=update
 //+kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch
 //+kubebuilder:rbac:groups=apps,resources=deployments/scale,verbs=get;update
+//+kubebuilder:rbac:groups=argoproj.io,resources=rollouts,verbs=get
+//+kubebuilder:rbac:groups=argoproj.io,resources=rollouts/scale,verbs=get;update
 //+kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
 //+kubebuilder:rbac:groups=apps,resources=replicasets,verbs=get;list
@@ -339,20 +395,7 @@ type VMInstantQueryResponse struct {
 // 4. Scale up immediately, scale down with stabilization
 func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	log := r.Log.WithValues("predictiveautoscaler", req.NamespacedName)
-	begin := time.Now()
-	r.busy.Store(&begin)
-	defer r.busy.Store(nil)
-
-	// Initialize maps if nil
-	if r.lastReconcileMap == nil {
-		r.lastReconcileMap = make(map[string]time.Time)
-	}
-	if r.predictionCache == nil {
-		r.predictionCache = make(map[string]*cachedPrediction)
-	}
-	if r.scaleStates == nil {
-		r.scaleStates = make(map[string]*scaleState)
-	}
+	defer r.busy.begin(req.String())()
 
 	// Fetch the PredictiveAutoscaler instance
 	var autoscaler autoscalerv1alpha1.PredictiveAutoscaler
@@ -360,10 +403,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if errors.IsNotFound(err) {
 			log.Info("PredictiveAutoscaler resource not found, ignoring")
 			forgetConditionMetrics(req.Namespace, req.Name)
-			delete(r.central, req.NamespacedName.String())
-			delete(r.scaleStates, req.NamespacedName.String())
-			delete(r.writeRetryAt, req.NamespacedName.String())
-			delete(r.limitedEventAt, req.NamespacedName.String())
+			r.forget(req.NamespacedName.String())
 			return ctrl.Result{}, nil
 		}
 		log.Error(err, "Failed to get PredictiveAutoscaler")
@@ -371,6 +411,22 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	key := req.NamespacedName.String()
+	mine := r.of(key)
+	// A retry comes first, after a failed /scale write or a missing rate: nothing runs before it is due, also not the reconcile that
+	// the failure's own status update triggers, and it does not wait for the next interval or grid origin.
+	retry := !mine.retryAt.IsZero()
+	again := false // this is the second decision of its interval, for want of the rate
+	if retry {
+		if wait := mine.retryAt.Sub(r.now()); wait > 0 {
+			return ctrl.Result{RequeueAfter: wait}, nil
+		}
+		if rest := mine.usualAt.Sub(r.now()); mine.askAgain != "" && rest >= missingRateRest { // also a look that comes late
+			if again = r.answersAgain(ctx, key, mine.askAgain, rest); !again && rest-missingRateLook >= missingRateRest {
+				mine.retryAt = r.now().Add(missingRateLook)
+				return ctrl.Result{RequeueAfter: missingRateLook}, nil
+			}
+		}
+	}
 	// The evidence for the central forecast goes on from the status (knowsEvidence), so nothing is decided by a cache that is behind.
 	if autoscaler.Spec.CentralForecast() != nil {
 		var err error
@@ -382,43 +438,38 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 	}
 
-	// Throttle reconciliation to prevent tight loops from status updates
-	// A failed /scale write comes first: nothing runs before its retry is due, also not the reconcile that the failure's
-	// own status update triggers, and the retry does not wait for the next interval or grid origin.
-	if due, failed := r.writeRetryAt[key]; failed {
-		if wait := due.Sub(r.now()); wait > 0 {
-			return ctrl.Result{RequeueAfter: wait}, nil
+	if retry {
+		again = again && mine.usualAt.Sub(r.now()) >= missingRateRest // the look and the read take time, too
+		if again || mine.askAgain == "" {                             // otherwise the next one is at its usual time
+			mine.lastReconcile = time.Time{}
 		}
-		delete(r.writeRetryAt, key)
-		delete(r.lastReconcileMap, key)
+		mine.retryAt, mine.askAgain = time.Time{}, ""
 	}
+
+	// Throttle reconciliation to prevent tight loops from status updates
 	// The same value the forecast settings bind (v2Settings.UpdateIntervalSeconds): one definition of the cadence.
 	reconcileInterval := time.Duration(v2EffectiveUpdateInterval(autoscaler.Spec.Prediction.UpdateIntervalSeconds)) * time.Second
 	// Forecast v2 decisions are anchored to grid origins, the multiples of the decision interval C (the reconcile interval
 	// rounded up to the grid): at most one decision per interval, started one second after its origin, whatever triggers the
 	// reconcile (a status update, a watch event) and however long the previous one took. Only the first decision may start
-	// in the middle of one. Deleting the throttle entry (a fast retry) releases it.
+	// in the middle of one. Forgetting the last reconcile (a fast retry) releases it.
 	// A last origin in the future is no reason to wait: the clock was corrected, and what it was ahead can be hours.
 	v2Origin, v2C, v2Scheduled := v2ScheduleOf(&autoscaler, reconcileInterval, r.now())
 	if v2Scheduled {
-		if last, seen := r.v2LastOrigin[key]; seen && v2Origin >= last && v2Origin < last+v2C {
-			if _, throttled := r.lastReconcileMap[key]; throttled {
-				return ctrl.Result{RequeueAfter: v2Wait(r.now(), last+v2C, v2C)}, nil
-			}
+		if last := mine.v2LastOrigin; last != 0 && v2Origin >= last && v2Origin < last+v2C && !mine.lastReconcile.IsZero() {
+			return ctrl.Result{RequeueAfter: v2Wait(r.now(), last+v2C, v2C)}, nil
 		}
-		if r.v2LastOrigin == nil {
-			r.v2LastOrigin = map[string]int64{}
-		}
-		r.v2LastOrigin[key] = v2Origin
-	} else if lastTime, ok := r.lastReconcileMap[key]; ok {
-		if elapsed := time.Since(lastTime); elapsed < reconcileInterval {
+		mine.v2LastOrigin = v2Origin
+	} else if !mine.lastReconcile.IsZero() {
+		if elapsed := time.Since(mine.lastReconcile); elapsed < reconcileInterval {
 			return ctrl.Result{RequeueAfter: reconcileInterval - elapsed}, nil
 		}
 	}
-	r.lastReconcileMap[key] = time.Now()
-	recordTarget(autoscaler.Namespace, autoscaler.Name, autoscaler.Spec.TargetDeployment.Name)
+	mine.lastReconcile = time.Now()
+	kind, ref := targetKind(&autoscaler), targetRef(&autoscaler)
+	recordTarget(autoscaler.Namespace, autoscaler.Name, kind, ref.Name)
 	if autoscaler.Spec.CentralForecast() == nil {
-		delete(r.central, key) // the status drops it too, also when this reconcile fails
+		mine.central = nil // the status drops it too, also when this reconcile fails
 	}
 	// The stage metrics describe a completed reconcile: one that ends before it has decided removes them. Nor does anybody know
 	// then whether the need stayed below the count and the target could serve: the next scale-down waits its window from the start.
@@ -426,52 +477,57 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	defer func() {
 		if !stagesPublished {
 			clearReconcileStages(autoscaler.Namespace, autoscaler.Name)
-			if st := r.scaleStates[key]; st != nil {
-				st.belowCurrentSince, st.windowDue = time.Time{}, true
+			if st := mine.scale; st != nil {
+				st.belowCurrentSince, st.windowDue, st.left = time.Time{}, true, 0
 			}
-			if e := r.central[key]; e != nil { // the virtual fleets are to do what the target would
+			if e := mine.central; e != nil { // the virtual fleets are to do what the target would
 				e.fleets.without.state.belowCurrentSince, e.fleets.with.state.belowCurrentSince = time.Time{}, time.Time{}
 			}
 		}
 	}()
 
 	log.Info("Reconciling PredictiveAutoscaler",
-		"target", autoscaler.Spec.TargetDeployment.Name,
-		"namespace", autoscaler.Spec.TargetDeployment.Namespace)
+		"kind", kind,
+		"target", ref.Name,
+		"namespace", ref.Namespace)
 
 	// The target must be in the autoscaler's own namespace: a namespace-scoped cache could otherwise hide another
 	// autoscaler of the same target from the coexistence check.
-	if tns := autoscaler.Spec.TargetDeployment.Namespace; tns != "" && tns != autoscaler.Namespace {
+	if ref.Namespace != "" && ref.Namespace != autoscaler.Namespace {
 		recordIdentity(autoscaler.Namespace, autoscaler.Name, string(autoscaler.UID), "")
 		return r.updateStatusWithError(ctx, &autoscaler, "CrossNamespaceTarget",
-			fmt.Sprintf("targetDeployment.namespace %q differs from the autoscaler's namespace %q", tns, autoscaler.Namespace),
+			fmt.Sprintf("targetDeployment.namespace %q differs from the autoscaler's namespace %q", ref.Namespace, autoscaler.Namespace),
 			r.skipCentral(key, &autoscaler, "NotEvaluated", "the target is in another namespace", podCount{absent: true}))
 	}
 
-	// Get target deployment
-	deployment, err := r.getTargetDeployment(ctx, &autoscaler)
+	// Get the target. From here on it is a workload, whatever its kind.
+	workload, err := r.readTarget(ctx, kind, ref)
 	if err != nil {
-		log.Error(err, "Failed to get target deployment")
+		reason, message, absent := targetFailure(kind, ref.Name, err)
+		log.Error(err, "Failed to get the target", "kind", kind, "reason", reason)
 		recordIdentity(autoscaler.Namespace, autoscaler.Name, string(autoscaler.UID), "")
+		if !absent || autoscaler.Spec.CentralForecast() == nil {
+			mine.lastReconcile = time.Time{} // Allow fast retry on error
+		} // Otherwise the time of this look is in the status: without the throttle the event of its write would bring the next one.
+		// A Deployment comes from the cache, which fails for a moment at most: the status goes on saying what the last decision found (nil).
 		var central *centralOutcome
-		if !errors.IsNotFound(err) || autoscaler.Spec.CentralForecast() == nil {
-			delete(r.lastReconcileMap, key) // Allow fast retry on error
-		} else { // the time of this look is in the status: without the throttle the event of its write would bring the next one
-			central = r.skipCentral(key, &autoscaler, "NotEvaluated", "the target Deployment is not there", podCount{absent: true})
+		if absent || kind != deploymentKind {
+			why := map[bool]string{true: "is not there", false: "could not be read"}[absent]
+			central = r.skipCentral(key, &autoscaler, "NotEvaluated", "the target "+kind+" "+why, podCount{absent: absent, unknown: !absent})
 		}
-		return r.updateStatusWithError(ctx, &autoscaler, "DeploymentNotFound", err.Error(), central)
+		return r.updateStatusWithError(ctx, &autoscaler, reason, message, central)
 	}
-	recordIdentity(autoscaler.Namespace, autoscaler.Name, string(autoscaler.UID), string(deployment.UID))
-	currentReplicas := *deployment.Spec.Replicas
+	recordIdentity(autoscaler.Namespace, autoscaler.Name, string(autoscaler.UID), string(workload.UID))
+	currentReplicas := workload.Replicas
 	// A target with 0 desired replicas is paused by whoever set it (kubectl scale --replicas=0, a maintenance job):
 	// the decision is still computed and recorded, but nothing is written in any mode until the count is positive
 	// again (the HorizontalPodAutoscaler treats a target at 0 the same way). The operator never writes 0 itself:
 	// minReplicas is at least 1. This is not scale-to-zero support.
 	paused := currentReplicas == 0
 	mode := autoscaler.Spec.EffectiveMode()
-	if st := r.getOrCreateScaleState(key); st.mode != mode || st.targetUID != deployment.UID || st.autoscalerUID != autoscaler.UID ||
+	if st := r.getOrCreateScaleState(key); st.mode != mode || st.targetUID != workload.UID || st.autoscalerUID != autoscaler.UID ||
 		st.paused != paused {
-		*st = scaleState{mode: mode, targetUID: deployment.UID, autoscalerUID: autoscaler.UID, paused: paused}
+		*st = scaleState{mode: mode, targetUID: workload.UID, autoscalerUID: autoscaler.UID, paused: paused}
 		// A fresh Active state (operator restart, leader change, switch to Active, re-created target, a target resumed
 		// from 0 replicas) has no write history, and the persisted status can lag the last write (a failed status
 		// update after a successful scale).
@@ -489,21 +545,21 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	// --- STARTUP DELAY AND BLOCKED SCALE-OUTS (startup.go; every engine) ---
 	// Before the query, which ends the reconcile when it is invalid: pods start, and stop serving, all the same.
 	now := r.now()
-	startup := r.observeStartup(ctx, key, deployment, now)
+	startup := r.observePods(ctx, key, workload, autoscaler.Status.Prediction, now)
 	if startup.PendingEvidence == pendingUncertain {
 		log.Info("A pod that is not Ready does not show whether it was Ready before; counting it as a pending start",
 			"pod", startup.PendingPod, "pendingSeconds", *startup.Pending)
 	}
-	pods := podCount{ready: deployment.Status.ReadyReplicas, lost: startup.Lost, current: currentReplicas}
+	pods := podCount{ready: startup.Ready, lost: startup.Lost, current: currentReplicas}
 	var central *centralOutcome // nil without spec.behavior.centralForecast
 
 	// --- METRIC SOURCE ---
 	// Compiled every reconcile and published in status before any consumer (the forecasting service, the trainer)
 	// resolves it; an invalid configuration withdraws the previous compiled query and the cached forecast.
-	compiled, err := compileMetricQuery(requestsSource(&autoscaler), deployment.Namespace, deployment.Name)
+	compiled, err := compileMetricQuery(requestsSource(&autoscaler), workload.Namespace, workload.Name)
 	if err != nil {
 		autoscaler.Status.MetricSource = nil
-		delete(r.predictionCache, key)
+		mine.prediction = nil
 		central = r.skipCentral(key, &autoscaler, "NotEvaluated", "the metric query is invalid", pods)
 		return r.updateStatusWithError(ctx, &autoscaler, "InvalidMetricQuery", err.Error(), central)
 	}
@@ -512,16 +568,16 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		// signal; the real write timestamps (lastScaleUp/lastScaleDown) stay, so cooldowns still apply.
 		st.overestimateStreak, st.overrideActive, st.lastRPM, st.reEvalCounter = 0, false, 0, 0
 		st.belowCurrentSince = time.Time{}
-		st.demand = demandMemory{} // rates of the previous query say nothing about this one
+		st.demand, st.left = demandMemory{}, 0 // rates of the previous query say nothing about this one
 		st.signal = compiled.SHA256
 	}
 	wantSource := &autoscalerv1alpha1.MetricSourceStatus{Query: compiled.Query, SHA256: compiled.SHA256,
-		ObservedGeneration: autoscaler.Generation, TargetUID: string(deployment.UID), Contract: metricContract}
+		ObservedGeneration: autoscaler.Generation, TargetUID: string(workload.UID), Contract: metricContract}
 	if old := autoscaler.Status.MetricSource; old == nil || *old != *wantSource {
 		autoscaler.Status.MetricSource = wantSource
 		if err := r.writeStatus(ctx, &autoscaler); err != nil {
 			log.Error(err, "Failed to publish the compiled metric query; not forecasting before it is published")
-			delete(r.lastReconcileMap, key)
+			mine.lastReconcile = time.Time{}
 			return ctrl.Result{}, err
 		}
 	}
@@ -540,11 +596,11 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		var err error
 		if v2out, err = r.prepareV2(ctx, &autoscaler, startup, reconcileInterval); err != nil {
 			log.Error(err, "Failed to publish the forecast lead; not forecasting before it is published")
-			delete(r.lastReconcileMap, key)
+			mine.lastReconcile = time.Time{}
 			return ctrl.Result{}, err
 		}
 	} else {
-		delete(r.v2Cache, key)
+		mine.v2 = nil
 	}
 
 	// --- PREDICTIVE COMPONENT ---
@@ -568,7 +624,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		log.Info("No per-replica capacity configured; not forecasting and holding the current replica count")
 	} else if useV2 {
 		// Verified on the operator's side: a forecast that is not eligible now leaves the decision reactive.
-		r.runV2(ctx, key, &autoscaler, deployment, v2out, now)
+		r.runV2(ctx, key, &autoscaler, workload, v2out, now)
 		dec.ForecastStatus = v2out.forecastStatus()
 	} else if predErr != nil {
 		dec.ForecastStatus = forecastFailureStatus(predErr)
@@ -590,7 +646,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 
 	// --- REACTIVE COMPONENT ---
 	// Query VictoriaMetrics for current RPM
-	currentRPM, vmErr := r.measureRPM(ctx, key, compiled.Query)
+	currentRPM, vmErr := r.measureRPM(ctx, key, compiled.Query, again)
 	if stderrors.Is(vmErr, errNoSeries) {
 		vmErr = fmt.Errorf("%w: %s", vmErr, noSeriesHint(requestsSource(&autoscaler)))
 	}
@@ -606,9 +662,13 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	if v2Scheduled {
 		decisionInterval = time.Duration(v2C) * time.Second
 	}
+	policy := policyParams{Min: autoscaler.Spec.MinReplicas, Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM,
+		HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(), DemandMemorySeconds: autoscaler.Spec.ScaleDownDemandMemorySeconds(),
+		DecisionIntervalSeconds: int32(decisionInterval / time.Second)}
+	var rate *float64
 	if needMeasured {
-		r.getOrCreateScaleState(key).demand.remember(r.now(), currentRPM,
-			time.Duration(autoscaler.Spec.ScaleDownDemandMemorySeconds())*time.Second, decisionInterval)
+		rate = &currentRPM
+		r.getOrCreateScaleState(key).demand.remember(r.now(), currentRPM, time.Duration(policy.DemandMemorySeconds)*time.Second, decisionInterval)
 	}
 
 	// The v2 predictive term: ceil(U / capacity), capped at the predictive extra above the reactive need. No confidence
@@ -621,15 +681,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if reason, detail := centralGap(v2out, capacityOK && autoscaler.Status.MetricSource != nil, paused); reason != "" {
 			v2out.central = r.skipCentral(key, &autoscaler, reason, detail, pods)
 		} else {
-			var rate *float64
-			if needMeasured {
-				rate = &currentRPM
-			}
-			v2out.central = r.runCentral(key, &autoscaler, v2out, string(deployment.UID), policyParams{Min: autoscaler.Spec.MinReplicas,
-				Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM, HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(),
-				MaxExtraReplicas: v2out.Settings.ExtraMaxReplicas, MaxExtraPercent: v2out.Settings.ExtraMaxPercent,
-				DemandMemorySeconds:     autoscaler.Spec.ScaleDownDemandMemorySeconds(),
-				DecisionIntervalSeconds: int32(decisionInterval / time.Second)}, pods, rate)
+			policy.MaxExtraReplicas, policy.MaxExtraPercent = v2out.Settings.ExtraMaxReplicas, v2out.Settings.ExtraMaxPercent
+			v2out.central = r.runCentral(key, &autoscaler, v2out, string(workload.UID), policy, pods, rate)
 		}
 		if central = v2out.central; central.Use {
 			dec.ForecastStatus = "used"
@@ -678,7 +731,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			// overestimate override left by earlier reconciles: a discarded forecast must not keep
 			// bypassing the scale-down holds (observed in the 2026-09-20 functional test).
 			r.recordSanityRejection(&autoscaler, key, prediction.Predictions[0], currentRPM, maxSaneRPM)
-			r.clearForecastOverride(log, r.getOrCreateScaleState(key), autoscaler.Spec.TargetDeployment.Name, autoscaler.Spec.TargetDeployment.Namespace, "sanity_rejected")
+			r.clearForecastOverride(log, r.getOrCreateScaleState(key), workload.Name, workload.Namespace, "sanity_rejected")
 			predictedReplicas = reactiveReplicas
 			prediction = nil // Clear so overestimate check doesn't use garbage
 			dec.ForecastStatus = "sanity_rejected"
@@ -690,16 +743,12 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	// Ratio-based: if predicted/reactive > 1.2 for 3+ consecutive reconciles,
 	// cap predicted to reactive * 1.1 to allow scale-down.
 	state := r.getOrCreateScaleState(key)
-	ready := deployment.Status.ReadyReplicas
+	ready := startup.Ready
 	readyFloor := readinessFloor(ready, startup.Lost, reactiveReplicas, currentReplicas, autoscaler.Spec.MaxReplicas)
 	if readyFloor > 0 {
 		state.windowDue = true // also when a forecast or a missing measurement keeps the count and no scale-down is held
 	}
-	appName := autoscaler.Spec.TargetDeployment.Name
-	appNS := autoscaler.Spec.TargetDeployment.Namespace
-	if appNS == "" {
-		appNS = req.NamespacedName.Namespace
-	}
+	appName, appNS := workload.Name, workload.Namespace
 	if prediction != nil && predErr == nil {
 		before := predictedReplicas
 		predictedReplicas = adjustForOverestimation(
@@ -823,7 +872,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 
 	// --- COEXISTENCE CHECK AND WRITE GUARD (uncached, after the slow forecast work, immediately before any write) ---
 	checkCtx, cancelCheck := context.WithTimeout(ctx, coexistenceTimeout)
-	check, checkErr := checkReplicaWriters(checkCtx, r.reader(), r.Discovery, &autoscaler, deployment)
+	check, checkErr := otherReplicaWriters(checkCtx, r.reader(), r.Discovery, &autoscaler, workload)
 	cancelCheck()
 	dec.Conflicts = check.Conflicts
 	checkMsg := ""
@@ -835,7 +884,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	// The write allowlist is decided on the object this reconcile read; the write itself checks the fresh Scale again.
 	notAllowed := ""
 	if mode == autoscalerv1alpha1.ModeActive {
-		notAllowed = r.WriteAllowlist.refusal(deployment.Namespace, deployment.Name, deployment.UID)
+		notAllowed = r.WriteAllowlist.refusal(workload.Kind, workload.Namespace, workload.Name, workload.UID)
 	}
 	// write re-reads the autoscaler and the target immediately before the write; guard holds the reason when it
 	// aborted the write (the object changed during the reconcile).
@@ -862,7 +911,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			r.recordDecision(dec, "guard_abort", currentReplicas)
 			return false, nil
 		}
-		scale, err := r.freshScale(wctx, deployment, currentReplicas)
+		scale, err := r.readScale(wctx, workload)
+		if ctx.Err() != nil {
+			return true, errStopped
+		}
 		if stderrors.Is(err, errStaleDecision) {
 			return stale(err)
 		}
@@ -870,7 +922,11 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			attempt(writeReadFailed, to)
 			return true, err
 		}
-		if guard = r.identityGuard(wctx, &autoscaler, deployment); guard != "" {
+		guard = r.identityGuard(wctx, &autoscaler, workload)
+		if ctx.Err() != nil {
+			return true, errStopped
+		}
+		if guard != "" {
 			retrySoon = true
 			attempt(writeGuardAbort, to)
 			log.Info("Not scaling: the autoscaler or its target changed during the reconcile", "guard", guard)
@@ -905,7 +961,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			r.recordDecision(dec, "guard_abort", currentReplicas)
 			return false, nil
 		}
-		if err := r.writeScale(wctx, deployment, scale, to); err != nil {
+		if err := r.writeReplicas(wctx, workload, scale, to); err != nil {
 			if errors.IsConflict(err) {
 				return stale(err)
 			}
@@ -937,13 +993,34 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			forgetPredictionWindow(ns, name)
 		}
 		if central != nil {
-			recordCentral(ns, name, central.Use, r.central[key], autoscaler.Spec.CentralForecast().ShortageCost)
+			recordCentral(ns, name, central.Use, mine.central, autoscaler.Spec.CentralForecast().ShortageCost)
 		} else {
 			forgetCentral(ns, name)
 		}
 	}
 
+	// failed ends the reconcile when write gives an error.
+	failed := func(err error) (ctrl.Result, error) {
+		if err == errStopped {
+			return ctrl.Result{}, ctx.Err()
+		}
+		log.Error(err, "Failed to scale", "from", currentReplicas, "to", *requested)
+		publishStages()
+		r.recordDecision(dec, "scale_error", currentReplicas)
+		return r.retryFailedWrite(ctx, key, &autoscaler, err, v2out, central)
+	}
+
+	var without *int32 // nil: the headroom keeps what it keeps for any other pod
+	if central == nil {
+		state.without = nil
+	} else if n := r.tell(state, policy, pods, desiredReplicas, rate); central.leave {
+		without = n
+	}
 	state.ask(r.now(), desiredReplicas)
+
+	if err := ctx.Err(); err != nil {
+		return ctrl.Result{}, err // the operator stops: what it could not read any more is no decision
+	}
 
 	// --- APPLY SCALING ---
 	// Recommend mode: the decision is complete and recorded, nothing is written and no scale history is advanced.
@@ -968,6 +1045,11 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			"conflicts", check.Conflicts, "checkError", checkMsg)
 		r.recordDecision(dec, "conflict_hold", currentReplicas)
 		state.belowCurrentSince = time.Time{}
+	} else if workload.Hold != "" {
+		log.Info("Not scaling: the release of the target takes no new count now", "reason", workload.Hold, "calculated", desiredReplicas, "current", currentReplicas)
+		r.recordDecision(dec, "hold_release", currentReplicas)
+		state.belowCurrentSince = time.Time{}
+		stabilized = currentReplicas
 	} else if desiredReplicas > currentReplicas {
 		// SCALE UP: immediate — no delay for predicted or reactive
 		log.Info("Scaling UP",
@@ -976,15 +1058,13 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			"reactiveComponent", reactiveReplicas)
 		wrote, err := write(desiredReplicas)
 		if err != nil {
-			log.Error(err, "Failed to scale up")
-			publishStages()
-			r.recordDecision(dec, "scale_error", currentReplicas)
-			return r.retryFailedWrite(ctx, key, &autoscaler, err, v2out, central)
+			return failed(err)
 		}
 		if wrote {
 			r.recordDecision(dec, "scale_up", desiredReplicas)
 			stabilized, applied = desiredReplicas, desiredReplicas
-			r.event(&autoscaler, "Normal", "ScaledUp", fmt.Sprintf("Scaled %s from %d to %d", deployment.Name, currentReplicas, desiredReplicas))
+			r.event(&autoscaler, "Normal", "ScaledUp", fmt.Sprintf("Scaled %s from %d to %d: %s", workload.Name, currentReplicas, desiredReplicas,
+				whyUp(desiredReplicas, predictedReplicas, reactiveReplicas, dec.ForecastStatus == "used", needMeasured)))
 			log.Info("Scaled deployment", "from", currentReplicas, "to", desiredReplicas)
 		}
 
@@ -997,7 +1077,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		floor := int32(0)
 		if needMeasured { // an unmeasured rate or a missing capacity gives no floor and records none
 			floor = scaleDownFloor(&state.demand, r.now(), currentRPM, capacityRPM, headroomPct, currentReplicas,
-				autoscaler.Spec.MaxReplicas)
+				autoscaler.Spec.MaxReplicas, without)
 			dec.ScaleDownHeadroomFloor = &floor
 			if peak, _ := state.demand.peak(r.now()); state.demand.window > 0 {
 				dec.ScaleDownDemandPeakRPM = &peak
@@ -1027,15 +1107,12 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 				"from", currentReplicas, "to", target, "eventualTarget", eventual)
 			wrote, err := write(target)
 			if err != nil {
-				log.Error(err, "Failed to scale down")
-				publishStages()
-				r.recordDecision(dec, "scale_error", currentReplicas)
-				return r.retryFailedWrite(ctx, key, &autoscaler, err, v2out, central)
+				return failed(err)
 			}
 			if wrote {
 				r.recordDecision(dec, "scale_down", target)
 				stabilized, applied = target, target
-				r.event(&autoscaler, "Normal", "ScaledDown", fmt.Sprintf("Scaled %s from %d to %d (calculated %d)", deployment.Name, currentReplicas, target, desiredReplicas))
+				r.event(&autoscaler, "Normal", "ScaledDown", fmt.Sprintf("Scaled %s from %d to %d (calculated %d)", workload.Name, currentReplicas, target, desiredReplicas))
 				log.Info("Scaled deployment", "from", currentReplicas, "to", target)
 			}
 		} else {
@@ -1056,6 +1133,11 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		r.recordDecision(dec, action, currentReplicas)
 		stabilized = currentReplicas
 	}
+	// The next decision goes on from this one, if nothing has had a say in it that tell does not know. stabilized is 0 when nothing was decided for this
+	// target, and when its write was aborted.
+	if workload.Hold == "" {
+		state.left = stabilized
+	}
 
 	// Update status
 	forecastReplicas := int32(0)
@@ -1071,7 +1153,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		mode: mode, calculated: desiredReplicas, forecast: forecastReplicas, stabilized: stabilized, applied: applied,
 		current: currentReplicas, ready: ready, keepCurrent: keepCurrent,
 		telemetry: dec.TelemetryStatus, telemetryError: dec.TelemetryError, forecastStatus: dec.ForecastStatus,
-		forecastError: predErr, forecastIssuedAt: dec.ForecastIssuedAt, targetUID: string(deployment.UID),
+		forecastError: predErr, forecastIssuedAt: dec.ForecastIssuedAt, target: workload,
 		headroomHold: headroomHold, headroomPercent: headroomPct, capacityOK: capacityOK, startup: startup,
 		readinessHold: readinessHold, reactive: reactiveReplicas, need: dec.need(),
 		paused: paused, boundsEnforced: boundsEnforced, telemetryOK: vmErr == nil,
@@ -1086,14 +1168,18 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	if retrySoon {
-		delete(r.lastReconcileMap, key)
+		mine.lastReconcile = time.Time{}
 		return ctrl.Result{RequeueAfter: staleDecisionRetry}, nil
 	}
+	next := reconcileInterval
 	if v2Scheduled {
 		// The next decision: one decision interval after this decision's origin, net of the time this one took.
-		return ctrl.Result{RequeueAfter: v2Wait(r.now(), v2Origin+v2C, v2C)}, nil
+		next = v2Wait(r.now(), v2Origin+v2C, v2C)
 	}
-	return ctrl.Result{RequeueAfter: reconcileInterval}, nil
+	if keepCurrent && capacityOK && vmErr != nil && !stderrors.As(vmErr, new(settledError)) && !again && next >= missingRateLook+missingRateRest {
+		mine.askAgain, mine.usualAt, mine.retryAt, next = compiled.Query, r.now().Add(next), r.now().Add(missingRateLook), missingRateLook
+	}
+	return ctrl.Result{RequeueAfter: next}, nil
 }
 
 // predictedDetail carries every intermediate value of the predictive component for the
@@ -1255,6 +1341,15 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 	if vmResp.IsPartial {
 		return 0, fmt.Errorf("%w: partial response", errMetricsUnavailable)
 	}
+	rpm, err := rateIn(&vmResp)
+	if err != nil {
+		return 0, settledError{err}
+	}
+	return rpm, nil
+}
+
+// rateIn is the measurement in a whole answer.
+func rateIn(vmResp *VMInstantQueryResponse) (float64, error) {
 	if vmResp.Data.ResultType != "vector" {
 		return 0, fmt.Errorf("%w: the answer is not a vector (a query with scalar() gives none)", errMetricsUnavailable)
 	}
@@ -1389,6 +1484,20 @@ func unifiedDesired(predicted, reactive, minReplicas, maxReplicas, current int32
 	return clamp(desired), false
 }
 
+// whyUp says what asks for a higher count, for its event: an owner wants to see when it was the forecast. known: the measured
+// rate gave a need.
+func whyUp(desired, forecast, measured int32, forecastUsed, known bool) string {
+	switch {
+	case !known:
+		return "the need is not known, and minReplicas is " + strconv.Itoa(int(desired))
+	case forecastUsed && forecast > measured && forecast >= desired:
+		return fmt.Sprintf("the forecast asks for %d, the measured rate for %d", forecast, measured)
+	case measured < desired:
+		return "minReplicas is " + strconv.Itoa(int(desired))
+	}
+	return "the measured rate asks for " + strconv.Itoa(int(measured))
+}
+
 // getCachedPrediction returns ML predictions, using a 5-min cache to avoid
 // calling the ML API on every 60s reconcile cycle. Falls back to stale cache on error.
 func (r *PredictiveAutoscalerReconciler) getCachedPrediction(
@@ -1405,12 +1514,12 @@ func (r *PredictiveAutoscalerReconciler) getCachedPredictionObserved(
 ) (*MLPredictionResponse, error, *forecastLookup) {
 	lookup := r.newForecastLookup(autoscaler)
 	defer r.recordForecastCompletion(lookup)
-	binding := forecastBinding(autoscaler)
-	if cached, ok := r.predictionCache[key]; ok && cached.binding != binding {
-		delete(r.predictionCache, key) // built for another object, target or signal
+	binding, mine := forecastBinding(autoscaler), r.of(key)
+	if cached := mine.prediction; cached != nil && cached.binding != binding {
+		mine.prediction = nil // built for another object, target or signal
 	}
 	// Check cache
-	if cached, ok := r.predictionCache[key]; ok {
+	if cached := mine.prediction; cached != nil {
 		age := time.Since(cached.fetchedAt)
 		seconds := age.Seconds()
 		lookup.CacheAgeSeconds = &seconds
@@ -1431,7 +1540,7 @@ func (r *PredictiveAutoscalerReconciler) getCachedPredictionObserved(
 			// The API refused the request (invalid input, for example its freshness guard, or an authentication
 			// refusal), or the client could not send it (missing token or CA). That is not a transport failure: a
 			// cached forecast must not stand in for it. Drop the cache → reactive only.
-			delete(r.predictionCache, key)
+			mine.prediction = nil
 			lookup.returned(nil, "unavailable", "delete")
 			r.Log.Info("ML API refused the forecast request; not reusing the cache", "error", err.Error())
 			return nil, err, lookup
@@ -1440,7 +1549,7 @@ func (r *PredictiveAutoscalerReconciler) getCachedPredictionObserved(
 		// Beyond that the forecast no longer describes the horizon it was issued for, so the
 		// caller falls back to the reactive rule ("Prediction unavailable, using reactive only").
 		// Serving a stale forecast indefinitely was observed in the 2026-09-20 functional test.
-		if cached, ok := r.predictionCache[key]; ok {
+		if cached := mine.prediction; cached != nil {
 			age := time.Since(cached.fetchedAt)
 			seconds := age.Seconds()
 			lookup.CacheAgeSeconds = &seconds
@@ -1452,7 +1561,7 @@ func (r *PredictiveAutoscalerReconciler) getCachedPredictionObserved(
 				lookup.returned(cached.response, "stale_after_error", "keep")
 				return cached.response, nil, lookup
 			}
-			delete(r.predictionCache, key)
+			mine.prediction = nil
 			lookup.returned(nil, "unavailable", "delete")
 			return nil, fmt.Errorf("ML API unreachable and cached forecast too old (%s > %s): %w",
 				age.Round(time.Second), predictionStaleMax, err), lookup
@@ -1471,7 +1580,7 @@ func (r *PredictiveAutoscalerReconciler) getCachedPredictionObserved(
 	if t, err := time.Parse(time.RFC3339, normalizeRFC3339(prediction.InferenceInputEnd)); err == nil && !t.IsZero() {
 		prediction.anchorAt = t
 	}
-	r.predictionCache[key] = &cachedPrediction{
+	mine.prediction = &cachedPrediction{
 		response:  prediction,
 		fetchedAt: now,
 		binding:   binding,
@@ -1523,8 +1632,8 @@ func (r *PredictiveAutoscalerReconciler) recordForecast(
 	if prediction == nil || len(prediction.Predictions) == 0 {
 		return
 	}
-	app := autoscaler.Spec.TargetDeployment.Name
-	ns := autoscaler.Spec.TargetDeployment.Namespace
+	target := targetRef(autoscaler)
+	app, ns := target.Name, target.Namespace
 	horizon := autoscaler.Spec.Prediction.HorizonMinutes
 	if horizon == 0 {
 		horizon = defaultHorizonMinutes
@@ -1608,12 +1717,13 @@ func (r *PredictiveAutoscalerReconciler) recordSanityRejection(
 	autoscaler *autoscalerv1alpha1.PredictiveAutoscaler, key string, near, current, maxSane float64,
 ) {
 	issued := time.Now()
-	if c, ok := r.predictionCache[key]; ok && c != nil {
+	if c := r.of(key).prediction; c != nil {
 		issued = c.fetchedAt
 	}
+	target := targetRef(autoscaler)
 	ev := sanityRejectionEvent{
 		Event: "sanity_rejected", IssuedAt: issued.UTC().Format(time.RFC3339),
-		Application: autoscaler.Spec.TargetDeployment.Name, Namespace: autoscaler.Spec.TargetDeployment.Namespace,
+		Application: target.Name, Namespace: target.Namespace,
 		RejectedAt: time.Now().UTC().Format(time.RFC3339), NearPredictionRP: near, CurrentRPM: current, MaxSaneRPM: maxSane,
 	}
 	sanityRejectionsTotal.WithLabelValues(ev.Application, ev.Namespace).Inc()
@@ -1697,25 +1807,11 @@ func (r *PredictiveAutoscalerReconciler) calculateScaleDownTarget(
 
 // getOrCreateScaleState returns the scale state for a given key, creating it if needed.
 func (r *PredictiveAutoscalerReconciler) getOrCreateScaleState(key string) *scaleState {
-	if state, ok := r.scaleStates[key]; ok {
-		return state
+	mine := r.of(key)
+	if mine.scale == nil {
+		mine.scale = &scaleState{}
 	}
-	state := &scaleState{}
-	r.scaleStates[key] = state
-	return state
-}
-
-// getTargetDeployment retrieves the target deployment
-func (r *PredictiveAutoscalerReconciler) getTargetDeployment(
-	ctx context.Context,
-	autoscaler *autoscalerv1alpha1.PredictiveAutoscaler,
-) (*appsv1.Deployment, error) {
-	deployment := &appsv1.Deployment{}
-	err := r.Get(ctx, types.NamespacedName{
-		Name:      autoscaler.Spec.TargetDeployment.Name,
-		Namespace: autoscaler.Spec.TargetDeployment.Namespace,
-	}, deployment)
-	return deployment, err
+	return mine.scale
 }
 
 // getPrediction calls the ML API to get predictions
@@ -1844,11 +1940,23 @@ const staleDecisionRetry = 5 * time.Second
 // because demand may be waiting for the pods, and never sooner, whatever triggers a reconcile.
 const failedWriteRetry = 15 * time.Second
 
+// A decision that holds the count because the store did not say the rate is followed by a complete new one as soon as the store answers again
+// and the wait allowance bears it (answersAgain, looked at every missingRateLook). So a store that stands still costs these seconds and not the
+// whole interval. The second one is not repeated itself, and none begins in the last missingRateRest of the interval: the usual next decision
+// shall not have to wait. A store in trouble gets one query more in missingRateLook, however many autoscalers wait for it.
+const (
+	missingRateLook = 5 * time.Second
+	missingRateRest = 15 * time.Second
+)
+
+// errStopped: the operator was told to stop before it sent the count. That is no decision.
+var errStopped = stderrors.New("the operator stops")
+
 // errWriteNotAllowed marks a write refused by the write allowlist at the write itself.
 var errWriteNotAllowed = stderrors.New("write not allowed")
 
 // scaleWriteTimeout bounds the fresh Scale read, the final authorization and the /scale update together, and every status write:
-// there is one worker for all autoscalers.
+// there are only a few workers for all autoscalers.
 var scaleWriteTimeout = 10 * time.Second
 
 // writeStatus publishes the status, within scaleWriteTimeout.
@@ -1858,35 +1966,34 @@ func (r *PredictiveAutoscalerReconciler) writeStatus(ctx context.Context, a *aut
 	return r.Status().Update(ctx, a)
 }
 
-// freshScale reads the Deployment's /scale subresource and accepts it only for the same object (UID) at the replica
-// count the decision was computed from (from), with a resourceVersion to make the update conditional.
-func (r *PredictiveAutoscalerReconciler) freshScale(ctx context.Context, deployment *appsv1.Deployment, from int32) (*autoscalingv1.Scale, error) {
-	decidedUID := deployment.UID // captured first: a client may refresh the object it is given
-	scale := &autoscalingv1.Scale{}
-	if err := r.SubResource("scale").Get(ctx, deployment.DeepCopy(), scale); err != nil {
+// readScale reads the target's /scale subresource and accepts it only for the same object (UID) at the replica count the
+// decision was computed from, with a resourceVersion to make the update conditional.
+func (r *PredictiveAutoscalerReconciler) readScale(ctx context.Context, target *workload) (*autoscalingv1.Scale, error) {
+	scale, err := target.getScale(ctx, r.SubResource("scale"))
+	if err != nil {
 		return nil, fmt.Errorf("read the scale subresource: %w", err)
 	}
 	switch {
-	case scale.UID == "" || decidedUID == "" || scale.UID != decidedUID:
-		return nil, fmt.Errorf("%w: the target Deployment was replaced (UID %q, decided for %q)", errStaleDecision, scale.UID, decidedUID)
+	case scale.UID == "" || target.UID == "" || scale.UID != target.UID:
+		return nil, fmt.Errorf("%w: the target %s was replaced (UID %q, decided for %q)", errStaleDecision, target.Kind, scale.UID, target.UID)
 	case scale.ResourceVersion == "":
 		return nil, fmt.Errorf("%w: the Scale has no resourceVersion", errStaleDecision)
-	case scale.Spec.Replicas != from:
-		return nil, fmt.Errorf("%w: replica count decided from %d, now %d", errStaleDecision, from, scale.Spec.Replicas)
+	case scale.Spec.Replicas != target.Replicas:
+		return nil, fmt.Errorf("%w: replica count decided from %d, now %d", errStaleDecision, target.Replicas, scale.Spec.Replicas)
 	}
 	return scale, nil
 }
 
-// writeScale writes the replica count through /scale (never a full-object update, so no other field is touched). The
-// body keeps the Scale's UID and resourceVersion: the API server rejects it (Conflict) if the Deployment was replaced
+// writeReplicas writes the replica count through /scale (never a full-object update, so no other field is touched). The
+// body keeps the Scale's UID and resourceVersion: the API server rejects it (Conflict) if the target was replaced
 // or changed after the read. It is not retried here. With a write allowlist, the UID in that body must be the reviewed
 // one: this is the only place a replica count is written, so no path reaches the API server around the check.
-func (r *PredictiveAutoscalerReconciler) writeScale(ctx context.Context, deployment *appsv1.Deployment, scale *autoscalingv1.Scale, replicas int32) error {
+func (r *PredictiveAutoscalerReconciler) writeReplicas(ctx context.Context, target *workload, scale *autoscalingv1.Scale, replicas int32) error {
 	from := scale.Spec.Replicas
 	if replicas == from {
 		return nil // already at target
 	}
-	if why := r.WriteAllowlist.refusal(deployment.Namespace, deployment.Name, scale.UID); why != "" {
+	if why := r.WriteAllowlist.refusal(target.Kind, target.Namespace, target.Name, scale.UID); why != "" {
 		return fmt.Errorf("%w: %s", errWriteNotAllowed, why)
 	}
 	direction := "up"
@@ -1894,10 +2001,10 @@ func (r *PredictiveAutoscalerReconciler) writeScale(ctx context.Context, deploym
 		direction = "down"
 	}
 	scale.Spec.Replicas = replicas
-	if err := r.SubResource("scale").Update(ctx, deployment.DeepCopy(), client.WithSubResourceBody(scale)); err != nil {
+	if err := r.SubResource("scale").Update(ctx, target.objectCopy(), client.WithSubResourceBody(scale)); err != nil {
 		return err
 	}
-	scaleEventsTotal.WithLabelValues(deployment.Name, deployment.Namespace, direction).Inc()
+	scaleEventsTotal.WithLabelValues(target.Name, target.Namespace, direction).Inc()
 	return nil
 }
 
@@ -1910,7 +2017,7 @@ type statusInputs struct {
 	telemetry, forecastStatus                                 string
 	telemetryError, forecastIssuedAt                          *string
 	forecastError                                             error // why the v1 forecast is missing (nil on the v2 path)
-	targetUID                                                 string
+	target                                                    *workload
 	conflicts, warnings                                       []string
 	writers                                                   []autoscalerv1alpha1.ReplicaWriter
 	vpaChecked                                                bool
@@ -1944,8 +2051,9 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	st := &autoscaler.Status
 	st.ObservedGeneration = autoscaler.Generation
 	st.Mode = in.mode
-	if st.TargetUID != in.targetUID { // a replaced or retargeted Deployment: its predecessor's history does not apply
-		st.TargetUID, st.AppliedReplicas, st.LastScaleTime = in.targetUID, 0, nil
+	st.TargetKind, st.TargetName = in.target.Kind, in.target.Name
+	if uid := string(in.target.UID); st.TargetUID != uid { // a replaced target or another one: its predecessor's history does not apply
+		st.TargetUID, st.AppliedReplicas, st.LastScaleTime = uid, 0, nil
 	}
 	st.PredictedReplicas = in.calculated // deprecated field, historical meaning (the calculated count)
 	st.CalculatedReplicas, st.ForecastReplicas, st.StabilizedReplicas = in.calculated, in.forecast, in.stabilized
@@ -1961,6 +2069,10 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		st.AppliedReplicas = in.applied
 		now := metav1.Now()
 		st.LastScaleTime = &now
+	}
+	if in.v2 != nil && in.forecastStatus == "used" && in.v2.Response != nil {
+		mt := metav1.NewTime(time.UnixMilli(in.v2.Response.IssuedAtMs).UTC().Truncate(time.Second))
+		st.LastPrediction = &mt
 	}
 	if in.forecastIssuedAt != nil {
 		if t, err := time.Parse(time.RFC3339, normalizeRFC3339(*in.forecastIssuedAt)); err == nil {
@@ -2020,9 +2132,13 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	case in.checkError != "":
 		setStatus("ConflictDetected", metav1.ConditionUnknown, "CheckFailed", in.checkError)
 	case len(in.conflicts) > 0:
-		setStatus("ConflictDetected", metav1.ConditionTrue, "ReplicaWriter", "other replica writers on the target: "+strings.Join(in.conflicts, ", "))
+		msg := "other replica writers on the target: " + strings.Join(in.conflicts, ", ")
+		if in.mode != autoscalerv1alpha1.ModeActive {
+			msg += "; they may stay, for Recommend mode writes nothing"
+		}
+		setStatus("ConflictDetected", metav1.ConditionTrue, "ReplicaWriter", msg)
 	default:
-		setStatus("ConflictDetected", metav1.ConditionFalse, "NoConflict", "no other replica writer targets the Deployment")
+		setStatus("ConflictDetected", metav1.ConditionFalse, "NoConflict", "no other replica writer targets the "+in.target.Kind)
 	}
 	switch {
 	case !in.vpaChecked:
@@ -2030,11 +2146,11 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	case len(in.warnings) > 0:
 		setStatus("VPAInterference", metav1.ConditionTrue, "VPAUpdatesPods", "changes the pods' resource requests: "+strings.Join(in.warnings, ", "))
 	default:
-		setStatus("VPAInterference", metav1.ConditionFalse, "None", "no VerticalPodAutoscaler (other than Off) targets the Deployment")
+		setStatus("VPAInterference", metav1.ConditionFalse, "None", "no VerticalPodAutoscaler (other than Off) targets the "+in.target.Kind)
 	}
 	switch {
 	case in.paused:
-		set("ScalingActive", false, "TargetPaused", "the target Deployment has 0 desired replicas: scaling is paused and "+
+		set("ScalingActive", false, "TargetPaused", "the target "+in.target.Kind+" has 0 desired replicas: scaling is paused and "+
 			"nothing is written in any mode until its replica count is set above 0")
 	case in.mode != autoscalerv1alpha1.ModeActive:
 		set("ScalingActive", false, "RecommendMode", "Recommend mode: the operator computes and publishes decisions and writes nothing")
@@ -2043,7 +2159,9 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	case in.checkError != "":
 		set("ScalingActive", false, "CheckFailed", "the coexistence check failed, so nothing is written: "+in.checkError)
 	case len(in.conflicts) > 0:
-		set("ScalingActive", false, "Conflict", "another replica writer targets the Deployment: "+strings.Join(in.conflicts, ", "))
+		set("ScalingActive", false, "Conflict", "another replica writer targets the "+in.target.Kind+": "+strings.Join(in.conflicts, ", "))
+	case in.target.Hold != "":
+		set("ScalingActive", false, "ReleaseHold", "nothing is written for now: "+in.target.Hold)
 	case in.guard != "":
 		set("ScalingActive", false, "GuardAborted", in.guard)
 	case in.boundsEnforced:
@@ -2071,6 +2189,9 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	switch {
 	case in.startup.Blocked != "":
 		setStatus("ScaleOutBlocked", metav1.ConditionTrue, in.startup.Blocked, in.startup.BlockedMsg)
+	case in.startup.Releasing:
+		setStatus("ScaleOutBlocked", metav1.ConditionFalse, "ReleaseUnfinished", "no unschedulable pod and no failed pod creation. The "+in.target.Kind+"'s present pod "+
+			"template is not the stable one (a release is under way, paused or aborted): no pod start is measured, and the configured startup budget applies")
 	case in.startup.Unresolved:
 		setStatus("ScaleOutBlocked", metav1.ConditionUnknown, "OwnershipUnresolved", in.startup.ReadError)
 	case !in.startup.Observable:
@@ -2082,6 +2203,9 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	if in.v2 != nil {
 		st.Prediction = in.v2.predictionStatus(in.v2Policy, in.capacityOK, in.mode)
 		ok, reason, msg := in.v2.readiness(in.capacityOK, in.mode)
+		if in.v2.Err != nil && in.telemetry != "measured" { // the service waits for the same store, and says of itself that it is busy
+			msg += ". The current request rate was not measured either (TelemetryAvailable): look at the metrics store first, the forecasting service reads from it too"
+		}
 		set("PredictionReady", ok, reason, msg)
 	} else {
 		st.Prediction = nil
@@ -2140,8 +2264,9 @@ func statusEqual(a, b *autoscalerv1alpha1.PredictiveAutoscalerStatus) bool {
 }
 
 // expectedReasons are configured or normal states, not faults: a condition that is False for one of them emits a Normal
-// event of that name.
-var expectedReasons = []string{"RecommendMode", "Disabled", "TargetPaused",
+// event of that name. NotTrusted is the state of every autoscaler of the statistical engine that is not allowed to use a forecast
+// (spec.behavior.centralForecast).
+var expectedReasons = []string{"RecommendMode", "Disabled", "TargetPaused", "NotTrusted",
 	"EvidenceCollecting", "NoNetBenefit", "NotReleased", "NotEvaluated", "CadenceTooSlow"}
 
 // limitedEventEvery is the least time between two ScalingLimited events of one autoscaler: demand around maxReplicas turns
@@ -2174,14 +2299,11 @@ func (r *PredictiveAutoscalerReconciler) transitionEvents(a *autoscalerv1alpha1.
 			}
 			if c.Status == metav1.ConditionTrue {
 				if c.Type == "ScalingLimited" {
-					key := a.Namespace + "/" + a.Name
-					if last, warned := r.limitedEventAt[key]; warned && r.now().Sub(last) < limitedEventEvery {
+					mine := r.of(a.Namespace + "/" + a.Name)
+					if last := mine.limitedEventAt; !last.IsZero() && r.now().Sub(last) < limitedEventEvery {
 						continue
 					}
-					if r.limitedEventAt == nil {
-						r.limitedEventAt = map[string]time.Time{}
-					}
-					r.limitedEventAt[key] = r.now()
+					mine.limitedEventAt = r.now()
 				}
 				r.event(a, "Warning", n[0], c.Reason+": "+c.Message)
 			} else if c.Status == metav1.ConditionFalse && prev != nil && prev.Status == metav1.ConditionTrue && n[1] != "" {
@@ -2195,6 +2317,8 @@ func (r *PredictiveAutoscalerReconciler) transitionEvents(a *autoscalerv1alpha1.
 				continue
 			}
 			switch {
+			case c.Status == metav1.ConditionTrue && c.Type == "ConflictDetected" && a.Spec.EffectiveMode() != autoscalerv1alpha1.ModeActive:
+				r.event(a, "Normal", c.Type, c.Message) // it may stay
 			case c.Status == metav1.ConditionTrue:
 				r.event(a, "Warning", c.Type, c.Message)
 			case c.Status == metav1.ConditionUnknown:
@@ -2279,6 +2403,11 @@ func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 	before := autoscaler.Status.DeepCopy()
 	autoscaler.Status.ObservedGeneration = autoscaler.Generation
 	autoscaler.Status.Mode = autoscaler.Spec.EffectiveMode()
+	if st := &autoscaler.Status; !describesTarget(autoscaler) { // these numbers are the former target's
+		st.TargetKind, st.TargetName, st.TargetUID, st.Conflicts = "", "", "", nil
+		st.CurrentReplicas, st.ReadyReplicas, st.PredictedReplicas, st.CalculatedReplicas = 0, 0, 0, 0
+		st.ForecastReplicas, st.StabilizedReplicas, st.AppliedReplicas, st.LastScaleTime = 0, 0, 0, nil
+	}
 	set := func(t string, ok bool, reason, msg string) {
 		meta.SetStatusCondition(&autoscaler.Status.Conditions, metav1.Condition{Type: t, Reason: reason, Message: conditionMessage(msg),
 			Status:             map[bool]metav1.ConditionStatus{false: metav1.ConditionFalse, true: metav1.ConditionTrue}[ok],
@@ -2311,10 +2440,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 // decision, and after failedWriteRetry a complete new reconcile reads and decides again. The failed decision is never replayed.
 func (r *PredictiveAutoscalerReconciler) retryFailedWrite(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler,
 	writeErr error, v2 *v2Outcome, central *centralOutcome) (ctrl.Result, error) {
-	if r.writeRetryAt == nil {
-		r.writeRetryAt = map[string]time.Time{}
-	}
-	r.writeRetryAt[key] = r.now().Add(failedWriteRetry)
+	r.of(key).retryAt = r.now().Add(failedWriteRetry)
 	res, err := r.updateStatusWithError(ctx, a, "ScalingError", writeErr.Error(), central)
 	if err == nil {
 		err = r.seedCentral(ctx, key, a, v2)
@@ -2330,13 +2456,12 @@ func (r *PredictiveAutoscalerReconciler) SetupWithManager(mgr ctrl.Manager) erro
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&autoscalerv1alpha1.PredictiveAutoscaler{}).
 		Owns(&appsv1.Deployment{}).
-		// One worker, stated here so that no manager-wide default can raise it: the reconciler's per-autoscaler state
-		// (lastReconcileMap, predictionCache, scaleStates, v2Cache, startupTrackers, writeRetryAt and the others) lives in
-		// plain maps and the wait allowances in plain fields, none of them locked; only the ledger has its own mutex. A second
-		// worker would be safe per key (controller-runtime never runs one key twice at a time) but would race on the
-		// maps themselves. What the reconciles wait for the forecasting service and the metrics backend is bounded
-		// cumulatively instead (forecast_wait.go).
-		WithOptions(controller.Options{MaxConcurrentReconciles: 1}).
+		// Stated here so that no manager-wide default can change it. What the reconciles share, and what they do not: memory.go.
+		// What they wait for the forecasting service and the metrics backend is bounded cumulatively (forecast_wait.go).
+		// Not the library's priority queue: in controller-runtime 0.23.3 a stop can hang in it when several workers run. It hands
+		// out an item with its locks held, and nobody takes the item when the waiting workers have ended (priorityqueue.go,
+		// handleReadyItems; corrected in 0.25.0). The operator then ends only after the manager's grace period of 30 seconds.
+		WithOptions(controller.Options{MaxConcurrentReconciles: max(1, r.Workers), UsePriorityQueue: new(bool)}).
 		Complete(r)
 }
 

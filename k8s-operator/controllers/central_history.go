@@ -93,26 +93,29 @@ func decodeCentralHistory(raw []byte, b v2Binding, recipe string) (*centralHisto
 	return h, nil
 }
 
-// centralRun is one way to replay a recording: with this policy, without a rate in the outages, and with the forecast at the times it is
-// allowed.
+// centralRun is one way to replay a recording: with this policy, and without a rate in the outages. For the evidence each forecast is used
+// (allowed is nil). In the report the fleet with the forecast stands for the target: allowed says whether the decision at a point of the recording
+// may use its forecast, and when it may not, the pods that a forecast has added leave.
 type centralRun struct {
 	p       policyParams
 	startup time.Duration
 	period  int64 // seconds between two decisions
 	outages timeSpans
-	allowed func(time.Time) bool
+	allowed func(point int, at time.Time) bool
 }
 
-// run lets both fleets decide on the recorded times as they do live (step), and returns the UTC days of their comparison. They start at the first
+// run lets both fleets decide on the recorded times as they do live (step). It returns the UTC days of their comparison and, for the decision at each
+// point of the recording, what is known then of the day that has begun. The fleets start at the first
 // midnight of the recording, with minReplicas, and there is a forecast from the second one on. The day before the first midnight is recorded only from
 // the minute on in which the recording was asked for. Forecasts from it would make the evidence depend on that minute, for a pod that one of them adds
 // can stay for good (headroomPercent). In nine days or more (centralHistoryMinDays) the first day is over before the week that is judged begins.
-func (h *centralHistory) run(c centralRun) (days []centralDay) {
+func (h *centralHistory) run(c centralRun) (days []centralDay, today []centralRecord) {
 	now := time.Unix((h.Start+86399)/86400*86400, 0).UTC()
 	first := now.Unix()
 	second := first + 86400
 	r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
 	fleets := shadowPair{without: newShadowFleet(now, c.p.Min), with: newShadowFleet(now, c.p.Min)}
+	today = make([]centralRecord, len(h.RPS))
 	for i := range h.RPS {
 		t := h.Start + int64(i)*h.Interval
 		if t < first || t%c.period != 0 {
@@ -142,12 +145,14 @@ func (h *centralHistory) run(c centralRun) (days []centralDay) {
 			}
 			days[len(days)-1].add(fleets.pass(last, now, rpm, c.p))
 		}
-		if c.allowed(now) && t >= second {
+		today[i] = recordOf(days, utcDate(now))
+		fleets.leave = c.allowed != nil && !c.allowed(i, now) // asked for the first day, too: the report has its verdict
+		if !fleets.leave && t >= second {
 			forecast = h.Base[i]
 		}
 		fleets.decide(r, c.p, c.startup, rpm, forecast)
 	}
-	return days
+	return days, today
 }
 
 // worse is the record of a day as it was replayed without its outages, beside that of the same day with them: the smaller saving and the
@@ -158,17 +163,17 @@ func (c centralRecord) worse(all centralRecord) centralRecord {
 }
 
 // replay is what the operator would have compared had it run since the beginning of the recording, per UTC day and in whole numbers, and the
-// report: the policy without a forecast beside the one that uses it only on the days the verdict, taken from earlier days alone, allows.
+// report: the policy without a forecast beside the target with it. That one uses the forecast only on the days the verdict, taken from earlier
+// days alone, allows, and on these not while it has cost too much since midnight (overspent).
 // What is recorded in an outage that the operator saw can only keep the forecast out. The low rate may hide what the forecast lost, and
 // the fleets that it shrinks are short when the pods are back, which looks like something that the forecast saved. So the days are
 // replayed without and with the rates of the outages, and of each day the smaller saving and the larger cost of the two count.
 func (h *centralHistory) replay(c centralRun, cost int32) ([]centralDay, *autoscalerv1alpha1.CentralForecastHistory) {
-	c.allowed = func(time.Time) bool { return true }
-	days := h.run(c)
+	days, today := h.run(c) // the operator's own comparison has no rate in an outage either
 	if len(c.outages) > 0 {
 		left, all := days, c
 		all.outages = nil
-		days = h.run(all)
+		days, _ = h.run(all)
 		for i, d := range days { // nothing is left of a day that was an outage from its beginning to its end
 			days[i].centralRecord = recordOf(left, d.date).worse(d.centralRecord)
 		}
@@ -178,14 +183,14 @@ func (h *centralHistory) replay(c centralRun, cost int32) ([]centralDay, *autosc
 	}
 	past := &centralEvidence{days: days}
 	reasons := map[string]string{} // per UTC day
-	c.allowed = func(now time.Time) bool {
-		date := utcDate(now)
+	c.allowed = func(point int, at time.Time) bool {
+		date, yesterday := utcDate(at), recordOf(days, utcDate(at.AddDate(0, 0, -1)))
 		if reasons[date] == "" {
-			_, reasons[date], _ = past.judge(now, cost)
+			_, reasons[date], _ = past.judge(at, cost)
 		}
-		return reasons[date] == "NetBenefit"
+		return reasons[date] == "NetBenefit" && !today[point].whole().overspent(cost, yesterday.replicaTime)
 	}
-	gated := h.run(c)
+	gated, _ := h.run(c)
 
 	rep := &autoscalerv1alpha1.CentralForecastHistory{ShortageCost: cost, StartupDelaySeconds: int32(c.startup / time.Second)}
 	for i := range h.RPS {
@@ -200,9 +205,9 @@ func (h *centralHistory) replay(c centralRun, cost int32) ([]centralDay, *autosc
 	if rep.From.IsZero() { // no rate at all; the API server refuses a report without it
 		rep.From = rep.To
 	}
-	today, known := utcDate(rep.To.Time), 0 // the recording ends in it: it is not over
+	last, known := utcDate(rep.To.Time), 0 // the recording ends in it: it is not over
 	for _, d := range days {
-		if d.date != today && d.known() {
+		if d.date != last && d.known() {
 			known++
 		}
 	}
@@ -210,7 +215,7 @@ func (h *centralHistory) replay(c centralRun, cost int32) ([]centralDay, *autosc
 	var judged []judgedDay
 	for _, d := range gated {
 		g := d.centralRecord
-		if d.date != today {
+		if d.date != last {
 			judged = append(judged, judgedDay{d.date, reasons[d.date], recordOf(days, d.date), g})
 		}
 		rep.Days = append(rep.Days, autoscalerv1alpha1.CentralForecastHistoryDay{Date: d.date, Reason: reasons[d.date],
@@ -222,8 +227,8 @@ func (h *centralHistory) replay(c centralRun, cost int32) ([]centralDay, *autosc
 	return days, rep
 }
 
-// judgedDay is one UTC day of the report: the evidence, whose second fleet always uses the forecast, the policy that uses
-// it only while the evidence allows it, and the verdict that held on the day.
+// judgedDay is one UTC day of the report: the evidence, whose second fleet always uses the forecast, the target, which uses
+// it only while the evidence and the limit of the day allow it, and the verdict that held on the day.
 type judgedDay struct {
 	date, reason    string
 	evidence, gated centralRecord
@@ -426,7 +431,7 @@ func (e *centralEvidence) replayDue(now time.Time, out *v2Outcome, cost int32) b
 
 // seedCentral asks for the recorded demand when it is due (replayDue) and replays it. It runs after the decision was applied, or its write has
 // failed, and published, so that decision does not wait for it, and it draws on a wait allowance of its own, so it takes nothing from the one for
-// forecasts. (The autoscalers behind it in the queue wait until it ends.) Whatever fails changes only the message, as long as the last verdict holds.
+// forecasts. (It holds up one worker until it ends.) Whatever fails changes only the message, as long as the last verdict holds.
 //
 // The status that was published before has no days (centralOutcome.status). They come back here, the new ones or, without an answer, the old ones,
 // beside the reason and the message of the last decision. The error is the one of this write, when it has something new. A process that is told to stop
@@ -471,10 +476,7 @@ func (r *PredictiveAutoscalerReconciler) fetchCentralHistory(ctx context.Context
 	if err != nil {
 		return nil, err
 	}
-	if r.historyWait.policy == nil {
-		r.historyWait.policy = &historyWaitPolicy
-	}
-	fctx, answered, err := r.historyWait.bounded(ctx, key, "the forecasting service")
+	fctx, answered, err := r.allowance(&r.historyWait, &historyWaitPolicy, "recorded_demand").bounded(ctx, key, "the forecasting service")
 	if err != nil {
 		return nil, err
 	}

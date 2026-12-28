@@ -79,10 +79,10 @@ func v2In(v string, set []string) bool {
 	return false
 }
 
-// v2Selected reports whether an autoscaler uses forecast contract v2: forecasting on and engine statistical. Every other
-// autoscaler (no engine, legacyLstm) keeps the v1 path unchanged.
+// v2Selected reports whether an autoscaler uses forecast contract v2: forecasting on and engine statistical, which is also
+// the engine of an autoscaler that names none. Only legacyLstm is on the v1 path.
 func v2Selected(a *autoscalerv1alpha1.PredictiveAutoscaler) bool {
-	return predictionEnabled(a) && a.Spec.Prediction.Engine == autoscalerv1alpha1.EngineStatistical
+	return predictionEnabled(a) && a.Spec.ForecastEngine() == autoscalerv1alpha1.EngineStatistical
 }
 
 // --- settings -------------------------------------------------------------------------------------------------
@@ -145,14 +145,16 @@ const (
 	v2TrustChallengerExitLossRatio
 )
 
+// v2Default is what an absent field means (contracts.ForecastSettings). The CRD writes the engine, the horizon and the two
+// intervals; the rest is filled in here only, for it would be written into a legacyLstm autoscaler as well.
 func v2Default() v2Settings {
-	return v2Settings{Engine: autoscalerv1alpha1.EngineStatistical, SampleIntervalSeconds: 300, Seasonality: "daily",
-		HistoryDays: 14, HorizonSeconds: 3600, UpdateIntervalSeconds: defaultReconcileSeconds,
+	return v2Settings{Engine: autoscalerv1alpha1.DefaultEngine, SampleIntervalSeconds: 60, Seasonality: "daily",
+		HistoryDays: 14, HorizonSeconds: 3600, MinLeadSeconds: 600, UpdateIntervalSeconds: defaultReconcileSeconds,
 		SettlementSeconds: 120, OutcomeGraceSeconds: 600, MiscoverageBps: 1000,
 		Calibration: [9]int64{128, 512, 7, 50, 100, 2500, 8, 500, 8000},
 		Trust: [20]int64{48, 64, 500, 24, 9500, 5, 64, 24, 32, 64, 48, 9500, 10000, 10200, 12, 33000, 7000, 8000, 2000,
 			1750},
-		ExtraMaxReplicas: 2, ExtraMaxPercent: 50, Families: []string{"seasonalNaive", "statistical"}}
+		ExtraMaxReplicas: 2, ExtraMaxPercent: 50, Families: []string{"seasonalNaive"}}
 }
 
 type v2Bound struct {
@@ -195,11 +197,8 @@ func resolveV2Settings(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (v2Sett
 	if p.Enabled != nil && !*p.Enabled {
 		return s, fmt.Errorf("forecasting is disabled for this autoscaler (spec.prediction.enabled)")
 	}
-	if p.Engine != "" {
-		if p.Engine != autoscalerv1alpha1.EngineStatistical && p.Engine != autoscalerv1alpha1.EngineLegacyLSTM {
-			return s, fmt.Errorf("spec.prediction.engine %q is unknown", p.Engine)
-		}
-		s.Engine = p.Engine
+	if s.Engine = spec.ForecastEngine(); s.Engine != autoscalerv1alpha1.EngineStatistical && s.Engine != autoscalerv1alpha1.EngineLegacyLSTM {
+		return s, fmt.Errorf("spec.prediction.engine %q is unknown", s.Engine)
 	}
 	if p.Seasonality != "" {
 		if p.Seasonality != "daily" {
@@ -234,6 +233,7 @@ func resolveV2Settings(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (v2Sett
 		return s, fmt.Errorf("horizon %d min must be at most %d min, at most %d steps and a multiple of the %d s cadence",
 			horizonMin, v2MaxHorizonSeconds/60, v2MaxSteps, dt)
 	}
+	s.MinLeadSeconds = min(s.MinLeadSeconds, s.HorizonSeconds) // a short horizon alone is no error
 	for _, b := range []struct {
 		dst *int64
 		b   v2Bound
@@ -291,7 +291,7 @@ func resolveV2Settings(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (v2Sett
 			return s, err
 		}
 	}
-	if p.Families != nil { // [] is refused (the CRD needs one item); absent keeps both families
+	if p.Families != nil { // [] is refused (the CRD needs one item)
 		if len(p.Families) == 0 {
 			return s, fmt.Errorf("spec.prediction.families must not be empty")
 		}
@@ -1063,15 +1063,13 @@ func mlAPIBaseURL() string {
 // past its deadline is never used, and a request that ran out of its deadline is cancelled, so no late answer exists
 // here (the service may still have journalled an issuance for it: that is not delivery, and never use).
 func (r *PredictiveAutoscalerReconciler) fetchV2(ctx context.Context, key string, b v2Binding, now time.Time) (*v2Response, bool, error) {
-	if r.v2Cache == nil {
-		r.v2Cache = map[string]*v2CachedForecast{}
-	}
-	if c, ok := r.v2Cache[key]; ok {
+	m := r.of(key)
+	if c := m.v2; c != nil {
 		w := v2Window{c.resp.DecisionOrigin, c.resp.SampleIntervalSeconds, c.resp.LeadSeconds}
 		if c.binding == b.key() && w.actionableAt(now.UnixMilli(), c.resp.StartupDelaySeconds, c.resp.ActuationAllowanceSeconds) {
 			return c.resp, true, nil
 		}
-		delete(r.v2Cache, key)
+		m.v2 = nil
 	}
 	body, err := json.Marshal(b.request())
 	if err != nil {
@@ -1085,7 +1083,7 @@ func (r *PredictiveAutoscalerReconciler) fetchV2(ctx context.Context, key string
 	if err = answered(err); err != nil {
 		return nil, false, err // also a verified answer that arrived after the deadline: v2.request is then "timeout"
 	}
-	r.v2Cache[key] = &v2CachedForecast{resp: out, binding: b.key()}
+	m.v2 = &v2CachedForecast{resp: out, binding: b.key()}
 	return out, false, nil
 }
 

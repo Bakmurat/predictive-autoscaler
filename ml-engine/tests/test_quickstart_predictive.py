@@ -15,6 +15,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from forecasting.contracts import resolve_settings
+
 HERE = Path(__file__).resolve().parents[2] / "quickstart" / "predictive"
 
 
@@ -111,12 +113,12 @@ def test_the_samples_keep_their_rhythm_however_long_a_round_takes(monkeypatch):
     assert [round(b - a, 6) for a, b in zip(rounds, rounds[1:])] == [t.STEP] * 3 and rounds[0] % t.STEP == 0
 
 
-@pytest.mark.parametrize("predictive,trainer", [("1", False), ("0", True)])
-def test_a_failed_run_shows_every_autoscaler_and_the_logs_of_the_services_it_has(tmp_path, predictive, trainer):
+@pytest.mark.parametrize("synthetic,trainer", [("0", False), ("1", True)])
+def test_a_failed_run_shows_every_autoscaler_and_the_logs_of_the_services_it_has(tmp_path, synthetic, trainer):
     # kind.sh's own diagnose(), with a kubectl whose every call fails: it must still get to the end.
     script = (HERE.parent / "kind.sh").read_text()
     body = re.search(r"^diagnose\(\) \{\n.*?^\}\n", script, re.M | re.S)[0]
-    (tmp_path / "predictive").write_text(predictive + "\n")
+    (tmp_path / "synthetic").write_text(synthetic + "\n")                      # only that run has the engine with a training
     p = subprocess.run(["bash", "-euo", "pipefail", "-c", 'log() { :; }; k() { echo "$*"; return 1; }\n' + body + "diagnose"],
                        env={**os.environ, "STATE": str(tmp_path), "NS": "pa"}, capture_output=True, text=True, timeout=30)
     assert p.returncode == 0, p.stderr
@@ -207,6 +209,14 @@ def test_every_phase_check_accepts_its_state_and_refuses_the_others(monkeypatch)
     used["items"][2]["status"]["centralForecast"] = dict(inUse=True, reason="NetBenefit")
     with pytest.raises(AssertionError, match="web-reactive"):
         c.check(used, "released")
+
+
+def test_the_autoscalers_name_only_what_is_particular_to_this_demo():
+    for pa in yaml.safe_load_all((HERE / "autoscalers.yaml").read_text()):
+        assert pa["spec"]["prediction"] == {"minLeadSeconds": 240, "predictiveExtra": {"maxReplicas": 6, "maxPercent": 600}}
+        s = resolve_settings(pa)                                               # the rest is what a newcomer gets
+        assert (s.engine, s.families, s.sample_interval_seconds, s.update_interval_seconds, s.horizon_seconds) == (
+            "statistical", ("seasonalNaive",), 60, 60, 3600)
 
 
 def test_the_two_autoscalers_differ_only_in_the_central_forecast():

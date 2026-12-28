@@ -45,7 +45,11 @@ type policyDecision struct {
 // TestV2ReplayMatchesReconcile and TestV2TimedReplayMatchesReconcile hold it to Reconcile. One rule of Reconcile has no
 // counterpart here: a virtual fleet has no pods that lose readiness, so the readiness hold (readinessFloor) is not modelled.
 // The evidence leaves the time of such an outage out instead (centralEvidence.look).
-func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyParams, current int32, rpm, upperRPS *float64) policyDecision {
+//
+// without is for a decision in which the pods of a forecast are to leave: the count of the same policy that never uses one
+// (scaleDownFloor; nil: they are not to). The report of the central forecast has it from its other virtual fleet (shadowPair), and
+// the target from tell. policy_sim.py, which compares forecasts of the bound, has no such count.
+func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyParams, current int32, rpm, upperRPS *float64, without *int32) policyDecision {
 	d := policyDecision{}
 	measured := rpm != nil
 	if measured {
@@ -68,7 +72,7 @@ func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyP
 	case d.Desired < current:
 		floor := int32(0)
 		if measured {
-			floor = scaleDownFloor(&state.demand, r.now(), *rpm, p.CapacityRPM, p.HeadroomPercent, current, p.Max)
+			floor = scaleDownFloor(&state.demand, r.now(), *rpm, p.CapacityRPM, p.HeadroomPercent, current, p.Max, without)
 		}
 		if eventual, hold := headroomEventual(state, current, d.Desired, floor); !hold {
 			d.Applied, _ = r.calculateScaleDownTarget(logr.Discard(), state, current, eventual, p.Max)

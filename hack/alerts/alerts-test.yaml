@@ -66,7 +66,7 @@ tests:
         exp_alerts:
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web}
             exp_annotations:
-              summary: "shop/web: another replica writer targets the Deployment"
+              summary: "shop/web: another replica writer has the same target"
               description: "The operator writes nothing while another writer (an HPA, KEDA, another autoscaler) exists."
       - {eval_time: 9m, alertname: PredictiveAutoscalerConflict, exp_alerts: []}
       - {eval_time: 30m, alertname: PredictiveAutoscalerConflict, exp_alerts: []}
@@ -127,7 +127,7 @@ tests:
           - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web, fallback: reactive}
             exp_annotations:
               summary: "shop/web: no forecast used"
-              description: "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
+              description: "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Expected on a workload's first day: the forecast is the demand of the day before. Later something is missing: the forecasting service, its history, the startup time (spec.behavior.startup.fallbackDelaySeconds) or the engine (this release does not run legacyLstm). A forecast that is collecting evidence, does not pay, is not trusted or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
           - exp_labels: {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: cart, fallback: capacity_hold}
             exp_annotations:
               summary: "shop/cart: no forecast used"
@@ -137,7 +137,7 @@ tests:
 
   - name: a central forecast that is not used for a normal reason never alerts; a missing one does
     # Every silent autoscaler has ForecastAvailable=False all the time; off has no forecasting_enabled series, so its
-    # reason alone keeps it silent. late: its evidence was being collected until minute 30, then the forecasts stopped;
+    # reason alone keeps it silent. plain sets no behavior.centralForecast: nobody asked for its forecast. late: its evidence was being collected until minute 30, then the forecasts stopped;
     # the two hours start there.
     interval: 1m
     input_series:
@@ -164,6 +164,12 @@ tests:
       - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="paused", type="ForecastAvailable", reason="NotEvaluated"}'
         values: '1x200'
       - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="paused"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="plain", type="ForecastAvailable", status="True"}'
+        values: '0x200'
+      - series: 'predictive_autoscaler_condition_reason{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="plain", type="ForecastAvailable", reason="NotTrusted"}'
+        values: '1x200'
+      - series: 'predictive_autoscaler_forecasting_enabled{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="plain"}'
         values: '1x200'
       - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="off", type="ForecastAvailable", status="True"}'
         values: '0x200'
@@ -192,7 +198,7 @@ tests:
           - exp_labels: &slow {severity: info, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: slow, fallback: reactive}
             exp_annotations: &slow_text
               summary: "shop/slow: no forecast used"
-              description: &why "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Engine legacyLstm: expected until the first training has enough history. Engine statistical (no training): the forecasting service or its history is missing, or the forecast is not trusted; PredictionReady says which. A central forecast that is collecting evidence, does not pay or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
+              description: &why "Decisions use the measured rate only; the condition's reason says why (kubectl describe pa). Expected on a workload's first day: the forecast is the demand of the day before. Later something is missing: the forecasting service, its history, the startup time (spec.behavior.startup.fallbackDelaySeconds) or the engine (this release does not run legacyLstm). A forecast that is collecting evidence, does not pay, is not trusted or is not released never alerts, nor does an autoscaler with spec.prediction.enabled=false."
       - {eval_time: 149m, alertname: PredictiveAutoscalerForecastUnavailable, exp_alerts: []}
       - eval_time: 153m
         alertname: PredictiveAutoscalerForecastUnavailable
@@ -337,7 +343,7 @@ tests:
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: check}
             exp_annotations:
               summary: "shop/check: Active, but the target is not scaled"
-              description: &notscaling "The autoscaler is in mode Active and ScalingActive is False, so the replica count does not follow the demand. The condition's reason says why (kubectl describe pa): CheckFailed (the operator cannot tell whether another autoscaler owns the target: permissions, API discovery), TargetNotAllowed (operator.writeAllowlist does not name the Deployment at its current UID), CapacityMissing, or a failing reconcile. A target paused at 0 replicas never alerts; a conflict and a missing request rate have their own alerts."
+              description: &notscaling "The autoscaler is in mode Active and ScalingActive is False, so the replica count does not follow the demand. The condition's reason says why (kubectl describe pa): CheckFailed (the operator cannot tell whether another autoscaler owns the target: permissions, API discovery), TargetNotAllowed (operator.writeAllowlist does not name the target at its current UID), CapacityMissing, ReleaseHold (the canary of an Argo Rollout is halted, or a version that was given up still gets requests), or a failing reconcile. A target paused at 0 replicas never alerts; a conflict and a missing request rate have their own alerts."
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: foreign}
             exp_annotations: {summary: "shop/foreign: Active, but the target is not scaled", description: *notscaling}
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: pay}
@@ -370,7 +376,7 @@ tests:
           - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web}
             exp_annotations:
               summary: "shop/web: a scale-out cannot complete"
-              description: "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), so the replica count was raised and the capacity did not follow. The condition's message names the pod or the error: free or add node capacity, or raise the quota."
+              description: "Pods of the target cannot be scheduled or created (ScaleOutBlocked=True: Unschedulable, QuotaExceeded or FailedCreate), or the controller of an Argo Rollout does not act on a new replica count (InvalidSpec, CanaryHalted, ActiveVersionNotScaled or ControllerBehind), so the capacity does not follow the replica count. The condition's message names the pod or the error: free or add node capacity, raise the quota, correct the Rollout's spec, or resume or end its release."
       - {eval_time: 17m, alertname: PredictiveAutoscalerScaleOutBlocked, exp_alerts: []}
       - {eval_time: 9m, alertname: PredictiveAutoscalerAtMaximum, exp_alerts: []}
       - eval_time: 11m
@@ -460,6 +466,36 @@ tests:
       - {eval_time: 42m, alertname: PredictiveAutoscalerNotDeciding, exp_alerts: [*back]}
       - {eval_time: 59m, alertname: PredictiveAutoscalerNotDeciding, exp_alerts: []}
 
+  - name: another cluster in the same store, where the release has another name, neither hides an alert nor adds one
+    # web hangs here from minute 5 on, in Recommend mode beside an HPA. There it is Active, without a conflict, and decided every
+    # minute. docs/helm.md says to give the release a name of its own in each cluster: job is all that tells the two apart.
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="east", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web"}'
+        values: '0+60x5 300x34'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="east", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", type="ConflictDetected", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="east", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", type="ScalingActive", status="False"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="east", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", mode="Active"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="west-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="west", instance="10.9.0.11:8080", pod="west-op-1", namespace="shop", autoscaler="web"}'
+        values: '0+60x40'
+      - series: 'predictive_autoscaler_condition{job="west-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="west", instance="10.9.0.11:8080", pod="west-op-1", namespace="shop", autoscaler="web", type="ConflictDetected", status="True"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_condition{job="west-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="west", instance="10.9.0.11:8080", pod="west-op-1", namespace="shop", autoscaler="web", type="ScalingActive", status="False"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_mode{job="west-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="west", instance="10.9.0.11:8080", pod="west-op-1", namespace="shop", autoscaler="web", mode="Active"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: PredictiveAutoscalerNotDeciding
+        exp_alerts:
+          - exp_labels: {severity: critical, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web}
+            exp_annotations: {summary: "shop/web: the operator runs, but has stopped deciding", description: *stopped}
+      - {eval_time: 20m, alertname: PredictiveAutoscalerConflict, exp_alerts: []}
+      - {eval_time: 20m, alertname: PredictiveAutoscalerNotScaling, exp_alerts: []}
+
   - name: model staleness fires while a stale model serves and recovers after retraining or when forecasts stop
     interval: 1m
     input_series:
@@ -546,3 +582,102 @@ tests:
               description: "The statistical forecaster's journal cannot be written or trusted, so it answers 503 and is not ready: autoscalers with engine statistical are reactive only. It retries by itself: 5 s after the failure, then 15 s, 1 min, 5 min and 15 min after each failed attempt (about 5 s, 20 s, 80 s, 6 min and 21 min after the failure), then every 30 min. Still firing: its /ready names the reason; a full state volume or a corrupt journal needs an operator (docs/helm.md)."
       - {eval_time: 36m, alertname: PredictiveAutoscalerForecastJournalUnhealthy, exp_alerts: []}
       - {eval_time: 44m, alertname: PredictiveAutoscalerForecastJournalUnhealthy, exp_alerts: []}
+
+  - name: 6 of 64 requests a minute are not sent until minute 40, and 4 of 64 forecasts come too late from minute 40 on; two of 64 and another installation never fire
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="rate", outcome="answered"}'
+        values: '0+58x40 2384+64x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="rate", outcome="not_sent"}'
+        values: '0+6x40 240x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="forecast", outcome="answered"}'
+        values: '0+62x40 2540+60x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="forecast", outcome="not_sent"}'
+        values: '0+2x40 80x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="forecast", outcome="timeout"}'
+        values: '0x40 0+4x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="other", pod="op-9", request="rate", outcome="not_sent"}'
+        values: '0+64x80'
+    alert_rule_test:
+      - {eval_time: 14m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - eval_time: 30m
+        alertname: PredictiveAutoscalerRequestsUnanswered
+        exp_alerts:
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, request: rate}
+            exp_annotations:
+              summary: "predictive-autoscaler operator: some decisions do without: rate"
+              description: "More than one of twenty such requests got no answer in time, or was not sent because the time set aside for answers was used up. The metrics store is slow or silent, and these autoscalers hold their count. If it is only slow, more workers of the operator help (operator.workers, up to 16). See docs/helm.md, How many autoscalers."
+      - {eval_time: 55m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - eval_time: 75m
+        alertname: PredictiveAutoscalerRequestsUnanswered
+        exp_alerts:
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, request: forecast}
+            exp_annotations:
+              summary: "predictive-autoscaler operator: some decisions do without: forecast"
+              description: "More than one of twenty such requests got no answer in time, or was not sent because the time set aside for answers was used up. Those decisions use the measured rate only. The forecasting service did not answer in time. If it uses all of its CPU limit, it needs more, and more workers of the operator do not help. If it does not, it waits: for the metrics store, which it asks before each forecast (then more workers help), or after a crash for its disk (then it passes). See docs/helm.md, How many autoscalers."
+
+  - name: the recorded demand of the only autoscaler never arrives, and it is asked for after 10, 20, 40, 80 and 120 minutes
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="recorded_demand", outcome="timeout"}'
+        values: '0x4 1x9 2x19 3x39 4x79 5x119 6x119 7x119'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="rate", outcome="answered"}'
+        values: '0+1x510'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - &never
+        eval_time: 40m
+        alertname: PredictiveAutoscalerRequestsUnanswered
+        exp_alerts:
+          - exp_labels: {severity: warning, pa_release: pa, pa_release_namespace: pa-system, request: recorded_demand}
+            exp_annotations:
+              summary: "predictive-autoscaler operator: some decisions do without: recorded_demand"
+              description: "In three hours no such request got an answer in time. Without the recorded demand no forecast is used. The forecasting service did not answer in time. If it uses all of its CPU limit, it needs more, and more workers of the operator do not help. If it does not, it waits: for the metrics store, which it asks before each forecast (then more workers help), or after a crash for its disk (then it passes). See docs/helm.md, How many autoscalers."
+      - {<<: *never, eval_time: 200m}
+      - {<<: *never, eval_time: 500m}
+
+  - name: two slow queries of one autoscaler within ten minutes, and a request for the recorded demand that is answered the second time, never fire
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="rate", outcome="answered"}'
+        values: '0+1x60'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="rate", outcome="timeout"}'
+        values: '0x20 1x8 2x32'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="recorded_demand", outcome="timeout"}'
+        values: '0x4 1x56'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="recorded_demand", outcome="answered"}'
+        values: '0x14 1x46'
+    alert_rule_test:
+      - {eval_time: 19m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - {eval_time: 38m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - {eval_time: 45m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - {eval_time: 59m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+
+  - name: a start with 64 autoscalers and each midnight, one autoscaler whose operator restarts every 20 minutes, and a history too young for a forecast never fire
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="recorded_demand", outcome="not_sent"}'
+        values: '0x10 40 60 70 75 75x60'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="recorded_demand", outcome="answered"}'
+        values: '0x10 24 44 54 64 64x60'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="rate", outcome="answered"}'
+        values: '0+1x19 _x60'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="rate", outcome="not_sent"}'
+        values: '0 1x18 _x60'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-2", request="rate", outcome="answered"}'
+        values: '_x20 0+1x19 _x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-2", request="rate", outcome="not_sent"}'
+        values: '_x20 0 1x18 _x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-3", request="rate", outcome="answered"}'
+        values: '_x40 0+1x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-3", request="rate", outcome="not_sent"}'
+        values: '_x40 0 1x40'
+      - series: 'predictive_autoscaler_decision_requests_total{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", pod="op-1", request="forecast", outcome="failed"}'
+        values: '0+1x80'
+    alert_rule_test:
+      - {eval_time: 15m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - {eval_time: 23m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - {eval_time: 30m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - {eval_time: 38m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - {eval_time: 55m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}
+      - {eval_time: 75m, alertname: PredictiveAutoscalerRequestsUnanswered, exp_alerts: []}

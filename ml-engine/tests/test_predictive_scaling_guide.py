@@ -1,11 +1,13 @@
-"""docs/predictive-scaling.md, the walkthrough from nothing to predictive scaling with the statistical engine.
+"""docs/predictive-scaling.md, the walkthrough from nothing to predictive scaling, and the pages beside it: the short way
+(docs/getting-started.md) and the older engine's own page (docs/legacy-engine.md).
 
-A new user copies its YAML and commands as they stand. Pins that the values render and install what the page says, that
-the autoscaler's settings are the ones the forecasting service accepts and each is explained, that every field, chart
-value, reason, link and anchor it names exists, and that the other documents lead to it. Whether the API server takes
-the autoscaler and the patches (schema and CEL rules) is tested on a real one:
-k8s-operator/controllers/docs_envtest_test.go."""
+A new user copies their YAML and commands as they stand. Pins that the values render and install what the page says, that
+the autoscaler's settings are the ones the forecasting service accepts and each is explained, that no example names the
+default engine and every example of the older one does, that every field, chart value, reason, link and anchor it names
+exists, and that the other documents lead to it. Whether the API server takes the autoscalers and the patches (schema and
+CEL rules) is tested on a real one: k8s-operator/controllers/docs_envtest_test.go."""
 
+import copy
 import json
 import operator
 import os
@@ -17,18 +19,18 @@ import textwrap
 from collections import Counter
 from datetime import date as day
 from datetime import datetime, timedelta
-from functools import partial
+from functools import partial, reduce
 from pathlib import Path
 
 import pytest
 import yaml
 
-from forecasting.contracts import resolve_settings
+from forecasting.contracts import ForecastSettings, resolve_settings
 from tests.test_chart import CHART, _merge, by_kind, helm
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
-PAGE = DOCS / "predictive-scaling.md"
+PAGE, START, LEGACY = (DOCS / f"{name}.md" for name in ("predictive-scaling", "getting-started", "legacy-engine"))
 CONTROLLERS = ROOT / "k8s-operator" / "controllers"
 CRD = yaml.safe_load(next((CHART / "crds").glob("*.yaml")).read_text())["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
@@ -39,7 +41,7 @@ REASONS = ("NetBenefit", "EvidenceCollecting", "NoNetBenefit", "NotReleased", "N
            "ForecastMissing", "RateUnavailable", "DeadlinePassed")
 
 
-INSTALL_PAGES = ["predictive-scaling.md", "getting-started.md", "user-guide.md"]        # each with its own values file
+INSTALL_PAGES = ["predictive-scaling.md", "getting-started.md", "user-guide.md", "legacy-engine.md"]      # each with its own values file
 
 
 def code(text, lang):
@@ -70,13 +72,21 @@ def manifests(path=PAGE):
     return [yaml.safe_load(filled(b)) for b in blocks(path, "yaml")]
 
 
-def autoscaler():
-    (pa,) = [m for m in manifests() if m.get("kind") == "PredictiveAutoscaler"]
+def autoscaler(path=PAGE):
+    (pa,) = [m for m in manifests(path) if m.get("kind") == "PredictiveAutoscaler"]
     return pa
 
 
-def values_blocks():
-    return [m for m in manifests() if "kind" not in m]
+def values_blocks(path=PAGE):
+    """The values for this chart; section 8 has some for the chart of the Prometheus Adapter, which begin with `rules`."""
+    return [m for m in manifests(path) if "kind" not in m and "rules" not in m]
+
+
+def installed(values, tmp_path):
+    """What a values file installs: the image of each Deployment, and how many trainings."""
+    docs = helm(values, tmp_path)
+    return ({d["metadata"]["name"].rsplit("-", 1)[1]: d["spec"]["template"]["spec"]["containers"][0]["image"].split("/")[-1].split(":")[0]
+             for d in by_kind(docs, "Deployment")}, len(by_kind(docs, "CronJob")))
 
 
 def leaves(node, path=()):
@@ -126,13 +136,11 @@ def test_the_other_values_blocks_go_on_top_and_the_alerts_come_with_their_scrape
         assert by_kind(docs, "PrometheusRule") and by_kind(docs, "ServiceMonitor")
 
 
-@pytest.mark.parametrize("page", [PAGE, DOCS / "getting-started.md"])
+@pytest.mark.parametrize("page", [PAGE, START, LEGACY], ids=lambda p: p.stem)
 def test_every_image_the_values_name_is_built_as_the_release_builds_it_and_pushed(page):
     commands = "\n".join(blocks(page, "sh")).replace("\\\n", " ")
     images = {i["repository"].rsplit("/", 1)[1] for m in manifests(page) for i in (m.get("images") or {}).values()}
-    if page != PAGE:                                       # its values are the legacy engine's; it builds both engines
-        images.add("predictive-autoscaler-forecaster-statistical")
-    assert len(images) >= 2
+    assert len(images) == 2
     # A tag of its own for every version: with the same tag as before, an upgrade changes no Deployment.
     assert commands.index("TAG=$(git rev-parse --short=12 HEAD)") < commands.index("docker build")
     for name in images:
@@ -193,24 +201,196 @@ def test_the_alerts_block_can_be_appended_to_the_values_file(tmp_path):
     assert 9090 in ports                                   # the store is still allowed
 
 
-def test_the_autoscaler_starts_in_recommend_mode_with_every_setting_a_forecast_needs():
+def test_the_autoscaler_holds_only_what_the_user_has_to_know():
+    """The target, the bounds, the capacity, the query, how long a pod starts, how many pods a forecast may add, and what a
+    missing pod costs. What the page used to write out besides has a default now, and resolves to the same settings."""
     pa = autoscaler()
+    assert sorted(leaves(pa["spec"])) == [
+        "behavior.centralForecast.shortageCost", "behavior.startup.fallbackDelaySeconds", "maxReplicas",
+        "metrics.requests.capacityPerReplica", "metrics.requests.source.preset", "metrics.requests.source.query", "minReplicas", "mode",
+        "prediction.predictiveExtra.maxPercent", "prediction.predictiveExtra.maxReplicas", "targetDeployment.name",
+        "targetDeployment.namespace"]
     assert not [p for p in leaves(pa["spec"]) if crd_field(f"spec.{p}") is None]
-    s = resolve_settings(pa)                               # the forecasting service's own reading of these settings
-    assert (s.engine, s.sample_interval_seconds, s.update_interval_seconds, s.families) == (
-        "statistical", 60, 60, ("seasonalNaive",))
     assert pa["spec"]["mode"] == "Recommend"
-    # Both intervals written out: the API server fills in 300 for a missing updateIntervalSeconds.
-    assert {"metrics.requests.capacityPerReplica", "prediction.sampleIntervalSeconds", "prediction.updateIntervalSeconds",
-            "prediction.minLeadSeconds", "prediction.predictiveExtra.maxReplicas", "prediction.predictiveExtra.maxPercent",
-            "behavior.startup.fallbackDelaySeconds", "behavior.centralForecast.shortageCost",
-            "behavior.scaleDown.demandMemorySeconds"} <= set(leaves(pa["spec"]))
+    long = copy.deepcopy(pa)
+    long["spec"]["prediction"] |= {"engine": "statistical", "families": ["seasonalNaive"], "sampleIntervalSeconds": 60, "updateIntervalSeconds": 60,
+                                   "minLeadSeconds": 600}
+    assert resolve_settings(pa).fingerprint() == resolve_settings(long).fingerprint()      # one that wrote them out keeps its evidence
+
+
+def test_the_short_way_has_the_same_values_and_the_same_autoscaler():
+    assert values_blocks(START) == values_blocks(PAGE)[:1] and autoscaler(START) == autoscaler(PAGE)
+
+
+def test_the_short_way_names_every_number_that_is_the_readers_to_choose():
+    """By its name: where it stands in the file is soon wrong."""
+    own = section(START, "## 4. Create an autoscaler in Recommend mode").split("Set your own:")[1]
+    chosen = {p.split(".")[1 if p.startswith("prediction.") else -1] for p in leaves(autoscaler(START)["spec"])
+              if p.startswith(("prediction.", "behavior.", "metrics.requests.capacity"))}
+    assert chosen == {"predictiveExtra", "fallbackDelaySeconds", "shortageCost", "capacityPerReplica"}
+    assert not [c for c in chosen if f"`{c}`" not in own]
 
 
 def test_every_setting_of_the_autoscaler_is_explained():
     text = prose(PAGE)
     for path in leaves(autoscaler()["spec"]):
-        assert re.search(rf"`[\w.]*\b{path.rsplit('.', 1)[-1]}\b", text), path
+        assert re.search(rf"^\|[^|]*`{re.escape(path)}(?:: \w+)?`[^|]*\| [^|]+ \|$", text, re.M), path
+
+
+def test_the_page_names_the_defaults_that_matter_and_each_as_it_is():
+    """Nobody has to guess what the example leaves out."""
+    s, spec = ForecastSettings(), CRD["properties"]["spec"]["properties"]
+    go = (ROOT / "k8s-operator/api/v1alpha1/predictiveautoscaler_types.go").read_text()
+    memory = re.search(r"^\tDefaultScaleDownDemandMemorySeconds int32 = (\d+)$", go, re.M)[1]
+    prediction = {k: v["default"] for k, v in spec["prediction"]["properties"].items() if "default" in v}
+    assert prediction["engine"] == s.engine and prediction["updateIntervalSeconds"] == s.update_interval_seconds
+    want = {"prediction.engine": s.engine, "prediction.updateIntervalSeconds": s.update_interval_seconds,
+            "prediction.sampleIntervalSeconds": s.sample_interval_seconds, "prediction.families": f"[{', '.join(s.families)}]",
+            "prediction.minLeadSeconds": s.min_lead_seconds, "behavior.scaleDown.demandMemorySeconds": memory}
+    rows = dict(re.findall(r"^\| `([\w.]+)` \| `([^`]+)`[^|]* \| [^|]+ \|$", prose(PAGE), re.M))
+    assert rows == {k: str(v) for k, v in want.items()}
+
+
+# --- the two engines ------------------------------------------------------------------------------------------------
+
+def documented_autoscalers():
+    """Every autoscaler a reader can copy. (README.md, the page before the first release, is not one of these.)"""
+    files = [*DOCS.glob("*.md"), *ROOT.glob("examples/**/*.yaml"), *ROOT.glob("k8s-operator/config/samples/*.yaml"),
+             *ROOT.glob("quickstart/**/*.yaml")]
+    for f in sorted(files):
+        texts = code(f.read_text(), "yaml") if f.suffix == ".md" else [f.read_text()]
+        for doc in (d for text in texts for d in yaml.safe_load_all(filled(text))):
+            if isinstance(doc, dict) and doc.get("kind") == "PredictiveAutoscaler":
+                yield str(f.relative_to(ROOT)), doc
+
+
+def test_no_example_names_the_default_engine_and_every_one_of_the_older_engine_does():
+    found = dict(documented_autoscalers())
+    assert {"docs/getting-started.md", "docs/predictive-scaling.md", "docs/user-guide.md", "docs/legacy-engine.md",
+            "quickstart/predictive/autoscalers.yaml", "k8s-operator/config/samples/autoscaler_v1alpha1_predictiveautoscaler.yaml",
+            "examples/nginx-test/nginx-test-predictive-autoscaler.yaml"} == set(found)
+    for name, pa in documented_autoscalers():
+        prediction, requests = pa["spec"].get("prediction") or {}, pa["spec"]["metrics"]["requests"]
+        older = "leadTimeMinutes" in prediction or "enabled" in requests       # fields that only the older engine reads
+        assert prediction.get("engine") == ("legacyLstm" if older else None), name
+        assert older == (name in ("docs/legacy-engine.md", "examples/nginx-test/nginx-test-predictive-autoscaler.yaml")), name
+    for f in DOCS.glob("*.md"):
+        assert not [b for lang in ("yaml", "sh") for b in blocks(f, lang) if re.search(r"engine\W?\s*(?::|=(?!=))\W*statistical", b)], f.name
+
+
+def test_every_autoscaler_under_deploy_names_its_engine():
+    # Records of runs and parts of a lab's overlay: a new default must not make something else of them.
+    texts = {str(f.relative_to(ROOT)): f.read_text() for f in (ROOT / "deploy").rglob("*.yaml")}
+    found = [(name, pa) for name, text in sorted(texts.items()) if re.search(r"^kind: PredictiveAutoscaler$", text, re.M)
+             for pa in yaml.safe_load_all(text) if pa and pa["kind"] == "PredictiveAutoscaler"]
+    assert len(found) >= 5
+    assert not [name for name, pa in found if "engine" not in pa["spec"]["prediction"]]
+
+
+@pytest.mark.parametrize("name", ["predictive-scaling.md", "getting-started.md", "user-guide.md", "helm.md"])
+def test_the_values_of_every_guide_install_the_default_engine_without_naming_it(name, tmp_path):
+    values = next(m for m in values_blocks(DOCS / name) if "prometheus" in m)
+    assert "forecaster" not in values and "training" not in values
+    assert installed(values, tmp_path) == ({"operator": "predictive-autoscaler-operator",
+                                            "forecaster": "predictive-autoscaler-forecaster-statistical"}, 0)
+
+
+def test_the_older_engines_page_installs_it_and_a_training_for_its_autoscaler(tmp_path):
+    (values,), pa = values_blocks(LEGACY), autoscaler(LEGACY)
+    assert installed(values, tmp_path) == ({"operator": "predictive-autoscaler-operator", "forecaster": "predictive-autoscaler-ml-api"}, 1)
+    assert values["forecaster"]["engine"] == pa["spec"]["prediction"]["engine"] == "legacyLstm"
+    (target,) = values["training"]["targets"]
+    assert (target["namespace"], target["name"]) == (pa["metadata"]["namespace"], pa["metadata"]["name"])
+    assert pa["spec"]["metrics"]["requests"]["enabled"] is True            # without it this engine never forecasts
+    assert not [p for p in leaves(pa["spec"]) if crd_field(f"spec.{p}") is None]
+    named = {n for n in re.findall(r"`([a-zA-Z]+(?:\.[a-zA-Z]+)+)", prose(LEGACY)) if n.split(".")[0] in VALUES and not n.startswith("metrics.requests.")}
+    assert {"forecaster.engine", "training.targets", "training.hours"} <= named and not [v for v in named if not chart_value(v)]
+
+
+def test_the_older_engines_page_has_the_defaults_of_the_chart():
+    t, f = VALUES["training"], VALUES["forecaster"]
+    rows = dict(re.findall(r"^\| `([\w.]+)(?:\.\*)?` \| ([^|]+) \| [^|]+ \|$", prose(LEGACY), re.M))
+    gib = lambda q: q.replace("Gi", " GiB")                                # noqa: E731
+    assert rows["training.hours"] == str(t["hours"]) and rows["training.activeDeadlineSeconds"] == str(t["activeDeadlineSeconds"])
+    assert rows["metrics.alerts.modelStaleHours"] == str(VALUES["metrics"]["alerts"]["modelStaleHours"])
+    for name, r in (("training.resources", t["resources"]), ("forecaster.resources", f["resources"])):
+        assert rows[name] == f"{r['requests']['cpu']} CPU and {gib(r['requests']['memory'])}, at most {gib(r['limits']['memory'])}", name
+    assert rows["forecaster.persistence"] == f"{gib(f['persistence']['size'])}, kept" and f["persistence"]["retain"] is True
+
+
+@pytest.mark.parametrize("name", ["configuration.md", "helm.md", "user-guide.md", "limitations.md", "upgrading.md", "getting-started.md",
+                                  "predictive-scaling.md", "concepts.md", "README.md"])
+def test_every_page_that_speaks_of_the_older_engine_leads_to_its_page(name):
+    assert "(legacy-engine.md" in (DOCS / name).read_text()
+
+
+def test_the_short_way_has_no_training_and_ends_at_the_walkthrough():
+    text = START.read_text()
+    assert not re.search(r"\btrain|cronjob|legacyLstm", "\n".join(blocks(START, "yaml") + blocks(START, "sh")), re.I)
+    steps, last = text.split("\n## What comes next\n")
+    assert re.findall(r"[^.]*\btrain[^.]*\.", steps) == [" Nothing is trained: the forecast is the request rate of one day earlier."]
+    assert last.count("(predictive-scaling.md") >= 3 and "(legacy-engine.md)" in last
+    commands = "\n".join(blocks(START, "sh"))
+    order = [commands.index(c) for c in ("docker build ", "docker push ", " upgrade --install pa ", " apply -f web-pa.yaml", " get pa web-pa",
+                                         " describe pa web-pa", '"mode":"Recommend"', " uninstall pa ")]
+    assert order == sorted(order)
+
+
+def test_the_short_way_explains_the_first_answers_of_the_status():
+    """What a newcomer reads there first, with a store that has the history and with one that has none."""
+    rows = re.findall(r"^\| `(\w+)`[^|]* \| [^|]+ \|$", prose(START), re.M)
+    assert rows == ["DataUnavailable", "LeadInsufficient", "HistoryInsufficient", "EvidenceCollecting", "NoNetBenefit", "NetBenefit"]
+    assert not [r for r in rows if not re.search(rf"^\| [^|]*`{r}`", PAGE.read_text(), re.M)]
+    assert "All reasons" not in START.read_text()                          # the long page does not list every one either
+    for condition in ("Ready", "CapacityConfigured", "TelemetryAvailable"):
+        assert f"`{condition}=True`" in START.read_text()
+
+
+@pytest.mark.parametrize("name", ["predictive-scaling.md", "getting-started.md", "user-guide.md"])
+def test_the_file_is_the_way_to_switch_to_active(name):
+    """The file says Recommend. Switched on by a patch, the next change of the file would switch the scaling off again, and
+    kubectl says only "configured"."""
+    text, commands = " ".join((DOCS / name).read_text().split()), blocks(DOCS / name, "sh")
+    assert not [c for c in commands if re.search(r"patch .*Active", c)]
+    said, then = text.split("rite `mode: Active` into ", 1)
+    assert re.match(r"(?:`web-pa\.yaml`|the autoscaler's file).{,260}? apply -f web-pa\.yaml", then), then[:300]
+    before, after = then.split("""-p '{"spec":{"mode":"Recommend"}}'""", 1)     # the quick stop is a patch, and holds as long
+    assert "into `web-pa.yaml` too" in before + after[:200] or "write it into the file too" in before[-300:]
+
+
+@pytest.mark.parametrize("name", ["predictive-scaling.md", "getting-started.md"])
+def test_what_follows_the_switch_to_active_is_said(name):
+    text, go = " ".join((DOCS / name).read_text().split()), (ROOT / "k8s-operator/api/v1alpha1/predictiveautoscaler_types.go").read_text()
+    after = text.split("rite `mode: Active` into ", 1)[1]
+    assert "With the next decision, within a minute, `ScalingActive=True`" in after     # the command right after it still says False
+    spare = re.search(r"^\tDefaultScaleDownHeadroomPercent int32 = (\d+)$", go, re.M)[1]
+    assert f"keeps {spare} % spare capacity" in after
+
+
+@pytest.mark.parametrize("name", INSTALL_PAGES)
+def test_the_install_command_can_be_repeated_after_a_failure(name):
+    """Everybody builds the images by hand, so the first installation fails easily. `helm install` then refuses the name."""
+    text = (DOCS / name).read_text()
+    (install,) = [c for c in blocks(DOCS / name, "sh") if " pa charts/predictive-autoscaler" in c]
+    assert " upgrade --install pa charts/predictive-autoscaler" in install and "--create-namespace" in install
+    if name != "legacy-engine.md":
+        assert re.search(r"same (?:`helm` )?command (?:again|after every change)", " ".join(text.split()))
+        assert "#15-troubleshooting)" in text.split("--wait --timeout 6m", 1)[1][:1200]
+
+
+def test_the_troubleshooting_table_has_what_a_first_installation_meets():
+    rows = [line.split(" | ") for line in section(DOCS / "user-guide.md", "## 15. Troubleshooting").splitlines() if line.startswith("| `helm` times out")]
+    for symptom, fix in (("`ImagePullBackOff`", "images."), ("`exec format error`", "platform"), ("`Pending`", "forecaster.statistical.persistence.storageClass")):
+        (row,) = [r for r in rows if symptom in r[0]]
+        assert fix in row[2], row
+    assert len(rows) == 3 and chart_value("forecaster.statistical.persistence.storageClass")
+
+
+def test_a_pull_secret_needs_its_namespace_first():
+    for page in (PAGE, START):
+        text = " ".join(page.read_text().split())
+        first, then = text.index("irst create the namespace `predictive-autoscaler`"), text.index("`images.pullSecrets: ")
+        assert first < then < first + 400, page.name
 
 
 def test_the_autoscaler_survives_the_helm_chart_of_an_application(tmp_path):
@@ -246,7 +426,7 @@ def sample_queries(path):
         if isinstance(node, dict):
             for k, v in node.items():
                 yield from [v] if k == "query" else queries(v)
-    found = [q for m in manifests(path) for q in queries(m)] + [b for b in blocks(path, "promql") if "rate(" in b]
+    found = [q for m in manifests(path) if m.get("kind") != "ScaledObject" for q in queries(m)] + [b for b in blocks(path, "promql") if "rate(" in b]
     return [re.sub(r"\s+", " ", q).strip() for q in found]
 
 
@@ -300,6 +480,15 @@ def engine(tool, tmp_path, interval, series, asked):
 
 promtool, vmalert = partial(engine, "promtool"), partial(engine, "vmalert-tool")
 LABELS = 'namespace="shop",service="web"'
+
+
+def test_the_times_for_the_usual_prometheus_charts_follow_the_same_table():
+    """What their pods are scraped every when nobody says otherwise; the page's address is the one of the second chart."""
+    times = {interval: (smallest, guard) for _, interval, smallest, guard in scrape_table()}
+    said = re.findall(r"(kube-prometheus-stack|`prometheus`), every (\d+) seconds: write `\[(\w+)\]` and `\[(\w+)\]`", " ".join(START.read_text().split()))
+    assert [(name, interval) for name, interval, *_ in said] == [("kube-prometheus-stack", "30"), ("`prometheus`", "60")]
+    for _, interval, range_, guard in said:
+        assert (seconds(range_), seconds(guard)) == times[int(interval)]
 
 
 @pytest.mark.parametrize("interval,smallest,guard", [(15, "1m", "30s"), (15, "2m", "30s"), (30, "2m", "1m"), (60, "4m", "2m")])
@@ -389,6 +578,92 @@ def test_what_the_reference_says_of_replayable_queries_is_true_for_victoriametri
     assert p.returncode == 0, p.stdout + p.stderr
 
 
+# --- an HPA that stays ----------------------------------------------------------------------------------------------
+
+def kept():
+    """Section 8: KEDA's object, the rule of the Prometheus Adapter, and an HPA that reads what the rule serves."""
+    of = {m.get("kind", "rules" if "rules" in m else None): m for m in manifests()}
+    return of["ScaledObject"], of["rules"]["rules"]["external"][0], of["HorizontalPodAutoscaler"]
+
+
+def count_query():
+    (trigger,) = [t for t in kept()[0]["spec"]["triggers"] if t["type"] == "prometheus"]
+    return trigger["metadata"]
+
+
+def test_an_hpa_that_stays_scales_the_deployment_of_the_page_within_its_bounds():
+    pa, (scaled, _, hpa) = autoscaler(), kept()
+    want = (pa["metadata"]["namespace"], pa["spec"]["targetDeployment"]["name"], pa["spec"]["minReplicas"], pa["spec"]["maxReplicas"])
+    assert (scaled["metadata"]["namespace"], scaled["spec"]["scaleTargetRef"]["name"], scaled["spec"]["minReplicaCount"], scaled["spec"]["maxReplicaCount"]) == want
+    assert (hpa["metadata"]["namespace"], hpa["spec"]["scaleTargetRef"]["name"], hpa["spec"]["minReplicas"], hpa["spec"]["maxReplicas"]) == want
+    assert len(scaled["spec"]["triggers"]) == len(hpa["spec"]["metrics"]) == 2      # what the reader has, and the count
+
+
+def test_an_hpa_that_stays_reads_the_count_and_takes_nothing_for_nothing():
+    """The same question through KEDA and through the adapter: the calculated count, of the page's autoscaler, while it is fresh."""
+    pa, (_, rule, hpa), trigger = autoscaler(), kept(), count_query()
+    assert (trigger["threshold"], trigger["ignoreNullValues"]) == ("1", "false")
+    (metric,) = [m["external"] for m in hpa["spec"]["metrics"] if m["type"] == "External"]
+    assert metric["target"] == {"type": "AverageValue", "averageValue": "1"}
+    series, label = re.fullmatch(r'(\w+)\{(\w+)!=""\}', rule["seriesQuery"]).groups()
+    assert metric["metric"] == {"name": series, "selector": {"matchLabels": {label: pa["metadata"]["name"]}}}
+    matchers = f'namespace="{pa["metadata"]["namespace"]}",{label}="{pa["metadata"]["name"]}"'
+    served = rule["metricsQuery"].replace("<<.Series>>", series).replace("<<.LabelMatchers>>", matchers)
+    assert served == trigger["query"].replace("max(", f"max by ({label}) (")
+    published = re.findall(r'Name: "(predictive_autoscaler_\w+)",\n.*\n\t\}, stageLabels\)', (CONTROLLERS / "stage_metrics.go").read_text())
+    assert set(re.findall(r"predictive_autoscaler_\w+", trigger["query"])) <= set(published)
+
+
+COUNT, LAST = ("predictive_autoscaler_" + n for n in ("calculated_replicas", "last_decision_timestamp_seconds"))
+ZERO = {"promtool": 0, "vmalert-tool": 946684800}      # what time() is at the start of a test
+both_stores = pytest.mark.parametrize("tool", ["promtool", "vmalert-tool"])
+
+
+@both_stores
+def test_the_count_for_an_hpa_is_there_while_the_operator_decides_and_gone_afterwards(tmp_path, tool):
+    """Two operators during an upgrade, the first one gone after five minutes; the second one hangs after the tenth: it is scraped as before."""
+    of = lambda pod: f'{{namespace="shop",autoscaler="web-pa",pod="{pod}"}}'      # noqa: E731
+    other = '{namespace="shop",autoscaler="other",pod="b"}'
+    query, zero = count_query()["query"], ZERO[tool]
+    engine(tool, tmp_path, 60, {
+        COUNT + of("a"): "3x5 stale", LAST + of("a"): f"{zero}+60x5 stale",
+        COUNT + of("b"): "_x3 5x40", LAST + of("b"): f"_x3 {zero + 240}+60x6 {zero + 600}x34",
+        COUNT + other: "9x40", LAST + other: f"{zero}+60x40"},
+        [(query, 120, [3]), (query, 300, [5]), (query, 600, [5]), (query, 899, [5]), (query, 900, []), (query, 1500, [])])
+
+
+@both_stores
+def test_an_old_count_for_an_hpa_does_not_pass_by_the_decision_of_another_operator(tmp_path, tool):
+    """The first operator hangs after minute 5 and is scraped as before, with its last count, 9. The second one decides from minute 6 on:
+    5 pods. At minute 15 a reconcile of it ends before its decision. It takes its count back then, and the time of its last decision stays
+    (clearReconcileStages): one minute old, beside a count that is ten minutes old. From minute 24 on it needs 4 pods."""
+    of = lambda pod: f'{{namespace="shop",autoscaler="web-pa",pod="{pod}"}}'      # noqa: E731
+    query, zero = count_query()["query"], ZERO[tool]
+    engine(tool, tmp_path, 60, {
+        COUNT + of("a"): "9x40", LAST + of("a"): f"{zero}+60x5 {zero + 300}x34",
+        COUNT + of("b"): "_x6 5x8 stale _x8 4x16", LAST + of("b"): f"_x6 {zero + 360}+60x8 {zero + 840}x8 {zero + 1440}+60x16"},
+        [(query, 540, [9]), (query, 840, [5]), (query, 900, []), (query, 1080, []), (query, 1500, [4])])
+
+
+@both_stores
+def test_the_count_for_an_hpa_in_a_store_with_other_clusters_and_installations(tmp_path, tool):
+    """Another one has an autoscaler of the same name that needs 14 pods, and its operator goes on deciding. The own one needs 4, and hangs
+    after minute 10. The labels are the ones that the page adds, and it adds none to the timestamps."""
+    (cluster, installation), (place,) = (re.findall(p, paragraph(section(PAGE, "### Keep it, and give it the forecast"), "**Does your store hold more than one"))
+                                         for p in (r'`(\w+="[\w-]+")`', r"`(\{<<.LabelMatchers>>,[^`]+\})`"))
+    assert place == f"{{<<.LabelMatchers>>,{cluster}}}" and installation.split("=")[0] == "pa_install_namespace"
+    query, rule, zero = count_query()["query"], kept()[1]["metricsQuery"], ZERO[tool]
+    for label in (cluster, installation):
+        name = label.split("=")[0]
+        own, other = (f'{{namespace="shop",autoscaler="web-pa",pod="a",{x}}}' for x in (label, f'{name}="another"'))
+        with_label = query.replace('autoscaler="web-pa"}', f'autoscaler="web-pa",{label}}}')
+        adapter = rule.replace("<<.Series>>", COUNT).replace("{<<.LabelMatchers>>}", f'{{namespace="shop",autoscaler="web-pa",{label}}}')
+        assert with_label.count(label) == adapter.count(label) == 1
+        engine(tool, tmp_path, 60, {
+            COUNT + own: "4x40", LAST + own: f"{zero}+60x10 {zero + 600}x29", COUNT + other: "14x40", LAST + other: f"{zero}+60x40"},
+            [(query, 600, [14]), *((q, at, want) for q in (with_label, f"max({adapter})") for at, want in ((600, [4]), (1080, [])))])
+
+
 def test_the_reference_gives_each_store_its_own_form():
     text = section(DOCS / "configuration.md", "### The request-rate query")
     for store, form in (("Prometheus", PROMETHEUS), ("VictoriaMetrics", VICTORIAMETRICS)):
@@ -422,6 +697,33 @@ def test_every_reason_of_a_central_forecast_is_explained(reason):
     assert re.search(rf"^\| `{reason}`", PAGE.read_text(), re.M)
 
 
+@pytest.mark.parametrize("name", ["predictive-scaling.md", "getting-started.md", "user-guide.md"])
+def test_a_forecast_that_came_too_late_is_explained(name):
+    """One autoscaler in four is created in the last quarter of a minute, and its first answer is this one. It is no missing start
+    time, which is what the same reason means otherwise."""
+    said = "too late to issue"
+    assert said in (ROOT / "ml-engine" / "forecasting" / "service.py").read_text()
+    (row,) = [line for line in (DOCS / name).read_text().splitlines() if line.startswith("|") and "`LeadInsufficient` |" in line]
+    assert said in row.lower() and re.search(r"next (?:minute|decision)", row)
+
+
+def test_the_reason_of_an_autoscaler_without_the_permission_is_explained():
+    (row,) = [line for line in PAGE.read_text().splitlines() if line.startswith("|") and "without `behavior.centralForecast`" in line.split(" | ")[0]]
+    assert "`CalibrationInsufficient`" in row and "`NotTrusted`" in row and "Nothing" in row.split(" | ")[2]
+
+
+def test_only_the_older_engine_goes_on_with_a_kept_forecast():
+    (row,) = [line for line in (DOCS / "configuration.md").read_text().splitlines() if line.startswith("| `conditions` |")]
+    assert "with engine `legacyLstm` a cached forecast used during" in row
+
+
+def test_the_defaults_in_the_object_are_the_ones_the_crd_fills_in():
+    (text,) = [p for p in (DOCS / "configuration.md").read_text().split("\n\n") if p.startswith("**Where the defaults come from.**")]
+    fields = crd_field("spec.prediction")["properties"]
+    named = {name for name in fields if re.search(rf"`(prediction\.)?{name}`", text)}
+    assert named == {name for name, field in fields.items() if "default" in field}
+
+
 def test_every_field_and_chart_value_the_page_names_exists():
     named = set(re.findall(r"`([a-zA-Z]+(?:\.[a-zA-Z]+)+)", prose(PAGE)))
     fields = {n if n.startswith(("spec.", "status.")) else f"spec.{n}" for n in named
@@ -438,8 +740,12 @@ def test_the_page_keeps_the_status_statement():
 
 # --- the way to it -------------------------------------------------------------------------------------------------
 
+def anchor_of(heading):
+    return re.sub(r"[^\w\- ]", "", heading.lstrip("# ").lower()).replace(" ", "-")
+
+
 def anchors(path):
-    return {re.sub(r"[^\w\- ]", "", h.lower()).replace(" ", "-") for h in re.findall(r"^#+ (.+)$", prose(path), re.M)}
+    return {anchor_of(h) for h in re.findall(r"^#+ .+$", prose(path), re.M)}
 
 
 @pytest.mark.parametrize("name", sorted(p.name for p in DOCS.glob("*.md")))
@@ -455,14 +761,24 @@ def test_the_documents_a_new_user_reads_lead_to_the_page(name):
     assert "(predictive-scaling.md" in (DOCS / name).read_text()
 
 
-def test_an_upgrade_begins_with_new_images_and_ends_with_a_look_at_the_pods():
-    # The tag must change: the images of a source build are not pulled again under the old one, and no pod is replaced.
-    first = DOCS.joinpath("upgrading.md").read_text().split("\n## ")[1]
+UPGRADING = DOCS / "upgrading.md"
+
+
+def paragraph(text, start):
+    """The paragraph or list item that starts like this, on one line."""
+    (found,) = re.findall(rf"^ *(?:- |\d\. )?{re.escape(start)}.*?(?=\n\n|\n *(?:- |\d\. )|\Z)", text, re.M | re.S)
+    return " ".join(found.split())
+
+
+def test_an_upgrade_begins_with_what_changed_and_ends_with_a_look_at_the_pods():
+    # Some revisions of the CRD need something first. The tag must change: the images of a source build are not pulled again
+    # under the old one, and no pod is replaced. What the chart refuses shows before anything is changed.
+    first = section(UPGRADING, "## Every upgrade")
     commands = "\n".join(code(first, "sh")).replace("\\\n", " ")
-    steps = [commands.index(c) for c in ("TAG=$(git rev-parse --short=12 HEAD)", "docker build ", "docker push ",
-                                         " apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/",
-                                         " upgrade pa charts/predictive-autoscaler ", " get pods ")]
-    assert steps == sorted(steps) and "my-values.yaml" in first and ".image" in commands
+    steps = [commands.index(c) for c in ("cp my-values.yaml my-values-before.yaml", " > autoscalers-before.yaml", "helm template pa ", "/crd-revision", "TAG=$(git rev-parse --short=12 HEAD)", "docker build ", "docker push ", " --dry-run=server",
+                                         " apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/", " --wait ", " get pods ")]
+    assert steps == sorted(steps) and ".image" in commands
+    assert "for the two images that you built" in paragraph(first, "**Write the new tag**")     # not for the other engine's
     built = "\n".join(blocks(PAGE, "sh")).replace("\\\n", " ")
     assert set(re.findall(r"^docker .*$", commands, re.M)) == set(re.findall(r"^docker .*$", built, re.M))
 
@@ -521,6 +837,8 @@ def as_the_guide_says(lines, live, price, today):
     percent, above = told(rf"Yesterday alone did not lose more than {number} % of its `pods`: `extra` - `shortageCost` x `saved` is not (above) that\.")
     seen, saw = told(r"The same holds for yesterday as the operator saw it itself\. .*? with `live` in the place of `days`\. "
                      rf"It counts when `measured` of yesterday is {number} (or more) there\.")
+    over, so_much = told(r"Today has not cost too much so far, as the operator sees it itself \(today's line of `live`\): `extra` - `shortageCost` x `saved` "
+                         rf"is not (above) {number} % of yesterday's `pods` in `days`\.")
 
     def rows(printed_lines):
         found = [DAY_LINE.fullmatch(line).groups() for line in printed_lines]
@@ -536,12 +854,13 @@ def as_the_guide_says(lines, live, price, today):
     last, itself = week.get(yesterday, [0] * 5), own.get(yesterday, [0] * 5)
     if sum(much(m, whole) and most(f, share) for _, _, m, f, _ in week.values()) < enough or not reached(last[2], known):
         return "EvidenceCollecting", sums
-    stays_out = lost_alone(last) or saw(itself[2], seen) and lost_alone(itself)
+    so_far = own.get(today, [0] * 5)
+    stays_out = lost_alone(last) or saw(itself[2], seen) and lost_alone(itself) or over(100 * (so_far[1] - price * so_far[0]), so_much * last[4])
     return "NetBenefit" if pays(price * sums[0], sums[1]) and not stays_out else "NoNetBenefit", sums
 
 
-def the_rule(status, price, today, live=True):
-    """The verdict of a UTC day: from the seven days before it, and from what the operator saw itself on the last of them."""
+def the_rule(status, price, today, live=True, so_far=True):
+    """The verdict of a UTC day: from the seven days before it, from what the operator saw itself on the last of them, and from what today has cost."""
     ago = {n: [d for d in status[n] if d["date"] == str(today - timedelta(days=1))] for n in ("days", "live")}
     loss = {d["date"]: d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"] for d in status["days"]}
     known = {d["date"] for d in status["days"] if d["measuredSeconds"] >= 0.9 * 86400}
@@ -551,25 +870,29 @@ def the_rule(status, price, today, live=True):
     if sum(v for d, v in loss.items() if d in evidence or v > 0) >= 0:
         return "NoNetBenefit"
     alone = ago["days"] + [d for d in ago["live"] if live and d["measuredSeconds"] >= 0.9 * 86400]
-    return "NoNetBenefit" if any(100 * (d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"]) > d["replicaSeconds"] for d in alone) \
-        else "NetBenefit"
+    if any(100 * (d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"]) > d["replicaSeconds"] for d in alone):
+        return "NoNetBenefit"
+    cost = sum(d["extraReplicaSeconds"] - price * d["shortageSavedSeconds"] for d in status["live"] if d["date"] == str(today) and so_far)
+    return "NoNetBenefit" if 20 * cost > ago["days"][0]["replicaSeconds"] else "NetBenefit"
 
 
 def some_status(rng, price, today):
     """Up to seven days of a replay, and what the operator compared itself yesterday and today: known or not, on the edge of every bound."""
-    def some_day(ago):
+    def some_day(ago, yesterday=0):
         measured = rng.choice([86340, 86340, 86340, 86340, 77760, 77759, 40000])
         forecast = min(measured, rng.choice([measured, measured, measured, 43200, 43199, 0]))
         saved, pods = rng.choice([-300, -20, 0, 0, 20, 300, 5000]), 500 * rng.randrange(400, 900)
         gain = rng.choice([-pods, -pods // 100 - 1, -pods // 100, -1, 0, 1, 1000, pods // 100, pods, pods])
+        if ago == 0:
+            gain = rng.choice([-pods, -yesterday // 20 - 1, -yesterday // 20, -yesterday // 20, 0, pods])
         return dict(zip(NUMBERS, [saved, price * saved - gain, measured, forecast, pods]), date=str(today - timedelta(days=ago)))
-    return {"days": [some_day(ago) for ago in sorted(rng.sample(range(1, 8), rng.choice([4, 6, 7, 7])), reverse=True)],
-            "live": [some_day(ago) for ago in rng.choice([[], [0], [1, 0], [1, 0], [1, 0]])]}
+    days = [some_day(ago) for ago in sorted(rng.sample(range(1, 8), rng.choice([4, 6, 7, 7])), reverse=True)]
+    return {"days": days, "live": [some_day(ago, days[-1]["replicaSeconds"]) for ago in rng.choice([[], [0], [1, 0], [1, 0], [1, 0]])]}
 
 
 def test_the_sum_in_the_guide_is_the_operators_rule():
     rng, today, seen = random.Random(1), day(2026, 12, 26), Counter()
-    for _ in range(4000):
+    for _ in range(8000):
         price = rng.choice([1, 15, 120])
         status = some_status(rng, price, today)
         lines, live, want = printed(status, "days"), printed(status, "live"), the_rule(status, price, today)
@@ -579,7 +902,8 @@ def test_the_sum_in_the_guide_is_the_operators_rule():
         seen["negative"] += saved < 0
         seen["a division misleads"] += saved < 0 and extra < 0 and (price > extra / saved) != (price * saved > extra)
         seen["what the operator saw decides"] += want != the_rule(status, price, today, live=False)
-    assert len(seen) == 6 and min(seen.values()) > 50, seen
+        seen["what today has cost decides"] += want != the_rule(status, price, today, so_far=False)
+    assert len(seen) == 7 and min(seen.values()) > 50, seen
 
 
 def test_the_example_in_the_guide_adds_up_as_the_page_says():
@@ -644,6 +968,7 @@ def test_the_reference_gives_the_verdict_with_the_operators_numbers():
     assert constant("centralVerdictHolds") == 25 * 3600 and "no longer than until 01:00" in text
     assert f"When it saw yesterday for at least 90 %, and the forecast lost more than {percent} there, the forecast stays out today" in text
     assert "It can only keep a forecast out, never let one in." in text and CENTRAL["live"]["maxItems"] == 2
+    assert f"in this comparison, by more than {constant('centralMaxDayCostPercent')} % of yesterday's replica-time without a forecast, it is out: `NoNetBenefit`" in text
     status = said(DOCS / "configuration.md", "#### The evidence in the status")
     assert CENTRAL["outages"]["maxItems"] == constant("centralMaxOutages") == 50
     assert constant("centralWindowDays") + 2 == 9
@@ -652,6 +977,30 @@ def test_the_reference_gives_the_verdict_with_the_operators_numbers():
     assert f"decisions more than {constant('centralMaxStep')} seconds apart" in text
     assert f"A decision at least every {constant('centralMaxStep')} seconds" in text
     assert constant("centralMaxGap") == 300 and "After more than five minutes without a recorded rate" in text
+
+
+def test_the_pages_say_that_the_forecast_is_out_after_a_jump_of_the_clock():
+    """Which jumps count, for how long the forecast is out then, and where the status has it."""
+    text = said(DOCS / "configuration.md", "#### Evidence from the recorded demand")
+    (rule,) = re.findall(r"\*\*After a jump of the clock the forecast stays out until the operator has watched a whole UTC day anew\.\*\*(.*?) "
+                         r"\*\*What stays unknown", text)
+    assert WORDS["three"] * 60 == constant("centralHistoryMargin", "central_history.go") and constant("centralMinMeasured") == 0.9 * 86400
+    for said_so in ("When the operator's clock jumps by more than three minutes, ahead or back,", "Its own comparison (`live`) begins anew,",
+                    "the forecast is out (`EvidenceCollecting`) until this comparison has at least 90 % of yesterday.",
+                    "When its clock is more than three minutes behind that, it has jumped.", "Jumps of up to three minutes do not count",
+                    "An operator that is away for more than a tenth of every day never has such a day.",
+                    "When the clock goes back by more than three minutes, or to a time before the end of the last replay, that replay is forgotten as well."):
+        assert said_so in rule, said_so
+    assert "A clock that stays wrong after a jump is taken for right**, too, as soon as the operator has watched a day on it." in text
+    status = said(DOCS / "configuration.md", "#### The evidence in the status")
+    assert "**`clockJumped`** is when the operator's clock has jumped" in re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", status) and "clockJumped" in CENTRAL
+    assert "The forecast is out until `live` has at least 90 % of yesterday, and then this field goes." in status
+    # The other page has it at the reason, and with what must be true for a forecast that pays.
+    row = next(line for line in PAGE.read_text().splitlines() if line.startswith("| `EvidenceCollecting`"))
+    assert "the operator's clock has jumped; then the forecast is out until the operator has watched a whole UTC day anew" in row
+    (more,) = re.findall(r"^Six more things must be true, or it stays out today although it pays:\n\n((?:- .*\n(?:  .*\n)*)+)", PAGE.read_text(), re.M)
+    assert more.count("\n- ") == 5 and "The operator's clock has not jumped by more than three minutes since yesterday (UTC) began." in more
+    assert "`status.centralForecast.clockJumped`" in more
 
 
 def test_the_pages_say_that_an_outage_can_only_keep_the_forecast_out():
@@ -696,9 +1045,10 @@ def test_the_pages_say_where_the_evidence_is_blind():
     starts = constant("startupMinSamples", "startup.go")
     rules = said(DOCS / "configuration.md", "### Central forecast (preview)")
     assert "startupWindow        = 7 * 24 * time.Hour" in (CONTROLLERS / "startup.go").read_text(encoding="utf-8")
-    assert f"Until the operator has watched {starts} pod starts within seven days, since the last release and its own last restart" in limits
+    assert f"Until the operator has watched {starts} pod starts within seven days, since the last release of the workload" in limits
     assert "With fewer starts it always does" in limits
-    assert f"`behavior.startup.fallbackDelaySeconds` until {starts} starts were measured within seven days" in rules and "keep it close to what your pods take" in rules
+    assert f"Until {starts} starts of its pods were measured within seven days, `behavior.startup.fallbackDelaySeconds` applies" in rules
+    assert "keep it close to what your pods take" in rules and "it goes on from `status.prediction.startup.starts`" in rules
     assert f"With fewer than {starts} starts in seven days, or between two releases, the fallback always counts" in rules
     assert f"If fewer than {starts} pods start between two releases, your number always counts" in said(PAGE, "### How long a pod takes to start")
     assert f"`fallbackDelaySeconds` applies until {starts} of them are known" in said(PAGE, "## 7. When something fails")
@@ -714,11 +1064,11 @@ def test_the_pages_say_what_a_replay_needs():
                  said(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 10)")):
         assert "`prediction.families: [seasonalNaive]`" in text and f"`prediction.historyDays` of {least} or more" in text, text[:80]
     guide = " ".join((DOCS / "user-guide.md").read_text().split())
-    assert f"Not used for decisions without `prediction.families: [seasonalNaive]`, with `prediction.historyDays` below {least}, or unless" in guide
+    assert f"Not used for decisions with other `prediction.families` than `[seasonalNaive]`, with `prediction.historyDays` below {least}, or unless" in guide
     notes = (CHART / "templates" / "NOTES.txt").read_text()
     assert "spec.prediction.families: [seasonalNaive]" in notes
-    assert autoscaler()["spec"]["prediction"]["families"] == ["seasonalNaive"]
-    assert resolve_settings(autoscaler()).history_days >= least            # it leaves the default
+    settings = resolve_settings(autoscaler())                              # it leaves both defaults
+    assert list(settings.families) == ["seasonalNaive"] and settings.history_days >= least
 
 
 def test_no_page_names_a_field_or_a_rule_that_the_evidence_no_longer_has():
@@ -742,10 +1092,97 @@ def test_no_page_names_a_field_or_a_rule_that_the_evidence_no_longer_has():
     assert len(fields) > 12 and not fields - set(names({"properties": CENTRAL}))
 
 
+@pytest.mark.parametrize("name,before", [("user-guide.md", "**Chart upgrades.**"), ("helm.md", "- Helm installs `crds/` once")])
+def test_every_page_with_the_crd_command_says_what_comes_first(name, before):
+    text = (DOCS / name).read_text()
+    said = text[text.index(before):]
+    said = " ".join(said[:said.index("--force-conflicts")].split())
+    assert "(upgrading.md#every-upgrade)" in said and "some revisions" in said, said
+
+
+ENGINE_NOTE = "## The statistical engine is the default (CRD revision 11)"
+
+
+def test_the_upgrade_to_the_new_engine_names_what_the_old_values_do_not_have():
+    """The image, and for the new volume and more autoscalers what was set for the older service or needed no setting."""
+    note = section(UPGRADING, ENGINE_NOTE)
+    values = re.search(r"\*\*To take the new one\*\*, in `my-values.yaml`:(.*?)\n4\. ", note, re.S)[1]
+    named = [v.split(":")[0] for v in re.findall(r"`([\w.]+(?:: \w+)?)`", values)]
+    assert named == ["images.statisticalForecaster", "training.targets", "operator.useCentralForecast", "forecaster.statistical.persistence.storageClass",
+                     "forecaster.statistical.maxAutoscalers", "forecaster.persistence.retain"] and not [v for v in named if not chart_value(v)]
+    # The old CRD refuses a central forecast without the fields that have a default now, and 300 is stored.
+    own = " ".join(section(UPGRADING, "### Allow the forecast").split())
+    assert own.startswith("After the upgrade, for the old CRD refuses these fields.") and "`updateIntervalSeconds: 60`" in own
+    (patch,) = [json.loads(x) for x in re.findall(r"-p '(\{.*?\})'", own)]
+    assert patch["spec"]["prediction"]["updateIntervalSeconds"] == 60 and all(crd_field("spec." + f) for f in leaves(patch["spec"]))
+    # Without a word about it an owner finds out by a missing pod.
+    assert "**With the new engine no forecast adds a pod until you allow it.**" in note
+
+
+def test_the_upgrade_note_of_revision_10_says_what_the_defaults_change():
+    s, note = ForecastSettings(), section(UPGRADING, ENGINE_NOTE)
+    families, lead = f"`families: [{', '.join(s.families)}]`", f"`minLeadSeconds: {s.min_lead_seconds}`"
+    memory = re.search(r"^\tDefaultScaleDownDemandMemorySeconds int32 = (\d+)$",
+                       (ROOT / "k8s-operator/api/v1alpha1/predictiveautoscaler_types.go").read_text(), re.M)[1]
+    guide = paragraph(note, "**One with the values that the guide's example had**")
+    assert all(f in guide for f in (families, lead, f"`sampleIntervalSeconds: {s.sample_interval_seconds}`", f"`updateIntervalSeconds: {s.update_interval_seconds}`"))
+    assert f"So can the example's `behavior.scaleDown.demandMemorySeconds: {memory}`, which is the default now, too." in guide
+    # The evidence can be there again at once, and in Active mode it counts: also where the forecast was out until now.
+    named = paragraph(note, "**One that already names `engine: statistical`**")
+    assert "in Active mode the forecast may then act" in named and "set `mode: Recommend` before you upgrade" in named
+    assert "the default since revision 11" in " ".join(section(UPGRADING, "## Central forecast, preview (CRD revision 10)").split())
+    # The operator of before has other defaults for what the CRD does not write.
+    back = " ".join(section(UPGRADING, "## Going back").split())
+    assert families in back and lead in back and "delete the Deployment of the forecasting service" in back
+
+
+def test_the_model_volume_is_kept_only_where_it_is_said_to_be():
+    for name, about in (("upgrading.md", "**Only with `forecaster.persistence.retain: false`:**"), ("legacy-engine.md", "Each engine keeps its volume"), ("helm.md", "**Switching:**")):
+        assert re.search(r"retain[^.]*`?false`?[^.]*deletes (?:it|the volume)", paragraph((DOCS / name).read_text(), about)), name
+    assert "**The volume with the trained models stays**" in section(UPGRADING, "### What stays and what goes") and VALUES["forecaster"]["persistence"]["retain"] is True
+
+
+def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
+    """By revisions: who has the one before a change needs what the change asks for. The sections stand in that order, too."""
+    page, table = UPGRADING.read_text(), section(UPGRADING, "## What your version needs")
+    rows = [(r, when, set(re.findall(r"\]\(#([\w-]+)\)", what))) for r, when, what in re.findall(r"^\| (.*?) \| (.*?) \| (.*) \|$", table, re.M)[1:] if r != "---"]
+    engine, capacity, store = (anchor_of(h) for h in (ENGINE_NOTE, "## capacityPerReplica replaces the hidden defaults (CRD revision 3)",
+                                                       "## Access to the metrics store (no new CRD revision)"))
+    assert [(r, links) for r, _, links in rows] == [("4 to 10", {engine}), ("3 or older", {engine}), ("10 or older", {engine}), ("5 or older", {store}),
+                                                    ("2 or older", {capacity}), ("10 or older", {"allow-the-forecast"}), ("2 or older", {capacity}),
+                                                    ("no such CRD, but `predictiveautoscalers.autoscaler.example.com`", {"from-the-legacy-api-group-autoscalerexamplecom-to-autoscalingdevkubancom"})]
+    # The field that has to be written first came with revision 4. Before that nobody can write it.
+    assert "## Forecast contract v2 settings (CRD revision 4)" in page and "`spec.prediction.engine`" in said(UPGRADING, "## Forecast contract v2 settings (CRD revision 4)")
+    fixtures = ROOT / "k8s-operator/controllers/testdata"
+    of = {n: yaml.safe_load((fixtures / f"crd-revision-{n}.yaml").read_text())["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"] for n in (2, 10)}
+    assert "engine" not in of[2]["prediction"]["properties"] and "default" not in of[10]["prediction"]["properties"]["engine"]
+    assert "capacityPerReplica" not in of[2]["metrics"]["properties"]["requests"]["properties"]
+    # Whatever else tells an owner to do something is said to be of no concern, or a choice.
+    order = [page.index(h) for h in ("## Demand memory for scale-down (CRD revision 6)", "## Access to the metrics store (no new CRD revision)", "## Forecast families (CRD revision 5)")]
+    assert order == sorted(order)
+
+
+def test_every_way_back_is_one_list():
+    """There were four, each for itself, and none said which comes first."""
+    page, back = UPGRADING.read_text(), section(UPGRADING, "## Going back")
+    assert not re.search(r"\*\*Rolling back|Before you go back", page) and page.count("](#going-back)") == 5
+    values, crd = back.index("my-values-before.yaml"), back.index("**The CRD stays as it is.**")
+    assert crd < back.index("**First the autoscalers.**") < values < back.index("delete deployment") < back.index(" upgrade pa ")
+    (patch,) = [json.loads(x) for x in re.findall(r"-p '(\{.*?\})'", back)]
+    gone = {f for f in leaves(patch["spec"]) if reduce(lambda n, k: n[k], f.split("."), patch["spec"]) is None}
+    assert gone == {"behavior.centralForecast", "metrics.requests.capacityPerReplica"} and all(crd_field("spec." + f) for f in leaves(patch["spec"]))
+    assert "20,000 requests a minute" in back and "round down (12.5 becomes 12" in back
+
+
+def test_the_engine_is_changed_and_not_only_left_out():
+    # With server-side apply a field that another manager wrote stays when it is gone from the file.
+    assert "change `engine: legacyLstm` to `engine: statistical`" in paragraph(LEGACY.read_text(), "**To the default engine**")
+
+
 def test_the_central_forecast_is_one_revision_in_the_notes_for_an_upgrade():
     page = (DOCS / "upgrading.md").read_text()
     revisions = [int(n) for n in re.findall(r"^## .*\(CRD revision (\d+)\)$", page, re.M)]
-    assert revisions == [10, 6, 5, 4]                                       # 7 to 9 were never released
+    assert revisions == [12, 11, 10, 6, 5, 4, 3]                            # 7 to 9 were never released
     note = said(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 10)")
     assert "Revisions 7 to 9 were previews of it: a cluster that ran one of them begins its evidence anew." in note
     assert "Nothing changes for an autoscaler that does not set `behavior.centralForecast`." in note
@@ -757,8 +1194,8 @@ def test_the_central_forecast_is_one_revision_in_the_notes_for_an_upgrade():
     others = said(DOCS / "upgrading.md", "## Steps down after a forecast, and the minute of a decision (behaviour change)")
     assert "This holds for every autoscaler" in others and "every autoscaler" not in note and "Decisions of engine `statistical` now start" in others
     listed = re.search(r"Revisions: (.*?) While the installed CRD", " ".join((DOCS / "helm.md").read_text().split()))[1]
-    assert re.findall(r"(\d+) = +", listed) == ["1", "2", "3", "4", "5", "6", "10"]
-    assert "10 = adds `spec.behavior.centralForecast` and `status.centralForecast`" in listed and constant("RequiredCRDRevision", "crd_gate.go") == 10
+    assert re.findall(r"(\d+) = +", listed) == ["1", "2", "3", "4", "5", "6", "10", "11", "12"]
+    assert "10 = adds `spec.behavior.centralForecast` and `status.centralForecast`" in listed and constant("RequiredCRDRevision", "crd_gate.go") == 12
 
 
 # --- the other documents ---------------------------------------------------------------------------------------------
@@ -767,6 +1204,37 @@ def test_going_back_to_the_other_engine_does_not_rely_on_a_helm_rollback():
     # Helm before 3.22 stops there: the claim that the chart keeps is not part of the release it leaves.
     switching = re.search(r"^- \*\*Switching:\*\* (.*?)(?=^- )", (DOCS / "helm.md").read_text(), re.M | re.S)[1]
     assert "`helm upgrade -f" in switching and re.search(r"`helm rollback`[^.]*3\.22", switching)
+    # It has changed objects by then, and the next upgrade would keep parts of the service that it leaves running.
+    assert "change nothing" not in " ".join(switching.split()) and "delete the forecasting service's Deployment" in " ".join(switching.split())
+
+
+def test_what_many_autoscalers_in_one_namespace_cost_is_said_with_a_way_out():
+    """Why they cost it is tested on the Go side (TestEveryDecisionReadsAllAutoscalersOfTheNamespace). The first figure is the table's."""
+    text = section(DOCS / "helm.md", "## How many autoscalers")
+    note = paragraph(text, "**Many autoscalers in one namespace?**")
+    first, most = re.search(r"used (0\.\d+) of a processor with 64, and (0\.\d+) with 256", note).groups()
+    table = [int(m) / 1000 for m in re.findall(r"^\| 64 \| .*? \| (\d+)m CPU, ", text, re.M)]
+    assert len(table) == 2 and {f"{m:.2f}" for m in table} == {first} and float(most) > 4 * float(first)
+    assert re.search(r"raise `(operator\.resources\.requests\.cpu)` \((\w+) by default\)", note)[2] == VALUES["operator"]["resources"]["requests"]["cpu"]
+    assert "several namespaces" in note
+
+
+def test_argo_cd_is_told_which_certificate_it_needs():
+    # Two pages send its users to this section for that.
+    assert len([p for p in (PAGE, START) if "[helm.md](helm.md#argo-cd) first: the default certificate does not work there" in " ".join(p.read_text().split())]) == 2
+    note = section(DOCS / "helm.md", "## Argo CD")
+    assert "`forecaster.tls.source`" in note and "`certManager`" in note and "`existingSecret`" in note
+
+
+def test_helm_template_needs_the_version_only_where_the_page_says_it(tmp_path):
+    text = " ".join((DOCS / "helm.md").read_text().split())
+    major, minor = map(int, re.search(r"Before Helm (\d+)\.(\d+), `helm template` needs `--kube-version`", text).groups())
+    values = tmp_path / "values.yaml"
+    values.write_text(yaml.safe_dump(values_blocks()[0]))
+    run = partial(subprocess.run, capture_output=True, text=True, timeout=60)
+    here = tuple(map(int, re.match(r"v(\d+)\.(\d+)", run(["helm", "version", "--template", "{{.Version}}"]).stdout).groups()))
+    p = run(["helm", "template", "pa", str(CHART), "-f", str(values)])
+    assert (p.returncode == 0) == (here >= (major, minor)), p.stderr
 
 
 UNRELEASED = r"no release is published yet|not available yet|no published (?:release )?(?:images|releases)|come with v0\.1\.0"
@@ -779,7 +1247,6 @@ def test_the_release_steps_name_every_page_that_says_there_is_no_release():
     assert len(pages) >= 6 and set(re.findall(r"`((?:docs/)?[\w-]+\.md)`", step)) - {"docs/upgrading.md"} == pages
 
 
-def test_the_dashboards_help_sends_the_statistical_engine_to_the_page_and_not_to_a_training():
+def test_the_dashboards_help_leads_to_the_page_and_not_to_a_training():
     help_text = json.loads((CHART / "dashboards" / "overview.json").read_text())["panels"][0]["options"]["content"]
-    (step,) = [line for line in help_text.splitlines() if "training.targets" in line]
-    assert "engine `legacyLstm` only" in step and "docs/predictive-scaling.md" in step
+    assert "training.targets" not in help_text and "docs/predictive-scaling.md" in help_text and "docs/legacy-engine.md" in help_text

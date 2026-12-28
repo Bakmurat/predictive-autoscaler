@@ -1,5 +1,5 @@
 {{- if and (include "pa.statistical" .) .Values.training.targets }}
-{{- fail "training.targets: the statistical forecaster (forecaster.engine: statistical) has no trainers; its fits run inside the service. Remove training.targets or use engine legacyLstm." }}
+{{- fail "training.targets: the statistical forecaster, the default of forecaster.engine, has no trainers. Remove training.targets and name images.statisticalForecaster, the image of its service, or set forecaster.engine: legacyLstm to install the older engine, which was the default before (docs/upgrading.md)." }}
 {{- end }}
 {{- $seen := dict }}
 {{- $targets := .Values.training.targets }}

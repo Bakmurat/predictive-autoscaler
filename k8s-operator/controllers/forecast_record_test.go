@@ -37,7 +37,7 @@ func TestRecordForecastFromCapturedAPIResponse(t *testing.T) {
 
 	logPath := filepath.Join(t.TempDir(), "forecasts.jsonl")
 	t.Setenv("FORECAST_LOG", logPath)
-	r := &PredictiveAutoscalerReconciler{Log: logr.Discard(), predictionCache: map[string]*cachedPrediction{}}
+	r := &PredictiveAutoscalerReconciler{Log: logr.Discard()}
 	a := &autoscalerv1alpha1.PredictiveAutoscaler{}
 	a.Spec.TargetDeployment.Name = "nginx-test"
 	a.Spec.TargetDeployment.Namespace = "demo"

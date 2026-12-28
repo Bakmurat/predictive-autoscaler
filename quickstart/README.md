@@ -5,8 +5,8 @@ a single-node VictoriaMetrics store implementing the Prometheus query API. No Is
 required. API authentication, TLS and the chart's NetworkPolicies stay enabled. kind v0.33+ provides policy enforcement.
 
 Install Docker, kind v0.33+, kubectl, Helm and Python 3. Allocate at least 6 GiB memory and 15 GiB free Docker disk.
-The TensorFlow image (not used with `--predictive`) is large: the first source build/download may take several minutes;
-there is no ten-minute guarantee. The script builds local images from this checkout. To reuse known local images, explicitly set both
+The script builds local images from this checkout; the first build and its downloads can take several minutes. Only
+`--synthetic-history` needs the large TensorFlow image. To reuse known local images, explicitly set both
 `OPERATOR_IMAGE` and `FORECASTER_IMAGE` to `repository:tag` references.
 
 There are three ways to run it, each on its own cluster:
@@ -15,7 +15,7 @@ There are three ways to run it, each on its own cluster:
 |---|---|---|
 | `quickstart/kind.sh up --predictive` | **pods that are added before the demand**, beside the same application without a forecast | about 30 minutes |
 | `quickstart/kind.sh up` | a plain install, recommendations, then reactive scaling | about 5 minutes |
-| `quickstart/kind.sh up --synthetic-history` | the older engine that trains a model | up to 35 minutes |
+| `quickstart/kind.sh up --synthetic-history` | the older engine, `legacyLstm`, which trains a model | up to 35 minutes |
 
 ## Pods before the demand
 
@@ -29,10 +29,11 @@ quickstart/kind.sh down
 ```
 
 `up` takes about five minutes, and both autoscalers start in Recommend mode. `active` lets both scale their application.
-`compare` shows what each of them did in every traffic wave so far: repeat it later.
+`compare` shows what each of them did in every traffic wave so far: repeat it later. Keep the computer awake meanwhile. When
+it has slept for more than three minutes, the forecast stays out until the second midnight UTC after that.
 
-This run uses the light statistical engine: no TensorFlow, no training. Two copies of one small web application get the
-same requests at the same moments. One pod serves about 40 requests a second and no more, a new pod needs 45 seconds before
+Nothing is trained: the forecast is the demand of one day earlier. Two copies of one small web application get the same
+requests at the same moments. One pod serves about 40 requests a second and no more, a new pod needs 45 seconds before
 it is ready, and twice an hour the demand jumps from 15 to 140 requests a second for eight minutes. The two autoscalers
 are the same except for one block, `behavior.centralForecast`:
 
@@ -63,10 +64,8 @@ quickstart/kind.sh status
 The workload starts at one replica. The generator sends about eight actual requests per second, and the scraper
 imports each replica's request counter every 15 seconds. The PA query sums per-pod rates, with `origin="demo"`.
 `capacityPerReplica: "4"` is a demonstration capacity, not a measured throughput limit. The operator recommends at least two
-replicas while **Recommend leaves the Deployment at one**. `ForecastAvailable=False` is expected: there is no model
-or historical data. Forecasts need a successful training on enough history (seven-day default lookback; at least 235 usable 10-minute
-points with the default model, subject to sequence and gap checks) and a complete recent inference window; meanwhile
-the reactive recommendation works.
+replicas while **Recommend leaves the Deployment at one**. `ForecastAvailable=False` is expected: the forecast is the
+demand of one day earlier, and this cluster is new. Until then the recommendation comes from the measured rate.
 
 ```sh
 quickstart/kind.sh active
@@ -79,9 +78,10 @@ replica count.
 `active` waits for the applied count to match the calculation and for all demo replicas to become Ready. This fresh
 path demonstrates reactive scaling. It does not pretend a forecast already exists.
 
-## Optional immediate forecast
+## The older engine
 
-Use a different private state directory for a separate cluster:
+`legacyLstm`, a neural network, needs a training for every autoscaler ([its own page](../docs/legacy-engine.md)). This
+run names it in the values and in the autoscaler. Use a different private state directory for a separate cluster:
 
 ```sh
 export PA_QUICKSTART_STATE="$HOME/.local/state/pa-synthetic"
@@ -112,7 +112,7 @@ same `PA_QUICKSTART_STATE` for all commands on a run. `status` shows conditions,
 quickstart/kind.sh down
 ```
 
-This deliberately deletes **only the recorded local cluster**, including its metrics and model volume. The script
+This deliberately deletes **only the recorded local cluster**, including its metrics and volumes. The script
 checks its saved Docker node identity; other clusters and images are kept. State and diagnostic logs remain private
 in the state directory. Choose a new state directory for a new run. Existing state is never overwritten or adopted.
 An installation failure leaves its cluster for inspection. The script prints the pods, the autoscalers and the last
@@ -121,4 +121,5 @@ No automatic broad Docker prune or cleanup runs. If kind fails before any node c
 unique name with `kind get clusters` and Docker before manually removing that failed run.
 
 For your own workload and metrics, use [getting started](../docs/getting-started.md). For full security, persistence,
-upgrade and uninstall checks, run `make smoke` on another disposable cluster; this quickstart is the shorter user path.
+upgrade and uninstall checks, run `make smoke` on another disposable cluster: it installs the older engine, with a
+training. This quickstart is the shorter user path.

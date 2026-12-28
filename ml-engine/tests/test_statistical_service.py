@@ -28,7 +28,8 @@ DAY, DT, LEAD = 86400, 300, 1200
 QUERY = 'sum(rate(istio_requests_total{destination_workload="web",destination_workload_namespace="shop"}[5m]))'
 SHA = hashlib.sha256(QUERY.encode()).hexdigest()
 T0 = 1_793_923_200 - 1_793_923_200 % DAY + 3 * DAY       # three days of history before the first request
-PREDICTION = {"horizonMinutes": 60, "sampleIntervalSeconds": DT, "historyDays": 2,
+PREDICTION = {"horizonMinutes": 60, "sampleIntervalSeconds": DT, "historyDays": 2, "minLeadSeconds": 0,
+              "families": ["seasonalNaive", "statistical"],
               "calibration": {"minWindows": 16, "maxScores": 64, "minMiscoverageBps": 600}}  # 16: rank needs a >= 1/17
 from api.identity import CLUSTER_WIDE  # noqa: E402
 
@@ -449,6 +450,9 @@ def test_a_fresh_fit_adds_the_statistical_candidate(tmp_path):
 
 def test_retention_keeps_the_journal_bounded_without_losing_evidence(tmp_path):
     svc, clock = make(tmp_path, retention_seconds=2 * 3600, compact_every_seconds=1800)
+    old = tmp_path / "artifacts" / "old.zip"
+    old.write_bytes(b"of a signal that is gone")
+    os.utime(old, (0, 0))
     out = [c.response_from_wire(w) for w in run(svc, clock, 72)]          # 6 hours with a 2-hour retention
     ek = out[-1].calibration_epoch
     origins = [i.key.decision_origin for i in svc.store.issuances(ek)]
@@ -456,6 +460,7 @@ def test_retention_keeps_the_journal_bounded_without_losing_evidence(tmp_path):
     summary = svc.store.retention_summary(ek)
     assert summary["issued"] + len(origins) == 72                          # every issuance counted, kept or retired
     assert out[-1].calibration_windows == max(r.calibration_windows for r in out)   # calibration lost nothing
+    assert not old.exists()
 
 
 # --- Codex review on #25: timing, durable trust, one artifact read, atomic registration, readiness, maximum state ---
@@ -1073,7 +1078,7 @@ def test_observations_from_before_the_settlement_was_part_of_their_name_are_not_
 
 def history_pa(dt=300, lead=1200, days=3):
     pa = pa_object({"horizonMinutes": 60, "sampleIntervalSeconds": dt, "updateIntervalSeconds": dt, "historyDays": days,
-                    "families": ["seasonalNaive"]})
+                    "minLeadSeconds": 0, "families": ["seasonalNaive"]})
     pa["status"]["prediction"]["lead"].update(seconds=lead, startupDelaySeconds=90)
     return pa
 
@@ -1081,6 +1086,7 @@ def history_pa(dt=300, lead=1200, days=3):
 def history_of(tmp_path, pa, origin, backend=None):
     """(service, its clock, a request's settings hash, the /v2/history answer) one and a half seconds after `origin`."""
     svc, clock = make(tmp_path, reader=Reader(pa), backend=backend)
+    svc._first_reads.ANSWER_SECONDS = 60                 # two weeks of minutes take a busy computer more than half a second
     clock.set(origin * 1000 + 1500)
     settings = c.resolve_settings(pa).fingerprint()
     return svc, clock, settings, svc.history(body(origin, settings))

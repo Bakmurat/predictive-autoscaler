@@ -1,6 +1,7 @@
 {{- if .Values.networkPolicy.enabled }}
 {{- $np := .Values.networkPolicy }}
-# Forecaster: reached only by the operator (and the configured scrapers); talks only to DNS, the API server, Prometheus.
+# Forecaster: reached only by the operator (and the configured scrapers); talks only to DNS, the configured metrics store on its ports,
+# and the API server. With networkPolicy.kubeAPI.cidrs empty, the default, that last rule allows any address on kubeAPI.ports (docs/helm.md).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -46,6 +47,7 @@ spec:
             matchLabels: {{- include "pa.selector" (list . "forecaster") | nindent 14 }}
       ports:
         - {protocol: TCP, port: {{ include "pa.forecasterPort" . }}}
+{{- if not (include "pa.statistical" .) }}
 ---
 # Trainer: no ingress; talks to DNS, the API server and Prometheus.
 apiVersion: networking.k8s.io/v1
@@ -59,9 +61,10 @@ spec:
     matchLabels: {{- include "pa.selector" (list . "trainer") | nindent 6 }}
   policyTypes: [Ingress, Egress]
   egress: {{- include "pa.commonEgress" . | nindent 4 }}
+{{- end }}
 {{- if $np.kubeAPI.cilium }}
 ---
-# kubeAPI.cilium: the Kubernetes API for all three components, by Cilium's kube-apiserver entity (Cilium does not
+# kubeAPI.cilium: the Kubernetes API for {{ if include "pa.statistical" . }}both{{ else }}all three{{ end }} components, by Cilium's kube-apiserver entity (Cilium does not
 # match node addresses by CIDR by default). The NetworkPolicies above then carry no API rule at all.
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
@@ -75,7 +78,7 @@ spec:
       app.kubernetes.io/name: {{ include "pa.name" . }}
       app.kubernetes.io/instance: {{ .Release.Name }}
     matchExpressions:
-      - {key: app.kubernetes.io/component, operator: In, values: [operator, forecaster, trainer]}
+      - {key: app.kubernetes.io/component, operator: In, values: [operator, forecaster{{ if not (include "pa.statistical" .) }}, trainer{{ end }}]}
   egress:
     - toEntities: [kube-apiserver]
       toPorts:

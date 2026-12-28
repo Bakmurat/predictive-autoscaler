@@ -1,13 +1,14 @@
 """Resolve a forecast request to the PredictiveAutoscaler's compiled query (metric contract requests-per-second/v1).
 
 The operator sends a reference (autoscaler namespace/name, UID, generation, target UID, query hash, contract), never a
-query. This module reads the PredictiveAutoscaler and its target Deployment straight from the Kubernetes API (no cache,
-the service account's token re-read on every call) and accepts the request only when everything agrees:
+query. This module reads the PredictiveAutoscaler and its target, a Deployment or an Argo Rollout, straight from the
+Kubernetes API (no cache, the service account's token re-read on every call) and accepts the request only when everything
+agrees:
   generation: request == metadata.generation == status.metricSource.observedGeneration;
-  UID: request == PA; target UID: request == status == the live Deployment;
+  UID: request == PA; target UID: request == status == the live target;
   hash: request == status == sha256(status query); contract: the supported one everywhere;
   target: the PA's spec target, in the PA's namespace (the request's application/namespace must name it).
-A resolved incompatibility (including a PA or Deployment that does not exist) is ProvenanceRefused (HTTP 422); a lookup
+A resolved incompatibility (including a PA or target that does not exist) is ProvenanceRefused (HTTP 422); a lookup
 that could not be completed (transport, timeout, 401/403, 5xx, an unusable CA file) is LookupFailed (HTTP 503).
 
 "Does not exist" is only the API server's own answer about that object: HTTP 404 with a Status of reason NotFound whose
@@ -38,6 +39,8 @@ MAX_RESPONSE_BYTES = 1 << 20   # one object
 _DNS_LABEL = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 _DNS_SUBDOMAIN = re.compile(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$")
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
+# The kinds that an autoscaler may name as its target (the CRD's rule on spec.scaleTargetRef), with their resources.
+_TARGETS = {("apps/v1", "Deployment"): "deployments", ("argoproj.io/v1alpha1", "Rollout"): "rollouts"}
 # The object paths this module can prove absent: a namespaced object of a named API group, or a core namespace.
 _GROUP_OBJECT = re.compile(r"/apis/(?P<group>[^/]+)/[^/]+/namespaces/[^/]+/(?P<resource>[^/]+)/(?P<name>[^/]+)")
 _CORE_NAMESPACE = re.compile(r"/api/v1/(?P<resource>namespaces)/(?P<name>[^/]+)")
@@ -135,7 +138,7 @@ class LookupFailed(Exception):
 @dataclass(frozen=True)
 class ResolvedSignal:
     namespace: str          # the target's namespace (= the autoscaler's)
-    name: str               # the target Deployment
+    name: str               # the target
     metric: str             # "requests"
     query: str
     sha256: str
@@ -153,15 +156,21 @@ def valid_name(v) -> bool:
     return isinstance(v, str) and len(v) <= 253 and bool(_DNS_SUBDOMAIN.match(v))
 
 
+def api_server() -> str:
+    """The Kubernetes API's URL from the pod's environment; "" outside a cluster. A cluster with IPv6 gives the bare address (fd00::1), and a URL needs
+    brackets around it."""
+    host, port = os.getenv("KUBERNETES_SERVICE_HOST", ""), os.getenv("KUBERNETES_SERVICE_PORT", "443")
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    return f"https://{host}:{port}" if host else ""
+
+
 class KubeReader:
     """GET JSON objects from the Kubernetes API with the pod's service account (bounded exchange). None only for the
     API server's NotFound about the requested object itself (definite_not_found); any other 404 is LookupFailed."""
 
     def __init__(self, host: Optional[str] = None, sa_dir: str = SA_DIR, fetch: Callable = bounded_get):
-        if host is None:
-            h, p = os.getenv("KUBERNETES_SERVICE_HOST"), os.getenv("KUBERNETES_SERVICE_PORT", "443")
-            host = f"https://{h}:{p}" if h else ""
-        self.host, self.sa_dir, self.fetch = host.rstrip("/"), sa_dir, fetch
+        self.host, self.sa_dir, self.fetch = (api_server() if host is None else host).rstrip("/"), sa_dir, fetch
 
     def get(self, path: str) -> Optional[dict]:
         if not self.host:
@@ -217,7 +226,7 @@ def _require(request: dict, field: str, check: Callable[[object], bool], what: s
 def resolve_autoscaler(reader: KubeReader, pa_ns: str, pa_name: str) -> ResolvedSignal:
     """The compiled query of a PredictiveAutoscaler and its live target, when the object is self-consistent:
     status.metricSource compiled for the current generation, its hash = sha256(query), the supported contract, the
-    target in the autoscaler's namespace and the live Deployment's UID = the compiled targetUID. Used by the forecasting
+    target in the autoscaler's namespace and the live target's UID = the compiled targetUID. Used by the forecasting
     service (with a request to compare) and by the trainer (TRAINING_TARGET)."""
     if not (valid_namespace(pa_ns) and valid_name(pa_name)):
         raise ProvenanceRefused(f"malformed autoscaler reference {pa_ns!r}/{pa_name!r}")
@@ -241,20 +250,27 @@ def resolve_autoscaler(reader: KubeReader, pa_ns: str, pa_name: str) -> Resolved
         raise ProvenanceRefused("the compiled query does not match its hash")
     if ms.get("contract") != CONTRACT:
         raise ProvenanceRefused(f"compiled contract {ms.get('contract')!r} is not {CONTRACT!r}")
-    target = _obj(spec, "targetDeployment")
-    t_name, t_ns = target.get("name"), target.get("namespace") or pa_ns
+    api, kind, target = "apps/v1", "Deployment", _obj(spec, "targetDeployment")
+    t_ns = target.get("namespace") or pa_ns
+    if spec.get("scaleTargetRef") is not None:                   # in place of targetDeployment, without a namespace
+        target, t_ns = _obj(spec, "scaleTargetRef"), pa_ns
+        api, kind = target.get("apiVersion"), target.get("kind")
+    resource = next((r for named, r in _TARGETS.items() if named == (api, kind)), None)
+    if resource is None:
+        raise ProvenanceRefused(f"the autoscaler's target ({api!r}, {kind!r}) is neither a Deployment nor an Argo Rollout")
+    t_name = target.get("name")
     if t_ns != pa_ns:
         raise ProvenanceRefused("the target must be in the autoscaler's namespace")
     if not valid_name(t_name):
         raise ProvenanceRefused("the autoscaler's target name is malformed")
-    dep = reader.get(f"/apis/apps/v1/namespaces/{t_ns}/deployments/{t_name}")
-    if dep is None:
-        raise ProvenanceRefused(f"target Deployment {t_ns}/{t_name} not found")
-    live_uid = _obj(dep, "metadata").get("uid")
+    live = reader.get(f"/apis/{api}/namespaces/{t_ns}/{resource}/{t_name}")
+    if live is None:
+        raise ProvenanceRefused(f"target {kind} {t_ns}/{t_name} not found")
+    live_uid = _obj(live, "metadata").get("uid")
     if not isinstance(live_uid, str) or not live_uid:
-        raise ProvenanceRefused("the target Deployment has no UID")
+        raise ProvenanceRefused(f"the target {kind} has no UID")
     if ms.get("targetUID") != live_uid:
-        raise ProvenanceRefused("the target Deployment was replaced (UID differs from the compiled one)")
+        raise ProvenanceRefused(f"the target {kind} was replaced (UID differs from the compiled one)")
     return ResolvedSignal(namespace=t_ns, name=t_name, metric="requests", query=query, sha256=sha, contract=CONTRACT,
                           autoscaler_uid=uid, target_uid=live_uid, generation=generation)
 
@@ -294,7 +310,7 @@ def resolve_signal(request: dict, reader: KubeReader, watch: WatchPolicy) -> Res
     if sig.sha256 != req_sha:
         raise ProvenanceRefused("query hash mismatch")
     if sig.target_uid != req_target_uid:
-        raise ProvenanceRefused("the target Deployment was replaced (UID differs from the request)")
+        raise ProvenanceRefused("the target was replaced (UID differs from the request)")
     if request.get("application") != sig.name or request.get("namespace", sig.namespace) != sig.namespace:
         raise ProvenanceRefused("application/namespace do not name the autoscaler's target")
     return sig

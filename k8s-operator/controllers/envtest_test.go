@@ -63,7 +63,8 @@ func envScheme() *runtime.Scheme {
 	return s
 }
 
-func startEnv(t *testing.T) *rest.Config {
+// needEnvtest skips a test without the binaries, or fails it where they are required.
+func needEnvtest(t *testing.T) {
 	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		if os.Getenv("ENVTEST_REQUIRED") == "1" {
@@ -71,6 +72,11 @@ func startEnv(t *testing.T) *rest.Config {
 		}
 		t.Skip("envtest binaries not available (set KUBEBUILDER_ASSETS, see setup-envtest)")
 	}
+}
+
+func startEnv(t *testing.T) *rest.Config {
+	t.Helper()
+	needEnvtest(t)
 	envOnce.Do(func() {
 		env = &envtest.Environment{
 			// The generated CRD, and the legacy group's CRD as a fixture (legacy objects are other replica writers).
@@ -93,11 +99,15 @@ type envFixture struct {
 	path string
 }
 
-// envHarness creates a namespace, a Deployment at 1 replica and an Active PredictiveAutoscaler that wants 5
+// envHarness creates a namespace, a Deployment at 1 replica and a PredictiveAutoscaler with the older engine that wants 5
 // (3000 rpm at 10 rps per pod), with the forecasting service down.
 func envHarness(t *testing.T, mode string) *envFixture {
 	t.Helper()
-	cfg := startEnv(t)
+	return envHarnessOn(t, startEnv(t), mode)
+}
+
+func envHarnessOn(t *testing.T, cfg *rest.Config, mode string) *envFixture {
+	t.Helper()
 	s := envScheme()
 	c, err := client.NewWithWatch(cfg, client.Options{Scheme: s})
 	if err != nil {
@@ -133,7 +143,7 @@ func envHarness(t *testing.T, mode string) *envFixture {
 			TargetDeployment: autoscalerv1alpha1.TargetDeployment{Name: "web", Namespace: ns},
 			MinReplicas:      1, MaxReplicas: 12, Mode: mode,
 			Metrics:    autoscalerv1alpha1.MetricsConfig{Requests: &autoscalerv1alpha1.RequestsMetric{TargetRPS: 10}},
-			Prediction: autoscalerv1alpha1.PredictionConfig{HorizonMinutes: 60, LeadTimeMinutes: 20},
+			Prediction: legacyPrediction(),
 		},
 	}
 	if err := c.Create(ctx, pa); err != nil {
@@ -160,7 +170,7 @@ func envHarness(t *testing.T, mode string) *envFixture {
 		t.Fatal(err)
 	}
 	r := &PredictiveAutoscalerReconciler{Client: c, Scheme: s, Log: logr.Discard(), APIReader: c,
-		Discovery: RESTDiscovery{Client: dc.RESTClient()}, predictionCache: map[string]*cachedPrediction{}}
+		Discovery: RESTDiscovery{Client: dc.RESTClient()}}
 	return &envFixture{r: r, c: c, req: ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: "web"}}, path: path}
 }
 
@@ -515,16 +525,20 @@ func TestEnvtestTheGeneratedSchemaValidatesAndDefaults(t *testing.T) {
 	if got, _, _ := unstructured.NestedFieldNoCopy(zero.Object, "spec", "behavior", "scaleDown", "headroomPercent"); got != int64(0) {
 		t.Errorf("an explicit headroomPercent 0 must not be defaulted, got %v", got)
 	}
-	u, err := create("defaults", map[string]interface{}{"metrics": map[string]interface{}{"cpu": map[string]interface{}{}},
-		"prediction": map[string]interface{}{}, "resources": map[string]interface{}{},
+	u, err := create("defaults", map[string]interface{}{"metrics": map[string]interface{}{"cpu": map[string]interface{}{},
+		"requests": map[string]interface{}{"capacityPerReplica": "40"}}, "prediction": map[string]interface{}{}, "resources": map[string]interface{}{},
 		"behavior": map[string]interface{}{"scaleDown": map[string]interface{}{}}})
 	if err != nil {
 		t.Fatal(err)
 	}
+	if got, found, _ := unstructured.NestedFieldNoCopy(u.Object, "spec", "metrics", "requests", "enabled"); found {
+		t.Errorf("spec.metrics.requests.enabled = %v is written into an autoscaler that leaves it out", got)
+	}
 	for path, want := range map[string]interface{}{
 		"spec.mode": "Recommend", "spec.metrics.cpu.enabled": true, "spec.metrics.cpu.targetPercent": int64(70),
 		"spec.prediction.enabled": true, "spec.prediction.horizonMinutes": int64(60), "spec.prediction.leadTimeMinutes": int64(15),
-		"spec.prediction.updateIntervalSeconds": int64(300), "spec.resources.baselineRPM": int64(10000),
+		"spec.prediction.engine": "statistical", "spec.prediction.updateIntervalSeconds": int64(60),
+		"spec.prediction.sampleIntervalSeconds": int64(60), "spec.resources.baselineRPM": int64(10000),
 		"spec.resources.cpuRequestMillicores": int64(100), "spec.resources.memoryRequestMB": int64(128),
 		"spec.behavior.scaleDown.headroomPercent": int64(10),
 	} {
@@ -705,10 +719,10 @@ func TestEnvtestTheCRDRevisionGateReadsTheInstalledCRD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := CheckCRDRevision(context.Background(), c, RequiredCRDRevision); err != nil {
+	if _, err := CheckCRDRevision(context.Background(), c, RequiredCRDRevision); err != nil {
 		t.Fatalf("the generated CRD must satisfy this operator: %v", err)
 	}
-	if err := CheckCRDRevision(context.Background(), c, RequiredCRDRevision+1); err == nil || !strings.Contains(err.Error(), "needs") {
+	if _, err := CheckCRDRevision(context.Background(), c, RequiredCRDRevision+1); err == nil || !strings.Contains(err.Error(), "needs") {
 		t.Fatalf("a newer operator must refuse this CRD: %v", err)
 	}
 }

@@ -20,8 +20,7 @@ import (
 // historyRun is a replay with the policy of these tests: a decision every period seconds, and the forecast at every one of
 // them.
 func historyRun(period int64, outages timeSpans) centralRun {
-	return centralRun{p: historyPolicy, startup: historyStartup, period: period, outages: outages,
-		allowed: func(time.Time) bool { return true }}
+	return centralRun{p: historyPolicy, startup: historyStartup, period: period, outages: outages}
 }
 
 // historyEvidence is a new evidence after this replay, and the report.
@@ -75,8 +74,9 @@ func disturbed(h *centralHistory, seed int64) (*centralHistory, []bool) {
 
 // replayLive is what an operator compares live that decides on the points of a recording from its first midnight on, with minReplicas virtual
 // pods and without a forecast on the first day: every day of it, and the outages that it saw. These are the points at which half of the pods are out
-// (nil: none).
-func replayLive(h *centralHistory, period int64, out []bool) ([]centralDay, timeSpans) {
+// (nil: none). seen is called after each decision (nil: never). With leave the fleet with the forecast stands for the target, and these are the points at
+// which the evidence allows it none.
+func replayLive(h *centralHistory, period int64, out, leave []bool, seen func(i int, e *centralEvidence)) ([]centralDay, timeSpans) {
 	c := *h
 	c.Base = slices.Clone(h.Base)
 	clear(c.Base[:((h.Start+86399)/86400*86400+86400-h.Start)/h.Interval])
@@ -88,7 +88,10 @@ func replayLive(h *centralHistory, period int64, out []bool) ([]centralDay, time
 			e = l.fleets(historyPolicy.Min)
 		}
 		if e != nil && ts%period == 0 {
-			l.decision(e, i, out != nil && out[i])
+			e.fleets.leave = leave != nil && leave[i]
+			if l.decision(e, i, out != nil && out[i]); seen != nil {
+				seen(i, e)
+			}
 		}
 	}
 	return l.days[e], e.outages
@@ -98,7 +101,8 @@ func replayLive(h *centralHistory, period int64, out []bool) ([]centralDay, time
 // the same time, with a forecast or not, and the same savings and costs. So it is with gaps of the rate and with outages, at both cadences, and in
 // whatever minute the recording begins. Live the outages are known by the pods, in a replay by the list.
 // Two operators are asked. One leaves the outages out, the other one does not see them. Of each number the worse one of the two counts, as a whole
-// number. The report is what the first one would have done with the forecast on the days that the verdict of these numbers allows.
+// number. The report is what the target of the first one would have done, with the forecast on the days that the verdict of these numbers allows, but not
+// at a decision at which that operator has seen it cost too much since midnight.
 func TestReplayEqualsLiveComparison(t *testing.T) {
 	const cost = 60
 	seen := map[string]int{}
@@ -113,8 +117,11 @@ func TestReplayEqualsLiveComparison(t *testing.T) {
 				out[i] = true
 			}
 			h, out = between(h, replayAt(begin).Unix(), replayAt(9*1440+begin+599).Unix()), out[begin:]
-			left, outages := replayLive(h, period, out)
-			all, _ := replayLive(h, period, nil)
+			spent := make([]centralRecord, len(h.RPS)) // since midnight, as the first operator sees it at a decision
+			left, outages := replayLive(h, period, out, nil, func(i int, e *centralEvidence) {
+				spent[i] = recordOf(e.live, utcDate(time.Unix(h.Start+int64(i)*h.Interval, 0)))
+			})
+			all, _ := replayLive(h, period, nil, nil, nil)
 			var want []centralDay
 			for _, d := range all {
 				a, b := recordOf(left, d.date), d.centralRecord
@@ -130,19 +137,24 @@ func TestReplayEqualsLiveComparison(t *testing.T) {
 				t.Errorf("seed %d, every %d s: replayed\n%+v\nlive, from %s on\n%+v", seed, period, days, first, want)
 			}
 
-			past, used, reasons := &centralEvidence{days: want}, *h, map[string]string{}
+			past, used, leave, reasons := &centralEvidence{days: want}, *h, make([]bool, len(h.RPS)), map[string]string{}
 			used.Base = slices.Clone(h.Base)
 			for i := range h.Base {
 				at := time.Unix(h.Start+int64(i)*h.Interval, 0)
 				if reasons[utcDate(at)] == "" {
 					_, reasons[utcDate(at)], _ = past.judge(at, cost)
 				}
-				if reasons[utcDate(at)] != "NetBenefit" {
-					used.Base[i] = nil
+				yesterday := recordOf(want, utcDate(at.AddDate(0, 0, -1)))
+				tooMuch := 20*(math.Ceil(spent[i].extra)-cost*math.Floor(spent[i].saved)) > yesterday.replicaTime
+				if reasons[utcDate(at)] != "NetBenefit" || tooMuch {
+					used.Base[i], leave[i] = nil, true
+				}
+				if reasons[utcDate(at)] == "NetBenefit" && tooMuch {
+					seen["decisions without a forecast that has cost too much"]++
 				}
 			}
 			var shown []autoscalerv1alpha1.CentralForecastHistoryDay
-			gated, _ := replayLive(&used, period, out)
+			gated, _ := replayLive(&used, period, out, leave, nil)
 			for _, d := range gated {
 				seen[reasons[d.date]]++
 				round := func(v float64) int64 { return int64(math.Round(v)) }
@@ -156,7 +168,8 @@ func TestReplayEqualsLiveComparison(t *testing.T) {
 			seen["outages"] += len(outages)
 		}
 	}
-	if seen["NetBenefit"] < 50 || seen["NoNetBenefit"] < 10 || seen["outages"] < 50 || seen["days with a number of each of them"] < 5 {
+	if seen["NetBenefit"] < 50 || seen["NoNetBenefit"] < 10 || seen["outages"] < 50 || seen["days with a number of each of them"] < 5 ||
+		seen["decisions without a forecast that has cost too much"] < 500 {
 		t.Errorf("setup: %v", seen)
 	}
 }
@@ -170,7 +183,7 @@ func TestLiveAndReplayDecideInTheSameMinutes(t *testing.T) {
 		h.RPS = append(h.RPS, f64(map[bool]float64{false: 15, true: 80}[i%60 == 30]))
 	}
 	h.Base = naiveBase(h, 120)
-	replayed := h.run(historyRun(120, nil))
+	replayed, _ := h.run(historyRun(120, nil))
 	a, sixty := &autoscalerv1alpha1.PredictiveAutoscaler{}, int32(60)
 	a.Spec.Prediction.Engine, a.Spec.Prediction.SampleIntervalSeconds = autoscalerv1alpha1.EngineStatistical, &sixty
 	for minute := range 4 {
@@ -216,7 +229,7 @@ func TestReplayOfTheServicesAnswer(t *testing.T) {
 		t.Fatalf("only %d forecasts to compare", defined)
 	}
 	days, report := h.replay(historyRun(120, nil), 60)
-	live, _ := replayLive(h, 120, nil)
+	live, _ := replayLive(h, 120, nil, nil, nil)
 	if len(days) != 7 || len(live) != 7 {
 		t.Fatalf("days: replayed %+v, live %+v", days, live)
 	}
@@ -550,7 +563,7 @@ func TestAfterAGapTheExtraPodsOfAReplayStartAnew(t *testing.T) {
 				if minutes <= 5 {
 					want.saved += 2 * startup
 				}
-				if days := afterAnEmptyDay(h).run(run); len(days) != 1 || !sameRecord(days[0].centralRecord, want) {
+				if days, _ := afterAnEmptyDay(h).run(run); len(days) != 1 || !sameRecord(days[0].centralRecord, want) {
 					t.Errorf("%s of %d minutes, pods that start for %.0f s: %+v, want %+v", kind, minutes, startup, days, want)
 				}
 			}
@@ -737,7 +750,8 @@ func TestAReplayCountsWhatTheForecastCostInAnOutage(t *testing.T) {
 		outages := timeSpans{outageAt(from, from+minutes)}
 		seeing, _ := historyEvidence(h, historyRun(60, outages), 60)
 		blind, _ := historyEvidence(h, historyRun(60, nil), 60)
-		known, unseen, left := pays(seeing.days), pays(blind.days), pays(h.run(historyRun(60, outages)))
+		without, _ := h.run(historyRun(60, outages))
+		known, unseen, left := pays(seeing.days), pays(blind.days), pays(without)
 		if known < unseen || known <= left {
 			t.Errorf("an outage of %d minutes: it pays from %d on, for an operator that did not see it from %d on, and without its rates from %d on", minutes,
 				known, unseen, left)
@@ -913,7 +927,8 @@ func TestTheListOfOutagesIsFull(t *testing.T) {
 }
 
 // A service that invents a splendid past gets its forecast in, and it can invent another one every night. But the operator also sees what the forecasts
-// do that really come. After the first whole day on which they lost the forecast stays out, so a forged past buys less than two days.
+// do that really come. On each day they are out as soon as their two pods have cost 5 % of the invented yesterday, and after the first whole day on which
+// they lost they stay out. So a forged past buys less than two days, and of these only some hours when it is not as large as the policy allows.
 func TestAForgedHistoryBuysLessThanTwoDays(t *testing.T) {
 	forged := func(now time.Time) *centralHistory {
 		h := &centralHistory{Start: now.Unix() - 120 - 9*86400, Interval: 60}
@@ -929,7 +944,7 @@ func TestAForgedHistoryBuysLessThanTwoDays(t *testing.T) {
 		}
 		return h
 	}
-	for begin, out := range map[int]int{0: 1440, 143: 1440, 144: 2880, 720: 2880, 1439: 2880} { // the minutes of the first decision, and of a midnight
+	for begin, days := range map[int]int{0: 1, 143: 1, 144: 2, 720: 2, 1439: 2} { // the minute of the first decision, and on how many days the forecast gets in
 		l := newLiveSteps(nil)
 		l.now = replayAt(begin)
 		e, reason, detail := l.fleets(1), "", ""
@@ -939,7 +954,12 @@ func TestAForgedHistoryBuysLessThanTwoDays(t *testing.T) {
 			}
 			e.step(l.r, l.r.now(), historyPolicy, historyStartup, podCount{ready: 1, current: 1}, f64(6000), f64(1e9))
 			var use bool
-			if use, reason, detail = e.verdict(l.now, 60); use != (minute < out) {
+			day, most := minute/1440, recordOf(e.days, utcDate(l.now.AddDate(0, 0, -1))).replicaTime/20
+			if most == 0 { // for some minutes after midnight, until the next replay
+				most = recordOf(e.days, utcDate(l.now.AddDate(0, 0, -2))).replicaTime / 20
+			}
+			want := day < days && float64(2*60*(minute-max(begin, day*1440))) <= most
+			if use, reason, detail = e.verdict(l.now, 60); use != want {
 				t.Fatalf("the first decision is in minute %d: in minute %d allowed %v (%s)", begin, minute, use, detail)
 			}
 		}
@@ -962,7 +982,7 @@ func TestWhyADemandIsNotReplayed(t *testing.T) {
 		{naive, 9, query, ""},
 		{naive, 28, query, ""},
 		{naive, 8, query, "spec.prediction.historyDays is 8 and a replay needs at least 9: the week that is judged, the day before it and the current one"},
-		{v2Default().Families, 14, query, families},
+		{[]string{"seasonalNaive", "statistical"}, 14, query, families},
 		{[]string{"statistical"}, 14, query, families},
 		{nil, 14, query, families},
 		{naive, 14, query + " offset -1d", `the query uses "offset", which is not known to give for a past time what it gave then`},

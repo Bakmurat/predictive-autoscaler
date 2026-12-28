@@ -164,8 +164,18 @@ func storeFailure(err error) error {
 	return stderrors.New("the connection was cut or refused by a proxy, or the answer is not valid HTTP (check http or https, and the port, in prometheus.url)")
 }
 
-// statusError is a status other than 200 as an error: 401 and 403 name what to check.
+// statusError is a status other than 200 as an error: 401 and 403 name what to check. Below 500 it refuses this question, and will do so again, but
+// for the few that speak of the moment.
 func (c *metricsStoreClient) statusError(resp *http.Response) error {
+	err := c.statusWords(resp)
+	switch code := resp.StatusCode; {
+	case code >= 500, code == http.StatusRequestTimeout, code == http.StatusTooEarly, code == http.StatusTooManyRequests:
+		return err
+	}
+	return settledError{err}
+}
+
+func (c *metricsStoreClient) statusWords(resp *http.Response) error {
 	code := resp.StatusCode
 	switch {
 	case code == http.StatusUnauthorized || code == http.StatusForbidden:
@@ -268,7 +278,7 @@ func (c *metricsStoreClient) credential(key string, allowed *regexp.Regexp, othe
 
 // storeTransport trusts the configured CA only, or the system's without one; it is rebuilt when the CA's content changes. It
 // speaks HTTP/1.1 only, as the forecasting service does to the same store: in Go's HTTP/2 client (1.25.3) a server that breaks
-// the protocol can hold a query past its deadline for ever, and with it the one worker of all autoscalers.
+// the protocol can hold a query past its deadline for ever, and with it one of the few workers of all autoscalers.
 func (c *metricsStoreClient) storeTransport(scheme string) (http.RoundTripper, error) {
 	var ca []byte
 	if c.caFile != "" {
@@ -295,6 +305,7 @@ func (c *metricsStoreClient) storeTransport(scheme string) (http.RoundTripper, e
 	}
 	t.Protocols = new(http.Protocols)
 	t.Protocols.SetHTTP1(true)
+	t.MaxIdleConnsPerHost = maxWorkers
 	if c.caFile != "" {
 		pool := x509.NewCertPool()
 		if !pool.AppendCertsFromPEM(ca) {

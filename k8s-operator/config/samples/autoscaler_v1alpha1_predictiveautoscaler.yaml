@@ -1,14 +1,15 @@
-# A minimal PredictiveAutoscaler (fields this version of the operator actually reads).
+# A PredictiveAutoscaler with the statistical engine, the default: nothing is trained, and what is left out has a default
+# that fits. Every field: docs/configuration.md. The way from here to Active: docs/predictive-scaling.md.
 #
 # The operator scales the target Deployment to
 #   desired = clamp(max(forecast replicas, reactive replicas), minReplicas, maxReplicas)
-# where the reactive part is the current request rate divided by capacityPerReplica, and the forecast part divides the
-# forecasting service's (ml-api) peak for the next leadTimeMinutes by the same capacity. Scale-up is immediate;
-# scale-down is stabilized. Without capacityPerReplica nothing is calculated and the replica count is held.
+# where the reactive part is the current request rate divided by capacityPerReplica, and the forecast part is the same
+# for the rate of one day earlier, looked at a few minutes ahead. It counts only with behavior.centralForecast, and only
+# on days when it recently paid for itself. Scale-up is immediate; scale-down is stabilized. Without capacityPerReplica
+# nothing is calculated and the replica count is held.
 #
-# Requirements in this version: the target's request rate must be visible as Istio's
-# istio_requests_total{reporter="destination"} in a Prometheus-compatible store, and a model must have been trained
-# for the workload (see the README). Without a model the operator runs reactive-only.
+# The request rate comes from Istio's istio_requests_total{reporter="destination"} in a Prometheus-compatible store. For
+# another counter, or VictoriaMetrics, set metrics.requests.source to your own query.
 #
 # Only one controller may own a Deployment's replica count. In Active mode the operator refuses to scale while an HPA,
 # an unpaused KEDA ScaledObject or another Active PredictiveAutoscaler targets the same Deployment (a paused KEDA
@@ -28,10 +29,9 @@ spec:
   maxReplicas: 20
   metrics:
     requests:
-      enabled: true          # required: without it the operator cannot forecast and runs reactive-only
       capacityPerReplica: "200"  # requests per second one ready replica serves within its SLO (measure it; decimals allowed)
   prediction:
-    enabled: true
-    horizonMinutes: 60       # how far ahead the forecasting service predicts
-    leadTimeMinutes: 20      # scale for the highest forecast within the next 20 minutes
-    updateIntervalSeconds: 60
+    predictiveExtra: {maxReplicas: 4, maxPercent: 100}   # the most pods a forecast may add
+  behavior:
+    startup: {fallbackDelaySeconds: 120}                 # how long a new pod takes until it is Ready
+    centralForecast: {shortageCost: 120}                 # minutes of an idle pod that one minute without a needed pod is worth

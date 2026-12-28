@@ -452,8 +452,8 @@ func TestTheStoreIsAskedOverHTTP1(t *testing.T) {
 	}
 }
 
-// A library that hangs holds the one worker for all autoscalers, whatever deadline the request has. The liveness check says so for
-// as long as it lasts.
+// A library that hangs holds one of the few workers, whatever deadline the request has. The liveness check says so for as long as
+// it lasts.
 func TestAReconcileThatDoesNotEndFailsTheLivenessCheck(t *testing.T) {
 	r, req, _, _ := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "600")
 	asked, answer, ended := make(chan struct{}, 9), make(chan struct{}), make(chan struct{})

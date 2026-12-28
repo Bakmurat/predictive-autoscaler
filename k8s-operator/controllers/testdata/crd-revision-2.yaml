@@ -1,0 +1,316 @@
+# The PredictiveAutoscaler CRD of revision 2, without its descriptions: the one that the first installations have. A fixture for
+# envtest (upgrade_guide_envtest_test.go): autoscalers are stored under it, and docs/upgrading.md is followed from there. It is never
+# edited.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false,ServerSideApply=true
+    argocd.argoproj.io/sync-wave: '-1'
+    controller-gen.kubebuilder.io/version: v0.20.1
+  labels:
+    autoscaling.devkuban.com/crd-revision: '2'
+  name: predictiveautoscalers.autoscaling.devkuban.com
+spec:
+  group: autoscaling.devkuban.com
+  names:
+    kind: PredictiveAutoscaler
+    listKind: PredictiveAutoscalerList
+    plural: predictiveautoscalers
+    shortNames:
+    - pa
+    singular: predictiveautoscaler
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.targetDeployment.name
+      name: Target
+      type: string
+    - jsonPath: .spec.minReplicas
+      name: Min
+      type: integer
+    - jsonPath: .spec.maxReplicas
+      name: Max
+      type: integer
+    - jsonPath: .status.mode
+      name: Mode
+      type: string
+    - jsonPath: .status.currentReplicas
+      name: Current
+      type: integer
+    - jsonPath: .status.calculatedReplicas
+      name: Calculated
+      type: integer
+    - jsonPath: .status.appliedReplicas
+      name: Applied
+      type: integer
+    - jsonPath: .status.readyReplicas
+      name: Ready
+      type: integer
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        properties:
+          apiVersion:
+            type: string
+          kind:
+            type: string
+          metadata:
+            type: object
+          spec:
+            properties:
+              behavior:
+                properties:
+                  scaleDown:
+                    properties:
+                      headroomPercent:
+                        default: 10
+                        format: int32
+                        maximum: 99
+                        minimum: 0
+                        type: integer
+                    type: object
+                type: object
+              maxReplicas:
+                format: int32
+                minimum: 1
+                type: integer
+              metrics:
+                properties:
+                  cpu:
+                    properties:
+                      enabled:
+                        default: true
+                        type: boolean
+                      targetPercent:
+                        default: 70
+                        format: int32
+                        maximum: 100
+                        minimum: 1
+                        type: integer
+                    type: object
+                  memory:
+                    properties:
+                      enabled:
+                        default: true
+                        type: boolean
+                      targetPercent:
+                        default: 60
+                        format: int32
+                        maximum: 100
+                        minimum: 1
+                        type: integer
+                    type: object
+                  requests:
+                    properties:
+                      enabled:
+                        default: false
+                        type: boolean
+                      source:
+                        properties:
+                          preset:
+                            default: istio
+                            enum:
+                            - istio
+                            - prometheus
+                            type: string
+                          query:
+                            maxLength: 2048
+                            type: string
+                        type: object
+                        x-kubernetes-validations:
+                        - message: query is required with preset prometheus and not allowed otherwise
+                          rule: 'self.preset == ''prometheus'' ? (has(self.query) && size(self.query) > 0) : !has(self.query)'
+                      targetRPS:
+                        format: int32
+                        minimum: 1
+                        type: integer
+                    type: object
+                type: object
+              minReplicas:
+                format: int32
+                minimum: 1
+                type: integer
+              mode:
+                default: Recommend
+                enum:
+                - Recommend
+                - Active
+                type: string
+              prediction:
+                properties:
+                  enabled:
+                    default: true
+                    type: boolean
+                  horizonMinutes:
+                    default: 60
+                    format: int32
+                    minimum: 5
+                    type: integer
+                  leadTimeMinutes:
+                    default: 15
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  updateIntervalSeconds:
+                    default: 300
+                    format: int32
+                    minimum: 60
+                    type: integer
+                type: object
+              resources:
+                properties:
+                  baselineRPM:
+                    default: 10000
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  cpuRequestMillicores:
+                    default: 100
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  memoryRequestMB:
+                    default: 128
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
+              targetDeployment:
+                properties:
+                  container:
+                    type: string
+                  name:
+                    minLength: 1
+                    type: string
+                  namespace:
+                    type: string
+                required:
+                - name
+                - namespace
+                type: object
+            required:
+            - maxReplicas
+            - minReplicas
+            - targetDeployment
+            type: object
+            x-kubernetes-validations:
+            - message: minReplicas must not exceed maxReplicas
+              rule: self.minReplicas <= self.maxReplicas
+          status:
+            properties:
+              appliedReplicas:
+                format: int32
+                type: integer
+              calculatedReplicas:
+                format: int32
+                type: integer
+              conditions:
+                items:
+                  properties:
+                    lastTransitionTime:
+                      format: date-time
+                      type: string
+                    message:
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      enum:
+                      - 'True'
+                      - 'False'
+                      - Unknown
+                      type: string
+                    type:
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+              conflicts:
+                items:
+                  properties:
+                    group:
+                      type: string
+                    kind:
+                      type: string
+                    name:
+                      type: string
+                    namespace:
+                      type: string
+                    reason:
+                      type: string
+                  required:
+                  - kind
+                  - name
+                  - namespace
+                  type: object
+                type: array
+                x-kubernetes-list-type: atomic
+              currentReplicas:
+                format: int32
+                type: integer
+              forecastReplicas:
+                format: int32
+                type: integer
+              lastPrediction:
+                format: date-time
+                type: string
+              lastScaleTime:
+                format: date-time
+                type: string
+              metricSource:
+                properties:
+                  contract:
+                    type: string
+                  observedGeneration:
+                    format: int64
+                    type: integer
+                  query:
+                    type: string
+                  sha256:
+                    type: string
+                  targetUID:
+                    type: string
+                type: object
+              mode:
+                type: string
+              observedGeneration:
+                format: int64
+                type: integer
+              predictedReplicas:
+                format: int32
+                type: integer
+              readyReplicas:
+                format: int32
+                type: integer
+              stabilizedReplicas:
+                format: int32
+                type: integer
+              targetUID:
+                type: string
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

@@ -134,7 +134,7 @@ func TestAResumedTargetStartsWithFreshScaleDownHolds(t *testing.T) {
 	if d := runRPMReconcile(t, r, req, path); d.Action != "hold_stabilizing" || d.AppliedReplicas != 6 {
 		t.Fatalf("a resumed target must not be scaled down at once: %+v", d)
 	}
-	st = r.scaleStates[req.NamespacedName.String()]
+	st = r.of(req.NamespacedName.String()).scale
 	if st.lastScaleUp.Before(before) || st.lastScaleDown.Before(before) || st.paused {
 		t.Fatalf("the resume must start the holds now: %+v", st)
 	}
@@ -219,7 +219,7 @@ func TestBoundsEnforcedWithoutAMeasuredNeedIsRecordedAsThat(t *testing.T) {
 			if c.Reason != "BoundsEnforced" || !strings.Contains(c.Message, "nothing was written") || !strings.Contains(c.Message, "above maxReplicas 12") {
 				t.Fatalf("ScalingActive: %+v", c)
 			}
-			st := r.scaleStates[req.NamespacedName.String()]
+			st := r.of(req.NamespacedName.String()).scale
 			old := time.Now().Add(-time.Hour)
 			st.lastScaleUp, st.lastScaleDown, st.belowCurrentSince = old, old, old
 			d = runRPMReconcile(t, r, req, path) // max(2, 10 %) per step: 15 → 13

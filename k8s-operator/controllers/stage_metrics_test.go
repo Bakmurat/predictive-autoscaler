@@ -183,7 +183,7 @@ func TestAWriteThatWasNotConfirmedIsNeverCountedAsApplied(t *testing.T) {
 					return cl.SubResource(sub).Update(ctx, obj, opts...)
 				},
 			})
-			delete(r.lastReconcileMap, req.NamespacedName.String())
+			r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 			_, _ = r.Reconcile(context.Background(), req) // a failed write ends the reconcile with its error
 			ns, name := req.Namespace, req.Name
 			wantWrites(t, seriesOf(t, scaleWritesTotal, ns, name), map[string]float64{c.result: 1})
@@ -326,7 +326,7 @@ func TestADeletedAutoscalerLeavesNoStageSeries(t *testing.T) {
 	if err := r.Delete(context.Background(), a); err != nil {
 		t.Fatal(err)
 	}
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -634,7 +634,7 @@ func TestAReconcileThatEndsEarlyRemovesTheStagesOfThePreviousOne(t *testing.T) {
 	if err := r.Delete(context.Background(), &dep); err != nil {
 		t.Fatal(err)
 	}
-	delete(r.lastReconcileMap, req.NamespacedName.String())
+	r.of(req.NamespacedName.String()).lastReconcile = time.Time{}
 	if _, err := r.Reconcile(context.Background(), req); err != nil {
 		t.Fatal(err)
 	}
@@ -739,6 +739,39 @@ func TestAnAutoscalerRefusedAtTheServiceLimitSaysSoAndStaysReactive(t *testing.T
 }
 
 // What the service says about a request it cannot answer yet reaches the user: its reason, and how far it is.
+// Often the service has no forecast because the metrics store does not answer, and then it says of itself that it is busy. When the operator has
+// got no rate either, its condition sends the reader to the store first; when it has one, it does not.
+func TestV2SendsTheReaderToTheMetricsStoreFirst(t *testing.T) {
+	const first = "was not measured either (TelemetryAvailable): look at the metrics store first"
+	for name, c := range map[string]struct {
+		service string
+		store   bool // it answers the operator
+		want    bool
+	}{
+		"both have no answer":        {"503 StateUnavailable", false, true},
+		"only the service has none":  {"503 StateUnavailable", true, false},
+		"only the operator has none": {"", false, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+			t.Cleanup(func() { forgetConditionMetrics(f.req.Namespace, f.req.Name) })
+			if c.service != "" {
+				f.stub.mode.Store(v2Mode{Kind: c.service, Message: "the service is at capacity"})
+			}
+			if !c.store {
+				vmServer(t, "", 503)
+			}
+			f.reconcile(t)
+			if got := f.cond(t, "PredictionReady"); got.Status != "False" || strings.Contains(got.Message, first) != c.want {
+				t.Errorf("PredictionReady: %+v", got)
+			}
+			if got := f.cond(t, "TelemetryAvailable"); (got.Status == "True") != c.store {
+				t.Errorf("TelemetryAvailable: %+v", got)
+			}
+		})
+	}
+}
+
 func TestV2SaysWhyTheServiceHasNoForecastYet(t *testing.T) {
 	for _, c := range []struct{ code, message string }{
 		{"DataUnavailable", "the history is being loaded from the metrics store: 6 of 15 days so far"},

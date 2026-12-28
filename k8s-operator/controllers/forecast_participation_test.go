@@ -117,16 +117,16 @@ func TestGetCachedPrediction_RefusalDropsCache(t *testing.T) {
 	}))
 	defer srv.Close()
 	t.Setenv("ML_API_URL", srv.URL)
-	r := &PredictiveAutoscalerReconciler{Log: logr.Discard(), predictionCache: map[string]*cachedPrediction{}}
+	r := &PredictiveAutoscalerReconciler{Log: logr.Discard()}
 	a := &autoscalerv1alpha1.PredictiveAutoscaler{}
 	a.Spec.TargetDeployment.Name, a.Spec.TargetDeployment.Namespace = "app", "ns"
 	resp := &MLPredictionResponse{Predictions: []float64{100, 100}}
-	r.predictionCache["k"] = &cachedPrediction{response: resp, fetchedAt: time.Now().Add(-predictionCacheTTL - time.Minute), binding: forecastBinding(a)}
+	r.of("k").prediction = &cachedPrediction{response: resp, fetchedAt: time.Now().Add(-predictionCacheTTL - time.Minute), binding: forecastBinding(a)}
 	_, err := r.getCachedPrediction(context.Background(), a, "k")
 	if err == nil || !isForecastRefusal(err) {
 		t.Fatalf("expected a refusal error, got %v", err)
 	}
-	if _, ok := r.predictionCache["k"]; ok {
+	if ok := r.of("k").prediction != nil; ok {
 		t.Fatalf("cache must be dropped on refusal")
 	}
 
@@ -136,7 +136,7 @@ func TestGetCachedPrediction_RefusalDropsCache(t *testing.T) {
 	}))
 	defer srv5.Close()
 	t.Setenv("ML_API_URL", srv5.URL)
-	r.predictionCache["k"] = &cachedPrediction{response: resp, fetchedAt: time.Now().Add(-predictionCacheTTL - time.Minute), binding: forecastBinding(a)}
+	r.of("k").prediction = &cachedPrediction{response: resp, fetchedAt: time.Now().Add(-predictionCacheTTL - time.Minute), binding: forecastBinding(a)}
 	got, err := r.getCachedPrediction(context.Background(), a, "k")
 	if err != nil || got != resp {
 		t.Fatalf("5xx should reuse the young cache: got=%v err=%v", got, err)
@@ -146,7 +146,7 @@ func TestGetCachedPrediction_RefusalDropsCache(t *testing.T) {
 // Cache age just below, at, and above predictionStaleMax with the API unreachable.
 func TestGetCachedPrediction_StaleBoundaries(t *testing.T) {
 	t.Setenv("ML_API_URL", "http://127.0.0.1:1")
-	r := &PredictiveAutoscalerReconciler{Log: logr.Discard(), predictionCache: map[string]*cachedPrediction{}}
+	r := &PredictiveAutoscalerReconciler{Log: logr.Discard()}
 	a := &autoscalerv1alpha1.PredictiveAutoscaler{}
 	a.Spec.TargetDeployment.Name, a.Spec.TargetDeployment.Namespace = "app", "ns"
 	resp := &MLPredictionResponse{Predictions: []float64{100, 100}}
@@ -161,7 +161,7 @@ func TestGetCachedPrediction_StaleBoundaries(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			r.predictionCache["k"] = &cachedPrediction{response: resp, fetchedAt: time.Now().Add(-c.age), binding: forecastBinding(a)}
+			r.of("k").prediction = &cachedPrediction{response: resp, fetchedAt: time.Now().Add(-c.age), binding: forecastBinding(a)}
 			got, err := r.getCachedPrediction(context.Background(), a, "k")
 			if c.reuse && (err != nil || got != resp) {
 				t.Fatalf("expected reuse, got %v %v", got, err)
@@ -177,10 +177,10 @@ func TestGetCachedPrediction_StaleBoundaries(t *testing.T) {
 // API is down: the grid-boundary case is then handled by selectLeadTimeWindow, not by refetching.
 func TestGetCachedPrediction_FreshCacheServedWithoutFetch(t *testing.T) {
 	t.Setenv("ML_API_URL", "http://127.0.0.1:1")
-	r := &PredictiveAutoscalerReconciler{Log: logr.Discard(), predictionCache: map[string]*cachedPrediction{}}
+	r := &PredictiveAutoscalerReconciler{Log: logr.Discard()}
 	a := &autoscalerv1alpha1.PredictiveAutoscaler{}
 	resp := &MLPredictionResponse{Predictions: []float64{100, 100}}
-	r.predictionCache["k"] = &cachedPrediction{response: resp, fetchedAt: time.Now().Add(-predictionCacheTTL + time.Minute), binding: forecastBinding(a)}
+	r.of("k").prediction = &cachedPrediction{response: resp, fetchedAt: time.Now().Add(-predictionCacheTTL + time.Minute), binding: forecastBinding(a)}
 	if got, err := r.getCachedPrediction(context.Background(), a, "k"); err != nil || got != resp {
 		t.Fatalf("fresh cache must be served: %v %v", got, err)
 	}

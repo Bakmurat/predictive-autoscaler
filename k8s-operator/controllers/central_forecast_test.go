@@ -163,15 +163,15 @@ func TestCentralEvidenceBelongsToOneBasis(t *testing.T) {
 		func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.TargetDeployment.Namespace = "elsewhere" },
 	} {
 		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec = *good.DeepCopy() })
-		if f.minute(t, 4+2*i) == nil || len(f.r.central) != 1 {
+		if f.minute(t, 4+2*i) == nil || f.r.of(f.req.String()).central == nil {
 			t.Fatalf("setup: %d", i)
 		}
 		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
 			a.Spec.Behavior.CentralForecast = nil
 			fail(&a.Spec)
 		})
-		if st := f.minute(t, 5+2*i); st != nil || len(f.r.central) != 0 {
-			t.Errorf("%d: switched off, no evidence is kept or published: %+v, %+v", i, st, f.r.central)
+		if st, e := f.minute(t, 5+2*i), f.r.of(f.req.String()).central; st != nil || e != nil {
+			t.Errorf("%d: switched off, no evidence is kept or published: %+v, %+v", i, st, e)
 		}
 	}
 }
@@ -561,7 +561,8 @@ func TestAGapWithoutARateSavesNothing(t *testing.T) {
 			h.RPS, h.Base = append(h.RPS, rps), append(h.Base, f64(50))
 		}
 		saved := 0.0
-		for _, d := range h.run(centralRun{p: pairPolicy, startup: 90 * time.Second, period: 60, allowed: func(time.Time) bool { return true }}) {
+		days, _ := h.run(centralRun{p: pairPolicy, startup: 90 * time.Second, period: 60})
+		for _, d := range days {
 			saved += d.saved
 		}
 		check("in a replay", false, saved)
@@ -598,15 +599,19 @@ func TestNoPodIsReadySoonerAfterARestartOrAnotherClock(t *testing.T) {
 	if got := burst(func(v *evidenceRun) { set(v, time.Second) }); got.saved != 122 { // two pods for 61 seconds
 		t.Errorf("a clock that is put right by a second is none that was set: %+v", got)
 	}
-	for _, by := range []time.Duration{0, -5 * time.Minute, -70 * time.Second, -time.Minute, -30 * time.Second, 2 * time.Second, 30 * time.Second, 2 * time.Minute, 4 * time.Minute} {
+	for _, by := range []time.Duration{0, -5 * time.Minute, -4 * time.Minute, -70 * time.Second, -time.Minute, -30 * time.Second, 2 * time.Second,
+		30 * time.Second, 2 * time.Minute, 4 * time.Minute} {
 		for _, restart := range []bool{true, false} {
 			got := burst(func(v *evidenceRun) {
 				if set(v, by); restart {
 					v.restart()
 				}
 			})
-			after := 60 * math.Ceil((19*time.Minute - by).Minutes()) // so long on the new clock, of which the first minute is not counted
-			if (restart || by != 0) && (got.saved != 0 || got.extra < 0 || got.measured != 10*60+after-60) {
+			before, after := 600., 60*math.Ceil((19*time.Minute-by).Minutes())    // so long on the new clock, of which the first minute is not counted
+			if by == -5*time.Minute || !restart && max(by, -by) > 3*time.Minute { // what was compared before is forgotten. Another process sees the minute less
+				before = 0
+			}
+			if (restart || by != 0) && (got.saved != 0 || got.extra < 0 || got.measured != before+after-60) {
 				t.Errorf("a restart %v, the clock is set by %v: %+v, without that %+v", restart, by, got, usual)
 			}
 		}
@@ -805,9 +810,9 @@ func TestTheEvidenceSurvivesATimeWithoutTheForecast(t *testing.T) {
 			"NotEvaluated", "the configuration is incomplete", "SettingsInvalid"},
 		"with an invalid query":            {spec(withoutForecast["the metric query is invalid"]), "NotEvaluated", "the metric query is invalid", "NotEvaluated"},
 		"switched off":                     {spec(withoutForecast["forecasting is switched off"]), "NotEvaluated", "forecasting is switched off", ""},
-		"on the default grid":              {cadence(0, 60), "CadenceTooSlow", slow, "CadenceTooSlow"},
+		"on a grid of 300 s":               {cadence(300, 60), "CadenceTooSlow", slow, "CadenceTooSlow"},
 		"on a grid of 180 s":               {cadence(180, 60), "CadenceTooSlow", slow, "CadenceTooSlow"},
-		"with the default update interval": {cadence(60, 300), "CadenceTooSlow", slow, "CadenceTooSlow"},
+		"with an update interval of 300 s": {cadence(60, 300), "CadenceTooSlow", slow, "CadenceTooSlow"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120)
@@ -845,7 +850,7 @@ func TestTheEvidenceSurvivesATimeWithoutTheForecast(t *testing.T) {
 	}
 	// The cadence is named from the first decision on, also when there is no evidence yet.
 	f := centralHarness(t, autoscalerv1alpha1.ModeRecommend, "3000", 120)
-	setCadence(t, f, 0, 60)
+	setCadence(t, f, 300, 60)
 	f.reconcile(t)
 	if st := f.pa(t).Status.CentralForecast; st == nil || st.InUse || st.Reason != "CadenceTooSlow" || len(st.Days) != 0 || len(st.Live) != 0 {
 		t.Fatalf("from the first decision on: %+v", st)
@@ -1146,8 +1151,9 @@ func TestAMissingDeploymentIsLookedAtOnceAMinute(t *testing.T) {
 	}
 }
 
-// Without a configured fallback a failed list, an operator restart and a rollout each leave the autoscaler without a lead
-// for a moment. That interrupts the evidence like a pause: the days stay and the time around the gap is not compared.
+// Without a configured fallback a failed list and a rollout each leave the autoscaler without a lead for a moment. That interrupts the
+// evidence like a pause: the days stay and the time around the gap is not compared. After a restart the lead is there: the starts are
+// published.
 func TestAMomentWithoutALeadKeepsTheEvidence(t *testing.T) {
 	for _, what := range []string{"a failed list", "an operator restart", "a rollout"} {
 		t.Run(what, func(t *testing.T) {
@@ -1164,7 +1170,7 @@ func TestAMomentWithoutALeadKeepsTheEvidence(t *testing.T) {
 			key := f.req.NamespacedName.String()
 			measured := func() { // 20 starts of 60 s
 				for i := 0; i < startupMinSamples; i++ {
-					f.r.startupTrackers[key].samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now.Add(-time.Hour), seconds: 60}
+					f.r.of(key).startup.samples[types.UID(fmt.Sprintf("pod-%d", i))] = startupSample{created: f.now.Add(-time.Hour), seconds: 60}
 				}
 			}
 			f.reconcile(t)
@@ -1183,10 +1189,17 @@ func TestAMomentWithoutALeadKeepsTheEvidence(t *testing.T) {
 			case "an operator restart":
 				f.restart()
 			case "a rollout":
-				f.r.startupTrackers[key].rsUID = "rs-previous"
+				f.r.of(key).startup.rsUID = "rs-previous"
 			}
 			f.at(190)
-			if d := f.reconcile(t); d.ForecastStatus != "lead_insufficient" || d.DesiredReplicas != 5 {
+			d := f.reconcile(t)
+			if what == "an operator restart" {
+				if f.wantCentral(t, what, "NetBenefit", 120); d.ForecastStatus != "used" || d.DesiredReplicas != 7 {
+					t.Fatalf("after a restart the decision goes on with the forecast: %+v", d)
+				}
+				return
+			}
+			if d.ForecastStatus != "lead_insufficient" || d.DesiredReplicas != 5 {
 				t.Fatalf("without a lead the decision is reactive: %+v", d)
 			}
 			if st := f.wantCentral(t, "without a lead", "NotEvaluated", 120); !strings.Contains(st.Message, "fallbackDelaySeconds") {
@@ -1297,7 +1310,7 @@ var centralReasons = map[string]func(*testing.T, *v2Fixture){
 	"NoNetBenefit":       func(t *testing.T, f *v2Fixture) { f.evidence(t).know(f.now, goodDays(f.now, 0, 60000)) },
 	"NotReleased":        func(t *testing.T, f *v2Fixture) { f.evidence(t).know(f.now, goodDays(f.now, 600, 60000)) },
 	"NotEvaluated":       func(t *testing.T, f *v2Fixture) { scaleTo(t, f, 0) },
-	"CadenceTooSlow":     func(t *testing.T, f *v2Fixture) { setCadence(t, f, 0, 60) },
+	"CadenceTooSlow":     func(t *testing.T, f *v2Fixture) { setCadence(t, f, 300, 60) },
 }
 
 // An operator installed without permission to use central forecasts says so whatever the evidence is, not only after three

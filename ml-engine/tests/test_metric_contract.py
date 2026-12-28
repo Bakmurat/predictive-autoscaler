@@ -1,5 +1,6 @@
 """B4b-1: the forecasting service's side of the metric contract (strict history, identity resolution, model records)."""
 
+import concurrent.futures
 import dataclasses
 import hashlib
 import json
@@ -264,6 +265,54 @@ def test_identity_refuses_every_mismatch(req, reader):
         resolve_signal(req, reader, CLUSTER_WIDE)
 
 
+ROLLOUT = {"apiVersion": "argoproj.io/v1alpha1", "kind": "Rollout", "name": "web"}
+
+
+def by_reference(ref, **over):
+    """The autoscaler with spec.scaleTargetRef in place of targetDeployment."""
+    return pa_object(**{"spec.targetDeployment": None, "spec.scaleTargetRef": ref, **over})
+
+
+@pytest.mark.parametrize("ref,path", [
+    (ROLLOUT, "/apis/argoproj.io/v1alpha1/namespaces/shop/rollouts/web"),
+    ({"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"}, "/apis/apps/v1/namespaces/shop/deployments/web"),
+])
+def test_a_target_by_reference_is_read_by_its_kind(ref, path):
+    reader = FakeReader(pa=by_reference(ref))
+    assert resolve_signal(request(), reader, CLUSTER_WIDE) == resolve_signal(request(), FakeReader(), CLUSTER_WIDE)
+    assert reader.paths[1:] == [path]
+
+
+@pytest.mark.parametrize("pa,target,why", [
+    (by_reference(ROLLOUT), {"metadata": {"uid": "ro-2"}}, "the target Rollout was replaced"),
+    (by_reference(ROLLOUT), "missing", "target Rollout shop/web not found"),
+    (by_reference(ROLLOUT), {"metadata": {}}, "the target Rollout has no UID"),
+    (pa_object(), "missing", "target Deployment shop/web not found"),
+    (by_reference({**ROLLOUT, "name": "../web"}), None, "target name is malformed"),
+    (by_reference({**ROLLOUT, "apiVersion": "apps/v1"}), None, "neither a Deployment nor an Argo Rollout"),
+    (by_reference({**ROLLOUT, "kind": "StatefulSet"}), None, "neither a Deployment nor an Argo Rollout"),
+    (by_reference({**ROLLOUT, "kind": ["Rollout"]}), None, "neither a Deployment nor an Argo Rollout"),
+    (by_reference({"name": "web"}), None, "neither a Deployment nor an Argo Rollout"),
+    (by_reference("web"), None, "scaleTargetRef is not an object"),
+    (by_reference({**ROLLOUT, "name": "api"}), None, "do not name the autoscaler's target"),
+])
+def test_a_target_by_reference_is_refused_when_it_is_not_the_one(pa, target, why):
+    with pytest.raises(ProvenanceRefused, match=why):
+        resolve_signal(request(), FakeReader(pa=pa, dep=target), CLUSTER_WIDE)
+
+
+def test_only_the_api_servers_not_found_proves_that_a_rollout_is_gone(tmp_path):
+    (tmp_path / "token").write_text("t")
+    path, answers = "/apis/argoproj.io/v1alpha1/namespaces/shop/rollouts/web", []
+    kr = KubeReader(host="https://k8s:443", sa_dir=str(tmp_path), fetch=lambda url, **kw: (404, answers[-1]))
+    answers.append(b'{"kind":"Status","status":"Failure","reason":"NotFound","code":404,'
+                   b'"details":{"name":"web","group":"argoproj.io","kind":"rollouts"}}')
+    assert kr.get(path) is None
+    answers.append(b"404 page not found\n")          # the cluster does not serve Rollouts
+    with pytest.raises(LookupFailed, match="may not be served"):
+        kr.get(path)
+
+
 def test_lookup_failures_are_not_refusals():
     with pytest.raises(LookupFailed):
         resolve_signal(request(), FakeReader(fail=LookupFailed("api down")), CLUSTER_WIDE)
@@ -482,9 +531,8 @@ def test_slow_name_resolution_ends_at_the_deadline(monkeypatch):
     assert time.monotonic() - t0 < 1.0
 
 
-def test_the_deadline_interrupts_a_tls_header_trickle(tmp_path):
-    # Over TLS, wrap_socket detaches the connected socket, so only the watchdog's duplicate descriptor can still shut
-    # the connection down while getresponse() blocks across many small reads.
+def throwaway_certificate(tmp_path):
+    """(a server's context with a certificate of its own, a client's that trusts it and no other)"""
     import shutil
     import ssl
     import subprocess
@@ -495,6 +543,49 @@ def test_the_deadline_interrupts_a_tls_header_trickle(tmp_path):
                     "-keyout", str(key), "-out", str(cert), "-days", "1"], check=True, capture_output=True)
     server_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     server_ctx.load_cert_chain(str(cert), str(key))
+    client_ctx = ssl.create_default_context(cafile=str(cert))
+    client_ctx.check_hostname = False
+    return server_ctx, client_ctx
+
+
+def test_no_request_reads_the_systems_authorities_again(tmp_path, monkeypatch):
+    """There are more than a hundred. Reading them took more processor time than all the rest of a forecast, and
+    http.client did it for every request, for a context of its own that nothing used."""
+    import ssl
+
+    import data.bounded_http as bh
+    server_ctx, client_ctx = throwaway_certificate(tmp_path)
+    read, real = [], ssl.SSLContext.load_default_certs
+    monkeypatch.setattr(ssl.SSLContext, "load_default_certs", lambda self, *a: (read.append(1), real(self, *a))[1])
+    bh._public_authorities.cache_clear()
+
+    def h(conn, stop):
+        try:
+            tls = server_ctx.wrap_socket(conn, server_side=True)
+            _drain_request(tls)
+            tls.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            tls.close()
+        except (OSError, ssl.SSLError):
+            pass
+    url, close = serve(h)
+    url = url.replace("http://", "https://") + "/x"
+    try:
+        for _ in range(3):
+            assert bounded_get(url, deadline_s=5, max_bytes=100, ssl_context=client_ctx) == (200, b"ok")
+        assert read == []
+        for _ in range(3):                                   # a store with a public certificate: these are the ones it needs
+            with pytest.raises(bh.UnknownAuthority):
+                bounded_get(url, deadline_s=5, max_bytes=100)
+        assert read == [1]
+    finally:
+        close()
+
+
+def test_the_deadline_interrupts_a_tls_header_trickle(tmp_path):
+    # Over TLS, wrap_socket detaches the connected socket, so only the watchdog's duplicate descriptor can still shut
+    # the connection down while getresponse() blocks across many small reads.
+    import ssl
+    server_ctx, client_ctx = throwaway_certificate(tmp_path)
 
     def h(conn, stop):
         try:
@@ -511,8 +602,6 @@ def test_the_deadline_interrupts_a_tls_header_trickle(tmp_path):
             pass
 
     url, close = serve(h)
-    client_ctx = ssl.create_default_context(cafile=str(cert))
-    client_ctx.check_hostname = False
     try:
         t0 = time.monotonic()
         with pytest.raises(DeadlineExceeded):
@@ -534,7 +623,7 @@ def resolver_slots_held(bh):
 
 def test_abandoned_lookups_never_queue_up(monkeypatch):
     # Codex r17: lookups abandoned at the deadline keep their slot until they finish; when every slot is taken the
-    # call fails at once instead of queueing another lookup.
+    # call waits a moment for one and fails instead of queueing another lookup.
     #
     # Synchronised on state, not on time (it failed once on a loaded host): a call whose short deadline has already
     # passed when it reaches the resolver raises DeadlineExceeded without taking a slot, so "one call per slot" did not
@@ -552,6 +641,7 @@ def test_abandoned_lookups_never_queue_up(monkeypatch):
 
     wait_for_free_resolver_slots(bh)   # an earlier test's slow lookup may still hold one
     monkeypatch.setattr(bh, "_getaddrinfo", stuck)
+    monkeypatch.setattr(bh, "RESOLVER_WAIT_S", 0.05)
     try:
         calls = 0
         while resolver_slots_held(bh) < bh.RESOLVER_SLOTS:   # each call that reaches the resolver abandons one lookup
@@ -559,7 +649,7 @@ def test_abandoned_lookups_never_queue_up(monkeypatch):
             assert calls <= 50 * bh.RESOLVER_SLOTS, "the resolver never saturated"
             with pytest.raises(DeadlineExceeded):
                 bounded_get("http://stuck.invalid/x", deadline_s=0.05, max_bytes=100)
-        for _ in range(5):   # refused at once, nothing queued behind the stuck lookups: with every slot held a call
+        for _ in range(5):   # refused soon, nothing queued behind the stuck lookups: with every slot held a call
             # that queued or started a lookup would run into its 60 s deadline instead
             with pytest.raises(TransportFailure) as exc:
                 bounded_get("http://stuck.invalid/x", deadline_s=60, max_bytes=100)
@@ -569,6 +659,35 @@ def test_abandoned_lookups_never_queue_up(monkeypatch):
         release.set()
     wait_for_free_resolver_slots(bh)   # slots return only when the stuck lookups really end
     assert len(executed) == bh.RESOLVER_SLOTS   # exactly one lookup per slot was ever started
+
+
+def test_requests_at_the_same_moment_wait_for_a_lookup_and_an_address_needs_none(monkeypatch):
+    """The operator asks for several autoscalers at the start of a minute: more requests than slots are ordinary."""
+    import data.bounded_http as bh
+    wait_for_free_resolver_slots(bh)
+    looked, together = [], 3 * bh.RESOLVER_SLOTS
+
+    def answers(conn, stop):
+        _drain_request(conn)
+        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+        conn.close()
+
+    def lookup(host, port, *_):
+        looked.append(host)
+        time.sleep(0.02)
+        return socket.getaddrinfo("127.0.0.1", port, 0, socket.SOCK_STREAM)
+
+    monkeypatch.setattr(bh, "_getaddrinfo", lookup)
+    url, close = serve(answers)
+    try:
+        for asked, lookups in ((url.replace("127.0.0.1", "store.invalid"), together), (url, 0)):
+            looked.clear()
+            with concurrent.futures.ThreadPoolExecutor(together) as pool:
+                said = [pool.submit(bounded_get, asked, deadline_s=10, max_bytes=100) for _ in range(together)]
+                assert [f.result() for f in said] == [(200, b"ok")] * together
+            assert len(looked) == lookups
+    finally:
+        close()
 
 
 def wait_for_free_resolver_slots(bh, timeout=10.0):

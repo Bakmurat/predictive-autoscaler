@@ -9,7 +9,7 @@ metadata:
     argocd.argoproj.io/sync-wave: "-1"
     controller-gen.kubebuilder.io/version: v0.20.1
   labels:
-    autoscaling.devkuban.com/crd-revision: "10"
+    autoscaling.devkuban.com/crd-revision: "12"
   name: predictiveautoscalers.autoscaling.devkuban.com
 spec:
   group: autoscaling.devkuban.com
@@ -23,7 +23,7 @@ spec:
   scope: Namespaced
   versions:
   - additionalPrinterColumns:
-    - jsonPath: .spec.targetDeployment.name
+    - jsonPath: .spec['scaleTargetRef','targetDeployment'].name
       name: Target
       type: string
     - jsonPath: .spec.minReplicas
@@ -82,9 +82,10 @@ spec:
                   centralForecast:
                     description: |-
                       CentralForecast lets the forecast's central value (the window's point peak) raise the decision instead of the
-                      calibrated upper bound, on days for which a replay of the recorded demand says that it pays. It needs prediction.engine
-                      statistical, prediction.sampleIntervalSeconds 60 or 120 and prediction.updateIntervalSeconds at most 120: the evidence
-                      compares decisions at most 150 seconds apart. Absent: the upper bound and its coverage trust decide, as before.
+                      calibrated upper bound, on days for which a replay of the recorded demand says that it pays. The defaults of spec.prediction
+                      fit it. It is refused with prediction.engine legacyLstm, and with a prediction.sampleIntervalSeconds or
+                      prediction.updateIntervalSeconds above 120: the evidence compares decisions at most 150 seconds apart. Absent: the
+                      upper bound and its coverage trust decide.
                     properties:
                       shortageCost:
                         description: |-
@@ -93,7 +94,8 @@ spec:
                           week before it are evidence (measured for 90 %, with a forecast for half of the day), when shortageCost x (shortage
                           saved) exceeds the replica-time it added, over these days and every other one on which it lost, and when yesterday was
                           measured for 90 % and alone did not lose more than 1 % of the replica-time, nor in the operator's own comparison of that
-                          day. 120 means that being one replica short for a minute is as bad as keeping one spare replica for two hours.
+                          day. And it is out while it has cost more than it saved since midnight UTC, by more than 5 % of yesterday's replica-time.
+                          120 means that being one replica short for a minute is as bad as keeping one spare replica for two hours.
                         format: int32
                         maximum: 100000
                         minimum: 1
@@ -112,7 +114,7 @@ spec:
                           more replica-time. Scale-up and the forecast's cap are unaffected. The memory is in the operator's process: after
                           a start, a leader change, a changed query or a gap in the measurements, nothing is scaled down until it spans the
                           whole time again.
-                          0, the default, disables it.
+                          0 disables it. Default 600.
                         format: int32
                         maximum: 3600
                         minimum: 0
@@ -125,6 +127,8 @@ spec:
                           where capacity is the per-replica capacity (spec.metrics.requests.capacityPerReplica or targetRPS), so the
                           smallest count it scales down to is ceil(rate / (capacity x (1 - headroom/100))). It prevents
                           oscillation at a replica boundary (a scale-down that the next small rise undoes). Scale-up is unaffected.
+                          With spec.behavior.centralForecast, it keeps, as a rule, no replica that only a forecast has added while the evidence
+                          keeps the forecast out.
                           0 disables it. Default 10.
                         format: int32
                         maximum: 99
@@ -215,9 +219,9 @@ spec:
                         pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
                         x-kubernetes-int-or-string: true
                       enabled:
-                        default: false
-                        description: Enabled indicates if request metrics should be
-                          used
+                        description: |-
+                          Enabled lets engine legacyLstm forecast the request rate; without true it makes no forecast. Only that engine reads it.
+                          The request rate is measured and scales in any case.
                         type: boolean
                       source:
                         description: 'Source names the request-rate signal of the
@@ -318,19 +322,21 @@ spec:
                       Defaults to true.
                     type: boolean
                   engine:
+                    default: statistical
                     description: |-
-                      Engine selects the forecast path. statistical uses forecast contract v2: a calibrated upper bound of the peak
-                      request rate in the lead window, used only when the operator verifies it as trusted. legacyLstm, or no engine,
-                      keeps the v1 path.
+                      Engine selects where the forecasts come from. statistical, the default, needs no training: the forecast is the
+                      demand of the day before, read from the metrics store, and the operator uses it only where its evidence allows it.
+                      legacyLstm is the older engine, a neural network: it needs a training for every autoscaler, and a chart installed
+                      with forecaster.engine legacyLstm.
                     enum:
                     - statistical
                     - legacyLstm
                     type: string
                   families:
                     description: |-
-                      Families restricts the forecast families the service issues and may select (default both). [seasonalNaive]
-                      removes E1-product as a candidate (for example a naive-only evaluation arm). seasonalNaive is always required:
-                      the statistical family is selected only over a trusted seasonal-naive forecast.
+                      Families lists the forecast families the service issues and may select. The default, [seasonalNaive], is the demand of
+                      the day before. [seasonalNaive, statistical] adds a fitted model (E1-product), selected only over a trusted
+                      seasonal-naive forecast, so seasonalNaive is always required.
                     items:
                       enum:
                       - seasonalNaive
@@ -350,25 +356,27 @@ spec:
                     type: integer
                   horizonMinutes:
                     default: 60
-                    description: HorizonMinutes is how far ahead to predict (in minutes)
+                    description: HorizonMinutes is how far ahead to predict (in minutes),
+                      at most 60 with engine statistical
                     format: int32
                     minimum: 5
                     type: integer
                   leadTimeMinutes:
                     default: 15
-                    description: LeadTimeMinutes is how early to scale before predicted
-                      load
+                    description: |-
+                      LeadTimeMinutes is how early to scale before predicted load with engine legacyLstm. Engine statistical does not use it:
+                      it chooses its lead from spec.behavior.startup and minLeadSeconds.
                     format: int32
                     minimum: 1
                     type: integer
                   minLeadSeconds:
                     description: |-
-                      MinLeadSeconds is the shortest lead the operator selects (default 0: no minimum). The lead is the larger of this
-                      and what the startup budget, the decision interval and the actuation allowance need, rounded up to the forecast
-                      grid; a minimum beyond the horizon is refused, and the measured startup delay is never changed by it. The
-                      forecast covers the window from the next grid step to the lead: a longer lead extends that window, it does not
-                      promise scaling exactly that long before a rise. Predictive eligibility is granted only for validated
-                      configurations (grid, lead, risk and family set); see the user guide.
+                      MinLeadSeconds is the shortest lead the operator selects (default 600, or the horizon when that is shorter; 0: no
+                      minimum). The lead is the larger of this and what the startup budget, the decision interval and the actuation
+                      allowance need, rounded up to the forecast grid; a minimum beyond the horizon is refused, and the measured startup
+                      delay is never changed by it. The forecast covers the window from the next grid step to the lead: a longer lead
+                      extends that window, it does not promise scaling exactly that long before a rise. Predictive eligibility is granted
+                      only for validated configurations (grid, lead, risk and family set); see the user guide.
                     format: int32
                     maximum: 3600
                     minimum: 0
@@ -414,8 +422,12 @@ spec:
                         type: integer
                     type: object
                   sampleIntervalSeconds:
-                    description: 'SampleIntervalSeconds is the forecast grid (default
-                      300): a minute multiple that divides a day.'
+                    default: 60
+                    description: |-
+                      SampleIntervalSeconds is the forecast grid: a minute multiple that divides a day. Every decision, the reactive part
+                      included, is made on a step of this grid: with 300 the operator decides every five minutes, also when
+                      updateIntervalSeconds is 60. status.prediction.decisionIntervalSeconds says how often it decides. Engine legacyLstm
+                      does not use it.
                     enum:
                     - 60
                     - 120
@@ -522,8 +534,10 @@ spec:
                         type: integer
                     type: object
                   updateIntervalSeconds:
-                    default: 300
-                    description: UpdateIntervalSeconds is how often to update predictions
+                    default: 60
+                    description: |-
+                      UpdateIntervalSeconds is how often the operator decides, the reactive part included. With engine statistical it is
+                      rounded up to the forecast grid (sampleIntervalSeconds).
                     format: int32
                     minimum: 60
                     type: integer
@@ -531,8 +545,8 @@ spec:
                 x-kubernetes-validations:
                 - message: historyDays must be at least 2 with engine statistical
                     (the calibration scale is fitted from residuals one day apart)
-                  rule: '!has(self.engine) || self.engine != ''statistical'' || !has(self.historyDays)
-                    || self.historyDays >= 2'
+                  rule: (has(self.engine) && self.engine != 'statistical') || !has(self.historyDays)
+                    || self.historyDays >= 2
               resources:
                 description: Resources configuration for replica calculation
                 properties:
@@ -557,8 +571,36 @@ spec:
                     minimum: 1
                     type: integer
                 type: object
+              scaleTargetRef:
+                description: |-
+                  ScaleTargetRef names the workload to scale, as a HorizontalPodAutoscaler does: a Deployment (apiVersion apps/v1) or an Argo
+                  Rollout (apiVersion argoproj.io/v1alpha1) in the autoscaler's own namespace. Set it or targetDeployment, not both.
+                properties:
+                  apiVersion:
+                    description: 'APIVersion of the target: apps/v1 for a Deployment,
+                      argoproj.io/v1alpha1 for a Rollout.'
+                    type: string
+                  kind:
+                    description: 'Kind of the target: Deployment or Rollout.'
+                    type: string
+                  name:
+                    description: Name of the target.
+                    minLength: 1
+                    type: string
+                required:
+                - apiVersion
+                - kind
+                - name
+                type: object
+                x-kubernetes-validations:
+                - message: the target is a Deployment (apiVersion apps/v1) or an Argo
+                    Rollout (apiVersion argoproj.io/v1alpha1, kind Rollout)
+                  rule: (self.apiVersion == 'apps/v1' && self.kind == 'Deployment')
+                    || (self.apiVersion == 'argoproj.io/v1alpha1' && self.kind ==
+                    'Rollout')
               targetDeployment:
-                description: TargetDeployment specifies the deployment to scale
+                description: TargetDeployment names the Deployment to scale. It means
+                  the same as a scaleTargetRef to that Deployment.
                 properties:
                   container:
                     description: Container name (optional, defaults to first container)
@@ -578,22 +620,26 @@ spec:
             required:
             - maxReplicas
             - minReplicas
-            - targetDeployment
             type: object
             x-kubernetes-validations:
+            - message: name the target in scaleTargetRef or in targetDeployment, in
+                exactly one of them
+              rule: has(self.scaleTargetRef) != has(self.targetDeployment)
             - message: minReplicas must not exceed maxReplicas
               rule: self.minReplicas <= self.maxReplicas
             - message: behavior.centralForecast needs prediction.engine statistical
+                (the default)
               rule: '!has(self.behavior) || !has(self.behavior.centralForecast) ||
-                (has(self.prediction) && has(self.prediction.engine) && self.prediction.engine
-                == ''statistical'')'
-            - message: behavior.centralForecast needs prediction.sampleIntervalSeconds
-                60 or 120 and prediction.updateIntervalSeconds at most 120 (both are
-                300 when not set)
+                !has(self.prediction) || !has(self.prediction.engine) || self.prediction.engine
+                == ''statistical'''
+            - message: 'behavior.centralForecast needs prediction.sampleIntervalSeconds
+                60 or 120 and prediction.updateIntervalSeconds at most 120 (60 is
+                the default of both, but an autoscaler from before CRD revision 11
+                has updateIntervalSeconds 300 stored: write 60)'
               rule: '!has(self.behavior) || !has(self.behavior.centralForecast) ||
-                (has(self.prediction) && has(self.prediction.sampleIntervalSeconds)
-                && self.prediction.sampleIntervalSeconds <= 120 && has(self.prediction.updateIntervalSeconds)
-                && self.prediction.updateIntervalSeconds <= 120)'
+                !has(self.prediction) || ((!has(self.prediction.sampleIntervalSeconds)
+                || self.prediction.sampleIntervalSeconds <= 120) && (!has(self.prediction.updateIntervalSeconds)
+                || self.prediction.updateIntervalSeconds <= 120))'
           status:
             description: PredictiveAutoscalerStatus defines the observed state of
               PredictiveAutoscaler
@@ -621,6 +667,14 @@ spec:
                       Basis fingerprints what the evidence is about (target, query, forecast settings, startup configuration, policy, and the
                       operator's own scale-down rule). After a change the recorded demand is replayed anew, with the first forecast; a longer lead
                       changes nothing. Empty before the first usable lead: nothing is replayed yet.
+                    type: string
+                  clockJumped:
+                    description: |-
+                      ClockJumped is when the operator's clock last jumped by more than three minutes, as it showed right after that: somebody has
+                      set it, its machine was asleep, or the operator began on a node whose clock was so far behind lastLook. The operator does not
+                      know then what the forecast has cost today and yesterday. So live begins anew, and the forecast stays out until live has at
+                      least 90 % of yesterday. Then this field goes.
+                    format: date-time
                     type: string
                   days:
                     description: |-
@@ -678,7 +732,8 @@ spec:
                   history:
                     description: |-
                       History is the report of the last replay: what the forecast would have done on the recorded days, used only on those that the
-                      verdict allows. Absent until the first replay, and while the operator asks for the recording.
+                      verdict allows, and there only while it has not cost too much. Absent until the first replay, and while the operator asks for
+                      the recording.
                     properties:
                       days:
                         description: Days holds the replayed UTC days, oldest first,
@@ -691,7 +746,7 @@ spec:
                               type: string
                             forecastUsedSeconds:
                               description: ForecastUsedSeconds is the part of it in
-                                which the forecast was allowed and there was one.
+                                which there was a forecast and it was used.
                               format: int64
                               type: integer
                             measuredSeconds:
@@ -792,7 +847,8 @@ spec:
                       Live are the present UTC day and the one before it as the operator compared them itself, decision by decision, with the
                       forecasts that came. What it missed is missing here, and after a longer interruption older dates stay until it compares
                       again. They let no forecast in. But after a day that the operator saw for at least 90 %, and on which the forecast lost more
-                      than 1 % of the replica-time, the forecast stays out for a day.
+                      than 1 % of the replica-time, the forecast stays out for a day, and today it is out while it has lost more than 5 % of
+                      yesterday's. After a jump of the operator's clock (clockJumped) it begins anew.
                     items:
                       description: |-
                         CentralForecastDay is one UTC day of the comparison of the policy with the forecast and the one without it, in replica-seconds. A complete
@@ -847,7 +903,7 @@ spec:
                     description: |-
                       Outages are the times in which the operator saw the target in an outage: from the look before a quarter of its pods or more
                       had stopped serving or were gone, to the look that found fewer than that missing. A target at 0 replicas is in one, and one
-                      whose Deployment is gone. They are written down also while there is no lead yet, the query is invalid or forecasting is switched
+                      that is gone. They are written down also while there is no lead yet, the query is invalid or forecasting is switched
                       off, and they stay when the basis changes. The rate that is recorded in them is no measure of the demand. So the recorded demand is
                       replayed without and with them, and the smaller saving and the larger cost count: what is recorded in an outage can only keep
                       the forecast out. At most 50; of more the oldest is dropped when it ended more than nine days ago, and otherwise the two oldest
@@ -909,10 +965,11 @@ spec:
                   Conditions represent the latest available observations: Ready, CapacityConfigured, TelemetryAvailable,
                   ForecastAvailable, ScalingActive, ScalingLimited, ConflictDetected, VPAInterference, ScaleOutBlocked,
                   ScaleDownHeadroom, ScaleDownReadiness and, with engine statistical, PredictionReady. ScalingActive is True with reason Active; when False its reason
-                  names why scaling on demand is off: RecommendMode, TargetPaused (the target Deployment has 0 desired
+                  names why scaling on demand is off: RecommendMode, TargetPaused (the target has 0 desired
                   replicas: nothing is written in any mode until its count is positive again; the operator never writes 0),
                   TargetNotAllowed (the operator's write allowlist does not name the target at its current UID), Conflict,
-                  CheckFailed, GuardAborted, CapacityMissing or TelemetryHold (the current count is held),
+                  CheckFailed, GuardAborted, CapacityMissing or TelemetryHold (the current count is held), ReleaseHold (an Argo Rollout
+                  whose release is halted, or was given up and still gets requests: a new count would keep its controller from ending it),
                   BoundsEnforced (no need could be computed and the count was outside minReplicas and maxReplicas: it is brought
                   inside them, and the message says whether that was written), or the failure reason of Ready.
                 items:
@@ -1072,6 +1129,12 @@ spec:
                   cappedReplicas:
                     format: int32
                     type: integer
+                  decisionIntervalSeconds:
+                    description: |-
+                      DecisionIntervalSeconds is the time from one decision to the next, for the reactive part as for the forecast:
+                      spec.prediction.updateIntervalSeconds rounded up to the forecast grid, spec.prediction.sampleIntervalSeconds.
+                    format: int32
+                    type: integer
                   decisionOrigin:
                     description: DecisionOrigin and ValidUntil bound the last forecast's
                       use.
@@ -1150,8 +1213,8 @@ spec:
                     description: |-
                       LeadBasis fingerprints what the lead was frozen for: the forecast settings (SettingsSHA256),
                       spec.behavior.startup (fallbackDelaySeconds, minimumDelaySeconds, actuationAllowanceSeconds) and the decision
-                      interval (spec.prediction.updateIntervalSeconds on the sample grid). Without spec.behavior.centralForecast the lead
-                      never shrinks automatically while it is unchanged.
+                      interval (DecisionIntervalSeconds). Without spec.behavior.centralForecast the lead never shrinks automatically while
+                      it is unchanged.
                     type: string
                   model:
                     description: Model is the selected model family.
@@ -1202,7 +1265,8 @@ spec:
                       observable:
                         description: |-
                           Observable is false when the operator could not read the target's ReplicaSets and pods, or could not identify the
-                          current ReplicaSet with certainty (the configured budget then applies).
+                          current ReplicaSet with certainty, and while a release of an Argo Rollout is not finished (the configured budget then
+                          applies).
                         type: boolean
                       pendingEvidence:
                         description: |-
@@ -1222,15 +1286,47 @@ spec:
                           terminating pods are not pending starts.
                         format: int32
                         type: integer
+                      replicaSetUID:
+                        description: ReplicaSetUID names the ReplicaSet whose pods
+                          the starts are of.
+                        type: string
                       sampleCount:
                         description: |-
-                          SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days that the
-                          operator watched (it saw the pod before it was Ready, then Ready). Pods that were already Ready when first
-                          seen, for example after an operator restart, and pods that recovered readiness are not samples. The samples are
-                          therefore observed starts only, not an unbiased sample of the startup distribution: a slow start is more likely
-                          to be watched than a fast one, so they skew towards slow starts.
+                          SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days, at most the newest 40,
+                          that the operator watched: at its look before, the pod had not been Ready yet, or was not there. A pod that was there
+                          already when the operator first looked, for example after a restart, and one that recovered readiness are not samples.
                         format: int32
                         type: integer
+                      starts:
+                        description: |-
+                          Starts are these samples, oldest first, and by UID where pods were created in the same second. After a restart the operator goes on
+                          from them while the ReplicaSet is the same.
+                        items:
+                          description: PodStart is one start of a pod that the operator
+                            watched.
+                          properties:
+                            createdAt:
+                              description: CreatedAt is the time at which the pod
+                                was created.
+                              format: date-time
+                              type: string
+                            seconds:
+                              description: Seconds is the time from then until the
+                                pod was Ready.
+                              format: int32
+                              type: integer
+                            uid:
+                              description: |-
+                                UID is that of the pod. No pod has more than one start in the list, whichever operator process saw it. After a restart the
+                                operator leaves out a start without a UID.
+                              type: string
+                          required:
+                          - createdAt
+                          - seconds
+                          type: object
+                        maxItems: 40
+                        type: array
+                        x-kubernetes-list-type: atomic
                     required:
                     - observable
                     - sampleCount
@@ -1257,9 +1353,16 @@ spec:
                   Recommend mode keeps no hypothetical scale history, so it is absent there).
                 format: int32
                 type: integer
+              targetKind:
+                description: 'TargetKind is the kind of the target the status describes:
+                  Deployment or Rollout.'
+                type: string
+              targetName:
+                description: TargetName is its name.
+                type: string
               targetUID:
                 description: |-
-                  TargetUID is the UID of the target Deployment the status describes. When the target is replaced or retargeted,
+                  TargetUID is the UID of the target the status describes. When the target is replaced or retargeted,
                   the target-specific history (appliedReplicas, lastScaleTime) is cleared.
                 type: string
             type: object

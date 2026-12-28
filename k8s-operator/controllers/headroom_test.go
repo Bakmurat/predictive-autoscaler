@@ -73,7 +73,7 @@ func headroomHarness(t *testing.T, replicas int32, rpm string, headroom *int32) 
 	setReplicas(t, r, req, replicas)
 	if headroom != nil {
 		a := getPA(t, r, req)
-		a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{HeadroomPercent: headroom}}
+		a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{ScaleDown: byTheRate(headroom)}
 		if err := r.Update(context.Background(), a); err != nil {
 			t.Fatal(err)
 		}
@@ -97,7 +97,7 @@ func setReplicas(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Reque
 func agedState(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request, path string) *scaleState {
 	t.Helper()
 	runRPMReconcile(t, r, req, path)
-	st := r.scaleStates[req.NamespacedName.String()]
+	st := r.of(req.NamespacedName.String()).scale
 	old := time.Now().Add(-time.Hour)
 	st.lastScaleUp, st.lastScaleDown, st.belowCurrentSince = old, old, old
 	return st

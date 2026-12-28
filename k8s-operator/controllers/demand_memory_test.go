@@ -5,6 +5,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,35 +120,161 @@ func TestScaleDownFloor(t *testing.T) {
 		}
 		return &demandMemory{samples: []demandSample{{now, peak}}, since: since, window: 600 * time.Second}
 	}
+	n := int32Ptr
 	for name, tc := range map[string]struct {
 		m                      *demandMemory
 		headroom, current, max int32
+		without                *int32 // the count of the policy without forecasts, in a decision that uses none
 		want                   int32
 	}{
-		"off: the headroom floor at the current rate": {&demandMemory{}, 10, 9, 12, 2},
-		"off, no headroom: no floor":                  {&demandMemory{}, 0, 9, 12, 0},
-		"peak with headroom":                          {mem(2700, true), 10, 9, 12, 5},
-		"peak above a boundary with headroom":         {mem(2701, true), 10, 9, 12, 6},
-		"peak without headroom":                       {mem(2701, true), 0, 9, 12, 5},
-		"peak capped at the maximum":                  {mem(60000, true), 10, 9, 7, 7},
-		"peak without headroom capped":                {mem(60000, true), 0, 9, 7, 7},
-		"incomplete: the current count":               {mem(600, false), 10, 9, 12, 9},
-		"incomplete: a lowered maximum still applies": {mem(600, false), 10, 9, 7, 7},
+		"off: the headroom floor at the current rate": {&demandMemory{}, 10, 9, 12, nil, 2},
+		"off, no headroom: no floor":                  {&demandMemory{}, 0, 9, 12, nil, 0},
+		"peak with headroom":                          {mem(2700, true), 10, 9, 12, nil, 5},
+		"peak above a boundary with headroom":         {mem(2701, true), 10, 9, 12, nil, 6},
+		"peak without headroom":                       {mem(2701, true), 0, 9, 12, nil, 5},
+		"peak capped at the maximum":                  {mem(60000, true), 10, 9, 7, nil, 7},
+		"peak without headroom capped":                {mem(60000, true), 0, 9, 7, nil, 7},
+		"incomplete: the current count":               {mem(600, false), 10, 9, 12, nil, 9},
+		"incomplete: a lowered maximum still applies": {mem(600, false), 10, 9, 7, nil, 7},
+
+		"without forecasts there are fewer than the headroom asks for": {mem(2701, true), 10, 9, 12, n(5), 5},
+		"there are as many": {mem(2701, true), 10, 9, 12, n(6), 6},
+		"there are more":    {mem(2701, true), 10, 9, 12, n(8), 6},
+		"there are fewer than the peak of the last minutes needs":          {mem(2701, true), 10, 9, 12, n(4), 5},
+		"no headroom: the peak alone counts":                               {mem(2701, true), 0, 9, 12, n(4), 5},
+		"above the maximum":                                                {mem(60000, true), 10, 9, 7, n(20), 7},
+		"incomplete: what the others have does not matter":                 {mem(600, false), 10, 9, 12, n(2), 9},
+		"off: fewer than the headroom at the current rate asks for":        {&demandMemory{}, 40, 9, 12, n(2), 2},
+		"off: the need at the current rate is the decision's, not a floor": {&demandMemory{}, 10, 9, 12, n(1), 1},
 	} {
-		if got := scaleDownFloor(tc.m, now, 1000, 600, tc.headroom, tc.current, tc.max); got != tc.want {
+		if got := scaleDownFloor(tc.m, now, 1000, 600, tc.headroom, tc.current, tc.max, tc.without); got != tc.want {
 			t.Errorf("%s: floor %d, want %d", name, got, tc.want)
 		}
 	}
 }
 
-func TestDemandMemoryDefaultsToOff(t *testing.T) {
-	var s autoscalerv1alpha1.PredictiveAutoscalerSpec
-	if s.ScaleDownDemandMemorySeconds() != 0 {
-		t.Fatal("the demand memory must be opt-in")
+// Ten minutes when nothing is said, at whatever level it is not said; what is written wins, 0 too.
+func TestTheDemandMemoryIsTenMinutesUnlessWritten(t *testing.T) {
+	zero, five := int32(0), int32(300)
+	for i, c := range []struct {
+		behavior *autoscalerv1alpha1.BehaviorConfig
+		want     int32
+	}{
+		{nil, 600}, {&autoscalerv1alpha1.BehaviorConfig{}, 600}, {&autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{}}, 600},
+		{&autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{DemandMemorySeconds: &zero}}, 0},
+		{&autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{DemandMemorySeconds: &five}}, 300},
+	} {
+		if got := (autoscalerv1alpha1.PredictiveAutoscalerSpec{Behavior: c.behavior}).ScaleDownDemandMemorySeconds(); got != c.want {
+			t.Errorf("%d: %d seconds, want %d", i, got, c.want)
+		}
 	}
-	s.Behavior = &autoscalerv1alpha1.BehaviorConfig{ScaleDown: &autoscalerv1alpha1.ScaleDownBehavior{}}
-	if s.ScaleDownDemandMemorySeconds() != 0 {
-		t.Fatal("an absent field must be off")
+}
+
+// The same dip for an autoscaler that says nothing about the memory, for one that writes ten minutes, and for one that writes 0.
+func TestAShortDipRemovesNoPodsUnlessTheMemoryIsOff(t *testing.T) {
+	for name, c := range map[string]struct {
+		written *int32
+		want    []int32 // the count after each minute of low demand: the high rate is forgotten in the tenth, and five more have to pass
+	}{
+		"nothing is written": {nil, []int32{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 8, 8}},
+		"600 is written":     {int32Ptr(600), []int32{10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 10, 8, 8}},
+		"0 is written":       {int32Ptr(0), []int32{10, 10, 10, 10, 10, 8, 8, 6, 6, 4, 4, 2, 2, 2, 2, 2}},
+	} {
+		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "6000")
+		setCadence(t, f, 60, 60)
+		a := f.pa(t)
+		a.Spec.Behavior.ScaleDown = &autoscalerv1alpha1.ScaleDownBehavior{DemandMemorySeconds: c.written}
+		if err := f.r.Update(context.Background(), a); err != nil {
+			t.Fatal(err)
+		}
+		minute := 0
+		run := func() int32 {
+			f.at(10 + 60*minute)
+			minute++
+			return f.reconcile(t).AppliedReplicas
+		}
+		for minute < 20 { // the waits of a fresh start are over, and the memory spans its ten minutes
+			if got := run(); got != 10 {
+				t.Fatalf("%s: setup, minute %d: %d replicas", name, minute, got)
+			}
+		}
+		vmServer(t, rateBody(t, "600"), 200)
+		var got []int32
+		for range c.want {
+			got = append(got, run())
+		}
+		if !slices.Equal(got, c.want) {
+			t.Errorf("%s: %v after each minute, want %v", name, got, c.want)
+		}
+	}
+}
+
+// What docs/upgrading.md says about pods that stay for longer than the ten minutes, and about a lower maximum meanwhile: a minute of
+// low demand after the other, and the first one that removes pods.
+func TestTheUpgradeGuideSaysHowLongPodsCanStay(t *testing.T) {
+	calculates(t)
+	said := strings.Join(strings.Fields(upgradeSection(t, "A scale-down remembers ten minutes (the CRD stays the same)")), " ")
+	for _, want := range []string{"The ten minutes begin again when the operator restarts, and when two measurements in a row are missing",
+		"A single missing measurement begins the last five minutes again", "no pod is removed for as long as it goes on",
+		"A lower `maxReplicas` is not held back by missing measurements", "the first one five to ten minutes later",
+		"an operator that restarts more often than that does not lower the count at all"} {
+		if !strings.Contains(said, want) {
+			t.Errorf("the guide does not say %q", want)
+		}
+	}
+	const never = -1
+	every := func(n int, minutes ...int) func(int) bool {
+		return func(m int) bool { return slices.Contains(minutes, m%n) }
+	}
+	for name, c := range map[string]struct {
+		missing, restart func(minute int) bool
+		max              int32
+		want             int
+	}{
+		"nothing happens":                                  {nil, nil, 12, 14}, // the tenth minute forgets the peak, and five more have to pass
+		"one measurement is missing":                       {every(99, 5), nil, 12, 14},
+		"two in a row are missing":                         {every(99, 5, 6), nil, 12, 7 + 15},
+		"the operator restarts":                            {nil, every(99, 5), 12, 5 + 15},
+		"two in a row are missing every eight minutes":     {every(8, 6, 7), nil, 12, never},
+		"the operator restarts every nine minutes":         {nil, every(9, 8), 12, never},
+		"a lower maximum":                                  {nil, nil, 6, 5},
+		"a lower maximum, two missing every eight minutes": {every(8, 2, 3), nil, 6, 5},
+		"a lower maximum, and a restart":                   {nil, every(99, 0), 6, 10},
+		"a lower maximum, a restart every nine minutes":    {nil, every(9, 4), 6, never},
+		"one measurement is missing every six minutes":     {every(6, 5), nil, 12, never},
+	} {
+		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "6000")
+		setCadence(t, f, 60, 60)
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			a.Spec.Behavior.ScaleDown = nil
+		})
+		minute := 0
+		run := func() int32 {
+			f.at(10 + 60*minute)
+			minute++
+			return f.reconcile(t).AppliedReplicas
+		}
+		for minute < 12 {
+			run()
+		}
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.MaxReplicas = c.max })
+		got := never
+		for m := 0; m < 30 && got == never; m++ {
+			if c.restart != nil && c.restart(m) {
+				f.r.memories = nil
+			}
+			if c.missing != nil && c.missing(m) {
+				vmServer(t, `{"status":"success","data":{"resultType":"vector","result":[]}}`, 200)
+			} else {
+				vmServer(t, rateBody(t, "600"), 200)
+			}
+			if run() < 10 {
+				got = m
+			}
+		}
+		if got != c.want {
+			t.Errorf("%s: the first pods go in minute %d, want %d", name, got, c.want)
+		}
 	}
 }
 
@@ -154,7 +283,7 @@ func TestAChangedQueryForgetsTheDemand(t *testing.T) {
 	setDemandMemory(t, f, 900)
 	f.reconcile(t)
 	key := f.req.NamespacedName.String()
-	if p, _ := f.r.scaleStates[key].demand.peak(f.now); p != 6000 {
+	if p, _ := f.r.of(key).scale.demand.peak(f.now); p != 6000 {
 		t.Fatalf("remembered %v", p)
 	}
 	a := f.pa(t)
@@ -166,7 +295,7 @@ func TestAChangedQueryForgetsTheDemand(t *testing.T) {
 	vmServer(t, rateBody(t, "600"), 200)
 	f.at(310)
 	f.reconcile(t)
-	m := &f.r.scaleStates[key].demand
+	m := &f.r.of(key).scale.demand
 	if p, complete := m.peak(f.now); p != 600 || complete || !m.since.Equal(f.now) {
 		t.Fatalf("the previous query's rates are still remembered: %+v", m)
 	}
@@ -203,7 +332,7 @@ func TestAnOutageOfTheMetricsRestartsTheDemandMemory(t *testing.T) {
 				}
 				return d
 			}
-			memory := func() *demandMemory { return &f.r.scaleStates[f.req.NamespacedName.String()].demand }
+			memory := func() *demandMemory { return &f.r.of(f.req.NamespacedName.String()).scale.demand }
 			windows := tc.memory / tc.interval
 			run(rateBody(t, "6000"), 2*windows)
 			since := memory().since
@@ -241,7 +370,7 @@ func TestTheVirtualFleetsMeasureGapsByTheTargetsInterval(t *testing.T) {
 		f.at(at)
 		f.reconcile(t)
 		e := f.evidence(t)
-		return []time.Time{f.r.scaleStates[f.req.NamespacedName.String()].demand.since, e.fleets.without.state.demand.since,
+		return []time.Time{f.r.of(f.req.NamespacedName.String()).scale.demand.since, e.fleets.without.state.demand.since,
 			e.fleets.with.state.demand.since}
 	}
 	for _, at := range []int{10, 130, 250, 490, 610} { // the measurement at 370 s is missing: one missing is no gap
@@ -277,7 +406,7 @@ func TestARecreatedAutoscalerStartsWithAFreshScaleState(t *testing.T) {
 			f.reconcile(t) // scales up to 10
 			f.at(310)
 			f.reconcile(t)
-			f.r.writeRetryAt = map[string]time.Time{key: f.now.Add(failedWriteRetry)}
+			f.r.of(key).retryAt = f.now.Add(failedWriteRetry)
 			a = f.pa(t)
 			if err := f.r.Delete(context.Background(), a); err != nil {
 				t.Fatal(err)
@@ -286,11 +415,13 @@ func TestARecreatedAutoscalerStartsWithAFreshScaleState(t *testing.T) {
 				if _, err := f.r.Reconcile(context.Background(), f.req); err != nil {
 					t.Fatal(err)
 				}
-				if len(f.r.scaleStates) != 0 || len(f.r.writeRetryAt) != 0 {
-					t.Fatalf("kept for a deleted autoscaler: %v %v", f.r.scaleStates, f.r.writeRetryAt)
+				for i, v := 0, reflect.ValueOf(f.r).Elem(); i < v.NumField(); i++ {
+					if m := v.Field(i); m.Kind() == reflect.Map && m.Type().Key().Kind() == reflect.String && m.MapIndex(reflect.ValueOf(key)).IsValid() {
+						t.Errorf("%s keeps something for a deleted autoscaler", v.Type().Field(i).Name)
+					}
 				}
 			}
-			delete(f.r.writeRetryAt, key)
+			f.r.of(key).retryAt = time.Time{}
 			fresh := &autoscalerv1alpha1.PredictiveAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: a.Name, Namespace: a.Namespace, UID: "second"}, Spec: a.Spec}
 			if err := f.r.Create(context.Background(), fresh); err != nil {
 				t.Fatal(err)
@@ -300,7 +431,7 @@ func TestARecreatedAutoscalerStartsWithAFreshScaleState(t *testing.T) {
 			if d := f.reconcile(t); d.AppliedReplicas != 10 {
 				t.Fatalf("the first decision of the new autoscaler: %+v", d)
 			}
-			st := f.r.scaleStates[key]
+			st := f.r.of(key).scale
 			if peak, complete := st.demand.peak(f.now); peak != 600 || complete || !st.demand.since.Equal(f.now) {
 				t.Fatalf("the predecessor's rates are still remembered: %+v", st.demand)
 			}
