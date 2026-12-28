@@ -714,13 +714,15 @@ declared change set, planned with the operator in Recommend and no replica-write
 | `forecaster` (default) | the forecaster's image and one added environment entry, `WATCH_NAMESPACES=<the demonstration namespace>` |
 | `operator` | the operator's image; with `"forecaster_image": true` also the forecaster's (a new version of the product is both); with `"central_forecast": true` also the one added entry `CENTRAL_FORECAST_USE=enabled`; with `write_allowlist` (namespace, name, UID of ONE Deployment) also its `SCALE_WRITE_ALLOWLIST` entry, which permits nothing by itself |
 | `operator-config` | on the same image, that one entry `CENTRAL_FORECAST_USE=enabled`: added (`"central_forecast": true`) or taken out (`false`) |
-| `version` | a new version of the chart as a whole: both images, and whatever else differs, word for word as `declared` in the record says it: `[object, path, installed, new]`, each place once. What differs and is not declared is refused, and so is what is declared and does not differ. An added object, a Secret that differs and a hook are refused whatever is declared |
+| `version` | a new version of the chart as a whole: both images, and whatever else differs, word for word as `declared` in the record says it: `{object, path, installed, new}`, each place once. What differs and is not declared is refused, and so is what is declared and does not differ. Refused whatever is declared: an added object, a Secret that differs or goes, a hook, and a difference in something that the sanitizer does not show (a credential, the contents of a ConfigMap) |
 
 No rendering may let the operator write replicas: that permission is two objects of their own, which exist only during
 [an Active period](#the-active-period-of-one-autoscaler). While they are there, this helper plans nothing that Helm may run.
 
 For `version` a first plan with `"declared": []` prints under `difference.found` what there is to review. A person reads it and
-copies it into the record. `(absent)` stands for a place that one rendering does not have.
+copies it into the record. What one rendering does not have lacks its word, `installed` or `new`. When a list of named things
+(environment entries, containers, volumes) gets another order, a new member or loses one, all its names in both orders are a place
+of their own, `[order]`: an environment entry can refer to one that stands before it.
 
 For `operator` and `version` the live CRD must already BE the new chart's own CRD: the same revision label, the same whole spec (an old
 schema under the new label is refused, and so is a newer revision) and Established; the plan binds both digests and the
@@ -902,16 +904,18 @@ So the permission has an end from the moment it exists, and no program has to be
 longer there.
 
 ```sh
-K="kubectl --kubeconfig <file> --context <context> -n demo"
-END=2027-01-09T00:25:00Z
-sed "s/@@SECONDS@@/$(( $(date -u -d $END +%s) - $(date +%s) ))/; s/@@UNTIL@@/$END/" active/job.yaml | $K create -f -
-sed "s/@@UID@@/$($K get job pa-demo-active -o jsonpath='{.metadata.uid}')/g" active/permission.yaml | $K create -f -
+active/grant.sh KUBECONFIG CONTEXT 2027-01-09T00:25:00Z
 ```
 
+- **[grant.sh](active/grant.sh) makes the permission last**, and each step only when the one before it has succeeded. The deadline counts
+  from the Job's `status.startTime`: a Job that no controller has seen yet has no end. And a RoleBinding that names the Role
+  `pa-demo-active` already gives its subject the right as soon as the Role is there, so there must be none before. When it ends
+  without being sure, it says so, with the command that takes the permission away.
 - **To end it at once**, from any host: `kubectl -n demo delete rolebinding,job pa-demo-active`. The RoleBinding is the right itself. Without
   it nothing can be written, also while no controller manager is there to clean up after the Job.
 - **Prove it before the autoscaler becomes Active, and again during the period:** `permissions.exact_grant` accepts this one right and nothing
-  else, `permissions.verdict` its absence. Compare the Job's start and deadline with the end that you wanted: a deadline can be patched.
+  else, `permissions.verdict` its absence. Compare the Job's start and deadline with the end that you have kept: the deadline and the
+  Job's own note can both be patched.
 - **While the deadline passes with a steady demand, nothing shows it:** the operator has nothing to write. Its status says so with the first
   write that is refused. So end the period yourself, and let the deadline be the net.
 - **Do not delete the Job with `--cascade=orphan`**, or through the API without a propagation policy (for a Job of `batch/v1` that means the

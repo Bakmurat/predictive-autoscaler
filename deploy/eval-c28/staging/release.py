@@ -24,10 +24,12 @@ An upgrade is ONE declared change set (release_upgrade.change); every other diff
     operator-config   on the image the operator already runs: the one entry CENTRAL_FORECAST_USE=enabled, added
                 ("central_forecast": true) or taken out (false), and nothing else
     version     a new version of the chart as a whole: both images, and whatever else differs between the two renderings, word
-                for word as release_upgrade.declared says it: [object, path, installed, new], each place once. What differs and is
-                not declared is refused, and so is what is declared and does not differ. An added object and a Secret that
-                differs are refused whatever is declared. The plan prints what it found, so that a first plan with an empty
-                list shows a person what there is to review. The live CRD as for "operator".
+                for word as release_upgrade.declared says it: {object, path, installed, new}, each place once; what one of the
+                two does not have lacks that word. What differs and is not declared is refused, and so is what is declared and
+                does not differ. Refused whatever is declared: an added object; a Secret that differs or goes; and a difference
+                in something that the sanitizer would not show, such as a credential or the contents of a ConfigMap. The plan
+                prints what may be declared, so that a first plan with an empty list shows a person what there is to review.
+                The live CRD as for "operator".
 
 The plan renders the installed chart tree with the installed values and the new chart tree with the new values,
 offline, and refuses any other difference (an added or removed object, a Role, a NetworkPolicy, a ConfigMap, another
@@ -134,7 +136,7 @@ COMPONENT_LABEL, INSTANCE_LABEL = "app.kubernetes.io/component", "app.kubernetes
 FORECASTER, WATCH_ENV = "forecaster", "WATCH_NAMESPACES"
 OPERATOR, CENTRAL_ENV, CRD_REVISION = "operator", "CENTRAL_FORECAST_USE", "autoscaling.devkuban.com/crd-revision"
 OPERATOR_CONFIG, ALLOWLIST_ENV = "operator-config", "SCALE_WRITE_ALLOWLIST"
-VERSION, ABSENT = "version", "(absent)"      # the change set of a new chart; and what stands for a place that one rendering does not have
+VERSION, ABSENT = "version", object()        # the change set of a new chart; and, in memory, a place that one rendering does not have
 # change set -> (the Deployment it changes, the record's image for it, what else must equal its rendering live)
 CHANGES = {FORECASTER: (FORECASTER, "statistical_image", ()),
            **{c: (OPERATOR, "operator_image", (FORECASTER,)) for c in (OPERATOR, OPERATOR_CONFIG, VERSION)}}
@@ -212,9 +214,10 @@ class Ctx:
             raise X.StagingError("release_upgrade.forecaster_image is true or false, and true only with the operator change")
         self.declared = self.cfg.get("declared")
         if (self.change == VERSION) != (self.declared is not None) or not (self.declared is None or isinstance(self.declared, list) and all(
-                isinstance(x, list) and len(x) == 4 and isinstance(x[0], str) and isinstance(x[1], str) for x in self.declared)):
+                isinstance(x, dict) and isinstance(x.get("object"), str) and isinstance(x.get("path"), str) and
+                {"object", "path"} < set(x) <= {"object", "path", "installed", "new"} for x in self.declared)):
             raise X.StagingError("release_upgrade.declared belongs to the change set version, which must state it: a list of "
-                                 "[object, path, installed, new]")
+                                 "{object, path, installed, new}")
         self.c28 = X.import_harness()
         self.ns, self.control_ns, self.release = (self.params["namespace"], self.params["control_namespace"],
                                                   self.params["release"])
@@ -548,16 +551,16 @@ def _secret_shape(d: Dict) -> Dict:
 
 def _same(key: str, a: Dict, b: Dict, tls_key: str) -> bool:
     """Whether two renderings of one object are equal, compared in memory on the UNSANITIZED documents (a redacted
-    value equals every other redacted value, so the sanitized ones cannot show equality). The one exception is the
-    forecaster's generated TLS Secret: offline there is no lookup, each rendering makes a new certificate, and only
-    its shape is compared."""
+    value equals every other redacted value, so the sanitized ones cannot show equality), and by digest: for Python
+    True is 1 and 1 is 1.0. The one exception is the forecaster's generated TLS Secret: offline there is no lookup,
+    each rendering makes a new certificate, and only its shape is compared."""
     if a.get("kind") != "Secret" or b.get("kind") != "Secret":
-        return a == b
-    if _secret_shape(a) != _secret_shape(b):
+        return _sha(a) == _sha(b)
+    if _sha(_secret_shape(a)) != _sha(_secret_shape(b)):
         return False
     if key == tls_key and a.get("type") == TLS_TYPE:
         return True
-    return (a.get("data"), a.get("stringData")) == (b.get("data"), b.get("stringData"))
+    return _sha([a.get("data"), a.get("stringData")]) == _sha([b.get("data"), b.get("stringData")])
 
 
 def _unlike(a: Dict, b: Dict, tls_key: str) -> List[str]:
@@ -594,8 +597,9 @@ def _named(x) -> bool:
 
 def _places(a, b, path_: str = ""):
     """Every place in which two documents differ: [path, a's value, b's value], ABSENT for what one of them does not have.
-    Lists of things with a name (containers, environment entries, volumes, ports) are compared by name, and the order of those
-    that both have is a place of its own. Any other list is one value."""
+    Lists of things with a name (containers, environment entries, volumes, ports) are compared by name, and all their names in
+    their order are a place of their own when they are not the same: an environment entry can refer to one that stands before
+    it, so it matters where a new one goes. Any other list is one value."""
     if isinstance(a, dict) and isinstance(b, dict):
         for k in sorted({*a, *b}):
             yield from _places(a.get(k, ABSENT), b.get(k, ABSENT), f"{path_}/{k}")
@@ -603,22 +607,40 @@ def _places(a, b, path_: str = ""):
         x, y = {e["name"]: e for e in a}, {e["name"]: e for e in b}
         for n in sorted({*x, *y}):
             yield from _places(x.get(n, ABSENT), y.get(n, ABSENT), f"{path_}[{n}]")
-        first, then = [n for n in x if n in y], [n for n in y if n in x]
-        if first != then:
-            yield [f"{path_}[order]", first, then]
-    elif _sha(a) != _sha(b):                                # and not a != b: True is 1 there
+        if list(x) != list(y):
+            yield [f"{path_}[order]", list(x), list(y)]
+    elif a is ABSENT or b is ABSENT or _sha(a) != _sha(b):  # and not a != b: True is 1 there
         yield [path_, a, b]
+
+
+def _entry(key: str, path_: str, old, new) -> Dict:
+    """One difference as the plan shows it and the record declares it. What one rendering does not have lacks its word."""
+    return {"object": key, "path": path_, **({} if old is ABSENT else {"installed": old}), **({} if new is ABSENT else {"new": new})}
+
+
+def _differences(key: str, a: Dict, b: Dict) -> Tuple[List[Dict], List[str]]:
+    """What differs between two renderings of one object, and the paths of what may not be shown: the places are looked for in
+    the documents as they are, in memory, and one is shown only when the sanitizer leaves exactly that place as it is."""
+    shown = {_sha(_entry(key, *x)) for x in _places(C.sanitize_object(a), C.sanitize_object(b))}
+    entries = [_entry(key, *x) for x in _places(a, b)]
+    return [x for x in entries if _sha(x) in shown], [x["path"] for x in entries if _sha(x) not in shown]
 
 
 def version_difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
     """What a new version of the chart changes, and why it is refused: both images go from one digest to the record's; every other
-    place in which the renderings differ, and every object that goes, is in release_upgrade.declared, and nothing more is there."""
+    place in which the renderings differ, and every object that goes, is in release_upgrade.declared, and nothing more is there.
+    The result is written into the plan: it holds no value that the sanitizer would not show."""
     a, b, tls_key = _index(frm["raw"]), _index(to["raw"]), _tls_key(frm["raw"])
     keys = {what: _key(_component(frm["raw"], what)) for what in (OPERATOR, FORECASTER)}
     diff = {"added": sorted(set(b) - set(a)), "removed": sorted(set(a) - set(b)),
             "changed": sorted(k for k in set(a) & set(b) if not _same(k, a[k], b[k], tls_key)), **keys,
             "tls_exception": tls_key if a.get(tls_key, {}).get("type") == TLS_TYPE and tls_key in b else None}
-    problems, found = [f"the new rendering adds {k}" for k in diff["added"]], [[k, "", "the object", ABSENT] for k in diff["removed"]]
+    problems, found = [f"the new rendering adds {k}" for k in diff["added"]], []
+    for k in diff["removed"]:
+        if a[k].get("kind") == "Secret":
+            problems.append(f"the new rendering removes {k}, and a Secret is never declared")
+        else:
+            found.append(_entry(k, "", "the object", ABSENT))
     was = {k: copy.deepcopy(a[k]) for k in diff["changed"]}
     for what, k in keys.items():
         if k not in b:
@@ -633,14 +655,18 @@ def version_difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
         if a[k].get("kind") == "Secret":
             problems.append(f"{k} differs between the renderings, and a Secret is never declared")
         else:
-            found += [[k, *x] for x in _places(was[k], b[k])]
-    declared = [_sha(x) for x in c.declared]
-    problems += [f"not declared: {k} differs between the renderings at {p or 'the object itself'}" for k, p, old, new in found
-                 if _sha([k, p, old, new]) not in declared]
-    problems += [f"declared, but not so in the renderings: {x[0]} at {x[1] or 'the object itself'}" for x in c.declared
-                 if _sha(x) not in [_sha(y) for y in found]]
+            entries, hidden = _differences(k, was[k], b[k])
+            found += entries
+            problems += [f"{k} differs between the renderings at {p} in something that is not shown, and that is never declared" for p in hidden]
+    there, declared = [_sha(x) for x in found], [_sha(x) for x in c.declared]
+    problems += [f"not declared: {x['object']} differs between the renderings at {x['path'] or 'the object itself'}"
+                 for x, sha in zip(found, there) if sha not in declared]
+    problems += [f"declared, but not so in the renderings: {x['object']} at {x['path'] or 'the object itself'}"
+                 for x, sha in zip(c.declared, declared) if sha not in there]
     if len(set(declared)) != len(declared):
         problems.append("release_upgrade.declared names a place twice")
+    if len(set(there)) != len(there):
+        problems.append("two places that differ have the same path: they cannot be told apart")
     return {**diff, "found": found}, problems
 
 
@@ -672,7 +698,7 @@ def difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
         expected = copy.deepcopy(a[also])
         _container(expected)["image"] = want_to
         problems += _image_problems(FORECASTER, old, new, want_to)
-        if expected != b[also]:
+        if _sha(expected) != _sha(b[also]):
             problems.append("the forecaster Deployment differs in more than its image")
         diff[FORECASTER], diff["forecaster_images"] = also, [old.get("image"), new.get("image")]
     if key not in b:
@@ -698,7 +724,7 @@ def difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
     if config and (old.get("image") != want_to or "@sha256:" not in str(want_to)):
         problems.append(f"operator-config keeps the image: the installed rendering does not run the record's "
                         f"{IMAGE_NAMES[what]} image")
-    if expected != b[key]:
+    if _sha(expected) != _sha(b[key]):
         problems.append(f"the {what} Deployment differs in more than its {allowed}" if config else
                         f"the {what} Deployment differs in more than its image" +
                         (" and that environment entry" if entries else ""))

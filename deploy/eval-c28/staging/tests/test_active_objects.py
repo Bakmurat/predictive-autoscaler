@@ -1,5 +1,7 @@
 """The three objects of an Active period (active/*.yaml): what they permit, and that the permission belongs to the time limit."""
 import re
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -71,5 +73,62 @@ def test_the_page_names_the_files_and_the_one_command_that_ends_it():
     page = (HERE / "README.md").read_text()
     section = page[page.index("## The Active period of one autoscaler"):]
     section = section[:section.index("\n## ", 5)]
-    assert "(active/job.yaml)" in section and "(active/permission.yaml)" in section
+    assert "(active/job.yaml)" in section and "(active/permission.yaml)" in section and "active/grant.sh KUBECONFIG CONTEXT 2027" in section
     assert f"kubectl -n demo delete rolebinding,job {NAME}" in section and "--cascade=orphan" in section
+
+
+STUB = """#!/bin/bash
+# kubectl for grant.sh: what is asked goes to calls; what is answered, and with which exit code, is in the files of the test
+case " $* " in
+  *" get rolebinding "*) n=others ;;
+  *" get job "*) n=clock ;;
+  *" create "*jsonpath*) n=job; cat > "$D/job.yaml" ;;
+  *" create "*) n=permission; cat > "$D/permission.yaml" ;;
+  *) n=unknown ;;
+esac
+echo "$n" >> "$D/calls"; [ "$n" = unknown ] && exit 9
+now=$(date -u +%FT%TZ); [ ! -s "$D/$n.out" ] || sed "s/NOW/$now/" "$D/$n.out"; exit "$(cat "$D/$n.rc" 2> /dev/null || echo 0)"
+"""
+
+
+@pytest.fixture
+def grant(tmp_path):
+    """grant.sh for the next hour with a stub for kubectl. Returns exit code, the calls, and what was said."""
+    for name, text in (("kubectl", STUB), ("sleep", "#!/bin/sh\nexit 0\n")):
+        (tmp_path / name).write_text(text)
+        (tmp_path / name).chmod(0o755)
+
+    def run(seconds=3600, **answers):
+        for k, v in {"job_out": UID, "clock_out": f"{UID} NOW {seconds}", **answers}.items():
+            (tmp_path / k.replace("_", ".")).write_text(str(v))
+        end = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 3600))
+        p = subprocess.run(["bash", str(HERE / "active" / "grant.sh"), "/dev/null", "c", end], capture_output=True, text=True, timeout=60,
+                           env={"PATH": f"{tmp_path}:/usr/bin:/bin", "D": str(tmp_path)})
+        return p.returncode, (tmp_path / "calls").read_text().split(), p.stdout + p.stderr
+    run.dir = tmp_path
+    return run
+
+
+def test_the_permission_is_made_last_and_belongs_to_this_job(grant):
+    rc, calls, said = grant()
+    assert (rc, calls) == (0, ["others", "job", "clock", "permission"]) and "the permission is there" in said and "NOT FINISHED" not in said
+    job, = yaml.safe_load_all((grant.dir / "job.yaml").read_text())
+    assert 3590 <= job["spec"]["activeDeadlineSeconds"] <= 3600
+    made = list(yaml.safe_load_all((grant.dir / "permission.yaml").read_text()))
+    assert [d["kind"] for d in made] == ["Role", "RoleBinding"] and all(d["metadata"]["ownerReferences"][0]["uid"] == UID for d in made)
+
+
+@pytest.mark.parametrize("answers,last,text", [
+    ({"others_out": "somebody "}, "others", "a RoleBinding names the Role pa-demo-active already: somebody"),
+    ({"others_rc": 1}, "others", ""), ({"job_rc": 1}, "job", ""), ({"clock_rc": 1}, "clock", ""),
+    ({"clock_out": f"{UID}  3600"}, "clock", "the time of the Job does not run"),
+    ({"clock_out": f"{UID} NOW "}, "clock", "the time of the Job does not run"),
+    ({"clock_out": f"{UID[::-1]} NOW 3600"}, "clock", "or it is another Job"),
+    ({"seconds": 604800}, "clock", "s after 20"), ({"seconds": 60}, "clock", "the Job ends -3"),
+    ({"job_out": ""}, "clock", "or it is another Job"),
+    ({"permission_rc": 1}, "permission", ""),
+])
+def test_no_step_is_made_when_the_one_before_it_has_not_succeeded(grant, answers, last, text):
+    rc, calls, said = grant(**answers)
+    assert rc != 0 and calls[-1] == last and text in said and "the permission is there. It ends" not in said
+    assert "the permission may be there. To take it away: kubectl --kubeconfig /dev/null --context c -n demo delete rolebinding,job " + NAME in said

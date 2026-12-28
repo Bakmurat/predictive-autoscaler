@@ -207,6 +207,8 @@ def test_a_new_version_changes_both_images_in_one_upgrade_and_goes_back(both):
      "the forecaster image does not change from one digest to another"),
     (lambda w: w.to_docs.pop(-2), "removes Deployment/"),
     (lambda w: operator(w.to_docs).update(args=["--x"]), "the operator Deployment differs in more than its image"),
+    (lambda w: (forecaster(w.from_docs).update(tty=1), forecaster(w.to_docs).update(tty=True)), "the forecaster Deployment differs in more than its image"),
+    (lambda w: (operator(w.from_docs).update(tty=1), operator(w.to_docs).update(tty=True)), "the operator Deployment differs in more than its image"),
     (lambda w: w.to_docs[1]["rules"][0]["verbs"].append("patch"), "Role/"),
     (lambda w: w.to_docs[2]["data"].update(a="2"), "ConfigMap/"),
     (lambda w: w.live("forecaster")["spec"].update(replicas=3), "the live forecaster differs"),
@@ -254,13 +256,17 @@ def test_a_new_chart_is_planned_when_every_difference_is_declared_word_for_word_
     first = declare(w)
     full, ns = f"{w.release}-predictive-autoscaler", w.control_ns
     fc, op, ctr = f"Deployment/{ns}/{full}-forecaster", f"Deployment/{ns}/{full}-operator", "/spec/template/spec/containers"
+    names = [e["name"] for e in operator(w.from_docs)["env"]]
     assert first["difference"]["found"] == [
-        ["ClusterRole//x-trainer", "", "the object", "(absent)"], [f"ServiceAccount/{ns}/x-trainer", "", "the object", "(absent)"],
-        [fc, f"{ctr}[forecaster]/command", ["python", "-m", "api.serve"], "(absent)"],
-        [fc, f"{ctr}[forecaster]/startupProbe/failureThreshold", 30, 360],
-        [op, f"{ctr}[operator]/env[OPERATOR_WORKERS]", "(absent)", {"name": "OPERATOR_WORKERS", "value": "8"}],
-        [f"NetworkPolicy/{ns}/x", "/spec/podSelector/matchExpressions", *([{"key": "c", "operator": "In", "values": v}] for v in (["operator", "trainer"], ["operator"]))]]
-    assert len(first["problems"]) == 6 and all(p.startswith("not declared: ") for p in first["problems"])
+        {"object": "ClusterRole//x-trainer", "path": "", "installed": "the object"},
+        {"object": f"ServiceAccount/{ns}/x-trainer", "path": "", "installed": "the object"},
+        {"object": fc, "path": f"{ctr}[forecaster]/command", "installed": ["python", "-m", "api.serve"]},
+        {"object": fc, "path": f"{ctr}[forecaster]/startupProbe/failureThreshold", "installed": 30, "new": 360},
+        {"object": op, "path": f"{ctr}[operator]/env[OPERATOR_WORKERS]", "new": {"name": "OPERATOR_WORKERS", "value": "8"}},
+        {"object": op, "path": f"{ctr}[operator]/env[order]", "installed": names, "new": [names[0], "OPERATOR_WORKERS", *names[1:]]},
+        {"object": f"NetworkPolicy/{ns}/x", "path": "/spec/podSelector/matchExpressions",
+         **{k: [{"key": "c", "operator": "In", "values": v}] for k, v in (("installed", ["operator", "trainer"]), ("new", ["operator"]))}}]
+    assert len(first["problems"]) == 7 and all(p.startswith("not declared: ") for p in first["problems"])
     before = {x: copy.deepcopy(w.live(x)["spec"]) for x in ("operator", "forecaster")}
     plan, _saved = w.plan()
     d = plan["difference"]
@@ -278,10 +284,15 @@ def test_a_new_chart_is_planned_when_every_difference_is_declared_word_for_word_
     (lambda w: operator(w.to_docs)["env"][1].update(value="9"), "not declared: Deployment/"),
     (lambda w: operator(w.to_docs)["env"].append(dict(CENTRAL)), "env[CENTRAL_FORECAST_USE]"),
     (lambda w: operator(w.to_docs)["env"].reverse(), "env[order]"),
+    (lambda w: operator(w.to_docs)["env"].insert(0, operator(w.to_docs)["env"].pop(1)), "env[order]"),       # the new entry, moved to the front
+    (lambda w: operator(w.to_docs)["env"].append({"name": "X", "value": "(absent)"}), "env[X]"),
     (lambda w: forecaster(w.to_docs).update(tty=True), "not declared: Deployment/"),
+    (lambda w: (forecaster(w.from_docs).update(tty=1), forecaster(w.to_docs).update(tty=True)), "/tty"),
     (lambda w: w.to_docs[-2]["spec"].update(replicas=2), "/spec/replicas"),
     (lambda w: w.to_docs[2]["rules"][0]["verbs"].append("patch"), "not declared: Role/"),
-    (lambda w: w.to_docs[3]["data"].update(a="2"), "not declared: ConfigMap/"),
+    (lambda w: (w.from_docs[4]["metadata"].update(x=1), w.to_docs[2]["metadata"].update(x=True)), "/metadata/x"),    # nothing else of this object differs
+    (lambda w: w.to_docs[3]["data"].update(a="2"), "/data/a in something that is not shown"),
+    (lambda w: w.to_docs[3]["data"].update(b="(absent)"), "/data/b in something that is not shown"),
     (lambda w: w.to_docs.pop(3), "not declared: ConfigMap/"),
     (lambda w: w.to_docs.insert(0, {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": {"name": "new", "namespace": "x"}}),
      "the new rendering adds ServiceAccount/x/new"),
@@ -303,8 +314,14 @@ def test_a_secret_is_never_declared_and_a_replica_write_stays_refused(new_chart)
     w, secret = new_chart, {"apiVersion": "v1", "kind": "Secret", "metadata": {"name": "s", "namespace": new_chart_ns(new_chart)}, "type": "Opaque"}
     w.from_docs.insert(0, {**secret, "data": {"k": "b2xk"}}), w.to_docs.insert(0, {**secret, "data": {"k": "bmV3"}})
     plan = declare(w)
-    assert not [x for x in plan["difference"]["found"] if x[0].startswith("Secret/")] and "b2xk" not in json.dumps(plan)
+    assert not [x for x in plan["difference"]["found"] if x["object"].startswith("Secret/")] and "b2xk" not in json.dumps(plan)
     refused(w, "a Secret is never declared")
+    gone = w.to_docs.pop(0)                                 # and one that goes: neither shown as something to declare, nor accepted when declared
+    plan = declare(w)
+    assert not [x for x in plan["difference"]["found"] if x["object"].startswith("Secret/")]
+    w.edit(declared=[*plan["difference"]["found"], {"object": f"Secret/{w.control_ns}/s", "path": "", "installed": "the object"}])
+    refused(w, f"the new rendering removes Secret/{w.control_ns}/s, and a Secret is never declared")
+    w.to_docs.insert(0, gone)
     w.from_docs.pop(0), w.to_docs.pop(0)
     w.to_docs[2]["rules"].append({"apiGroups": ["apps"], "resources": ["deployments/scale"], "verbs": ["update"]})
     declare(w)
@@ -313,6 +330,39 @@ def test_a_secret_is_never_declared_and_a_replica_write_stays_refused(new_chart)
 
 def new_chart_ns(w):
     return w.control_ns
+
+
+@pytest.mark.parametrize("change,path", [
+    (lambda w: operator(w.to_docs)["env"].append({"name": "API_TOKEN", "value": "MARKER-1"}), "env[API_TOKEN]"),
+    (lambda w: [operator(d)["env"].append({"name": "API_TOKEN", "value": v}) for d, v in ((w.from_docs, "MARKER-1"), (w.to_docs, "MARKER-2"))], "env[API_TOKEN]/value"),
+    (lambda w: operator(w.to_docs).update(args=["--password", "MARKER-1"]), "/args"),
+    (lambda w: w.to_docs[3]["data"].update(a="MARKER-1"), "/data/a"),
+    (lambda w: w.to_docs[3]["metadata"].update(annotations={"x/client-secret": "MARKER-1"}), "/metadata/annotations"),
+    (lambda w: w.to_docs[-1]["spec"]["template"]["spec"]["containers"].append({"name": "more", "env": [{"name": "PASSWORD", "value": "MARKER-1"}]}),
+     "containers[more]"),
+])
+def test_what_the_sanitizer_does_not_show_is_in_no_plan_and_cannot_be_declared(new_chart, change, path):
+    """Not in a plan that is refused, either: it is written before anybody reads it."""
+    w = new_chart
+    change(w)
+    w.live("operator")["spec"] = served(w.from_docs[-1]["spec"])
+    plan = declare(w)
+    saved = [p.read_text() for p in w.tmp.rglob("*plan-upgrade*.json")]
+    assert saved and "MARKER" not in json.dumps(plan) + "".join(saved)
+    assert not [x for x in plan["difference"]["found"] if x["path"].endswith(path)]
+    refused(w, f"{path} in something that is not shown, and that is never declared")
+
+
+def test_two_places_with_one_name_are_refused(new_chart):
+    """The path is a text: a key with a slash in it can look like two keys."""
+    w = new_chart
+    w.from_docs[2]["spec"].update({"a/b": 1, "a": {"b": 1}})
+    w.to_docs[0]["spec"].update({"a/b": 2, "a": {"b": 2}})
+    plan = declare(w)
+    found = [x for x in plan["difference"]["found"] if x["path"] == "/spec/a/b"]
+    assert len(found) == 2 and found[0] == found[1]
+    w.edit(declared=[x for x in plan["difference"]["found"] if x["path"] != "/spec/a/b"] + found[:1])
+    refused(w, "two places that differ have the same path")
 
 
 def test_the_trainers_identity_is_proven_for_as_long_as_it_exists(new_chart, monkeypatch):
@@ -333,7 +383,9 @@ def test_the_trainers_identity_is_proven_for_as_long_as_it_exists(new_chart, mon
 
 @pytest.mark.parametrize("section,text", [
     ({"declared": None}, "declared belongs to the change set version"), ({"declared": {}}, "declared belongs to the change set version"),
-    ({"declared": [["a", "b", 1]]}, "declared belongs to the change set version"), ({"change": "operator"}, "declared belongs to the change set version"),
+    ({"declared": [["a", "b", 1, 2]]}, "declared belongs to the change set version"), ({"declared": [{"object": "a", "path": "b"}]}, "declared belongs to the change set version"),
+    ({"declared": [{"object": "a", "path": "b", "new": 1, "why": 2}]}, "declared belongs to the change set version"), ({"declared": [{"path": "b", "new": 1}]}, "declared belongs to the change set version"),
+    ({"change": "operator"}, "declared belongs to the change set version"),
     ({"central_forecast": True}, "true only with the operator change"), ({"forecaster_image": True}, "true only with the operator change"),
     ({"write_allowlist": {"namespace": "demo", "name": N, "uid": "11111111-1111-1111-1111-111111111111"}}, "belongs to the change set operator"),
 ])
@@ -351,13 +403,15 @@ def test_a_place_that_is_declared_twice_is_refused(new_chart):
 
 
 @pytest.mark.parametrize("a,b,places", [
-    ({"a": 1}, {"a": True}, [["/a", 1, True]]), ({"a": None}, {}, [["/a", None, "(absent)"]]), ({"a": []}, {"a": [1]}, [["/a", [], [1]]]),
+    ({"a": 1}, {"a": True}, [["/a", 1, True]]), ({"a": None}, {}, [["/a", None, R.ABSENT]]), ({"a": []}, {"a": [1]}, [["/a", [], [1]]]),
+    ({}, {"a": "(absent)"}, [["/a", R.ABSENT, "(absent)"]]), ({"a": 1}, {"a": 1.0}, [["/a", 1, 1.0]]),
+    ({"a": [{"name": "x"}]}, {"a": [{"name": "x"}, {"name": "y"}]}, [["/a[y]", R.ABSENT, {"name": "y"}], ["/a[order]", ["x"], ["x", "y"]]]),
     ({"a": [{"name": "x", "v": 1}, {"name": "y"}]}, {"a": [{"name": "y"}, {"name": "x", "v": 2}]}, [["/a[x]/v", 1, 2], ["/a[order]", ["x", "y"], ["y", "x"]]]),
     ({"a": [{"name": "x"}, {"name": "x"}]}, {"a": [{"name": "x"}]}, [["/a", [{"name": "x"}, {"name": "x"}], [{"name": "x"}]]]),
     ({"a": {"b": {"c": 1}}}, {"a": {"b": {"c": 1}}}, []),
 ])
 def test_every_place_in_which_two_documents_differ_is_found(a, b, places):
-    assert list(R._places(a, b)) == places
+    assert list(R._places(a, b)) == places and not isinstance(R.ABSENT, (str, int, list, dict, type(None)))
 
 
 def test_the_central_forecast_entry_must_be_declared_and_then_be_there_exactly(w):

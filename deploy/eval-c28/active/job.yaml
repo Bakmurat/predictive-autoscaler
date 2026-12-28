@@ -11,7 +11,7 @@ metadata:
   namespace: demo
   labels: {app.kubernetes.io/name: pa-demo-active}
   annotations:
-    until: "@@UNTIL@@"             # what was wanted; the end is the Job's start and its deadline (look.py compares the two)
+    until: "@@UNTIL@@"             # what was wanted, for whoever reads this; the end is the Job's start plus its deadline
     what: "While this Job exists, the predictive autoscaler under evaluation may scale the Deployment c28-demo-pa-n. To take the permission away: kubectl -n demo delete rolebinding,job pa-demo-active"
 spec:
   parallelism: 0
