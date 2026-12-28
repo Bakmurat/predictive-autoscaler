@@ -117,11 +117,14 @@ def test_a_receipt_does_not_wait_for_ever_for_another_process(tmp_path, monkeypa
     C.append_receipt(rec, "legacy", "one", {})
     monkeypatch.setattr(C, "TURN_S", 0.3)
     folder = os.open(os.path.dirname(C.receipts_path(rec, "legacy")), os.O_RDONLY)
+    late = threading.Timer(5, fcntl.flock, (folder, fcntl.LOCK_UN))      # a receipt that waits for ever fails here, and does not hang
     try:
         fcntl.flock(folder, fcntl.LOCK_EX)
+        late.start()
         with pytest.raises(C.StagingError, match="another process has been writing a receipt beside .*legacy.jsonl for 0.3 s"):
             C.append_receipt(rec, "legacy", "two", {})
     finally:
+        late.cancel()
         os.close(folder)
     C.append_receipt(rec, "legacy", "three", {})
     assert [r["event"] for r in C.read_receipts(C.receipts_path(rec, "legacy"))] == ["one", "three"]

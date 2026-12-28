@@ -603,6 +603,11 @@ def test_a_rollback_after_an_applied_upgrade_is_a_new_revision_bound_by_our_own_
     assert len(w.helm.mutating()) == 2 and MARKER.encode() not in w.everything_written()
     up, _ = w.plan()                                       # revision 3 is not the record's installed revision
     assert any("the newest revision is 3" in p for p in up["problems"])
+    # A second rollback is refused because of the revision. The live objects are the older version's now, and nobody is told
+    # to put them back to the one that was just taken away.
+    problems = w.plan(R.plan_rollback, "plan-rollback")[0]["problems"]
+    assert "the newest revision is 3, not the upgrade's revision 2" in problems and R.BY_HAND not in problems, problems
+    assert any("the live forecaster differs" in p for p in problems), problems
 
 
 def test_a_stopped_load_keeps_nobody_from_changing_or_taking_back_the_release(w, monkeypatch):
@@ -2318,6 +2323,20 @@ def test_no_helper_begins_while_a_command_is_at_work(rec, period, way, command):
     assert p.code == 0 and refused == [True], p.said
     go()                                                     # the command has ended: the same reviewed plan goes through
     assert left(w) != before and not w.lock()
+
+
+def test_recover_looks_at_the_cluster_under_the_lock_of_the_host(rec, monkeypatch):
+    """What it had seen before it had the lock may be another helper's work in the meantime."""
+    saved, real, alone = ready_for(rec, "recover"), X.recover_plan, []
+
+    def plan(record, kube):
+        with pytest.raises(X.StagingError, match="another helper is at work on this host"), X.alone(record):
+            pass
+        alone.append(True)
+        return real(record, kube)
+    monkeypatch.setattr(X, "recover_plan", plan)
+    X.recover(rec.ctx().record, rec.ctx().kube, X.load_plan(saved["plan"]), saved["plan_digest"])
+    assert alone == [True] and not rec.lock()
 
 
 def test_a_crashed_helper_holds_up_what_gives_and_not_the_way_back(rec, period):

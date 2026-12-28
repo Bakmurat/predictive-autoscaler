@@ -639,7 +639,10 @@ def test_arm_typed_again_keeps_the_deadline_of_the_watchdog_that_is_there(w):
     assert p.code == 0 and first[21:] == next(x for x in p.said if "ARMED" in x)[21:] and w.next()[0] == "grant"
     w.sleep(86400)
     for command in ("arm", "grant"):
+        asked = []
+        once(w, "kubectl", "auth", lambda _p, asked=asked: asked.append(True), command=command)
         refused(w, command, TOO_LATE)
+        assert asked == []                                     # at once, and not after the proof
     command, p = w.next()
     assert command == "back" and f"TOO LATE    {TOO_LATE}" in said(p)
     assert w.run("back").code == 0 and w.shadow() == [] and "TOO LATE" not in said(w.next()[1])
@@ -1492,6 +1495,7 @@ def test_activate_refuses_when_the_deadline_covers_seven_whole_days_no_more(w):
     w.there("arm", "watch", "grant")
     w.sleep(23 * 3600)
     refused(w, "activate", "no longer covers seven whole UTC days")
+    refused(w, "grant", TOO_LATE)                              # it is given already, and `grant` does not say GRANTED again
 
 
 def test_activate_is_one_patch_of_one_field(w):
@@ -1946,6 +1950,17 @@ def test_a_clock_of_this_host_that_was_set_back_does_not_end_the_period(w, back)
     assert not unit.gone and w.armed and w.binding is not None
 
 
+@pytest.mark.parametrize("command", ["grant", "activate"])
+def test_a_heartbeat_from_the_future_is_none(w, command):
+    """`watch` is gone, and somebody has set this host's clock back: its last heartbeat looks new until the clock has caught up."""
+    w.restarts = False
+    unit = w.there("arm", "watch", *["grant"] * (command == "activate"))
+    w.sleep(40)
+    w.kill(unit)
+    w.clock = -600
+    refused(w, command, "nobody renews the heartbeat")
+
+
 @pytest.mark.parametrize("lost", [0.0, 0.03, 0.05])
 def test_a_dead_watchdog_is_noticed_within_minutes_on_a_way_that_loses_requests(w, lost):
     """Its pod is there and ready, and its process does nothing."""
@@ -1986,8 +2001,10 @@ def test_a_watch_that_goes_on_leaves_a_new_period_alone(w):
     w.trigger["spec"].update(holderIdentity="triggered:deadline")
     w.sleep(400)
     assert not unit.gone and not at_rest(w) and "the target is not at rest yet" in said(unit)
+    w.fault = lambda p, *_a: 500 if p.command == "watch" else None           # it has no way to the cluster, or it would end now
     assert w.run("back").code == 0 and w.run("arm").code == 0                # with a unit that nobody restarted
     pa_changed(w, N, mode="Active")
+    assert not unit.gone
     w.fault = lambda *_a: None
     w.sleep(100)
     assert unit.code == 3 and w.pa["spec"]["mode"] == "Active"               # whatever it is: it belongs to the new period

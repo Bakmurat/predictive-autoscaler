@@ -1250,11 +1250,12 @@ def _rollback(c: Ctx) -> Tuple[Dict, Optional[Callable[[List[str]], Dict]]]:
 
     def read(why: List[str]) -> Dict:
         out, found = live_release(c, to_r["raw"])
-        if found and not open_:                            # else partially applied: recorded, not required to match
-            why += [*found, BY_HAND]
+        why += [] if open_ else found                      # partially applied: recorded, not required to match
         hist = out["history"] = history(c)
         if hist[-1]["revision"] != dest + 1 or _gap(hist):
             why.append(f"the newest revision is {hist[-1]['revision']}, not the upgrade's revision {dest + 1}")
+        elif found and not open_:                          # not beside a later revision: there is nothing to put back then
+            why.append(BY_HAND)
         st = storage(c, dest + 1)
         if not st["helm_object"] or st["operation"] != op:
             why.append("the newest revision's storage Secret does not carry this record's operation identifier")
