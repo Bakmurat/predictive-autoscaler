@@ -1,0 +1,22 @@
+# The permission of the Active period: the operator may change the replica count of ONE Deployment, and nothing else.
+# Both objects belong to the Job of job.yaml and go when it goes. With the UID of a Job that is gone they are deleted at once.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: pa-demo-active
+  namespace: demo
+  labels: {app.kubernetes.io/name: pa-demo-active}
+  ownerReferences: [{apiVersion: batch/v1, kind: Job, name: pa-demo-active, uid: @@UID@@, blockOwnerDeletion: true}]
+rules:
+- {apiGroups: [apps], resources: [deployments/scale], resourceNames: [c28-demo-pa-n], verbs: [update]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: pa-demo-active
+  namespace: demo
+  labels: {app.kubernetes.io/name: pa-demo-active}
+  ownerReferences: [{apiVersion: batch/v1, kind: Job, name: pa-demo-active, uid: @@UID@@, blockOwnerDeletion: true}]
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pa-demo-active}
+subjects:
+- {kind: ServiceAccount, name: pa-eval-predictive-autoscaler-operator, namespace: pa-eval-system}

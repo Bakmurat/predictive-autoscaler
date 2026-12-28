@@ -20,8 +20,7 @@ legacy_allowlist names the legacy API group. This module only adds what part 2 n
   * writer_inventory: every replica writer of the fixture targets, as FULL identities (kind, namespace, name, UID),
     across HPA, KEDA (an HPA collapses into its ScaledObject only when the live ScaledObject's UID matches) and BOTH
     PredictiveAutoscaler API groups, with optional APIs skipped only when discovery shows them absent.
-  * Durable intents on common_records' protocol: mutating() holds the host lock, which active.py takes as well
-    (alone), and under it the ONE shared lock of the evaluation scope (exclusive_lock(rec, "evaluation") in the record's
+  * Durable intents on common_records' protocol: mutating() holds the host lock (alone), and under it the ONE shared lock of the evaluation scope (exclusive_lock(rec, "evaluation") in the record's
     lock_dir) for all of PART2_HELPERS; every
     create, replace and delete goes through mutation_step (intent-<n> with the validated pre-state BEFORE the call, step-<n>
     after); an unknown outcome keeps the lock; recover() takes the host lock and recovery_guard (owner proven terminated), writes
@@ -92,7 +91,6 @@ KIND_KEY = {
     "ServiceAccount": "serviceaccounts", "Role": "roles", "RoleBinding": "rolebindings",
     "EndpointSlice": "endpointslices",
     "CustomResourceDefinition": "customresourcedefinitions",
-    "Lease": "leases",                 # the Active period's watchdog: its heartbeat and trigger (active.py)
 }
 if C.KINDS["pa-legacy"][0] != f"/apis/{legacy_allowlist.LEGACY_GROUP}/v1alpha1":     # pragma: no cover
     raise ImportError("common_records and legacy_allowlist disagree on the legacy API group")
@@ -205,8 +203,7 @@ def lock_file(record: "Record") -> str:
 
 
 class alone:
-    """The host lock: the one exclusion of this host for the record's cluster, which active.py's arm, grant, activate and
-    back take as well (common_records.host_lock). A helper holds it from before it creates or judges anything until its
+    """The host lock: the one exclusion of this host for the record's cluster (common_records.host_lock). A helper holds it from before it creates or judges anything until its
     outcome is known and its lock file is dealt with; only who stops a load goes past it (mutating). The second of two is
     refused, and has done nothing. Of all that a helper starts only Helm gets a share in it (release.py, record.host_fd): the
     lock is taken for as long as one of the two lives. After a crash it is free as soon as Helm has ended too, and the lock FILE
@@ -218,9 +215,8 @@ class alone:
     def __enter__(self):
         fd = C.host_lock(self.record.cluster_uid)
         if fd is None:
-            raise StagingError("nothing was done: another helper is at work on this host, or an arm, grant, activate or back "
-                               "of active.py, or what outlived one of these: a Helm (let it finish) or a kubectl (a minute "
-                               f"or so): `ss -xap | grep {self.record.cluster_uid}` shows its PID")
+            raise StagingError("nothing was done: another helper is at work on this host, or a Helm that outlived one (let it "
+                               f"finish): `ss -xap | grep {self.record.cluster_uid}` shows its PID")
         self.record.host_fd = fd
         return self
 
@@ -690,8 +686,8 @@ class mutating:
     def __init__(self, record: "Record", kube: Kube, helper: str, context: Optional[Dict] = None):
         self.record, self.kube, self.helper, self.context = record, kube, helper, context
         self.lock = C.exclusive_lock(record.doc, LOCK_SCOPE, holder=helper)
-        # Who stops a load goes past the host lock: `active.py back` can hold it for half an hour, and a watcher whose stop is
-        # refused gives up. Beside such a command a stop does no harm, and beside Helm the lock file refuses it.
+        # Who stops a load goes past the host lock: a helper can hold it for minutes, and a watcher whose stop is refused gives
+        # up. The lock file refuses it beside Helm.
         stops = "stop" in ((context or {}).get("phase"), (context or {}).get("step"))
         self.alone = contextlib.nullcontext() if stops else alone(record)
 

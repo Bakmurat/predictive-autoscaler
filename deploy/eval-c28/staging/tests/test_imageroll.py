@@ -533,7 +533,7 @@ def test_a_lost_patch_that_did_not_commit_is_fenced_by_the_void_write(w):
 
 
 def test_the_void_write_holds_the_host_lock(w):
-    """It writes the target's Deployment under a dead helper's lock file, which `active.py back` goes past."""
+    """It writes the target's Deployment under a dead helper's lock file."""
     w.open()
     _sent, real = lose(w, commit=False)
     PF.crash_owner(w.ctx().record)

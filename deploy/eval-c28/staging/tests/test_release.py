@@ -10,22 +10,17 @@ import json
 import os
 import re
 import shutil
-import threading
 import time
 from pathlib import Path
 
 import pytest
 import yaml
 
-import active as A
-import active_world as AW
 import common_records as C
 import execlib as X
 import part2_fixtures as PF
 import procgroup as P
 import release as R
-import transition_objects as T
-from test_active import once
 from test_imageroll import PASS, W, served
 from test_prepare_demo import build_world, demo_params, gen_pod
 
@@ -706,9 +701,16 @@ def foreign_revision(w):
         w.helm.revisions.append(w.helm.rev(len(w.helm.revisions) + 1, "deployed", "Upgrade complete"))
 
 
-def period_elsewhere(w):
-    w.api.put({"kind": "Lease", "metadata": {"name": f"{T.PREFIX}-trigger-act1", "namespace": w.control_ns,
-                                             "labels": {T.ROLE_LABEL: T.WATCHDOG}}})
+def permission(w):
+    """The RoleBinding of an Active period."""
+    return {"apiVersion": "rbac.authorization.k8s.io/v1", "kind": "RoleBinding",
+            "metadata": {"name": R.PERMISSION, "namespace": w.ns, "uid": PF.S_UID},
+            "roleRef": {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": R.PERMISSION},
+            "subjects": [{"kind": "ServiceAccount", "name": "op", "namespace": w.control_ns}]}
+
+
+def period_begins(w):
+    w.api.put(permission(w))
 
 
 def goes_active(w):
@@ -760,7 +762,7 @@ MEANWHILE = {
     "somebody else runs Helm": (foreign_revision, "the newest revision is [23]", WAYS),
     "the forecaster is edited": (by_hand, f"(the live forecaster differs from the rendering|forecaster: {BOUND})", WAYS),
     "its certificate is replaced": (lambda w: w.helm.tls.update(uid="tls-uid-2"), f"tls: {BOUND}", WAYS[:1]),
-    "a period is opened on another host": (period_elsewhere, "an Active period is open", WAYS),
+    "an Active period begins": (period_begins, "an Active period is open", WAYS),
     "the lock file is deleted": (lambda w: os.unlink(PF.lock_file(w.ctx().record)), f"the lock file {OTHER}", WAYS),
     "the kubeconfig is written anew": (lambda w: own_kubeconfig(w).write_text("another cluster"), f"the kubeconfig {OTHER}", WAYS),
     # The rest only an upgrade has to wait for. What Helm does not read for a rollback, or what no version of the release
@@ -962,7 +964,7 @@ def test_the_lock_file_of_another_helper_stays(rec, monkeypatch, way):
     assert bool(w.lock()) == (way == "guarded rollback")     # the stop leaves it there while the upgrade is not settled
 
 
-@pytest.mark.parametrize("way, nth", [*(("upgrade", n) for n in (3, 12, 30)), *((way, n) for way in WAYS[1:] for n in (1, 3))])
+@pytest.mark.parametrize("way, nth", [*(("upgrade", n) for n in (3, 12, 30)), *((way, n) for way in WAYS[1:] for n in (1, 2))])
 def test_an_answer_that_is_missing_once_does_not_cost_the_whole_proof_again(rec, monkeypatch, way, nth):
     w, asked, waited = rec, [], []
     saved, real = ready_for(w, way), w.api.get
@@ -1079,7 +1081,7 @@ def test_a_helper_that_dies_in_its_last_look_has_executed_nothing(rec, monkeypat
 
 @pytest.mark.parametrize("way", WAYS)
 def test_helm_is_given_the_lock_of_the_host_and_no_other_command_is(rec, way):
-    """It lives on when its helper is killed, and nobody may begin beside it (with real processes: test_active.py)."""
+    """It lives on when its helper is killed, and nobody may begin beside it."""
     w, seen = rec, []
     saved, before = ready_for(w, way), len(w.helm.calls)
     name = f"@c28-evaluation-{w.ctx().record.cluster_uid}"
@@ -2142,37 +2144,7 @@ def test_there_is_nothing_to_dispose_of_without_an_open_intent(rec):
     assert any("there is nothing to dispose of" in p for p in plan["problems"])
 
 
-# --- one host: Helm and an Active period exclude each other -------------------------------------------------------------
-
-@pytest.fixture
-def period(rec, tmp_path, monkeypatch):
-    """active.py on the same host, for the same cluster: its record names this release's record. With the REAL lock of the
-    host instead of active_world's."""
-    record = rec.ctx().record
-    with open(record.path, "rb") as fh:
-        pin = {"path": record.path, "sha256": hashlib.sha256(fh.read()).hexdigest()}
-    yield from period_with(pin, record, tmp_path, monkeypatch)
-
-
-@pytest.fixture
-def period_apart(rec, tmp_path, monkeypatch):
-    """The same, but somebody reviewed a record of the same run and cluster that names another folder for the lock file."""
-    record = rec.ctx().record
-    data = json.dumps(dict(record.doc, lock_dir=str(tmp_path / "apart"))).encode()
-    (tmp_path / "apart.json").write_bytes(data)
-    pin = {"path": str(tmp_path / "apart.json"), "sha256": hashlib.sha256(data).hexdigest()}
-    yield from period_with(pin, record, tmp_path, monkeypatch)
-
-
-def period_with(pin, record, tmp_path, monkeypatch):
-    monkeypatch.setattr(AW.Process, "_host_lock", lambda p: A.Active.host_lock(p.active))
-    monkeypatch.setattr(AW.Process, "_release", lambda _p, fd: os.close(fd))
-    path, doc = AW.record(str(tmp_path / "period"), evaluation_record=pin, run_id=record.doc["run_id"])
-    world = AW.World(path, doc)
-    world.quick, world.late = True, 0
-    yield world
-    world.close()
-
+# --- one host: one helper at a time ------------------------------------------------------------------------------------
 
 def left(w):
     """What a helper that was refused may not have changed: the journals, Helm's calls and the lock directory."""
@@ -2190,42 +2162,6 @@ def saved_plan(w, way):
 def applied(w, way, saved):
     fn = {"upgrade": R.apply_upgrade, "rollback": R.apply_rollback, "dispose": R.dispose}[way]
     return fn(w.ctx(), X.load_plan(saved["plan"]), saved["plan_digest"])["data"]
-
-
-@pytest.mark.parametrize("way", ["upgrade", "rollback"])
-def test_helm_and_arm_are_never_both_let_through(rec, period, way):
-    """`arm` had looked, then a helper took its lock file and looked as well, and both went on: `arm` succeeded while the
-    evaluation lock existed, and Helm said `applied` although the trigger had appeared during the helper's last check."""
-    w = rec
-    w.upgrade() if way == "rollback" else None
-    saved, before, outcome = saved_plan(w, way), left(w), []
-    last_check, armed = threading.Event(), threading.Event()
-
-    def permission_check(_n):
-        last_check.set()
-        assert armed.wait(60)
-        if period.trigger:
-            w.api.put(AW.clone(period.trigger))
-        return PASS
-
-    def helper():
-        try:
-            outcome.append(applied(w, way, saved)["result"])
-        except X.StagingError as e:
-            outcome.append(str(e))
-    thread = threading.Thread(target=helper)
-
-    def typed(_p):                                         # after the checks of `arm`, before its first write
-        w.perm = permission_check
-        thread.start()
-        while thread.is_alive() and not last_check.is_set():
-            time.sleep(0.01)
-    once(period, "kubectl", "auth", typed)
-    arm = period.run("arm")
-    armed.set()
-    thread.join(60)
-    assert (arm.code, period.armed) == (0, True) and outcome != ["applied"], (arm.said, outcome)
-    assert "arm, grant, activate or back" in outcome[0] and left(w) == before          # refused before anything was made
 
 
 def before_its_lock(_w, typed, monkeypatch):
@@ -2249,35 +2185,19 @@ POINTS = {
 
 @pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("point", POINTS)
-def test_no_command_begins_while_a_helper_is_on_its_way_to_helm_and_back(rec, period, monkeypatch, point, way):
-    """From before its lock file until after it. `stop` and `watch` are for everybody at any time."""
-    nothing_begins(rec, period, monkeypatch, point, way)
+def test_the_lock_of_the_host_is_held_from_before_the_lock_file_until_after_it(rec, monkeypatch, point, way):
+    w, seen = rec, []
+    saved, cluster = ready_for(w, way), w.ctx().record.cluster_uid
 
-
-@pytest.mark.parametrize("way", WAYS)
-@pytest.mark.parametrize("point", ["in its last check", "while Helm runs"])
-def test_nor_when_the_two_records_name_different_folders(rec, period_apart, monkeypatch, point, way):
-    """`arm` succeeded while Helm ran: the two had locked different folders. The lock is named after the cluster now."""
-    nothing_begins(rec, period_apart, monkeypatch, point, way)
-
-
-def nothing_begins(rec, period, monkeypatch, point, way):
-    w, seen = rec, {}
-    saved = ready_for(w, way)
-
-    def typed():
-        if not seen:
-            seen["now"], t = None, period.t
-            seen.update({c: period.run(c) for c in ("arm", "grant", "activate", "back")})
-            seen["now"] = period.t - t                       # a refused command has asked the cluster nothing
-            seen.update({c: period.run(c) for c in ("watch", "stop")})
-    POINTS[point](w, typed, monkeypatch)
+    def somebody():
+        fd = C.host_lock(cluster)
+        seen.append(fd is None)
+        if fd is not None:
+            os.close(fd)
+    POINTS[point](w, somebody, monkeypatch)
     assert applied(w, way.split()[-1], saved)["result"] == "applied" and not w.lock()
-    assert seen.pop("now") == 0 and {c: p.code for c, p in seen.items()} == {
-        "arm": 1, "grant": 1, "activate": 1, "back": 1, "watch": 0, "stop": 0}, {c: p.said for c, p in seen.items()}
-    assert all("REFUSED, nothing was changed" in seen[c].said[-1] and "or a helper of the evaluation lock" in seen[c].said[-1]
-               for c in ("arm", "grant", "activate", "back")) and period.requests == []
-    assert period.run("arm").code == 0                       # and now it is free
+    assert seen and all(seen)
+    os.close(C.host_lock(cluster))                           # and now it is free
 
 
 def ready_for(w, way):
@@ -2297,14 +2217,9 @@ def ready_for(w, way):
         saved_plan(w, way.split()[-1])
 
 
-@pytest.mark.parametrize("way, command", [
-    ("upgrade", "arm"), ("upgrade", "grant"), ("upgrade", "activate"), ("upgrade", "back"), ("rollback", "arm"),
-    ("rollback", "back"), ("guarded rollback", "back"), ("dispose", "back"), ("recover", "back")])
-def test_no_helper_begins_while_a_command_is_at_work(rec, period, way, command):
-    """Beside a lock file that a crash has left only `back` can be at work: the others refuse that file."""
-    w, steps, refused = rec, ("arm", "watch", "grant", "activate"), []
-    if command in steps[1:]:
-        period.there(*steps[:steps.index(command)])
+@pytest.mark.parametrize("way", ["upgrade", "rollback", "guarded rollback", "dispose", "recover"])
+def test_no_helper_begins_while_somebody_holds_the_lock_of_the_host(rec, way):
+    w = rec
     saved = ready_for(w, way)
     before = left(w)
 
@@ -2312,16 +2227,12 @@ def test_no_helper_begins_while_a_command_is_at_work(rec, period, way, command):
         if way == "recover":
             return X.recover(w.ctx().record, w.ctx().kube, X.load_plan(saved["plan"]), saved["plan_digest"])
         return applied(w, way.split()[-1], saved)
-
-    def typed(_p):
-        with pytest.raises(X.StagingError, match="nothing was done: another helper is at work on this host, or an arm, grant, "
-                                                 "activate or back"):
-            go()
-        refused.append(left(w) == before)
-    once(period, "kubectl", "auth", typed, command=command)
-    p = period.run(command)
-    assert p.code == 0 and refused == [True], p.said
-    go()                                                     # the command has ended: the same reviewed plan goes through
+    fd = C.host_lock(w.ctx().record.cluster_uid)
+    with pytest.raises(X.StagingError, match="nothing was done: another helper is at work on this host"):
+        go()
+    assert left(w) == before
+    os.close(fd)
+    go()                                                     # the same reviewed plan goes through
     assert left(w) != before and not w.lock()
 
 
@@ -2339,30 +2250,13 @@ def test_recover_looks_at_the_cluster_under_the_lock_of_the_host(rec, monkeypatc
     assert alone == [True] and not rec.lock()
 
 
-def test_a_crashed_helper_holds_up_what_gives_and_not_the_way_back(rec, period):
-    """The lock of the host ended with it, its lock file is there."""
-    period.there("arm", "watch", "grant")
-    die_after(rec)
-    for command in ("arm", "grant", "activate"):
-        p = period.run(command)
-        assert p.code == 1 and "the evaluation lock is taken: another helper is at work, or was interrupted" in p.said[-1]
-    assert period.armed and period.binding and period.pa["spec"]["mode"] == "Recommend"
-    assert period.run("back").code == 0 and period.shadow() == [] and rec.lock()
-    period.sleep(60)                                         # the old `watch` has ended as well
-    assert period.run("arm").code == 1
-    recover(rec)
-    assert not rec.lock() and period.run("arm").code == 0
-
-
 @pytest.mark.parametrize("way", ["upgrade", "rollback"])
-def test_a_period_that_was_opened_elsewhere_during_the_last_proof_is_seen(rec, period, way):
-    """The lock of this host says nothing about another one. The proofs take minutes, so the look at the period comes after
-    them."""
+def test_a_period_that_begins_during_the_last_proof_is_seen(rec, way):
+    """The proofs take minutes, so the look at the period comes after them."""
     w = rec
     w.upgrade() if way == "rollback" else None
     saved, before = saved_plan(w, way), left(w)
-    w.perm = lambda _n: (w.api.put({"kind": "Lease", "metadata": {
-        "name": f"{T.PREFIX}-trigger-act1", "namespace": w.control_ns, "labels": {T.ROLE_LABEL: T.WATCHDOG}}}), PASS)[1]
+    w.perm = lambda _n: (period_begins(w), PASS)[1]
     with pytest.raises(X.StagingError, match=f"the {way} plan has problems: .*an Active period is open"):
         applied(w, way, saved)
     assert left(w) == before
