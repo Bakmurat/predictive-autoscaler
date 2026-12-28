@@ -23,7 +23,8 @@ What it guarantees, each covered by a test with harmless local commands:
   nothing else (bounding and dropping it is the caller's business); stderr never has a sink.
 - **No surprises from the environment.** `env` is the complete environment: nothing is inherited, and the variable the
   trampoline shell would add (PWD) is removed again; an `env` that itself names PWD or OLDPWD is refused. stdin is
-  /dev/null.
+  /dev/null. `pass_fds` names the descriptors that the command keeps beside its three: a lock that is to last for as long
+  as the command lives, also when its caller does not.
 - **It does not raise for anything the command does, and an interruption cannot leave the command behind.**
   Failures of the runner itself, an interrupt included, come back as `Result.runner_error` (the first exception's
   class name, never a message that could quote output); termination, reaping and the final group check still run, and
@@ -44,7 +45,7 @@ import subprocess
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 PROC = "/proc"
 CHUNK = 65536
@@ -198,7 +199,7 @@ def _wait_empty(pgid: int, seconds: float, sleep: Callable[[float], None]) -> Op
 def run(argv: List[str], *, env: Dict[str, str], cwd: str, deadline_s: float, record: Callable[[Dict], None],
         grace_s: float = 10.0, linger_s: float = 5.0, reap_s: float = 10.0,
         sleep: Callable[[float], None] = time.sleep,
-        stdout_sink: Optional[Callable[[bytes], None]] = None) -> Result:
+        stdout_sink: Optional[Callable[[bytes], None]] = None, pass_fds: Sequence[int] = ()) -> Result:
     """Run argv as described in the module docstring. `record(identity)` must make the identity durable and return;
     if it raises, the command is never executed. argv[0] must be an absolute path (nothing is searched)."""
     res = Result()
@@ -212,7 +213,7 @@ def run(argv: List[str], *, env: Dict[str, str], cwd: str, deadline_s: float, re
         # The gate is the trampoline's stdin; the command itself gets /dev/null (see _TRAMPOLINE).
         proc = subprocess.Popen(["/bin/sh", "-c", _TRAMPOLINE, "sh"] + list(argv), env=dict(env), cwd=cwd,
                                 stdin=gate_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True, close_fds=True)
+                                start_new_session=True, close_fds=True, pass_fds=tuple(pass_fds))
         os.close(gate_r)
         gate_r = -1
         drains = [_Drain(proc.stdout, stdout_sink), _Drain(proc.stderr)]

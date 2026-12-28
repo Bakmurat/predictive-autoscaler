@@ -207,8 +207,8 @@ class Cluster:
             "GET", f"/api/v1/namespaces/{CTL}/configmaps/{spec['volumes'][0]['configMap']['name']}")[1]
         (home / T.SCRIPT_KEY).write_text(script["data"][T.SCRIPT_KEY])
         (home / "token").write_text(self.token(CTL, spec["serviceAccountName"]))
-        self.pod(CTL, "dog", dep["spec"]["template"]["metadata"]["labels"], dict(nodeName="worker-other", containers=[
-            {"name": "watchdog", "image": "x"}]), {"phase": "Running", "containerStatuses": [
+        self.pod(CTL, "dog", dep["spec"]["template"]["metadata"]["labels"], dict(spec, nodeName="worker-other"), {
+            "phase": "Running", "containerStatuses": [
                 {"name": "watchdog", "ready": True, "restartCount": 0, "image": "x", "imageID": "x"}]})
         log = open(home / "log", "w")
         return subprocess.Popen(
@@ -334,7 +334,14 @@ def test_the_guard_is_whole_with_all_that_the_server_filled_in_and_what_is_wrong
     c.run("arm")
     a = A.Active(c.doc, A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw)), "x")
     s = a.look()
-    assert (s["unread"], s["others"], a.not_the_guard(s), len(s)) == ([], [], [], 18)
+    assert (s["unread"], s["others"], a.not_the_guard(s), a.not_the_watchdog(s), len(s)) == ([], [], [], [], 18)
+    made = A.seconds(s["trigger"]["metadata"]["creationTimestamp"])
+    assert abs(made - time.time()) < 300 and 8 * 86400 < A.Active.deadline(s) - made <= 9 * 86400
+    old = c.get(f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1")                       # nobody can change when it was made
+    old["metadata"]["creationTimestamp"] = "2027-01-01T00:00:00Z"
+    c.admin.call("PUT", f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1", old)
+    now = c.get(f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1")["metadata"]
+    assert (now["uid"], now["creationTimestamp"]) == (old["metadata"]["uid"], s["trigger"]["metadata"]["creationTimestamp"])
     bindings = f"{RBAC}/{NS}/rolebindings"
     c.post(bindings, {"metadata": {"name": "somebody"}, "subjects": [
         {"kind": "ServiceAccount", "name": "somebody", "namespace": "other"}], "roleRef": {
@@ -380,14 +387,15 @@ def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterward
     a = A.Active(c.doc, A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw)), "x")
     deadline, trigger = time.time() + (14 if reason == "deadline" else 3600), "-"
     for i in range(len(a.guard())):
-        uid = a.ensure(a.guard(deadline, trigger)[i])
-        trigger = uid if i == 0 else trigger
+        made = a.ensure(a.guard(deadline, trigger)[i])
+        trigger = made["metadata"]["uid"] if i == 0 else trigger
     c.until(20, lambda: c.holder()[0] == "armed")
-    assert a.not_the_watchdog() == []
+    s, itself = a.look(), ["the watchdog's pod does not run what its reviewed Deployment says"]        # this deadline is the test's
+    assert a.not_the_watchdog(s) == itself and len(a.not_the_guard(s)) == 1
     role = f"{RBAC}/{NS}/roles/{T.PREFIX}-watchdog-act1"
     former = c.get(role)
     assert c.admin.call("DELETE", role)[0] == 200
-    assert a.not_the_watchdog() == [f"may the watchdog {verb} the binding: no, not yes" for verb in ("get", "delete")]
+    assert a.not_the_watchdog(s) == itself + [f"may the watchdog {verb} the binding: no, not yes" for verb in ("get", "delete")]
     c.post(role.rsplit("/", 1)[0], {k: former[k] for k in ("metadata", "rules")} | {
         "metadata": {k: former["metadata"][k] for k in ("name", "labels")}})
     for o in a.permission():

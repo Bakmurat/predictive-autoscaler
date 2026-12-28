@@ -169,26 +169,25 @@ def test_the_exclusive_lock_survives_an_in_flight_mutation(tmp_path):
             pass
 
 
-def test_the_host_lock_is_one_descriptor_on_a_directory_that_is_there(tmp_path, monkeypatch):
-    lock = str(tmp_path / "locks" / "x-evaluation.lock")
-    with pytest.raises(FileNotFoundError):                   # nobody makes it here: a mistyped path would be free for ever
-        C.host_lock(lock)
-    (tmp_path / "locks").mkdir()
-    fd, real = C.host_lock(lock), C.fcntl.flock
+def test_the_host_lock_is_one_descriptor_that_is_named_after_the_cluster(monkeypatch):
+    fd, other = C.host_lock(CLUSTER), C.host_lock(CLUSTER.replace("-", "0"))
     open_files = len(os.listdir("/proc/self/fd"))
-    assert not os.get_inheritable(fd) and C.host_lock(lock) is None and C.host_lock(lock) is None
+    assert not os.get_inheritable(fd) and C.host_lock(CLUSTER) is None and C.host_lock(CLUSTER) is None
     os.close(fd)                                             # the refused attempts did not free it
+    os.close(other)                                          # another cluster is another lock
 
-    def flock(fd, op):
-        real(fd, op)
-        raise KeyboardInterrupt                              # taken, and interrupted before anybody knows of it
-    monkeypatch.setattr(C.fcntl, "flock", flock)
+    class Interrupted(C.socket.socket):
+        def bind(self, address):
+            super().bind(address)
+            raise KeyboardInterrupt                          # taken, and interrupted before anybody knows of it
+    monkeypatch.setattr(C.socket, "socket", Interrupted)
     with pytest.raises(KeyboardInterrupt):
-        C.host_lock(lock)
+        C.host_lock(CLUSTER)
     monkeypatch.undo()
-    assert len(os.listdir("/proc/self/fd")) == open_files - 1       # and none of the three has left a descriptor open
-    os.close(C.host_lock(lock))
-    assert os.listdir(tmp_path / "locks") == []
+    assert len(os.listdir("/proc/self/fd")) == open_files - 2       # and none of the three has left a descriptor open
+    os.close(C.host_lock(CLUSTER))
+    with pytest.raises(OSError, match="too long"):           # what cannot be a name is an error, and not a lock that is free
+        C.host_lock("x" * 200)
 
 
 # --- C2.8f: the helper's own exclude_secrets switch ---------------------------------------------------------------

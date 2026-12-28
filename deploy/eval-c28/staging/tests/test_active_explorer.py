@@ -193,13 +193,13 @@ def pods_not_ready(w, r):
 
 
 def lock_taken(w, r):
-    open(w.doc["evaluation_lock"], "w").close()
+    open(w.lock_file, "w").close()
     w.at(r.choice((20, 600)), lambda: free(w))
 
 
 def free(w):
-    if os.path.exists(w.doc["evaluation_lock"]):
-        os.unlink(w.doc["evaluation_lock"])
+    if os.path.exists(w.lock_file):
+        os.unlink(w.lock_file)
 
 
 def operator_down(w, r):

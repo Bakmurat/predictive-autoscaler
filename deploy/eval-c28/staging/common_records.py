@@ -19,7 +19,8 @@ Every helper (inventory, archive, sanitize-render, legacy; reserve, prepare, fre
     scope, lock_sha256) (exclusive, owner proven terminated) and writes reconciled-<n> only for outcomes it can
     decide; anything else stays unresolved and keeps the lock. recovery_guard.release_stale() refuses while ANY
     journal of the owning record (unresolved_intents: every tool that wrote under the lock) has an unresolved intent.
-    host_lock() is the flock under which the evaluation scope's lock file comes and goes, and which active.py takes too.
+    host_lock() is the one exclusion of this host for a cluster's evaluation scope: its lock file comes and goes under it,
+    and active.py takes it too.
   * SANITIZING: sanitize_object() turns any API object into a reviewable record: no Secret data (Secrets are reduced
     to a stub), no ConfigMap contents (per-key sha256 only), no managedFields, no last-applied configuration, no
     literal credential env values or credential flags, no URL user-info. assert_clean() is the last guard on every
@@ -33,12 +34,14 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
+import socket
 import stat as _stat
 import subprocess
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
@@ -440,22 +443,22 @@ def lock_path(rec: Mapping, scope: str) -> str:
     return os.path.join(root, f"{rec['cluster_uid']}-{scope}.lock")
 
 
-def host_lock(lock_file: str) -> Optional[int]:
-    """The one exclusion of this host between the helpers of the evaluation scope (execlib.alone) and active.py's arm,
-    grant, activate and back: an flock on the DIRECTORY of the evaluation lock file, never waited for. Returns the
-    descriptor that holds it, or None while another one does, be it this process's own. There is nothing to create and
-    nothing that could be left behind: it is free when the last process with this descriptor is gone, and a child has it
-    only when it is handed over. The legacy scope's lock file lies in the same directory and has nothing to do with it."""
-    fd = os.open(os.path.dirname(lock_file), os.O_RDONLY)
-    try:
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except BlockingIOError:
-        os.close(fd)
-        return None
-    except BaseException:
-        os.close(fd)
-        raise
-    return fd
+def host_lock(cluster_uid: str) -> Optional[int]:
+    """The one exclusion of this host between the helpers of a cluster's evaluation scope (execlib.alone) and active.py's
+    arm, grant, activate and back, never waited for. It is named after the CLUSTER and after no path: both sides compare the
+    UID with the live cluster before they do anything there, so they exclude each other whatever directories their records
+    name. It is a name that the kernel knows (an abstract UNIX socket that is bound and never used), one for all processes
+    that share this host's network. Returns the descriptor that holds it, or None while another one does, be it this
+    process's own. There is nothing to create and nothing that could be left behind: it is free when the last process with
+    this descriptor is gone, and a child has it only when it is handed over. The legacy scope has nothing to do with it."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:           # closed again on every way out but the last
+        try:
+            s.bind(f"\0c28-evaluation-{cluster_uid}")
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                return None
+            raise
+        return s.detach()
 
 
 def _boot_id() -> str:
@@ -499,7 +502,6 @@ def owner_state(body: Mapping) -> Tuple[str, str]:
     evidence: a complete record (a positive pid, its start time, host, boot id), this host, and either another boot of
     it (no process outlives a boot), or no such process, or a process with that pid that started at another time. An
     incomplete record, another host, a boot id or a /proc that cannot be read is unknown, never terminated."""
-    import socket
     pid, start, host, boot = body.get("pid"), body.get("pid_start"), body.get("host"), body.get("boot_id")
     if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
             and isinstance(start, str) and start.isdigit()       # /proc's start time: clock ticks, digits only
@@ -629,7 +631,6 @@ class exclusive_lock:
 
     def _record(self) -> str:
         """The owner record of the process that calls this, now."""
-        import socket
         rec = self._rec
         return json.dumps({"scope": self._scope, "holder": self._holder, "run_id": rec["run_id"],
                            "cluster_uid": rec["cluster_uid"], "record_sha256": digest(rec),

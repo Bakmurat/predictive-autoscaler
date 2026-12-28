@@ -3,10 +3,12 @@ own tests, test_procgroup.py). The fake models Helm 3.19's history (pending and 
 Secrets' metadata, lost answers, foreign revisions and an interruption during a rollback; every byte it "prints"
 carries a marker that must appear nowhere."""
 
+import contextlib
 import copy
 import hashlib
 import json
 import os
+import re
 import shutil
 import threading
 import time
@@ -24,7 +26,7 @@ import release as R
 import transition_objects as T
 from test_active import once
 from test_imageroll import PASS, W, served
-from test_prepare_demo import build_world, demo_params
+from test_prepare_demo import build_world, demo_params, gen_pod
 
 MARKER = "tok-SECRET-marker-91c2"
 HELM, META = "helm-bin", "secretmeta-bin"
@@ -59,7 +61,7 @@ class FakeHelm:
 
     def __init__(self, w, from_docs, to_docs):
         self.w, self.docs, self.mode, self.calls, self.identity_seen = w, {"from": from_docs, "to": to_docs}, "ok", [], []
-        self.version, self.fail_reads, self.uids, self.at_launch = "v3.19.0", set(), 0, None
+        self.version, self.fail_reads, self.uids, self.at_launch, self.fds = "v3.19.0", set(), 0, None, []
         self.dirty_reads = {}                                   # command -> what was wrong with an answer it DID give
         self.raw_template = None                                # bytes to print instead of a rendering
         self.revisions = [self.rev(1, "deployed", "Install complete")]
@@ -73,8 +75,9 @@ class FakeHelm:
     def mutating(self):
         return [c for c in self.calls if c[0].endswith(HELM) and c[1] in ("upgrade", "rollback")]
 
-    def __call__(self, argv, *, env, cwd, deadline_s, record, stdout_sink=None):
+    def __call__(self, argv, *, env, cwd, deadline_s, record, stdout_sink=None, pass_fds=()):
         self.calls.append(list(argv))
+        self.fds.append(pass_fds)
         assert cwd == "/" and set(env) <= set(R.ENV_KEEP) and os.path.isabs(argv[0])
         tool, cmd = os.path.basename(argv[0]), argv[1]
         if tool == META:
@@ -97,7 +100,10 @@ class FakeHelm:
         assert stdout_sink is None                               # a mutating call's output goes nowhere
         if self.mode == "unrecorded":
             return P.Result(started=False, runner_error="OSError", exit_kind="never-executed")
-        record(dict(IDENT))
+        try:
+            record(dict(IDENT))
+        except X.StagingError as e:                              # its gate stays closed (procgroup.run)
+            return P.Result(started=False, runner_error=type(e).__name__, exit_kind="never-executed")
         self.identity_seen.append(dict(IDENT))
         if self.at_launch:
             self.at_launch()
@@ -114,7 +120,7 @@ class FakeHelm:
             if name == f"sh.helm.release.v1.{self.w.release}.v{r['revision']}" and not r.get("gone"):
                 labels = {"name": self.w.release, "owner": "helm", "version": str(r["revision"]),
                           "status": r["status"], **r["labels"]}
-                doc.update(found=True, uid=r["uid"], resourceVersion="7",
+                doc.update(found=True, uid=r["uid"], resourceVersion=r.get("version", "7"),
                            labels={k: v for k, v in labels.items() if k in keys})
         sink(json.dumps(doc).encode())
         return result()
@@ -236,7 +242,7 @@ class RW(W):
             "labels": {"app.kubernetes.io/instance": self.release}},
             "spec": {"nodeName": "worker-s", "containers": [{"name": "forecaster"}]},
             "status": {"phase": "Running", "containerStatuses": [{"name": "forecaster", "restartCount": 0}]}})
-        self.checkout, self.role_perm = [], {}
+        self.checkout, self.role_perm, self.trees, self.tree_edited = [], {}, {}, False
 
     def set_forecaster(self, which):
         docs = self.from_docs if which == "from" else self.to_docs
@@ -253,7 +259,9 @@ class RW(W):
 
         def charts(commit):
             which = "from" if commit == "f" * 40 else "to"
-            return {"commit": commit, "tree": which[0] * 40, "archive_sha256": which[0] * 64,
+            if self.tree_edited:                           # chart_artifact looks at every file each time (its own test)
+                raise X.StagingError("the extracted chart does not equal the chart tree")
+            return {"commit": commit, "tree": self.trees.get(which, which[0] * 40), "archive_sha256": which[0] * 64,
                     "dir": f"{self.TREES}/{which}-tree/charts/predictive-autoscaler", "files": 12}
         return R.Ctx(record, record.kube(self.api), runner=self.helm, charts=charts,
                      permission_check=permission_check, checkout=lambda: list(self.checkout))
@@ -362,7 +370,8 @@ def test_the_upgrade_plan_binds_what_was_reviewed_and_is_deterministic(w):
     assert plan["history"] == [{"revision": 1, "status": "deployed", "chart": "predictive-autoscaler-0.9.0",
                                 "app_version": "0.9.0", "description_class": "Install complete",
                                 "description_sha256": hashlib.sha256(b"Install complete").hexdigest()}]
-    assert plan["storage"] == {"revision": 1, "name": f"sh.helm.release.v1.{w.release}.v1", "uid": "storage-uid-1"}
+    assert plan["storage"] == {"revision": 1, "name": f"sh.helm.release.v1.{w.release}.v1", "uid": "storage-uid-1",
+                               "resourceVersion": "7"}
     assert plan["tls"] == {"name": f"{w.release}-predictive-autoscaler-forecaster-tls", "uid": "tls-uid-1",
                            "resourceVersion": "41"}
     d = plan["difference"]
@@ -647,7 +656,7 @@ def test_a_rollback_knows_both_storage_objects_from_the_upgrade(w, what):
     w.upgrade()
     plan, reviewed = w.plan(R.plan_rollback, "plan-rollback")
     assert plan["problems"] == [] and plan["destination"] == {
-        "revision": 1, "name": f"sh.helm.release.v1.{w.release}.v1", "uid": "storage-uid-1"}
+        "revision": 1, "name": f"sh.helm.release.v1.{w.release}.v1", "uid": "storage-uid-1", "resourceVersion": "7"}
     change(w)
     again, now = w.plan(R.plan_rollback, "plan-rollback")
     assert any(text in p for p in again["problems"]), again["problems"]
@@ -655,6 +664,157 @@ def test_a_rollback_knows_both_storage_objects_from_the_upgrade(w, what):
         with pytest.raises(X.StagingError, match=why):
             R.apply_rollback(w.ctx(), X.load_plan(saved["plan"]), saved["plan_digest"])
     assert len(w.helm.mutating()) == 1 and w.events()[-1] == "step-1" and not w.lock()
+
+
+def storage_object(revision, **change):
+    return lambda w: w.helm.revisions[revision - 1].update(change)
+
+
+def foreign_revision(w):
+    """Somebody else ran Helm, and it is through."""
+    if len(w.helm.revisions) < 3:
+        w.helm.revisions[-1]["status"] = "superseded"
+        w.helm.revisions.append(w.helm.rev(len(w.helm.revisions) + 1, "deployed", "Upgrade complete"))
+
+
+def period_elsewhere(w):
+    w.api.put({"kind": "Lease", "metadata": {"name": f"{T.PREFIX}-trigger-act1", "namespace": w.control_ns,
+                                             "labels": {T.ROLE_LABEL: T.WATCHDOG}}})
+
+
+def goes_active(w):
+    w.api.obj("PredictiveAutoscaler", "c28-demo-pa-n", w.ns)["spec"]["mode"] = "Active"
+
+
+def an_hpa(w):
+    w.api.put({"apiVersion": "autoscaling/v2", "kind": "HorizontalPodAutoscaler", "metadata": {"name": "somebodys", "namespace": w.ns},
+               "spec": {"scaleTargetRef": {"apiVersion": "apps/v1", "kind": "Deployment", "name": "c28-demo-pa-n"}, "maxReplicas": 9}})
+
+
+def by_hand(w):
+    """Somebody edits the forecaster's Deployment."""
+    dep = w.api.obj("Deployment", w.from_docs[-1]["metadata"]["name"], w.control_ns)
+    dep["spec"]["template"]["spec"]["containers"][0]["env"] = [{"name": "LOG_LEVEL", "value": "debug"}]
+
+
+# what may change while a plan is proven: (the change, what is said of it, the ways to Helm that it stops)
+WAYS, BOUND = ["upgrade", "rollback", "guarded rollback"], "it is not what the plan has bound"
+MEANWHILE = {
+    "the storage Secret of revision 1 is replaced": (storage_object(1, uid="somebodys"), f"(storage|destination): {BOUND}", WAYS),
+    "the storage Secret of revision 1 is edited": (storage_object(1, version="8"), f"(storage|destination): {BOUND}", WAYS),
+    "the storage Secret of revision 1 is gone": (storage_object(1, gone=True), "was not found as Helm's object", WAYS),
+    "the storage Secret of revision 2 is replaced": (storage_object(2, uid="somebodys"), f"storage: {BOUND}", WAYS[1:]),
+    "the storage Secret of revision 2 is edited": (storage_object(2, version="8"), f"storage: {BOUND}", WAYS[1:]),
+    "the storage Secret of revision 2 is gone": (storage_object(2, gone=True), "does not carry this record's operation", WAYS[1:]),
+    "somebody else runs Helm": (foreign_revision, "the newest revision is [23]", WAYS),
+    "the forecaster is edited": (by_hand, "the live forecaster differs from the rendering", WAYS[:2]),
+    "its certificate is replaced": (lambda w: w.helm.tls.update(uid="tls-uid-2"), f"tls: {BOUND}", WAYS[:1]),
+    "a period is opened on another host": (period_elsewhere, "an Active period is open", WAYS),
+    "an autoscaler goes to Active": (goes_active, "c28-demo-pa-n is Active, not Recommend", WAYS),
+    "another load appears": (lambda w: w.api.put(gen_pod("another-0", "somebodys")), "one generator-like workload at a time", WAYS),
+    "another autoscaler takes a target": (an_hpa, "HorizontalPodAutoscaler/demo/somebodys", WAYS),
+    "the new values are edited": (lambda w: (w.tmp / "values-2.yaml").write_text("a: 3\n"), "does not have the recorded sha256", WAYS),
+    "the extracted chart is edited": (lambda w: setattr(w, "tree_edited", True), "does not equal the chart tree", WAYS),
+    "the chart is another one": (lambda w: w.trees.update(to="9" * 40), "the chart of .* is another one", WAYS),
+    "the checkout is not clean": (lambda w: w.checkout.append("the checkout is dirty"), "the checkout is dirty", WAYS),
+    "the history cannot be read": (lambda w: w.helm.fail_reads.add("history"), "the last look has no answer: helm history", WAYS),
+    "no Secret can be read": (lambda w: w.helm.fail_reads.add("meta"), "the last look has no answer: the Secret metadata", WAYS)}
+
+
+@pytest.mark.parametrize("way, what", [(way, what) for what, (_c, _t, ways) in MEANWHILE.items() for way in ways])
+def test_helm_does_not_run_on_what_has_changed_while_the_plan_was_proven(rec, monkeypatch, way, what):
+    """The proofs take minutes, and the plan had read all this before them. Helm rolled back to a storage object that nobody
+    had reviewed, upgraded a release that somebody else had upgraded meanwhile, and was given values that nobody had read."""
+    w, (change, why, _ways), real = rec, MEANWHILE[what], X.receipt
+    saved = ready_for(w, way)
+    runs, step = len(w.helm.identity_seen), str(len(X._steps(X.receipts(w.ctx().record, R.HELPER))) + 1)
+
+    def receipt(record, helper, event, data):
+        if event == f"intent-{step}":                        # the plan was made again and accepted: only the last look is left
+            change(w)
+        return real(record, helper, event, data)
+    with monkeypatch.context() as m, pytest.raises(
+            X.StagingError, match=rf"the Helm command was never released \(.*{why}.*\): nothing was executed"):
+        m.setattr(X, "receipt", receipt)
+        applied(w, way.split()[-1], saved)
+    outcome = X._steps(X.receipts(w.ctx().record, R.HELPER))[step]["outcome"]
+    assert len(w.helm.identity_seen) == runs and outcome["result"] == "not-applied"
+    assert re.search(why, outcome["post"]["runner"])         # and the journal says why
+    assert bool(w.lock()) == (way == "guarded rollback")     # nothing is open but the upgrade that failed before
+
+
+@pytest.mark.parametrize("anew", [False, True], ids=["the same pod", "another pod"])
+@pytest.mark.parametrize("way", WAYS)
+def test_a_pod_that_crashes_holds_up_no_rollback(rec, way, anew):
+    """The new version crashes: its restarts are counted up while the rollback is reviewed, and while it is proven. Or its
+    pod is evicted, and there is another one."""
+    w = rec
+    saved = ready_for(w, way)
+
+    def crashes(n=0):
+        pod = w.api.obj("Pod", f"{rec.release}-forecaster-0", w.control_ns)
+        if anew:
+            pod["metadata"]["uid"] = f"the-pod-of-look-{n}"
+        else:
+            pod["status"]["containerStatuses"][0]["restartCount"] += 1
+        return PASS
+    crashes()
+    w.perm = crashes
+    if way != "upgrade":
+        applied(w, way.split()[-1], saved)
+        assert not w.lock()
+    else:                                                    # what runs before an upgrade has to be steady
+        with pytest.raises(X.StagingError, match="no longer produces the reviewed plan"):
+            applied(w, way, saved)
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_a_helper_that_dies_in_its_last_look_has_executed_nothing(rec, monkeypatch, way):
+    """The look takes some seconds. The recovery must not take that for a Helm that ran and left no revision, which nobody
+    can settle: the operation goes through afterwards."""
+    w, guarded = rec, way == "guarded rollback"
+    saved, step = ready_for(w, way), len(X._steps(X.receipts(w.ctx().record, R.HELPER))) + 1
+
+    def dies(*_a):
+        raise Died()
+    with monkeypatch.context() as m, pytest.raises(Died):
+        m.setattr(R, "_changes", dies)
+        applied(w, way.split()[-1], saved)
+    assert w.lock() and w.events()[-1] == f"intent-{step}"
+    with pytest.raises(X.StagingError, match=r"unresolved outcomes ..'release', '1'..: the lock stays") if guarded else \
+            contextlib.nullcontext():                        # the upgrade that failed before is still open: a rollback closes it
+        recover(w)
+    assert bool(w.lock()) == guarded and w.events()[-1] == f"reconciled-{step}"
+    assert applied(w, way.split()[-1], saved_plan(w, way.split()[-1]))["result"] == "applied" and not w.lock()
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_helm_is_given_the_lock_of_the_host_and_no_other_command_is(rec, way):
+    """It lives on when its helper is killed, and nobody may begin beside it (with real processes: test_active.py)."""
+    w, seen = rec, []
+    saved, before = ready_for(w, way), len(w.helm.calls)
+    name = f"@c28-evaluation-{w.ctx().record.cluster_uid}"
+
+    def launched():                                          # its last look has run commands since it was started
+        (fd,) = next(fds for a, fds in reversed(list(zip(w.helm.calls, w.helm.fds))) if a[1] == way.split()[-1])
+        inode = os.readlink(f"/proc/self/fd/{fd}")[len("socket:["):-1]
+        with open("/proc/net/unix") as fh:
+            seen.append([line.split()[-1] for line in fh if line.split()[6] == inode])
+    w.helm.at_launch = launched
+    applied(w, way.split()[-1], saved)
+    assert seen == [[name]]
+    assert [a[1] for a, fds in list(zip(w.helm.calls, w.helm.fds))[before:] if fds] == [way.split()[-1]]
+
+
+@pytest.mark.parametrize("way", WAYS)
+def test_what_was_stopped_at_the_gate_goes_through_when_the_change_is_undone(rec, monkeypatch, way):
+    """Nothing was executed, so the operation may be submitted: the plan is the reviewed one again."""
+    w = rec
+    saved = ready_for(w, way)
+    monkeypatch.setattr(R, "period_problems", lambda _c, answers=iter([[], ["an Active period is open"], [], []]): next(answers))
+    with pytest.raises(X.StagingError, match="never released .an Active period is open."):
+        applied(w, way.split()[-1], saved)
+    assert applied(w, way.split()[-1], saved)["result"] == "applied" and not w.lock()
 
 
 @pytest.mark.parametrize("mode", ["ok", "fail", "pending"])
@@ -1551,11 +1711,28 @@ def test_there_is_nothing_to_dispose_of_without_an_open_intent(rec):
 
 @pytest.fixture
 def period(rec, tmp_path, monkeypatch):
-    """active.py on the same host, for the same cluster: its record names this release's lock file. With the REAL flock
-    instead of active_world's."""
-    monkeypatch.setattr(AW.Process, "_flock", lambda p: A.Active.flock(p.active))
+    """active.py on the same host, for the same cluster: its record names this release's record. With the REAL lock of the
+    host instead of active_world's."""
+    record = rec.ctx().record
+    with open(record.path, "rb") as fh:
+        pin = {"path": record.path, "sha256": hashlib.sha256(fh.read()).hexdigest()}
+    yield from period_with(pin, record, tmp_path, monkeypatch)
+
+
+@pytest.fixture
+def period_apart(rec, tmp_path, monkeypatch):
+    """The same, but somebody reviewed a record of the same run and cluster that names another folder for the lock file."""
+    record = rec.ctx().record
+    data = json.dumps(dict(record.doc, lock_dir=str(tmp_path / "apart"))).encode()
+    (tmp_path / "apart.json").write_bytes(data)
+    pin = {"path": str(tmp_path / "apart.json"), "sha256": hashlib.sha256(data).hexdigest()}
+    yield from period_with(pin, record, tmp_path, monkeypatch)
+
+
+def period_with(pin, record, tmp_path, monkeypatch):
+    monkeypatch.setattr(AW.Process, "_host_lock", lambda p: A.Active.host_lock(p.active))
     monkeypatch.setattr(AW.Process, "_release", lambda _p, fd: os.close(fd))
-    path, doc = AW.record(str(tmp_path / "period"), evaluation_lock=PF.lock_file(rec.ctx().record))
+    path, doc = AW.record(str(tmp_path / "period"), evaluation_record=pin, run_id=record.doc["run_id"])
     world = AW.World(path, doc)
     world.quick, world.late = True, 0
     yield world
@@ -1635,10 +1812,21 @@ POINTS = {
     "after its lock file is gone": after_its_lock_file}
 
 
-@pytest.mark.parametrize("way", ["upgrade", "rollback", "guarded rollback"])
+@pytest.mark.parametrize("way", WAYS)
 @pytest.mark.parametrize("point", POINTS)
 def test_no_command_begins_while_a_helper_is_on_its_way_to_helm_and_back(rec, period, monkeypatch, point, way):
     """From before its lock file until after it. `stop` and `watch` are for everybody at any time."""
+    nothing_begins(rec, period, monkeypatch, point, way)
+
+
+@pytest.mark.parametrize("way", WAYS)
+@pytest.mark.parametrize("point", ["in its last check", "while Helm runs"])
+def test_nor_when_the_two_records_name_different_folders(rec, period_apart, monkeypatch, point, way):
+    """`arm` succeeded while Helm ran: the two had locked different folders. The lock is named after the cluster now."""
+    nothing_begins(rec, period_apart, monkeypatch, point, way)
+
+
+def nothing_begins(rec, period, monkeypatch, point, way):
     w, seen = rec, {}
     saved = ready_for(w, way)
 
@@ -1703,7 +1891,7 @@ def test_no_helper_begins_while_a_command_is_at_work(rec, period, way, command):
 
 
 def test_a_crashed_helper_holds_up_what_gives_and_not_the_way_back(rec, period):
-    """Its flock ended with it, its lock file is there."""
+    """The lock of the host ended with it, its lock file is there."""
     period.there("arm", "watch", "grant")
     die_after(rec)
     for command in ("arm", "grant", "activate"):
@@ -1719,7 +1907,8 @@ def test_a_crashed_helper_holds_up_what_gives_and_not_the_way_back(rec, period):
 
 @pytest.mark.parametrize("way", ["upgrade", "rollback"])
 def test_a_period_that_was_opened_elsewhere_during_the_last_proof_is_seen(rec, period, way):
-    """No flock reaches another host. The proofs take minutes, so the look at the period comes after them."""
+    """The lock of this host says nothing about another one. The proofs take minutes, so the look at the period comes after
+    them."""
     w = rec
     w.upgrade() if way == "rollback" else None
     saved, before = saved_plan(w, way), left(w)

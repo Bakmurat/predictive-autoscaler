@@ -928,7 +928,7 @@ def test_a_crashed_admission_is_cleaned_up_through_plan_stop_and_stop(world):  #
     plan = B.plan_stop(c, rid)
     assert plan["problems"] == [] and {x["stop"] for x in plan["actions"]} == {"ConfigMap", "Job"}
     s_ = X.save_plan(record, B.HELPER, plan, "plan-stop")
-    fd = C.host_lock(X.lock_file(record))                               # `active.py back` is at work: this does not wait
+    fd = C.host_lock(record.cluster_uid)                                # `active.py back` is at work: this does not wait
     out = B.stop(c, X.load_plan(s_["plan"]), s_["plan_digest"])
     os.close(fd)
     assert out["event"] == "run-stopped-by-operator"

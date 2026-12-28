@@ -7,7 +7,8 @@ killed, put to sleep or cut off between two requests.
 Every request of a command passes World.request, which is where a fault is injected (World.fault). The invariants are
 checked here, at every request and every write, whatever the test is about: `first_invariant` (no write of the mode or
 of the permission, its Role included, unless the last thing this process read was the trigger Lease, armed and freshly
-renewed, and unless it has read all of the guard since its proof and since its last write, and found it whole), `changed`
+renewed, and unless it has read all of the guard since its proof and since its last write, and found it whole; and never
+beside a watchdog that would end the period later than nine days after its first object was made), `changed`
 and `unguarded` (a permission that this program made has a watchdog, until somebody else takes that away), `_pod` (the
 watchdog never goes on after an interval without a sign), `heard` and `_must_be_gone` (at "PERMISSION REVOKED" the
 operator may write nothing, and no write that was let in can still be on its way; afterwards nothing older brings the
@@ -51,21 +52,22 @@ def uid(n):
 
 
 def record(home, **change):
-    """A complete record, its two pinned files and its evidence directory below `home`. Returns (path, document)."""
+    """A complete record, its three pinned files and its evidence directory below `home`. Returns (path, document)."""
     os.makedirs(os.path.join(home, "evidence"), exist_ok=True)
     os.makedirs(os.path.join(home, "locks"), exist_ok=True)
     quiet, busy = [100] * 360, [900] * 360                 # 00:00-06:00 and 12:00-18:00 are quiet
+    cluster = change.get("cluster_uid", CLUSTER)
     files = {"rules.json": OPERATOR_RULES, "schedule.json": {
-        "origin_ms": int(T0 // 86400 * 86400 * 1000), "per_minute_days": [quiet + busy + quiet + busy] * 28}}
+        "origin_ms": int(T0 // 86400 * 86400 * 1000), "per_minute_days": [quiet + busy + quiet + busy] * 28},
+        "evaluation.json": {"run_id": "c28-demo-1", "cluster_uid": cluster, "lock_dir": os.path.join(home, "locks")}}
     pins = {}
     for name, content in files.items():
         data = json.dumps(content).encode()
         with open(os.path.join(home, name), "wb") as fh:
             fh.write(data)
         pins[name] = {"path": os.path.join(home, name), "sha256": hashlib.sha256(data).hexdigest()}
-    cluster = change.get("cluster_uid", CLUSTER)
     doc = {"run_id": "c28-demo-1", "activation": "act1", "evidence_dir": os.path.join(home, "evidence"),
-           "evaluation_lock": os.path.join(home, "locks", f"{cluster}-evaluation.lock"), "cluster_uid": cluster,
+           "evaluation_record": pins["evaluation.json"], "cluster_uid": cluster,
            "kubeconfig": {"path": "/nowhere/eval.kubeconfig", "context": "prodcluster"}, "control_namespace": CTL,
            "target_namespace": NS, "operator": {"deployment": OP, "service_account": OP}, "count": 12,
            "bounds": {"min": 1, "max": 12}, "decision_interval_seconds": 60, "reserved_nodes": ["worker-w", "worker-s"],
@@ -80,6 +82,12 @@ def record(home, **change):
     with open(path, "w") as fh:
         json.dump(doc, fh)
     return path, doc
+
+
+def lock_of(doc):
+    """The helpers' lock file, from their own record."""
+    with open(doc["evaluation_record"]["path"]) as fh:
+        return C.lock_path(json.load(fh), X.LOCK_SCOPE)
 
 
 def spec(name, mode="Recommend"):
@@ -142,7 +150,7 @@ class Process:
         w = self.world
         a = A.Active(w.doc, Client(self), self.command, now=lambda: T0 + w.t + w.clock, mono=lambda: w.t,
                      sleep=lambda s: w.wait(self, s), out=self._say)
-        a.flock, a.release = self._flock, self._release
+        a.host_lock, a.release = self._host_lock, self._release
         a.keep = w.keep if w.keep else a.keep
         self.active = a
         try:
@@ -160,8 +168,8 @@ class Process:
             self.said.append(text)
             self.world.heard(self, text)
 
-    # the flock: free when the process and its last kubectl are gone
-    def _flock(self):
+    # the lock of the host: free when the process and its last kubectl are gone
+    def _host_lock(self):
         w = self.world
         if any(p.holds and (not p.gone or w.t < p.child_until) and p is not self for p in w.processes):
             return None
@@ -268,6 +276,7 @@ class World:
         self.t, self.numbers, self.events, self.objects = 0.0, itertools.count(100), [], {}
         self.processes, self.broken, self.requests = [], None, []
         self.away_until, self.pod_faults, self.fault, self.quick, self.late = 0.0, 0.0, lambda *_a: None, False, 0.1
+        self.ahead, self.ready_after = 0, 0                # seconds: the API server's clock; the kubelet's word on a new pod
         self.revoked_at, self.restarts, self.keep, self.demand = None, True, None, lambda: 4
         self.pods, self.operator_down, self.confirming, self.no_pods, self.landed = {}, False, True, False, []
         self.ready_limit, self.claims, self.foreign_at, self.robbed = None, 0, -100.0, False
@@ -299,6 +308,7 @@ class World:
     target = property(lambda self: self.obj("Deployment", N))
     pa = property(lambda self: self.obj("PredictiveAutoscaler", N))
     armed = property(lambda self: bool(self.trigger) and self.trigger["spec"]["holderIdentity"].startswith("armed:"))
+    lock_file = property(lambda self: lock_of(self.doc))
 
     def touch(self, o, spec_changed=True):
         o["metadata"]["resourceVersion"] = str(next(self.numbers))
@@ -337,7 +347,7 @@ class World:
             if live is not None:
                 raise C.ApiError("already exists", None)
             o = clone(args[0])
-            o["metadata"].update(creator=who.began, generation=1)
+            o["metadata"].update(creator=who.began, generation=1, creationTimestamp=C.utc_now(lambda: T0 + self.t + self.ahead))
             self.put(o)
             if key[2].startswith(T.PREFIX):
                 self.made[X.path(*key)] = clone(o)
@@ -360,6 +370,8 @@ class World:
             if args[0]["metadata"]["resourceVersion"] != live["metadata"]["resourceVersion"]:
                 raise C.ApiError("conflict", 409)
             new = clone(args[0])
+            if new["metadata"].get("creationTimestamp") != live["metadata"].get("creationTimestamp"):
+                raise C.ApiError("invalid", 422)
             self.objects[key] = new
             self.touch(new, False)
             return clone(new)
@@ -490,8 +502,11 @@ class World:
         self.pods[name] = dog
         self.put({"kind": "Pod", "metadata": {
             "name": f"{name}-0", "namespace": CTL, "labels": dict(template["metadata"]["labels"])},
-                  "spec": {"nodeName": "worker-other"}, "status": {"containerStatuses": [
-                      {"name": "watchdog", "ready": True, "restartCount": 0}]}})
+                  "spec": dict(clone(template["spec"]), nodeName="worker-other"), "status": {"containerStatuses": [
+                      {"name": "watchdog", "ready": not self.ready_after, "restartCount": 0}]}})
+        if self.ready_after:
+            said = self.obj("Pod", f"{name}-0", CTL)["status"]["containerStatuses"][0]
+            self.at(self.ready_after, lambda: said.update(ready=True))
         every = float(a["--pass-seconds"])
 
         def step():
@@ -700,6 +715,9 @@ class World:
                 self.fail(f"{p.command} wrote {verb} and had not looked at {path} again")
         if len(self.made) != 9 or any(bare(fresh[path][1]) != bare(o) for path, o in self.made.items() if path in fresh):
             self.fail(f"{p.command} wrote {verb} beside a guard that is not whole")
+        made = A.seconds(self.trigger["metadata"]["creationTimestamp"]) - self.ahead if self.trigger else 0
+        if any(d.deadline > made + 9 * 86400 + A.SIGN_S for d in self.pods.values()):
+            self.fail(f"{p.command} wrote {verb} beside a watchdog that runs for more than nine days")
         if any(b["roleRef"]["kind"] == "Role" and b["roleRef"]["name"] == T.PERMISSION != b["metadata"]["name"]
                for b in fresh.get(X.path("RoleBinding", NS), (0, {"items": []}))[1]["items"]):
             self.fail(f"{p.command} wrote {verb} beside another binding of the permission's Role")

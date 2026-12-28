@@ -216,11 +216,11 @@ def test_a_lease_has_a_namespaced_path_in_the_coordination_group():
         "/apis/rbac.authorization.k8s.io/v1/namespaces/demo/rolebindings/pa-demo-active")
 
 
-# --- the flock of this host (active.py takes the same one: test_release.py, test_active.py) ------------------------------
+# --- the host lock (active.py takes the same one: test_release.py, test_active.py) ---------------------------------------
 
 def free(record):
     """Whether nobody holds it now."""
-    fd = C.host_lock(X.lock_file(record))
+    fd = C.host_lock(record.cluster_uid)
     os.close(fd) if fd is not None else None
     return fd is not None
 
@@ -284,10 +284,10 @@ ENDS = {
 
 
 @pytest.mark.parametrize("how", ENDS)
-def test_however_a_helper_ends_the_flock_is_free(api, make_record, monkeypatch, how):
+def test_however_a_helper_ends_the_host_lock_is_free(api, make_record, monkeypatch, how):
     record = X.load_record(make_record())
     go, error, stays = ENDS[how]
-    assert not os.path.exists(record.doc["lock_dir"])        # the first helper on this host makes the directory
+    assert not os.path.exists(record.doc["lock_dir"])        # the first lock file on this host makes the directory
     if error:
         with pytest.raises(error):
             go(record, record.kube(api), monkeypatch)
@@ -297,14 +297,14 @@ def test_however_a_helper_ends_the_flock_is_free(api, make_record, monkeypatch, 
 
 
 def test_a_second_helper_is_refused_in_the_same_process_too_and_takes_nothing_from_the_first(api, make_record):
-    """flock belongs to the open file, not to the process: a second one waits for nobody and frees nobody's."""
+    """The lock belongs to the descriptor, not to the process: a second one waits for nobody and frees nobody's."""
     record = X.load_record(make_record())
     k = record.kube(api)
     with X.mutating(record, k, "prepare"):
         with open(X.lock_file(record)) as fh:
             mine = fh.read()
         for _ in range(2):
-            with pytest.raises(X.StagingError, match="nothing was done: another helper is at work .*`fuser -v .*shared-locks`"):
+            with pytest.raises(X.StagingError, match=f"nothing was done: another helper is at work .*`ss -xap .* {F.CLUSTER}`"):
                 X.mutating(record, record.kube(api), "session").__enter__()
             with open(X.lock_file(record)) as fh:
                 assert fh.read() == mine and not free(record)
@@ -312,14 +312,14 @@ def test_a_second_helper_is_refused_in_the_same_process_too_and_takes_nothing_fr
     assert free(record) and os.listdir(record.doc["lock_dir"]) == []
 
 
-def test_who_stops_a_load_goes_past_the_flock_and_not_past_the_lock_file(api, make_record):
-    """`active.py back` can hold the flock for half an hour, and a watcher whose stop is refused gives up."""
+def test_who_stops_a_load_goes_past_the_host_lock_and_not_past_the_lock_file(api, make_record):
+    """`active.py back` can hold the host lock for half an hour, and a watcher whose stop is refused gives up."""
     record = X.load_record(make_record())
     k = record.kube(api)
     with X.mutating(record, k, "prepare"):                   # as release.py while Helm runs
         with pytest.raises(X.StagingError, match="exists: another execution is running or crashed"):
             X.mutating(record, record.kube(api), "session", {"phase": "stop"}).__enter__()
-    fd = C.host_lock(X.lock_file(record))
+    fd = C.host_lock(record.cluster_uid)
     for helper, context in (("session", {"session": "s-1", "phase": "stop"}), ("bounded", {"run": "r-1", "step": "stop"})):
         with X.mutating(record, k, helper, context):
             assert os.path.exists(X.lock_file(record))
@@ -330,14 +330,15 @@ def test_who_stops_a_load_goes_past_the_flock_and_not_past_the_lock_file(api, ma
     os.close(fd)
 
 
-def test_no_command_that_a_helper_starts_has_a_share_in_the_flock(api, make_record):
-    """A Helm that outlives its helper would hold up `active.py back`."""
+def test_a_command_that_a_helper_starts_has_a_share_in_the_host_lock_only_when_it_is_given_one(api, make_record):
+    """Helm is given one (test_release.py). A kubectl that outlives its helper would hold up everybody for nothing."""
     record = X.load_record(make_record())
-    m = X.mutating(record, record.kube(api), "release")
-    with m:
-        out = subprocess.run([sys.executable, "-c", f"import os; os.fstat({m.alone.fd})"], capture_output=True, text=True,
-                             close_fds=False)
-        assert out.returncode != 0 and "Bad file descriptor" in out.stderr
+    with X.mutating(record, record.kube(api), "release"):
+        for given in ((), (record.host_fd,)):
+            out = subprocess.run([sys.executable, "-c", f"import os; os.fstat({record.host_fd})"], capture_output=True, text=True,
+                                 **({"pass_fds": given} if given else {"close_fds": False}))
+            assert (out.returncode == 0) == bool(given) and ("Bad file descriptor" in out.stderr) != bool(given)
+    assert record.host_fd is None and free(record)
 
 
 def crashed(record, k, api):
@@ -351,11 +352,11 @@ def crashed(record, k, api):
     return X.load_plan(saved["plan"]), saved["plan_digest"]
 
 
-def test_a_recovery_holds_the_flock_and_waits_for_nobody_either(api, make_record):
+def test_a_recovery_holds_the_host_lock_and_waits_for_nobody_either(api, make_record):
     record, seen = X.load_record(make_record()), []
     k = record.kube(api)
     plan = crashed(record, k, api)
-    fd = C.host_lock(X.lock_file(record))                    # an `active.py back` is at work
+    fd = C.host_lock(record.cluster_uid)                     # an `active.py back` is at work
     with pytest.raises(X.StagingError, match="nothing was done"):
         X.recover(record, k, *plan)
     assert [e["event"] for e in X.receipts(record, "prepare")] == ["intent-1"] and X.receipts(record, "recover") == []
@@ -368,7 +369,7 @@ def test_a_recovery_holds_the_flock_and_waits_for_nobody_either(api, make_record
     assert free(record) and not os.path.exists(X.lock_file(record))
 
 
-def test_the_legacy_scope_lies_in_the_same_directory_and_has_nothing_to_do_with_the_flock(api, make_record):
+def test_the_legacy_scope_has_nothing_to_do_with_the_host_lock(api, make_record):
     """Its readers work for hours. They hold up no helper and no `arm`, and nobody holds them up."""
     record = X.load_record(make_record())
     with C.exclusive_lock(record.doc, "legacy"):

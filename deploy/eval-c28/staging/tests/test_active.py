@@ -8,6 +8,7 @@ import os
 import signal
 import subprocess
 import sys
+import uuid
 
 import pytest
 
@@ -150,6 +151,7 @@ def dog_args(change):
     return dog("Deployment", CTL, lambda o: change(o["spec"]["template"]["spec"]["containers"][0]["args"]))
 
 
+ANOTHER_POD = "the watchdog's pod does not run what its reviewed Deployment says"
 # guards that could not take the permission away, or that nobody has reviewed: it shows in their objects
 OBJECTS = {
     "its Role beside the target is gone": dog("Role", NS, None),
@@ -175,6 +177,8 @@ NOT_GUARDED = {
     **OBJECTS,
     "its pod is gone": (lambda w: w.objects.pop(("Pod", CTL, f"{DOG}-0")), "not exactly one watchdog pod"),
     "its pod was restarted": (lambda w: pod(w, restartCount=1), "not exactly one watchdog pod"),
+    "its pod was made from another Deployment": (
+        lambda w: w.obj("Pod", f"{DOG}-0", CTL)["spec"]["containers"][0]["args"].__setitem__(3, "1.8e9"), ANOTHER_POD),
     "the authorizer says no": (denied, "may the watchdog delete the binding: no, not yes"),
 }
 
@@ -206,7 +210,7 @@ NOT_AT_REST = {
     "pods do not serve": (lambda w: (setattr(w, "ready_limit", 11), w.serve()), "the target does not have 12 of 12 pods"),
     "Recommend is not confirmed": (lambda w: (setattr(w, "confirming", False), w.touch(w.pa)),
                                    "has not confirmed Recommend for the target"),
-    "another helper is at work": (lambda w: open(w.doc["evaluation_lock"], "w").close(), "the evaluation lock is taken"),
+    "another helper is at work": (lambda w: open(w.lock_file, "w").close(), "the evaluation lock is taken"),
     "a part cannot be read": (lambda w: always(w, "get", f"deployments/{R}", 500), "refused 500"),
     "another command is at work": (lambda w: w.start("arm"),
                                    "another arm, grant, activate or back is at work"),
@@ -244,9 +248,9 @@ def test_the_docstring_names_every_field_of_the_record():
     assert not [f for f in A.RECORD if f.split(".")[-1] not in text]
 
 
-@pytest.mark.parametrize("field", ["evidence_dir", "evaluation_lock", "kubeconfig", "operator_rules", "schedule"])
+@pytest.mark.parametrize("field", ["evidence_dir", "evaluation_record", "kubeconfig", "operator_rules", "schedule"])
 def test_a_relative_path_is_refused(tmp_path, field):
-    """systemd starts `watch` in another directory: it would never prove anything, and hold another lock."""
+    """systemd starts `watch` in another directory: it would never prove anything."""
     path, doc = AW.record(str(tmp_path))
     short = {k: os.path.relpath(v, tmp_path) if k == "path" else v for k, v in doc[field].items()} \
         if isinstance(doc[field], dict) else os.path.relpath(doc[field], tmp_path)
@@ -257,14 +261,34 @@ def test_a_relative_path_is_refused(tmp_path, field):
             A.load(path, command)
 
 
-def test_a_record_that_names_another_lock_file_is_refused(tmp_path):
-    """The helpers would work beside an `arm` then: their lock file is that of the cluster in the record."""
-    path, doc = AW.record(str(tmp_path))
-    for other in (doc["evaluation_lock"].replace(AW.CLUSTER, AW.uid(77)), doc["evaluation_lock"] + ".old"):
-        with open(path, "w") as fh:
-            json.dump(dict(doc, evaluation_lock=other), fh)
-        with pytest.raises(C.StagingError, match=f"evaluation_lock is not the helpers' .*, {AW.CLUSTER}-evaluation.lock"):
-            A.load(path, "arm")
+HELPERS_RECORD = {
+    "of another cluster": ({"cluster_uid": AW.uid(77)}, f"evaluation.json is the record of another cluster_uid: {AW.uid(77)}"),
+    "of another run": ({"run_id": "c28-demo-0"}, "evaluation.json is the record of another run_id: c28-demo-0"),
+    "without a directory": ({"lock_dir": None}, "the record needs lock_dir"),
+    "with a relative directory": ({"lock_dir": "locks"}, "the record needs lock_dir")}
+
+
+@pytest.mark.parametrize("command", ["arm", "grant", "activate"])
+@pytest.mark.parametrize("what", [*HELPERS_RECORD, "that was changed", "that is gone"])
+def test_what_gives_refuses_without_the_helpers_own_record(w, command, what):
+    """Where their lock file is follows from it and from nothing else. What takes away does not read it: a file that somebody
+    tidied up must not keep a period open."""
+    steps = ("arm", "watch", "grant", "activate")
+    w.there(*steps[:steps.index(command)]) if command != "arm" else None
+    pin = w.doc["evaluation_record"]
+    with open(pin["path"]) as fh:
+        doc = json.load(fh)
+    change, why = HELPERS_RECORD.get(what, ({"lock_dir": "/elsewhere"}, "evaluation.json is not the reviewed file"))
+    data = json.dumps(dict(doc, **change)).encode()
+    with open(pin["path"], "wb") as fh:
+        fh.write(data)
+    if what in HELPERS_RECORD:                                 # somebody reviewed the wrong one
+        w.doc = dict(w.doc, evaluation_record=dict(pin, sha256=hashlib.sha256(data).hexdigest()))
+    if what == "that is gone":
+        os.unlink(pin["path"])
+        why = "No such file or directory"
+    refused(w, command, why)
+    assert w.run("stop").code == 0 and w.run("back").code == 0 and w.shadow() == []
 
 
 def test_the_record_of_an_open_period_is_the_copy_that_arm_made(tmp_path):
@@ -497,6 +521,145 @@ def test_arm_typed_again_on_another_day_keeps_the_deadline_of_the_watchdog_that_
     assert p.code == 0 and first[21:] == next(x for x in p.said if "ARMED" in x)[21:]
 
 
+def interrupted_arm(w):
+    """`arm` is killed while it waits for the watchdog's pod, which does not start yet."""
+    w.no_pods = True
+    p = w.start("arm")
+    w.sleep(60)
+    w.kill(p)
+    assert w.obj("Deployment", DOG, CTL) and not w.armed
+
+
+def later_deadline(w, days):
+    """Somebody changes what the watchdog's Deployment says of the deadline."""
+    dep = w.obj("Deployment", DOG, CTL)
+    args = dep["spec"]["template"]["spec"]["containers"][0]["args"]
+    at = args.index("--deadline-epoch") + 1
+    args[at] = repr(float(args[at]) + days * 86400)
+    w.touch(dep)
+
+
+ANOTHER_DEADLINE = f"Deployment/{DOG} in {CTL} is not the reviewed one: it differs at /spec/template/spec/containers/0/args/3"
+
+
+@pytest.mark.parametrize("days", [30, 1, -1])
+def test_no_command_takes_the_deadline_from_the_deployment(w, days):
+    """The watchdog believes what its arguments say, and a deadline that is measured by itself is always right: `arm`, `grant`
+    and `watch` accepted one of 38 days."""
+    interrupted_arm(w)
+    later_deadline(w, days)
+    refused(w, "arm", ANOTHER_DEADLINE.replace(f" in {CTL}", ""))
+    w.no_pods = False
+    w.sleep(61)
+    assert w.armed
+    for command in ("arm", "grant", "activate"):
+        refused(w, command, ANOTHER_DEADLINE)
+    command, p = w.next()
+    assert command == "back" and ANOTHER_DEADLINE in said(p) and "until       2027-01-09T02:00:00Z" in said(p)
+    p = w.run("watch")
+    assert p.code == 3 and ANOTHER_DEADLINE in said(p) and w.run("back").code == 0 and w.shadow() == []
+
+
+def test_arm_does_not_say_armed_of_a_deployment_that_was_changed_while_it_waited(w):
+    w.no_pods = True
+    p = w.start("arm")
+    w.sleep(60)
+    later_deadline(w, 30)
+    w.no_pods = False
+    w.join(p)
+    assert p.code == 2 and w.armed and ANOTHER_DEADLINE in said(p) and "ARMED" not in said(p), said(p)
+
+
+def test_a_pod_that_was_made_from_another_deployment_is_not_the_watchdog(w):
+    """Changed, started and changed back, in a Deployment that is paused: the objects are the reviewed ones again."""
+    interrupted_arm(w)
+    later_deadline(w, 30)
+    w.no_pods = False
+    w.sleep(61)
+    later_deadline(w, -30)
+    refused(w, "arm", ANOTHER_POD)
+    p = w.run("watch")                                         # its proof looks at the pod as well
+    assert p.code == 3 and ANOTHER_POD in said(p) and w.run("back").code == 0 and w.shadow() == []
+
+
+@pytest.mark.parametrize("nth", range(2, 10))
+@pytest.mark.parametrize("days", [0, 1, 5])
+def test_the_nine_days_begin_with_the_first_object_whenever_arm_is_typed_again(w, nth, days):
+    once(w, "create", "/", "died", nth)
+    w.run("arm")
+    w.fault = lambda *_a: None
+    made = w.trigger["metadata"]["creationTimestamp"]
+    w.sleep(days * 86400 + 61)
+    p = w.run("arm")
+    args = w.obj("Deployment", DOG, CTL)["spec"]["template"]["spec"]["containers"][0]["args"]
+    at = float(args[args.index("--deadline-epoch") + 1])
+    assert p.code == 0 and "ARMED until 2027-01-09T02:00:00Z" == next(x for x in p.said if "ARMED" in x)[21:53]
+    assert C.utc_now(lambda: at) == "2027-01-09T02:00:00Z" and w.trigger["metadata"]["creationTimestamp"] == made
+    w.there("watch", "grant")
+    if days:                                                   # seven whole days are not left
+        refused(w, "activate", "the watchdog's deadline no longer covers seven whole UTC days: `back`, then `arm`")
+
+
+def test_the_host_ends_the_period_when_the_watchdog_lets_its_deadline_pass(w):
+    """Another program runs in its pod than its arguments say, or it hangs and goes on renewing its Lease: nobody else looked
+    at the deadline, and `watch` was content for a month."""
+    once(w, "create", "/", "died", 2)                          # its Lease is of the first day, all the rest of the eighth
+    w.run("arm")
+    w.fault = lambda *_a: None
+    w.sleep(8 * 86400)
+    unit = w.there("arm", "watch")
+    w.pods[DOG].deadline += 30 * 86400
+    w.pods[DOG].mono_deadline += 30 * 86400
+    end, fail = A.seconds("2027-01-09T02:00:00Z") - AW.T0, w.fail
+    w.fail = lambda text: None if "more than nine days" in text else fail(text)       # that it is given at all: see above
+    assert w.run("grant").code == 0 and w.binding
+    w.sleep(end + 170 - w.t)
+    assert w.binding and w.armed
+    w.sleep(60)
+    assert w.binding is None and w.next()[0] in ("stop", "back")
+    assert "the deadline has passed, and the watchdog has not ended the period" in said(unit)
+
+
+@pytest.mark.parametrize("ahead, code", [(-3600, 0), (20, 0), (3600 * 24, 2), (30 * 86400, 2)])
+def test_the_clock_of_the_api_server_makes_no_longer_period(w, ahead, code):
+    """The nine days are counted from the time that it has written. The watchdog's own clock is compared with this host's."""
+    w.ahead = ahead
+    p = w.run("arm")
+    assert p.code == code and ("the API server's clock is ahead of this host's" in said(p)) == bool(code), said(p)
+    if code:
+        assert w.next()[0] == "back" and w.run("back").code == 0
+
+
+@pytest.mark.parametrize("late, code", [(2, 0), (20, 0), (300, 2)])
+def test_arm_waits_for_the_word_of_the_kubelet(w, late, code):
+    """The watchdog's process arms itself, and some seconds later its pod is said to be ready."""
+    w.ready_after = late
+    p = w.run("arm")
+    assert p.code == code and ("not exactly one watchdog pod, one container, ready" in said(p)) == bool(code), said(p)
+
+
+def test_arm_refuses_a_period_whose_deadline_has_passed(w):
+    once(w, "create", "/", "died", 5)
+    w.run("arm")
+    w.fault = lambda *_a: None
+    w.sleep(9 * 86400)
+    refused(w, "arm", "the last period is still open, and its deadline has passed: `back` first")
+    assert w.next()[0] == "back" and w.run("back").code == 0 and w.run("arm").code == 0
+
+
+def test_a_trigger_lease_that_somebody_made_anew_moves_no_deadline(w):
+    """Its creation time is another one. The Deployment names the first Lease by its UID."""
+    interrupted_arm(w)
+    old = w.objects.pop(("Lease", CTL, TRIGGER))
+    w.sleep(3 * 86400)
+    w.put(dict(old, metadata={**{k: v for k, v in old["metadata"].items() if k != "uid"},
+                              "creationTimestamp": C.utc_now(lambda: T0 + w.t)}))
+    w.no_pods = False
+    p = w.run("arm")
+    assert p.code == 1 and f"Deployment/{DOG} is not the reviewed one: it differs at" in said(p) and not w.binding, said(p)
+    assert w.run("back").code == 0 and w.shadow() == []
+
+
 def test_arm_refuses_while_anything_may_write_replicas(w):
     helper_binding(w)
     refused(w, "arm", "RoleBinding/demo/helper -> ClusterRole/helper")
@@ -594,7 +757,7 @@ def pod(w, **status):
     (lambda w: w.objects.pop(("RoleBinding", NS, f"{T.PREFIX}-watchdog-act1")),
      "may the watchdog delete the binding: no, not yes")])
 def test_arm_says_armed_only_of_the_reviewed_watchdog(w, change, phrase):
-    once(w, "get", f"/{CTL}/pods", lambda _p: change(w))                               # after its first signs of life
+    once(w, "get", f"/{CTL}/pods", lambda _p: change(w), 2)                            # the first is ready: the last look
     p = w.run("arm")
     assert p.code == 2 and phrase in said(p) and "ARMED" not in said(p), said(p)
 
@@ -1901,7 +2064,7 @@ def test_the_way_back_asks_nothing_about_the_copy_the_operator_or_another_helper
     dep_changed(w, R, replicas=6)
     pa_changed(w, R, maxReplicas=20)
     operator_env(w)
-    open(w.doc["evaluation_lock"], "w").close()
+    open(w.lock_file, "w").close()
     before = len(w.requests)
     assert w.run("stop").code == 0 and w.run("back").code == 0 and w.shadow() == []
     assert w.obj("Deployment", R)["spec"]["replicas"] == 6 and not [x for x in w.requests[before:] if x[3].endswith(R)]
@@ -1913,19 +2076,14 @@ def test_back_does_not_run_beside_a_command_that_could_grant(w):
     w.start("grant")
     w.sleep(5)
     refused(w, "back", "another arm, grant, activate or back is at work")
-    refused(w, "back", f"Ctrl-Z counts too: `fuser -v {os.path.dirname(w.doc['evaluation_lock'])}` shows its PID")
+    refused(w, "back", f"Ctrl-Z counts too: `ss -xap | grep {AW.CLUSTER}` shows its PID")
 
 
-def test_a_lock_directory_that_is_not_there_holds_up_no_stop_and_is_named(w):
+def test_a_lock_directory_that_is_not_there_holds_up_nothing(w):
+    """The first helper makes it. Without one there is no lock file, and the lock of the host needs no directory."""
+    os.rmdir(os.path.dirname(w.lock_file))
     w.there()
-    os.rename(os.path.dirname(w.doc["evaluation_lock"]), os.path.dirname(w.doc["evaluation_lock"]) + ".gone")
-    p = w.run("stop")
-    assert p.code == 0 and REVOKED in said(p)
-    path, doc = w.doc["evaluation_lock"], w.doc
-    a = A.Active(doc, None, "back", out=lambda _text: None)
-    said_, a.note = [], lambda text: said_.append(text)
-    assert a.run() == 1 and "No such file or directory" in said_[0] and os.path.dirname(path) in said_[0]
-    assert not AW.CRASHES                                      # a sentence, not a traceback
+    assert w.run("stop").code == 0 and w.run("back").code == 0 and w.shadow() == []
 
 
 # --- the host --------------------------------------------------------------------------------------------------------
@@ -2001,7 +2159,7 @@ def test_an_arm_that_is_refused_at_its_first_write_leaves_the_copy_of_the_record
     if before:
         with open(w.path + ".armed", "wb") as fh:
             fh.write(before)
-    once(w, "kubectl", "auth", lambda _p: open(w.doc["evaluation_lock"], "w").close(), command="arm")
+    once(w, "kubectl", "auth", lambda _p: open(w.lock_file, "w").close(), command="arm")
     refused(w, "arm", "the evaluation lock is taken: another helper is at work, or was interrupted")
     if before is None:
         assert not os.path.exists(w.path + ".armed")
@@ -2043,20 +2201,21 @@ with a.alone():
 
 def test_the_lock_is_free_when_the_last_process_that_could_write_is_gone(tmp_path):
     """Real processes: the command is killed, its kubectl lives on for a moment. Nothing is left to release."""
-    _, doc = AW.record(str(tmp_path))
+    _, doc = AW.record(str(tmp_path), cluster_uid=str(uuid.uuid4()))
     a = A.Active(doc, A.Api(doc["kubeconfig"]))
     script = HOLDER.format(staging=os.path.dirname(os.path.abspath(A.__file__)), record=doc)
     p = subprocess.Popen([sys.executable, "-B", "-c", script], stdout=subprocess.PIPE, text=True)
     assert p.stdout.readline() == "held\n"
-    assert a.flock() is None
+    assert a.host_lock() is None
     p.send_signal(signal.SIGKILL)
     p.wait()
-    assert a.flock() is None                                   # the kubectl
+    assert a.host_lock() is None                               # the kubectl
     end = datetime.datetime.now() + datetime.timedelta(seconds=10)
-    while a.flock() is None:
+    while (fd := a.host_lock()) is None:
         assert datetime.datetime.now() < end
         subprocess.run(["sleep", "0.2"])
-    assert os.listdir(os.path.dirname(doc["evaluation_lock"])) == []
+    os.close(fd)
+    assert os.listdir(os.path.dirname(AW.lock_of(doc))) == []
 
 
 HELPER = """
@@ -2065,18 +2224,21 @@ sys.path.insert(0, {staging!r})
 import execlib as X, procgroup
 record = X.Record("/nowhere/record.json", {record!r})
 with X.mutating(record, record.kube(object()), "release"):
-    procgroup.run(["/usr/bin/sleep", "30"], env={{}}, cwd="/", deadline_s=60,
+    procgroup.run(["/usr/bin/sleep", "30"], env={{}}, cwd="/", deadline_s=60, pass_fds=(record.host_fd,),
                   record=lambda helm: print("held", helm["pid"], flush=True))
 """
 
 
-def test_of_a_helper_and_a_command_only_one_is_at_work(tmp_path):
+@pytest.mark.parametrize("folder", ["locks", "another"])
+def test_of_a_helper_and_a_command_only_one_is_at_work(tmp_path, folder):
     """Real processes, both ways round. The helper is killed and its Helm lives on (a sleep, started as release.py starts
-    Helm): the flock is free at once, and what holds up `arm` from then on is the lock file."""
-    _, doc = AW.record(str(tmp_path))
-    lock, staging, said_ = doc["evaluation_lock"], os.path.dirname(os.path.abspath(A.__file__)), []
-    helper = {"run_id": "c28-demo-1", "cluster_uid": AW.CLUSTER, "evidence_dir": str(tmp_path / "helper"),
-              "lock_dir": os.path.dirname(lock)}
+    Helm): `arm` is refused until that has ended too, and what holds it up from then on is the lock file. Living processes
+    exclude each other also when the helper was started with a record that names another folder for its lock file."""
+    _, doc = AW.record(str(tmp_path), cluster_uid=str(uuid.uuid4()))      # its processes outlive the test before this one
+    staging, said_ = os.path.dirname(os.path.abspath(A.__file__)), []
+    helper = {"run_id": "c28-demo-1", "cluster_uid": doc["cluster_uid"], "evidence_dir": str(tmp_path / "helper"),
+              "lock_dir": str(tmp_path / folder)}
+    lock = C.lock_path(helper, X.LOCK_SCOPE)
     nobody = A.Api(doc["kubeconfig"], run=lambda *_a, **_k: pytest.fail("a refused command asked the cluster"))
     record, a = X.Record("/nowhere/record.json", helper), A.Active(doc, nobody, "arm", out=said_.append)
 
@@ -2094,19 +2256,23 @@ def test_of_a_helper_and_a_command_only_one_is_at_work(tmp_path):
             assert datetime.datetime.now() < end
         p.kill()
         p.wait()
-        os.close(a.flock())
-        assert os.path.exists(lock) and open(f"/proc/{helm}/comm").read() == "sleep\n"
+        assert open(f"/proc/{helm}/comm").read() == "sleep\n" and a.run() == 1 and "a Helm that outlived it" in said_[-1]
+        with pytest.raises(X.StagingError, match=r"nothing was done: .* a Helm \(let it finish"):
+            X.mutating(record, record.kube(object()), "release").__enter__()
     finally:
         p.kill()
         os.kill(int(helm), signal.SIGKILL)
-    os.unlink(lock)
+    while (fd := a.host_lock()) is None:                       # the kernel ends it
+        assert datetime.datetime.now() < end
+    os.close(fd)
+    os.unlink(lock)                                            # what is left of the two
 
     p, _ = child(HOLDER, doc)                                  # `with a.alone()`, and a kubectl that takes 3 seconds
     try:
         for _holder in ("the command", "its kubectl"):
-            with pytest.raises(X.StagingError, match="nothing was done: .* or a kubectl that outlived one of these"):
+            with pytest.raises(X.StagingError, match="nothing was done: .* what outlived one of these: .* or a kubectl"):
                 X.mutating(record, record.kube(object()), "release").__enter__()
-            assert os.listdir(os.path.dirname(lock)) == [] and not os.path.exists(helper["evidence_dir"])
+            assert not os.path.exists(lock) and not os.path.exists(helper["evidence_dir"])
             p.kill()
             p.wait()
     finally:
@@ -2114,23 +2280,41 @@ def test_of_a_helper_and_a_command_only_one_is_at_work(tmp_path):
 
 
 def lock_taken(w):
-    open(w.doc["evaluation_lock"], "w").close()
+    open(w.lock_file, "w").close()
 
 
 @pytest.mark.parametrize("command", ["arm", "grant", "activate"])
-def test_the_lock_file_is_looked_for_under_the_flock_and_again_before_the_first_write(w, monkeypatch, command):
-    """A helper of an older checkout knows no flock, and the proof takes minutes. A reader's lock file ends no period."""
-    steps, real = ("arm", "watch", "grant", "activate"), AW.Process._flock
+def test_the_lock_file_is_looked_for_under_the_lock_of_the_host_and_again_before_the_first_write(w, monkeypatch, command):
+    """A helper of an older checkout does not know that lock, and the proof takes minutes. A reader's lock file ends no
+    period."""
+    steps, real = ("arm", "watch", "grant", "activate"), AW.Process._host_lock
     if command != "arm":
         w.there(*steps[:steps.index(command)])
-    monkeypatch.setattr(AW.Process, "_flock", lambda p: (real(p), lock_taken(w))[0])       # right after it was taken
+    monkeypatch.setattr(AW.Process, "_host_lock", lambda p: (real(p), lock_taken(w))[0])       # right after it was taken
     refused(w, command, "the evaluation lock is taken: another helper is at work, or was interrupted")
     monkeypatch.undo()
-    os.unlink(w.doc["evaluation_lock"])
-    once(w, "kubectl", "auth", lambda _p: os.symlink("/nowhere", w.doc["evaluation_lock"]), command=command)       # later
+    os.unlink(w.lock_file)
+    once(w, "kubectl", "auth", lambda _p: os.symlink("/nowhere", w.lock_file), command=command)       # later
     refused(w, command, "the evaluation lock is taken: another helper is at work, or was interrupted")
-    os.unlink(w.doc["evaluation_lock"])
+    os.unlink(w.lock_file)
     assert command == "arm" or w.armed
+    assert w.run(command).code == 0
+
+
+@pytest.mark.parametrize("command", ["arm", "grant", "activate"])
+def test_a_lock_folder_that_cannot_be_looked_into_is_no_free_lock(w, monkeypatch, command):
+    """A helper ran with sudo, and crashed."""
+    steps, real = ("arm", "watch", "grant", "activate"), os.lstat
+    if command != "arm":
+        w.there(*steps[:steps.index(command)])
+
+    def lstat(path, *a, **k):
+        if path == w.lock_file:
+            raise PermissionError(13, "Permission denied", path)
+        return real(path, *a, **k)
+    monkeypatch.setattr(A.os, "lstat", lstat)
+    refused(w, command, "nobody can say whether the evaluation lock is taken: [Errno 13] Permission denied")
+    monkeypatch.undo()
     assert w.run(command).code == 0
 
 
