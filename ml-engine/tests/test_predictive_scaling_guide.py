@@ -1101,6 +1101,7 @@ def test_every_page_with_the_crd_command_says_what_comes_first(name, before):
 
 
 ENGINE_NOTE = "## The statistical engine is the default (CRD revision 11)"
+ACTS_NOTE = "## Forecasts may act without a switch in the chart (the CRD stays the same)"
 
 
 def test_the_upgrade_to_the_new_engine_names_what_the_old_values_do_not_have():
@@ -1110,9 +1111,12 @@ def test_the_upgrade_to_the_new_engine_names_what_the_old_values_do_not_have():
     named = [v.split(":")[0] for v in re.findall(r"`([\w.]+(?:: \w+)?)`", values)]
     assert named == ["images.statisticalForecaster", "training.targets", "forecaster.statistical.persistence.storageClass",
                      "forecaster.statistical.maxAutoscalers", "forecaster.persistence.retain"] and not [v for v in named if not chart_value(v)]
-    # The old CRD refuses a central forecast without the fields that have a default now, and 300 is stored.
+    # The old CRD refuses a central forecast without the fields that have a default now, and 300 is stored. One that sets them all has it already.
     own = " ".join(section(UPGRADING, "### Allow the forecast").split())
-    assert own.startswith("After the upgrade, for the old CRD refuses these fields.") and "`updateIntervalSeconds: 60`" in own
+    assert own.startswith("After the upgrade: a CRD older than revision 10 does not know `centralForecast`, and revision 10 takes it only from an "
+                          "autoscaler that names the statistical engine.") and "`updateIntervalSeconds: 60`" in own
+    old = {n: (ROOT / f"k8s-operator/controllers/testdata/crd-revision-{n}.yaml").read_text() for n in (2, 10)}
+    assert "centralForecast" not in old[2] and "message: behavior.centralForecast needs prediction.engine statistical" in old[10]
     (patch,) = [json.loads(x) for x in re.findall(r"-p '(\{.*?\})'", own)]
     assert patch["spec"]["prediction"]["updateIntervalSeconds"] == 60 and all(crd_field("spec." + f) for f in leaves(patch["spec"]))
     # Without a word about it an owner finds out by a missing pod.
@@ -1149,7 +1153,8 @@ def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
     engine, capacity, store = (anchor_of(h) for h in (ENGINE_NOTE, "## capacityPerReplica replaces the hidden defaults (CRD revision 3)",
                                                        "## Access to the metrics store (no new CRD revision)"))
     assert [(r, links) for r, _, links in rows] == [("4 to 10", {engine}), ("3 or older", {engine}), ("10 or older", {engine}), ("5 or older", {store}),
-                                                    ("2 or older", {capacity}), ("10 or older", {"allow-the-forecast"}), ("2 or older", {capacity}),
+                                                    ("2 or older", {capacity}), ("10, and an autoscaler sets `behavior.centralForecast`", {anchor_of(ACTS_NOTE)}),
+                                                    ("10 or older", {"allow-the-forecast"}), ("2 or older", {capacity}),
                                                     ("no such CRD, but `predictiveautoscalers.autoscaler.example.com`", {"from-the-legacy-api-group-autoscalerexamplecom-to-autoscalingdevkubancom"})]
     # The field that has to be written first came with revision 4. Before that nobody can write it.
     assert "## Forecast contract v2 settings (CRD revision 4)" in page and "`spec.prediction.engine`" in said(UPGRADING, "## Forecast contract v2 settings (CRD revision 4)")
@@ -1160,6 +1165,19 @@ def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
     # Whatever else tells an owner to do something is said to be of no concern, or a choice.
     order = [page.index(h) for h in ("## Demand memory for scale-down (CRD revision 6)", "## Access to the metrics store (no new CRD revision)", "## Forecast families (CRD revision 5)")]
     assert order == sorted(order)
+
+
+def test_the_note_on_the_new_default_names_everybody_who_gets_pods_by_it():
+    """The operator writes nothing in Recommend mode, but its number goes up, and an HPA or KEDA may read it."""
+    note = " ".join(section(UPGRADING, ACTS_NOTE).split())
+    assert "In `mode: Active` it adds them." in note and "In `mode: Recommend` its recommendation and its published number rise." in note
+    assert "**An HPA or KEDA that [reads this number](predictive-scaling.md#keep-it-and-give-it-the-forecast) then adds the pods**" in note
+    assert "write `operator: {useCentralForecast: false}` in your values before the upgrade" in note and chart_value("operator.useCentralForecast")
+    rows = " ".join(section(UPGRADING, "## What your version needs").split())
+    assert rows.count("`operator: {useCentralForecast: false}` keeps it out.") == 1 and "**Until then no forecast adds a pod for it.**" in rows
+    # To take the value out is not enough: --reuse-values keeps the former default.
+    (row,) = re.findall(r"^\| `NotReleased` \|.*$", (DOCS / "predictive-scaling.md").read_text(), re.M)
+    assert "Set `operator.useCentralForecast: true` and upgrade the release." in row and "--reuse-values" in row
 
 
 def test_every_way_back_is_one_list():

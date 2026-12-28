@@ -92,7 +92,8 @@ release is upgraded once. Nothing that is not listed here has to be done.
 | 10 or older | in `my-values.yaml` | [The image of the new forecasting service, and no `training.targets`](#the-statistical-engine-is-the-default-crd-revision-11). |
 | 5 or older | in `my-values.yaml` | No user name and password in `prometheus.url`: [name a Secret](#access-to-the-metrics-store-no-new-crd-revision). |
 | 2 or older | between the CRD and the release | [Give a capacity](#capacityperreplica-replaces-the-hidden-defaults-crd-revision-3) to every autoscaler that has none. The new operator does not scale without one. |
-| 10 or older | after the upgrade | [Allow the forecast](#allow-the-forecast) in every autoscaler that shall have one. **Until then no forecast adds a pod.** |
+| 10, and an autoscaler sets `behavior.centralForecast` | in `my-values.yaml` | [Its forecast may act from the upgrade on](#forecasts-may-act-without-a-switch-in-the-chart-the-crd-stays-the-same), also through an HPA or KEDA that reads its number. `operator: {useCentralForecast: false}` keeps it out. |
+| 10 or older | after the upgrade | [Allow the forecast](#allow-the-forecast) in every autoscaler that shall have one and does not set `behavior.centralForecast` yet. **Until then no forecast adds a pod for it.** |
 | 2 or older | after the upgrade | [`targetRPS` becomes `capacityPerReplica`](#capacityperreplica-replaces-the-hidden-defaults-crd-revision-3), when it suits you. |
 | no such CRD, but `predictiveautoscalers.autoscaler.example.com` | instead of all this | [The hand-over from the legacy API group](#from-the-legacy-api-group-autoscalerexamplecom-to-autoscalingdevkubancom). |
 
@@ -144,9 +145,16 @@ drops every field that it does not know from the autoscalers that are stored, an
 ## Forecasts may act without a switch in the chart (the CRD stays the same)
 
 `operator.useCentralForecast` is `true` unless your values say otherwise; it was `false`. It concerns only autoscalers that set
-`behavior.centralForecast`, and only days on which their evidence says that the forecast pays. In `mode: Active` such an autoscaler
-can add pods from the first decision after the upgrade on. To go on without, write `operator: {useCentralForecast: false}` in your
-values before the upgrade. (`--reuse-values` keeps the former default.)
+`behavior.centralForecast`, and only days on which their evidence says that the forecast pays. From the first decision after the
+upgrade on, such an autoscaler can ask for more pods:
+
+- In `mode: Active` it adds them.
+- In `mode: Recommend` its recommendation and its published number rise. **An HPA or KEDA that
+  [reads this number](predictive-scaling.md#keep-it-and-give-it-the-forecast) then adds the pods**, although the operator writes
+  nothing.
+
+To go on without, write `operator: {useCentralForecast: false}` in your values before the upgrade. (`--reuse-values` keeps the
+former default.)
 
 ## What the operator says and measures (the CRD stays the same)
 
@@ -312,7 +320,8 @@ that. An operator older than revision 4 does not know the field: it goes on with
 
 ### Allow the forecast
 
-After the upgrade, for the old CRD refuses these fields. An autoscaler needs two numbers of yours:
+After the upgrade: a CRD older than revision 10 does not know `centralForecast`, and revision 10 takes it only from an autoscaler that
+names the statistical engine. An autoscaler needs two numbers of yours:
 
 ```sh
 kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type=merge \

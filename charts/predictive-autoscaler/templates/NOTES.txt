@@ -21,7 +21,8 @@ operator.useCentralForecast is true: on those days the forecast may raise the de
 {{- else }}
 
 operator.useCentralForecast is false: that evidence is collected and published, and NO decision uses a forecast;
-PredictionReady shows NotReleased once one would pay. Upgrade without that value to allow it; the evidence is kept.
+PredictionReady shows NotReleased once one would pay. Upgrade with operator.useCentralForecast: true to allow it; the
+evidence is kept.
 {{- end }}
 {{- if .Release.IsUpgrade }}
 {{- $models := .Values.forecaster.persistence }}
