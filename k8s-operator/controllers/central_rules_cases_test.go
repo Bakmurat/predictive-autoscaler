@@ -1,6 +1,7 @@
 package controllers
 
 import (
+	"strings"
 	"testing"
 	"time"
 )
@@ -44,6 +45,14 @@ func TestTheOperatorsOwnComparisonInNumbers(t *testing.T) {
 		{"the operator is away for five minutes", func(v *evidenceRun, pass func(time.Duration)) { pass(5 * time.Minute) }, noon, 120, 90, 120},
 		{"the operator is away for longer", func(v *evidenceRun, pass func(time.Duration)) { pass(301 * time.Second) }, noon, 120, 0, 120},
 		{"a restart", func(v *evidenceRun, pass func(time.Duration)) { pass(time.Minute); v.restart() }, noon, 120, 0, 120},
+		{"the clock is put back by three minutes", func(v *evidenceRun, pass func(time.Duration)) {
+			pass(time.Minute)
+			v.now = withMonotonic(v.now.Add(-3*time.Minute), 3*time.Minute)
+		}, noon, 120, 0, 120},
+		{"the clock is put back by an hour: the 120 s before that are forgotten, and there are as many after it", func(v *evidenceRun, pass func(time.Duration)) {
+			pass(time.Minute)
+			v.now = withMonotonic(v.now.Add(-time.Hour), 3*time.Minute)
+		}, noon.Add(time.Hour), 0, 0, 0},
 		{"the clock is put back by a day", func(v *evidenceRun, pass func(time.Duration)) {
 			pass(time.Minute)
 			v.now = withMonotonic(v.now.AddDate(0, 0, -1), 3*time.Minute)
@@ -181,5 +190,118 @@ func TestAReplayBeginsWithMinReplicas(t *testing.T) {
 	}
 	if d := report.Days[0]; d.ShortageSeconds != 0 || d.ReplicaSeconds != 4*86340 || d.ReplicaWithForecastSeconds != 4*86340 {
 		t.Errorf("the report: %+v", d)
+	}
+}
+
+// The clock jumps between two looks. When that is by more than three minutes, the operator's own comparison begins anew, and the forecast stays out until that has nine
+// tenths of yesterday. Published is when it jumped, by the present clock, until then. When another process has looked before, nobody knows how long ago that was. So a
+// clock that is more than three minutes behind that look has jumped, and one that is ahead of it has not. The operator decides every two minutes from then on. Here it is
+// away for some hours on the first whole day, gets other settings, or has no forecast on that day: then it knows all the same that it has cost nothing.
+func TestAfterAJumpOfTheClockTheForecastStaysOut(t *testing.T) {
+	calculates(t)
+	const layout = "2006-01-02 15:04:05"
+	at := func(text string) time.Time { // "25 12:00:00" is of December 2026
+		if len(text) == len("25 12:00:00") {
+			text = "2026-12-" + text
+		}
+		clock, err := time.Parse(layout, text)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return clock
+	}
+	const set, none = "other settings", "no forecast on that day"
+	for _, c := range []struct {
+		what   string
+		jumps  [][2]string // what the clock would show at a look, and what it shows. The first look is a minute before the first one of them
+		begins bool        // the last look is the first one of a process
+		jumped string      // what is published then
+		then   string      // what happens at noon of the next day: so many hours without the operator
+		until  string      // the first day on which the forecast is in use ("": it never went out)
+	}{
+		{"three minutes ahead", [][2]string{{"25 12:00:00", "25 12:03:00"}}, false, "", "", ""},
+		{"a second more", [][2]string{{"25 12:00:00", "25 12:03:01"}}, false, "25 12:03:01", "", "27"},
+		{"three minutes back", [][2]string{{"25 12:00:00", "25 11:57:00"}}, false, "", "", ""},
+		{"a second more back", [][2]string{{"25 12:00:00", "25 11:56:59"}}, false, "25 11:56:59", "", "27"},
+		{"three minutes back over midnight", [][2]string{{"26 00:01:00", "25 23:58:00"}}, false, "", "", ""},
+		{"three hours ahead over midnight", [][2]string{{"25 22:00:00", "26 01:00:00"}}, false, "26 01:00:00", "", "27"},
+		{"an hour and a half more: too little is left of the day", [][2]string{{"25 22:00:00", "26 02:30:00"}}, false, "26 02:30:00", "", "28"},
+		{"three hours back over midnight", [][2]string{{"26 01:00:00", "25 22:00:00"}}, false, "25 22:00:00", "", "27"},
+		{"a year back", [][2]string{{"25 12:00:00", "2025-12-25 12:00:00"}}, false, "2025-12-25 12:00:00", "", "27"},
+		{"a year ahead, and put right after a minute", [][2]string{{"25 12:00:00", "2027-12-25 12:00:00"}, {"2027-12-25 12:01:00", "25 12:01:00"}}, false,
+			"25 12:01:00", "", "27"},
+		{"three times two minutes", [][2]string{{"25 12:00:00", "25 12:02:00"}, {"25 12:03:00", "25 12:05:00"}, {"25 12:06:00", "25 12:08:00"}}, false, "", "", ""},
+		{"another process, three hours ahead", [][2]string{{"25 12:00:00", "25 15:00:00"}}, true, "", "", ""},
+		{"another process, three minutes behind the last look", [][2]string{{"25 12:00:00", "25 11:56:00"}}, true, "", "", ""},
+		{"another process, a second more", [][2]string{{"25 12:00:00", "25 11:55:59"}}, true, "25 11:55:59", "", "27"},
+		{"ahead, and put right when another process begins", [][2]string{{"25 12:00:00", "25 15:00:00"}, {"25 16:00:00", "25 13:00:00"}}, true, "25 13:00:00", "", "27"},
+		{"back by a year, and put right when another process begins", [][2]string{{"25 12:00:00", "2025-12-25 12:00:00"}, {"2025-12-25 12:01:00", "25 12:01:00"}}, true,
+			"2025-12-25 12:00:00", "", "27"},
+		{"ahead, and another process begins an hour after the last look", [][2]string{{"25 12:00:00", "25 15:00:00"}, {"25 16:00:00", "25 16:00:00"}}, true, "25 15:00:00", "", "27"},
+		{"and two hours without the operator on the next day", [][2]string{{"25 12:00:00", "25 12:10:00"}}, false, "25 12:10:00", "2h", "27"},
+		{"and three hours", [][2]string{{"25 12:00:00", "25 12:10:00"}}, false, "25 12:10:00", "3h", "28"},
+		{"and other settings on the next day", [][2]string{{"25 12:00:00", "25 12:10:00"}}, false, "25 12:10:00", set, "26"},
+		{"and no forecast on the next day", [][2]string{{"25 12:00:00", "25 12:10:00"}}, false, "25 12:10:00", none, "27"},
+	} {
+		v, up := newEvidenceRun(time.Time{}, 120), time.Minute
+		look := func(clock time.Time) *centralOutcome {
+			v.now = withMonotonic(clock, up)
+			forecast := f64(20)
+			if c.then == none && clock.Format("02") == "26" {
+				forecast = nil
+			}
+			c := v.decide(f64(1200), forecast, false)
+			if e := v.evidence(); e.report == nil || utcDate(e.report.To.Time) != utcDate(v.now) { // it is asked for the recording
+				e.know(v.now, goodDays(v.now, 600, 60000))
+			}
+			return c
+		}
+		clock := at(c.jumps[0][0]).Add(-time.Minute)
+		look(clock)
+		for i, jump := range c.jumps {
+			up += at(jump[0]).Sub(clock)
+			if clock = at(jump[1]); c.begins && i == len(c.jumps)-1 {
+				v.restart()
+			}
+			look(clock)
+		}
+		got, want := "", ""
+		if jumped := v.a.Status.CentralForecast.ClockJumped; jumped != nil {
+			got = jumped.UTC().Format(layout)
+		}
+		if c.jumped != "" {
+			want = at(c.jumped).Format(layout)
+		}
+		if got != want {
+			t.Errorf("%s: the clock has jumped at %q, want %q", c.what, got, want)
+		}
+		noon, first := clock.Truncate(24*time.Hour).Add(36*time.Hour), ""
+		for end := clock.AddDate(0, 0, 4); clock.Before(end) && first == ""; {
+			step := 2 * time.Minute
+			if hours, err := time.ParseDuration(c.then); err == nil && clock.Before(noon) && !clock.Add(step).Before(noon) {
+				step = hours
+			}
+			if clock, up = clock.Add(step), up+step; c.then == set && !clock.Before(noon) {
+				v.p.Max++
+				look(clock)
+				noon = end
+				clock, up = clock.Add(step), up+step
+			}
+			o := look(clock)
+			if first == "" && o.Use {
+				first = clock.Format("02")
+			} else if !o.Use && (o.Reason != "EvidenceCollecting" || c.jumped == "" || !strings.HasPrefix(o.Detail, "the operator's clock jumped by more than 3 minutes, to ")) {
+				t.Fatalf("%s: at %s: %s (%s)", c.what, clock, o.Reason, o.Detail)
+			}
+		}
+		if c.until == "" { // at once
+			c.until = clock.Format("02")
+			if gone := clock.Sub(at(c.jumps[len(c.jumps)-1][1])); gone != 2*time.Minute {
+				t.Errorf("%s: it was out for %s", c.what, gone)
+			}
+		}
+		if first != c.until || v.a.Status.CentralForecast.ClockJumped != nil {
+			t.Errorf("%s: in use from the %s on (%s), want the %s, %v", c.what, first, clock, c.until, v.a.Status.CentralForecast.ClockJumped)
+		}
 	}
 }

@@ -176,6 +176,10 @@ The operator chooses this by itself. It looks at least ten minutes ahead, furthe
 and adds pods for the highest rate expected within that time. `prediction.minLeadSeconds` changes the ten minutes. More
 means more idle time before each rise.
 
+The rate in your store is an average over the last minute or two, so a sudden rise shows there about a minute and a half late,
+and the pods are asked for that much later than the number says: with 240 it was 140 seconds before the rise. Count that in
+when you choose less than ten minutes.
+
 ### What a missing pod costs
 
 `behavior.centralForecast.shortageCost` is how many minutes of one idle pod you would pay to avoid one minute with one
@@ -194,9 +198,10 @@ pods in 40 minutes adds 4 pods in ten minutes: `maxReplicas: 4`. At its start 4 
 `maxPercent: 100`.
 
 This is also the most that a wrong forecast can ask for at a time: 4 idle pods. They leave as slowly as all others, so
-some can still run ten or twenty minutes after the forecast was gone. **On a bad day the forecast goes out by itself:** when
-it has cost 5 % of yesterday's pod time more than it saved since midnight UTC, no decision uses it until it has saved
-enough, or until the next day. If you keep `minReplicas` far above what the traffic needs, the forecast adds nothing.
+some can still run ten or twenty minutes after the forecast was gone, and longer while pods are not Ready. Those that the
+scale-down headroom covers stay until the demand falls. **On a bad day the forecast goes out by itself, and takes these
+along:** when it has cost 5 % of yesterday's pod time more than it saved since midnight UTC, no decision uses it until it has
+saved enough, or until the next day. If you keep `minReplicas` far above what the traffic needs, the forecast adds nothing.
 
 ### The other limits
 
@@ -346,7 +351,7 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 | Reason of `PredictionReady` | Means | What to do |
 |---|---|---|
 | `NetBenefit` | **The forecast is in use.** In Recommend mode it raises only the recommendation. | Nothing. |
-| `EvidenceCollecting` | Fewer than three of the last seven complete UTC days count, or yesterday is not known. A day is known when it was measured for at least 90 %, and it counts when it also had a forecast for at least half of the day. | Wait. The message lists what the last three days lack, or says why your recorded days cannot be replayed. After a change of the settings it passes within minutes, and so it does when the message says that there is no evidence yet although there was some: the operator ended while it asked for the recording, or its clock went back. Then compare the clocks of your nodes. If hours are missing every day, the query answers nothing at those times: run its parts for such an hour (section 3). A Deployment that is at 0 replicas for more than a tenth of every day stays here for good. |
+| `EvidenceCollecting` | Fewer than three of the last seven complete UTC days count, or yesterday is not known. A day is known when it was measured for at least 90 %, and it counts when it also had a forecast for at least half of the day. Or the operator's clock has jumped; then the forecast is out until the operator has watched a whole UTC day anew. | Wait. The message lists what the last three days lack, or says why your recorded days cannot be replayed. After a change of the settings it passes within minutes, and so it does when the message says that there is no evidence yet although there was some: the operator ended while it asked for the recording, or its clock went back a little. When the message says that the clock jumped, compare the clocks of your nodes; as a rule it passes at the second midnight UTC after that. If hours are missing every day, the query answers nothing at those times: run its parts for such an hour (section 3). A Deployment that is at 0 replicas for more than a tenth of every day stays here for good. |
 | `NoNetBenefit` | The forecast would have cost more than it saved, over the last week, or yesterday alone lost more than 1 % of the pod time, or today it has cost too much so far (5 % of a day's pod time). | Nothing has to be done: the reactive rule scales. Look at the days below. |
 | `NotReleased` | It would pay, but the operator may not use it. | Set `operator.useCentralForecast: true` and upgrade the release. The evidence stays. |
 | `NotEvaluated` | The Deployment is paused at 0 replicas, not there or in another namespace, a Rollout cannot be read, or the query is invalid. | Read the message. |
@@ -413,7 +418,7 @@ For example, on 2026-12-26 with `shortageCost: 120` (invented numbers):
 In the example 2026-12-23 is left out: the store had no data for hours. The other six add up to `saved` 16,500 and
 `extra` 284,700. 120 x 16,500 = 1,980,000 is more than 284,700, so the forecast pays, weekend included.
 
-Five more things must be true, or it stays out today although it pays:
+Six more things must be true, or it stays out today although it pays:
 
 - At least 3 of the seven days have `measured` of 77,760 or more and `forecast` of 43,200 or more.
 - `measured` of yesterday is 77,760 or more.
@@ -423,6 +428,8 @@ Five more things must be true, or it stays out today although it pays:
   `days`. It counts when `measured` of yesterday is 77,760 or more there.
 - Today has not cost too much so far, as the operator sees it itself (today's line of `live`): `extra` - `shortageCost` x
   `saved` is not above 5 % of yesterday's `pods` in `days`. This can change in the course of the day, in both directions.
+- The operator's clock has not jumped by more than three minutes since yesterday (UTC) began. When it has,
+  `status.centralForecast.clockJumped` says when ([why it matters](configuration.md#evidence-from-the-recorded-demand)).
 
 If `saved` is 0 on every day, the forecast has nothing to offer here: there is no daily rise, your pods start fast enough,
 `minReplicas` already covers it, or `prediction.predictiveExtra` is too small. Or a quarter of the pods are out just when
@@ -472,8 +479,9 @@ kubectl --kubeconfig <file> --context <context> -n shop describe pa web-pa
 With the next decision, within a minute, `ScalingActive=True` says that the operator may write. The events `ScaledUp`
 and `ScaledDown` show each change, and `ScaledUp` says when it was the forecast. Pods are added at once. They are removed slowly, and not in the first ten minutes
 after the switch. After a fall the operator keeps 10 % spare capacity (`ScaleDownHeadroom=True`), so the count can stay
-a little above `Calculated`. It does not do that for pods that only a forecast has added: they leave when the evidence keeps
-the forecast out. The evidence collected in Recommend mode stays valid.
+a little above `Calculated`. As a rule it does not do that for pods that only a forecast has added: they leave when the
+evidence keeps the forecast out ([decision rule](configuration.md#decision-rule)). The evidence collected in Recommend mode
+stays valid.
 
 **Switch the alerts on** before you rely on it. With the Prometheus Operator, add this to `my-values.yaml` and upgrade
 the release. The `networkPolicy` block is the one from section 4 with `metricsFrom` added: put it in the place of the
@@ -507,12 +515,13 @@ The alerts named here are the ones from section 6.
 |---|---|
 | The forecasting service is down, slow or restarting | The reactive rule scales, from the next decision on. One decision waits for it for at most five seconds. After a restart the service first reads the recorded days again. The evidence is replayed from your store as if every forecast had come. When forecasts often fail to come just when they are needed, the operator sees it in its own comparison, and after a day that lost more than 1 % because of that the forecast stays out of the next one. |
 | Yesterday's data has a gap | Up to five minutes: the forecast takes the higher of the two rates around it. Longer: no forecast for those minutes, and the reactive rule scales. |
-| The forecast is wrong, for example because yesterday had a single event | It asks for at most `prediction.predictiveExtra` pods too many, and never for fewer than the traffic needs now. These pods leave after the usual waits. On the day itself it is out while it has cost 5 % of a day's pod time more than it saved. After a day on which it lost more than 1 % of the pod time it stays out of the next one, and it is used only while the last week pays. |
-| **The metrics store is down or behind, the counter has disappeared, or the query answers nothing for another reason** | **The pod count is held.** More traffic is not followed until the rate can be measured again. `TelemetryAvailable=False`, and an alert after ten minutes. This needs the guard in the query (section 3). |
+| The forecast is wrong, for example because yesterday had a single event | It asks for at most `prediction.predictiveExtra` pods too many, and never for fewer than the traffic needs now. They leave after the usual waits, except those that the scale-down headroom covers: these stay until the demand falls or the evidence turns against the forecast. On the day itself it is out while it has cost 5 % of a day's pod time more than it saved. After a day on which it lost more than 1 % of the pod time it stays out of the next one, and it is used only while the last week pays. |
+| **The metrics store is down or behind, the counter has disappeared, or the query answers nothing for another reason** | **The pod count is held.** More traffic is not followed until the rate can be measured again, and the forecast is back about three minutes after it. `TelemetryAvailable=False`, and an alert after ten minutes. This needs the guard in the query (section 3). |
 | The Deployment's pods lose readiness | No pod is removed while a quarter of them or more are out, or while the ready ones are no more than the measured rate needs (`ScaleDownReadiness=True`): the low rate then does not mean low demand. While a quarter or more are out, nothing is compared, and your store records low demand. What is recorded then can only count against the forecast: one that only just pays may stay out for up to a week, and after more than about two hours it stays out on the next day. When it happens on every day at the time of the rise, the forecast stays out for good ([section 5](#5-read-the-status)). |
 | New pods cannot be scheduled, or a quota is reached | `ScaleOutBlocked=True`, and an alert after ten minutes. |
 | The traffic needs more than `maxReplicas` | The count stays at `maxReplicas`. `ScalingLimited=True`, and an alert after ten minutes. |
 | The operator is down or restarts | Nothing is scaled until it is back, and no pod is removed in the first ten minutes. The evidence is in the status and comes from your store, so nothing is missing in it, unless an outage of the pods stands at one end of that time: then all of it counts as one. An outage that began and ended meanwhile looks like low demand. When the operator ended while it asked for the recording, for some seconds a day, the next one asks again, and uses no forecast until it has the answer. |
+| Somebody sets the clock of the operator's node, or its machine sleeps | Up to three minutes: nothing. More: the reactive rule goes on, and the forecast stays out until the operator has watched a whole UTC day anew, as a rule until the second midnight after that ([why](configuration.md#evidence-from-the-recorded-demand)). |
 | You roll out another pod template | The start times of your pods are measured anew: `fallbackDelaySeconds` applies until 20 of them are known, so keep it close to what they take. |
 | Someone creates an HPA for the same Deployment | The operator stops writing and names it in `status.conflicts`. `ConflictDetected=True`, and an alert after five minutes. |
 
@@ -553,7 +562,7 @@ add the number to that HPA in the way described here.
            serverAddress: http://prometheus-operated.monitoring.svc:9090
            query: >-
              max(predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler="web-pa"}
-             and on (namespace, autoscaler) time() - predictive_autoscaler_last_decision_timestamp_seconds < 300)
+             and predictive_autoscaler_last_decision_timestamp_seconds > time() - 300)
            threshold: "1"                  # the number is a count of pods
            ignoreNullValues: "false"       # no number does not mean no pods
    ```
@@ -568,7 +577,7 @@ add the number to that HPA in the way described here.
          resources: {overrides: {namespace: {resource: namespace}}}
          metricsQuery: >-
            max by (autoscaler) (<<.Series>>{<<.LabelMatchers>>}
-           and on (namespace, autoscaler) time() - predictive_autoscaler_last_decision_timestamp_seconds < 300)
+           and predictive_autoscaler_last_decision_timestamp_seconds > time() - 300)
    ```
 
    And your HPA one more metric:
@@ -598,6 +607,13 @@ add the number to that HPA in the way described here.
 
 What to know about it:
 
+- **The second line of the query leaves out an old number.** An operator that hangs still shows its last one. So a number
+  counts only when the same operator has decided in the last five minutes. Leave the `and` as it is: with
+  `on (namespace, autoscaler)` behind it, an old number would pass because another operator has just decided.
+- **Does your store hold more than one cluster, or more than one installation of the chart?** Then the autoscaler with the same
+  namespace and name in another one counts as well, and the highest number wins. Add to the first line a label that only yours
+  has: `cluster="prod"`, or what your store calls it, and for an installation `pa_install_namespace="predictive-autoscaler"`.
+  In the rule of the Prometheus Adapter it is `{<<.LabelMatchers>>,cluster="prod"}`. The second line needs no label.
 - **On days on which the forecast may not be used**, the number is what the measured requests need (`PredictionReady`).
 - **Your HPA removes the pods**, by its own `behavior.scaleDown`. The number falls with the demand at once: the waits and
   holds of Active mode are not in it.
@@ -605,6 +621,8 @@ What to know about it:
   removes none until the number is back. Then it removes what is too many at once, without its usual wait.
   `PredictiveAutoscalerOperatorDown` tells you. If your ScaledObject has a `fallback`, its `replicas` take the place of the
   missing number.
+- **An HPA adds pods in steps.** If its `behavior` says nothing about it, it at most doubles them every 15 seconds, or goes to
+  four. The ten minutes that the forecast looks ahead leave time for that.
 - **An HPA ignores small differences**, 10 % by default: with eleven pods it does not follow a wish for twelve. From
   Kubernetes 1.35 on, an HPA that you write yourself can have a smaller `tolerance` in its `behavior`, for all of its
   metrics (KEDA 2.21 has no field for it).

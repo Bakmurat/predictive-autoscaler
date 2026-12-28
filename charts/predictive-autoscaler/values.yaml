@@ -84,7 +84,7 @@ operator:
   affinity: {}
 
 forecaster:
-  # Which forecasting service is installed.
+  # Which forecasting service is installed. Without a value (engine: null, or nothing behind the colon) it is statistical.
   # statistical: a small service without training. It reads the request history from the metrics store and keeps a journal
   # on its own volume. Its central forecast may raise a decision where operator.useCentralForecast and the autoscaler's
   # behavior.centralForecast allow it (docs/predictive-scaling.md); its upper bound may not before its release gates pass.

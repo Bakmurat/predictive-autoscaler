@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
@@ -212,8 +214,8 @@ func TestEnvtestCentralForecastAdmissionMatchesTheOperator(t *testing.T) {
 }
 
 // What the operator publishes about the central forecast is accepted by the API server and stored whole: what it saw while there
-// is no lead, and so no basis, the days after the clock stepped back over midnight, and the longest lists. It keys the days by date,
-// so a date in the list twice would cost the autoscaler its whole status.
+// is no lead, and so no basis, the days after the clock stepped back over midnight, when it has jumped, and the longest lists. It keys the
+// days by date, so a date in the list twice would cost the autoscaler its whole status.
 func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	f, _, _ := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
 	ctx := context.Background()
@@ -274,7 +276,11 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 		return st
 	}
 	if st := accepted("after the clock stepped back"); len(st.Days) != 3 || len(st.Live) != 2 || st.Live[1].MeasuredSeconds != 300 || st.VirtualReplicas != 2 ||
-		!st.InOutage || len(st.Outages) != 1 || !st.LastLook.Time.Equal(now) {
+		!st.InOutage || len(st.Outages) != 1 || st.ClockJumped != nil || !st.LastLook.Time.Equal(now) {
+		t.Fatalf("%+v", st)
+	}
+	step(-10, podCount{ready: 2, current: 2})
+	if st := accepted("after the clock has jumped"); st.ClockJumped == nil || !st.ClockJumped.Time.Equal(now) || len(st.Live) != 0 {
 		t.Fatalf("%+v", st)
 	}
 	for range 2 * centralMaxOutages { // an outage every five hours, after which some minutes are compared
@@ -298,6 +304,72 @@ func TestEnvtestCentralForecastStatusIsAccepted(t *testing.T) {
 	st.Days[2].Date = st.Days[3].Date
 	if err := update(st); err == nil {
 		t.Fatal("precondition: the API server must reject a date that is listed twice")
+	}
+}
+
+// Another process goes on from the starts that the API server has stored. So the CRD has all of a start, with the UID of its pod, which would be dropped
+// without a word otherwise, and it lets in as many as the operator keeps. A start without a UID, as an operator from before the UIDs writes it, is
+// let in as well: it must cost neither that operator its whole status, nor anybody a change of an autoscaler that has one stored.
+func TestEnvtestTheMeasuredStartsAreStored(t *testing.T) {
+	f, _, next := v2EnvFixture(t, autoscalerv1alpha1.ModeRecommend)
+	ctx := context.Background()
+	read := func() *autoscalerv1alpha1.PredictiveAutoscaler {
+		t.Helper()
+		var pa autoscalerv1alpha1.PredictiveAutoscaler
+		if err := f.c.Get(ctx, f.req.NamespacedName, &pa); err != nil {
+			t.Fatal(err)
+		}
+		return &pa
+	}
+	reconcileOnce(t, f.r, f.req)
+	for i := range startupMaxSamples + 1 { // ten of each second
+		f.r.of(f.req.String()).startup.samples[types.UID(fmt.Sprintf("0b7a9c1e-5d1f-4c7a-9f5e-%012d", i))] = startupSample{
+			created: f.r.now().Add(time.Duration(i/10-600) * time.Second), seconds: int64(10 + i)}
+	}
+	next()
+	reconcileOnce(t, f.r, f.req)
+	kept := f.r.observePods(ctx, f.req.String(), deploymentWorkload(f.deployment(t)), nil, f.r.now()).Starts
+	if got := read().Status.Prediction.Startup.Starts; len(got) != startupMaxSamples || got[0].UID == "" || !equality.Semantic.DeepEqual(got, kept) {
+		t.Fatalf("stored are\n%+v\nwant\n%+v", got, kept)
+	}
+	f.r.memories = nil // another process
+	next()
+	reconcileOnce(t, f.r, f.req)
+	if got := read().Status.Prediction.Startup.Starts; !equality.Semantic.DeepEqual(got, kept) {
+		t.Fatalf("after a restart\n%+v\nwant\n%+v", got, kept)
+	}
+
+	pa := read()
+	pa.Status.Prediction.Startup.Starts = append(kept, autoscalerv1alpha1.PodStart{UID: "one-more", CreatedAt: kept[0].CreatedAt, Seconds: 1})
+	if err := f.c.Status().Update(ctx, pa); err == nil {
+		t.Error("the CRD lets in more starts than the operator keeps")
+	}
+	pa = read()
+	for i := range pa.Status.Prediction.Startup.Starts {
+		pa.Status.Prediction.Startup.Starts[i].UID = ""
+	}
+	if err := f.c.Status().Update(ctx, pa); err != nil {
+		t.Fatalf("starts without a UID: %v", err)
+	}
+	if err := f.c.Patch(ctx, read(), client.RawPatch(types.MergePatchType, []byte(`{"spec":{"maxReplicas":11}}`))); err != nil {
+		t.Errorf("a patch of an autoscaler that has starts without a UID stored: %v", err)
+	}
+	whole := client.ApplyConfigurationFromUnstructured(&unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": autoscalerv1alpha1.GroupVersion.String(), "kind": "PredictiveAutoscaler",
+		"metadata": map[string]interface{}{"name": f.req.Name, "namespace": f.req.Namespace},
+		"spec": map[string]interface{}{"targetDeployment": map[string]interface{}{"name": "web", "namespace": f.req.Namespace},
+			"minReplicas": int64(1), "maxReplicas": int64(10)}}})
+	if err := f.c.Apply(ctx, whole, client.FieldOwner("ci"), client.ForceOwnership); err != nil {
+		t.Errorf("a server-side apply of an autoscaler that has starts without a UID stored: %v", err)
+	}
+	if got := read(); got.Spec.MaxReplicas != 10 || len(got.Status.Prediction.Startup.Starts) != startupMaxSamples {
+		t.Errorf("after both changes: maxReplicas %d, %+v", got.Spec.MaxReplicas, got.Status.Prediction.Startup)
+	}
+	f.r.memories = nil
+	next()
+	reconcileOnce(t, f.r, f.req)
+	if got := read().Status.Prediction.Startup.Starts; len(got) != 0 {
+		t.Errorf("another process goes on from starts without a UID: %+v", got)
 	}
 }
 

@@ -466,6 +466,36 @@ tests:
       - {eval_time: 42m, alertname: PredictiveAutoscalerNotDeciding, exp_alerts: [*back]}
       - {eval_time: 59m, alertname: PredictiveAutoscalerNotDeciding, exp_alerts: []}
 
+  - name: another cluster in the same store, where the release has another name, neither hides an alert nor adds one
+    # web hangs here from minute 5 on, in Recommend mode beside an HPA. There it is Active, without a conflict, and decided every
+    # minute. docs/helm.md says to give the release a name of its own in each cluster: job is all that tells the two apart.
+    interval: 1m
+    input_series:
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="east", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web"}'
+        values: '0+60x5 300x34'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="east", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", type="ConflictDetected", status="True"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_condition{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="east", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", type="ScalingActive", status="False"}'
+        values: '1x40'
+      - series: 'predictive_autoscaler_mode{job="pa-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="east", instance="10.0.0.11:8080", pod="pa-op-1", namespace="shop", autoscaler="web", mode="Active"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_last_decision_timestamp_seconds{job="west-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="west", instance="10.9.0.11:8080", pod="west-op-1", namespace="shop", autoscaler="web"}'
+        values: '0+60x40'
+      - series: 'predictive_autoscaler_condition{job="west-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="west", instance="10.9.0.11:8080", pod="west-op-1", namespace="shop", autoscaler="web", type="ConflictDetected", status="True"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_condition{job="west-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="west", instance="10.9.0.11:8080", pod="west-op-1", namespace="shop", autoscaler="web", type="ScalingActive", status="False"}'
+        values: '0x40'
+      - series: 'predictive_autoscaler_mode{job="west-predictive-autoscaler-operator-metrics", pa_install_namespace="pa-system", cluster="west", instance="10.9.0.11:8080", pod="west-op-1", namespace="shop", autoscaler="web", mode="Active"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: PredictiveAutoscalerNotDeciding
+        exp_alerts:
+          - exp_labels: {severity: critical, pa_release: pa, pa_release_namespace: pa-system, namespace: shop, autoscaler: web}
+            exp_annotations: {summary: "shop/web: the operator runs, but has stopped deciding", description: *stopped}
+      - {eval_time: 20m, alertname: PredictiveAutoscalerConflict, exp_alerts: []}
+      - {eval_time: 20m, alertname: PredictiveAutoscalerNotScaling, exp_alerts: []}
+
   - name: model staleness fires while a stale model serves and recovers after retraining or when forecasts stop
     interval: 1m
     input_series:

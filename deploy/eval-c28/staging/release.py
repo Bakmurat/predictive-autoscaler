@@ -128,7 +128,7 @@ REVIEWED_LOOKUP = {"templates/forecaster-tls.yaml": {
     "sha256": ("e106607acb395f1965acec2ead357658b66e0ca024b0b357bc128fc950af0418",),
     "with": {"templates/_helpers.tpl": ("cc5fe690f32d54b39d139f2e3e033af4412c441ba246277fb5d9c7090d724901",
                                         "0b1c0afdd2669dd516c8a0b1217d990d0ae06bf9d964265792456f31742517fc",
-                                        "880437bad6ef5fae8248606dbcd36609e52d96d6150c986ff8e5e525bedf3abc")}}}
+                                        "2b4082ef92d8ae0d160f835188fa54c99dc28ee9b3f11e9f32aad5a88973b81a")}}}
 # A finding about the live object, in fixed words: never the text of imageroll.spec_findings, which quotes values.
 FINDING = {"absent-live": "rendered, absent live", "live-only": "live only",
            "entries": "the number of entries differs", "values": "the values differ"}

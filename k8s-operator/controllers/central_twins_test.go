@@ -43,10 +43,10 @@ func table(a, b *centralEvidence) (text string) {
 	return text
 }
 
-// ruledReplayed is an evidence without the operator's own comparison: what is left comes from the recording and from the outages.
+// ruledReplayed is an evidence without the operator's own comparison, and whose clock has not jumped: what is left comes from the recording and the outages.
 func ruledReplayed(e *centralEvidence) *centralEvidence {
 	c := *e
-	c.live = nil
+	c.live, c.jumped = nil, time.Time{}
 	return &c
 }
 
@@ -418,7 +418,7 @@ func TestWhatIsKeptUnderANameKnowsWhoseItIs(t *testing.T) {
 // And what is published is there again after a restart: another process publishes the same.
 func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 	published := map[reflect.Type][]string{
-		reflect.TypeFor[centralEvidence](): {"basis", "report", "days", "live", "outages", "fleets", "last", "served", "outage"},
+		reflect.TypeFor[centralEvidence](): {"basis", "report", "days", "live", "outages", "jumped", "fleets", "last", "served", "outage"},
 		reflect.TypeFor[centralDay]():      {"date", "centralRecord"},
 		reflect.TypeFor[centralRecord]():   {"saved", "extra", "measured", "forecast", "replicaTime"},
 		reflect.TypeFor[shadowPair]():      {"without", "with"},
@@ -431,7 +431,7 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 		"centralEvidence.retry":   "so it may after a failure",
 		"centralEvidence.note":    "the next decision says what is due then",
 		"centralEvidence.process": "another process is another one: the status names the one that has published it",
-		"centralEvidence.clock":   "after a restart the pods start anew as they do on a clock that was set",
+		"centralEvidence.clock":   "after a restart the pods start anew as they do on a clock that was set, and one far behind the last look has jumped",
 		"centralEvidence.decided": "the time over a restart is not compared",
 		"centralRecord.shortage":  "it is the report's",
 		"shadowPair.hadForecast":  "the time over a restart is not compared",
@@ -460,6 +460,7 @@ func TestWhatTheEvidenceRemembersIsPublished(t *testing.T) {
 		ShortageCost: 7, StartupDelaySeconds: 90, Summary: "s"}, last: at(1), served: 5, outage: true,
 		fleets:  shadowPair{without: newShadowFleet(now, 3), with: newShadowFleet(now, 4)},
 		outages: timeSpans{{at(-200), at(-190)}, {at(-20), at(1)}},
+		jumped:  at(700),
 		days:    []centralDay{{"2026-12-24", centralRecord{saved: -1, extra: 2, measured: 3, forecast: 4, replicaTime: 5}}},
 		live:    []centralDay{{date: "2026-12-25", centralRecord: centralRecord{saved: 11.5, extra: -12.5, measured: 13, forecast: 14, replicaTime: 15.5}}}}
 	first := e.status(true, "NetBenefit", "why")

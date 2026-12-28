@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -204,6 +205,75 @@ func TestAShortDipRemovesNoPodsUnlessTheMemoryIsOff(t *testing.T) {
 		}
 		if !slices.Equal(got, c.want) {
 			t.Errorf("%s: %v after each minute, want %v", name, got, c.want)
+		}
+	}
+}
+
+// What docs/upgrading.md says about pods that stay for longer than the ten minutes, and about a lower maximum meanwhile: a minute of
+// low demand after the other, and the first one that removes pods.
+func TestTheUpgradeGuideSaysHowLongPodsCanStay(t *testing.T) {
+	calculates(t)
+	said := strings.Join(strings.Fields(upgradeSection(t, "A scale-down remembers ten minutes (the CRD stays the same)")), " ")
+	for _, want := range []string{"The ten minutes begin again when the operator restarts, and when two measurements in a row are missing",
+		"A single missing measurement begins the last five minutes again", "no pod is removed for as long as it goes on",
+		"A lower `maxReplicas` is not held back by missing measurements", "the first one five to ten minutes later",
+		"an operator that restarts more often than that does not lower the count at all"} {
+		if !strings.Contains(said, want) {
+			t.Errorf("the guide does not say %q", want)
+		}
+	}
+	const never = -1
+	every := func(n int, minutes ...int) func(int) bool {
+		return func(m int) bool { return slices.Contains(minutes, m%n) }
+	}
+	for name, c := range map[string]struct {
+		missing, restart func(minute int) bool
+		max              int32
+		want             int
+	}{
+		"nothing happens":                                  {nil, nil, 12, 14}, // the tenth minute forgets the peak, and five more have to pass
+		"one measurement is missing":                       {every(99, 5), nil, 12, 14},
+		"two in a row are missing":                         {every(99, 5, 6), nil, 12, 7 + 15},
+		"the operator restarts":                            {nil, every(99, 5), 12, 5 + 15},
+		"two in a row are missing every eight minutes":     {every(8, 6, 7), nil, 12, never},
+		"the operator restarts every nine minutes":         {nil, every(9, 8), 12, never},
+		"a lower maximum":                                  {nil, nil, 6, 5},
+		"a lower maximum, two missing every eight minutes": {every(8, 2, 3), nil, 6, 5},
+		"a lower maximum, and a restart":                   {nil, every(99, 0), 6, 10},
+		"a lower maximum, a restart every nine minutes":    {nil, every(9, 4), 6, never},
+		"one measurement is missing every six minutes":     {every(6, 5), nil, 12, never},
+	} {
+		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "6000")
+		setCadence(t, f, 60, 60)
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			a.Spec.Behavior.ScaleDown = nil
+		})
+		minute := 0
+		run := func() int32 {
+			f.at(10 + 60*minute)
+			minute++
+			return f.reconcile(t).AppliedReplicas
+		}
+		for minute < 12 {
+			run()
+		}
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) { a.Spec.MaxReplicas = c.max })
+		got := never
+		for m := 0; m < 30 && got == never; m++ {
+			if c.restart != nil && c.restart(m) {
+				f.r.memories = nil
+			}
+			if c.missing != nil && c.missing(m) {
+				vmServer(t, `{"status":"success","data":{"resultType":"vector","result":[]}}`, 200)
+			} else {
+				vmServer(t, rateBody(t, "600"), 200)
+			}
+			if run() < 10 {
+				got = m
+			}
+		}
+		if got != c.want {
+			t.Errorf("%s: the first pods go in minute %d, want %d", name, got, c.want)
 		}
 	}
 }

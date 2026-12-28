@@ -33,8 +33,11 @@ import (
 // and today while the forecast has cost much more than it saved since midnight (overspent).
 //
 // While the evidence keeps the forecast out, the target gives back what a forecast has added: the scale-down headroom keeps no more pods
-// than the virtual fleet without a forecast has then (centralOutcome.leave). The fleet of the evidence uses every forecast, so this
+// than the target would have then without forecasts (centralOutcome.leave, tell). The fleet of the evidence uses every forecast, so this
 // changes nothing in the evidence.
+//
+// The days are those of the operator's clock. When that jumps, the operator does not know what the forecast has cost today or yesterday. So its own comparison
+// begins anew then, and the forecast stays out until the operator knows a day from it again (centralEvidence.jumped).
 //
 // This limits the harm of a bad forecast, within a day and from one day to the next; it does not prove a forecast right. Within a day it is a limit
 // on the two virtual fleets: they go on with every forecast while it is out, and what it saves them then is no saving of the target.
@@ -305,6 +308,7 @@ type centralEvidence struct {
 	days    []centralDay                               // the complete ones of the week before that, as this replay shows them
 	live    []centralDay                               // the present UTC day and the one before it, as the operator compared them itself (step)
 	outages timeSpans                                  // the times in which it saw the target in one, at most centralMaxOutages: the rate in them is no measure of the demand
+	jumped  time.Time                                  // when the clock last jumped, until live has a day again that is known (zero: it has) (look)
 	asked   time.Time                                  // the last request for the recording
 	retry   time.Duration                              // how long to wait after it when it was a failure (centralHistoryRetry)
 	note    string                                     // why there is no replay, or when it comes ("" when none is due)
@@ -361,6 +365,10 @@ func (p podCount) outage(before bool, served int32) bool {
 // When the clock has gone back by more than centralHistoryMargin, or to a time before the end of the last replay, that replay is forgotten: the clock was wrong
 // then or is wrong now, and nobody knows which. On a clock that was ahead a day that was not over may pass for a complete one, and the verdict may be for a day that
 // has not begun: when that comes, it would pass for the replay that is due then. The next forecast brings another one, whatever failed before.
+// When it jumps by more than centralHistoryMargin, ahead or back, somebody has set it, or its machine was asleep, and the operator cannot tell which time was right.
+// So it does not know what in its own comparison is of today or of yesterday. That begins anew, and the forecast stays out until yesterday is known from it again
+// (verdict). A new process does not see a jump, but when the last look was later than now, by so much, there was one. When it was earlier, the operator was away, as
+// far as a new process can tell.
 func (e *centralEvidence) look(clock time.Time, pods podCount, decides bool) (now, from time.Time) {
 	now = wallClock(clock)
 	var set time.Duration // somebody has set the clock by so much: it went on by another time than the monotonic reading beside it
@@ -392,9 +400,14 @@ func (e *centralEvidence) look(clock time.Time, pods podCount, decides bool) (no
 		e.asked = earlier(e.asked, now)
 		counts = false
 	}
+	if max(set.Abs(), last.Sub(now)) > centralHistoryMargin {
+		e.jumped, e.live = now, nil
+	} else if recordOf(e.live, utcDate(now.AddDate(0, 0, -1))).whole().known() {
+		e.jumped = time.Time{}
+	}
 	if e.report != nil && (max(-set, last.Sub(now)) > centralHistoryMargin || now.Before(e.report.To.Time)) {
-		e.note = fmt.Sprintf("the operator's clock went back: it was wrong before or is wrong now, so the last replay (up to %s) is forgotten, and the recorded "+
-			"demand is asked for again with the next forecast", e.report.To.UTC().Format("2006-01-02 15:04 UTC"))
+		e.note = fmt.Sprintf("the last replay (up to %s) is forgotten because the operator's clock went back, and the recorded demand is asked for again with the next "+
+			"forecast", e.report.To.UTC().Format("2006-01-02 15:04 UTC"))
 		e.report, e.days, e.asked, e.retry = nil, nil, time.Time{}, 0
 	}
 	if !counts || now.Sub(last) > centralMaxStep {
@@ -405,8 +418,7 @@ func (e *centralEvidence) look(clock time.Time, pods podCount, decides bool) (no
 
 // step is a decision in the live comparison. In an outage of the target it gets no rate: what the pods that are left could serve is not the
 // demand, so both virtual fleets hold, as the real one does. A rate says nothing about the day before the one it was measured on, so the part of
-// the time before midnight is left out, and a day is final with its last decision.
-// What the operator misses is missing here: no replay fills it in.
+// the time before midnight is left out, and a day is final with its last decision. What the operator misses is missing here: no replay fills it in.
 func (e *centralEvidence) step(r *PredictiveAutoscalerReconciler, clock time.Time, p policyParams, startup time.Duration, pods podCount, rpm, central *float64) {
 	now, from := e.look(clock, pods, true)
 	if e.report != nil { // as in the replay: while a pod does not start, the lead plans with its age, which says nothing about the others
@@ -504,8 +516,13 @@ func (e *centralEvidence) outageTime(at time.Time) (sum time.Duration) {
 // the present price. It holds from that end on (look) until the next replay, but no longer than an hour into the next day. And it does not hold when
 // the operator itself saw the forecast lose yesterday, with the forecasts that it really got, on the rates as they were then: the recording may look
 // better. Nor while the operator sees that the forecast has cost too much today (overspent). The virtual fleet with the forecast goes on then, so the
-// forecast is in use again when it has saved enough.
+// forecast is in use again when it has saved enough. After a jump of the clock the operator knows nothing of this until it has compared a day anew (look).
 func (e *centralEvidence) verdict(now time.Time, shortageCost int32) (use bool, reason, detail string) {
+	if !e.jumped.IsZero() {
+		return false, "EvidenceCollecting", fmt.Sprintf("the operator's clock jumped by more than %.0f minutes, to %s: somebody has set it, its machine was asleep, or the operator "+
+			"is on another node now. So it does not know what the forecast has cost today and yesterday, and the forecast stays out until it has watched a UTC day itself for at "+
+			"least 90 %%, as a rule until the second midnight after that", centralHistoryMargin.Minutes(), e.jumped.UTC().Format("2006-01-02 15:04 UTC"))
+	}
 	if e.report == nil {
 		return false, "EvidenceCollecting", "there is no evidence yet"
 	}
@@ -580,6 +597,9 @@ func (e *centralEvidence) status(use bool, reason, detail string) *autoscalerv1a
 	}
 	st.InOutage, st.ServedReplicas = e.outage, e.served
 	st.Days, st.Live = publishedDays(e.days), publishedDays(e.live)
+	if !e.jumped.IsZero() {
+		st.ClockJumped = &metav1.Time{Time: e.jumped}
+	}
 	for _, t := range e.outages {
 		st.Outages = append(st.Outages, autoscalerv1alpha1.CentralForecastSpan{From: metav1.NewTime(t.from), Until: metav1.NewTime(t.until)})
 	}
@@ -608,6 +628,9 @@ func publishedEvidence(st *autoscalerv1alpha1.CentralForecastStatus, now time.Ti
 	e := &centralEvidence{basis: st.Basis, report: st.History, days: knownDays(st.Days), live: knownDays(st.Live), last: st.LastLook.Time,
 		served: st.ServedReplicas, outage: st.InOutage,
 		fleets: shadowPair{without: newShadowFleet(now, st.VirtualReplicas), with: newShadowFleet(now, st.VirtualReplicasWithForecast)}}
+	if st.ClockJumped != nil {
+		e.jumped = st.ClockJumped.Time
+	}
 	for _, t := range st.Outages {
 		e.outages = e.outages.with(t.From.Time, t.Until.Time)
 	}
@@ -633,8 +656,7 @@ type centralOutcome struct {
 	Use            bool
 	Reason, Detail string
 	BaseRPS        *float64         // the usable central forecast of this decision
-	without        *int32           // how many pods the policy without forecasts has (nil: it did not decide now)
-	leave          bool             // the operator may use forecasts, and the evidence allows none now: the pods of a forecast leave (scaleState.forecasts)
+	leave          bool             // the pods of a forecast are to leave (tell): the operator may use forecasts, the evidence allows none now, and there is no outage
 	evidence       *centralEvidence // never nil
 	policy         *policyParams    // what the recorded demand is to be replayed with
 	shortageCost   int32            // the price that the evidence was judged at
@@ -811,7 +833,8 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	base, why := usableCentral(out, now)
 	e.step(r, now, p, time.Duration(out.published.Lead.StartupDelaySeconds)*time.Second, pods, rpm, base)
 	c.Use, c.Reason, c.Detail = e.verdict(now, cost)
-	c.leave = !c.Use && r.CentralForecastUse // a forecast that is only missing says nothing against the pods of the last one
+	// A forecast that is only missing says nothing against the pods of the last one, and in an outage the rate says nothing about the demand.
+	c.leave = !c.Use && r.CentralForecastUse && !e.outage
 	switch {
 	case !c.Use:
 	case !r.CentralForecastUse:
@@ -827,10 +850,6 @@ func (r *PredictiveAutoscalerReconciler) runCentral(key string, a *autoscalerv1a
 	c.Detail = r.centralDetail(c.Detail)
 	if c.Use {
 		c.BaseRPS = base
-	}
-	if rpm != nil && !e.outage { // in an outage that fleet only holds, whatever the demand is
-		count := e.fleets.without.count
-		c.without = &count
 	}
 	c.asking = refusal == "" && e.replayDue(now, out, cost)
 	return c

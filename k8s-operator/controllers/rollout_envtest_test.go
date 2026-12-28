@@ -522,6 +522,11 @@ func TestEnvtestTheManagerWatchesNoRollout(t *testing.T) {
 	}
 	ready("RolloutUnreadable")
 	unserved := gets.Load()
+	for quiet := time.Now(); time.Since(quiet) < 2*time.Second; time.Sleep(50 * time.Millisecond) { // the write of that status can bring one more look
+		if n := gets.Load(); n != unserved {
+			unserved, quiet = n, time.Now()
+		}
+	}
 	serveRollouts(t, envCfg, true)
 	f.createRollout(t)
 	pa := getPA(t, f.r, f.req) // an event, as any change of the autoscaler is one: the operator looks again without waiting for its minute

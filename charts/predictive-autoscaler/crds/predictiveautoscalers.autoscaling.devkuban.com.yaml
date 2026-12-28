@@ -127,8 +127,8 @@ spec:
                           where capacity is the per-replica capacity (spec.metrics.requests.capacityPerReplica or targetRPS), so the
                           smallest count it scales down to is ceil(rate / (capacity x (1 - headroom/100))). It prevents
                           oscillation at a replica boundary (a scale-down that the next small rise undoes). Scale-up is unaffected.
-                          With spec.behavior.centralForecast, it keeps no replica that only a forecast has added while the evidence keeps the
-                          forecast out.
+                          With spec.behavior.centralForecast, it keeps, as a rule, no replica that only a forecast has added while the evidence
+                          keeps the forecast out.
                           0 disables it. Default 10.
                         format: int32
                         maximum: 99
@@ -668,6 +668,14 @@ spec:
                       operator's own scale-down rule). After a change the recorded demand is replayed anew, with the first forecast; a longer lead
                       changes nothing. Empty before the first usable lead: nothing is replayed yet.
                     type: string
+                  clockJumped:
+                    description: |-
+                      ClockJumped is when the operator's clock last jumped by more than three minutes, as it showed right after that: somebody has
+                      set it, its machine was asleep, or the operator began on a node whose clock was so far behind lastLook. The operator does not
+                      know then what the forecast has cost today and yesterday. So live begins anew, and the forecast stays out until live has at
+                      least 90 % of yesterday. Then this field goes.
+                    format: date-time
+                    type: string
                   days:
                     description: |-
                       Days are the complete UTC days of the week before the last replay, oldest first, as that replay of the recorded demand shows
@@ -840,7 +848,7 @@ spec:
                       forecasts that came. What it missed is missing here, and after a longer interruption older dates stay until it compares
                       again. They let no forecast in. But after a day that the operator saw for at least 90 %, and on which the forecast lost more
                       than 1 % of the replica-time, the forecast stays out for a day, and today it is out while it has lost more than 5 % of
-                      yesterday's.
+                      yesterday's. After a jump of the operator's clock (clockJumped) it begins anew.
                     items:
                       description: |-
                         CentralForecastDay is one UTC day of the comparison of the policy with the forecast and the one without it, in replica-seconds. A complete
@@ -1285,16 +1293,14 @@ spec:
                       sampleCount:
                         description: |-
                           SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days, at most the newest 40,
-                          that the operator watched (it saw the pod before it was Ready, then Ready). Pods that were already Ready when first
-                          seen, for example after an operator restart, and pods that recovered readiness are not samples. The samples are
-                          therefore observed starts only, not an unbiased sample of the startup distribution: a slow start is more likely
-                          to be watched than a fast one, so they skew towards slow starts.
+                          that the operator watched: at its look before, the pod had not been Ready yet, or was not there. A pod that was there
+                          already when the operator first looked, for example after a restart, and one that recovered readiness are not samples.
                         format: int32
                         type: integer
                       starts:
-                        description: Starts are these samples, oldest first. After
-                          a restart the operator goes on from them while the ReplicaSet
-                          is the same.
+                        description: |-
+                          Starts are these samples, oldest first, and by UID where pods were created in the same second. After a restart the operator goes on
+                          from them while the ReplicaSet is the same.
                         items:
                           description: PodStart is one start of a pod that the operator
                             watched.
@@ -1309,6 +1315,11 @@ spec:
                                 pod was Ready.
                               format: int32
                               type: integer
+                            uid:
+                              description: |-
+                                UID is that of the pod. No pod has more than one start in the list, whichever operator process saw it. After a restart the
+                                operator leaves out a start without a UID.
+                              type: string
                           required:
                           - createdAt
                           - seconds

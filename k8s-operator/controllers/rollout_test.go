@@ -400,7 +400,7 @@ func look(t *testing.T, known map[string]*memory, ro *unstructured.Unstructured,
 func TestNoStartOfARolloutIsMeasuredInARelease(t *testing.T) {
 	published := &autoscalerv1alpha1.PredictionStatus{Startup: &autoscalerv1alpha1.StartupStatus{ReplicaSetUID: "rs-h1"}}
 	for i := range startupMinSamples {
-		published.Startup.Starts = append(published.Startup.Starts, autoscalerv1alpha1.PodStart{
+		published.Startup.Starts = append(published.Startup.Starts, autoscalerv1alpha1.PodStart{UID: types.UID(fmt.Sprintf("uid-%02d", i)),
 			CreatedAt: metav1.NewTime(startupNow.Add(-time.Duration(i+1) * time.Hour)), Seconds: 40})
 	}
 	fallback := int64(300)
@@ -438,6 +438,15 @@ func TestNoStartOfARolloutIsMeasuredInARelease(t *testing.T) {
 		next.readyAfter = 25 * time.Second
 		if obs := look(t, known, done, nil, 61*time.Minute, h2, rolloutPod(next)); len(obs.Starts) != 1 || obs.Starts[0].Seconds != 25 || obs.ReplicaSet != "rs-h2" {
 			t.Errorf("%s: a start after the release: %+v", name, obs)
+		}
+		// An operator that begins in the release goes on from the published starts, too. It knows that this pod was Ready, although its status does not say so.
+		begun := map[string]*memory{}
+		out := rolloutPod(podSpec{name: "00", hash: "h1", createdAgo: time.Hour, readyAfter: time.Second, lostReadyAgo: time.Hour - 2*time.Second})
+		if obs := look(t, begun, release, published, 20*time.Minute, h2, out); !obs.Releasing || budget(obs) != "configured 300, 20 starts" || obs.Lost != 1 {
+			t.Errorf("%s: another process in the release: %+v", name, obs)
+		}
+		if obs := look(t, begun, stable, nil, 45*time.Minute, h1, out); budget(obs) != "measured 50, 20 starts" || obs.Lost != 1 || obs.Pending != nil {
+			t.Errorf("%s: another process after an abort: %+v", name, obs)
 		}
 	}
 }

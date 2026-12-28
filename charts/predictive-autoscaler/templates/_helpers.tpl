@@ -76,8 +76,15 @@ app.kubernetes.io/component: {{ index . 1 }}
 {{- default (printf "%s-forecast-state" (include "pa.fullname" .)) .Values.forecaster.statistical.persistence.existingClaim -}}
 {{- end -}}
 
+{{/* The engine of the forecasting service, for every template. Helm takes a key without a value away (engine: null, or engine:
+     with nothing behind it), so a template does not see it. It means the default of values.yaml. (The schema sees it, and
+     refuses it, only among the values that --reuse-values keeps.) */}}
+{{- define "pa.engine" -}}
+{{- .Values.forecaster.engine | default "statistical" -}}
+{{- end -}}
+
 {{- define "pa.statistical" -}}
-{{- if eq .Values.forecaster.engine "statistical" }}true{{ end -}}
+{{- if eq (include "pa.engine" .) "statistical" }}true{{ end -}}
 {{- end -}}
 
 {{/* "true" when a lab qualification is mounted (C2.8 lab evaluation only); it exists only for the statistical engine. */}}

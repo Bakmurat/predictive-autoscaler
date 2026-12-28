@@ -111,12 +111,18 @@ type CentralForecastStatus struct {
 	// forecasts that came. What it missed is missing here, and after a longer interruption older dates stay until it compares
 	// again. They let no forecast in. But after a day that the operator saw for at least 90 %, and on which the forecast lost more
 	// than 1 % of the replica-time, the forecast stays out for a day, and today it is out while it has lost more than 5 % of
-	// yesterday's.
+	// yesterday's. After a jump of the operator's clock (clockJumped) it begins anew.
 	// +optional
 	// +listType=map
 	// +listMapKey=date
 	// +kubebuilder:validation:MaxItems=2
 	Live []CentralForecastDay `json:"live,omitempty"`
+	// ClockJumped is when the operator's clock last jumped by more than three minutes, as it showed right after that: somebody has
+	// set it, its machine was asleep, or the operator began on a node whose clock was so far behind lastLook. The operator does not
+	// know then what the forecast has cost today and yesterday. So live begins anew, and the forecast stays out until live has at
+	// least 90 % of yesterday. Then this field goes.
+	// +optional
+	ClockJumped *metav1.Time `json:"clockJumped,omitempty"`
 	// LastLook is when the operator last looked at the target, by its own clock. After a restart it goes on from here.
 	// +optional
 	LastLook *metav1.Time `json:"lastLook,omitempty"`
@@ -235,8 +241,8 @@ type ScaleDownBehavior struct {
 	// where capacity is the per-replica capacity (spec.metrics.requests.capacityPerReplica or targetRPS), so the
 	// smallest count it scales down to is ceil(rate / (capacity x (1 - headroom/100))). It prevents
 	// oscillation at a replica boundary (a scale-down that the next small rise undoes). Scale-up is unaffected.
-	// With spec.behavior.centralForecast, it keeps no replica that only a forecast has added while the evidence keeps the
-	// forecast out.
+	// With spec.behavior.centralForecast, it keeps, as a rule, no replica that only a forecast has added while the evidence
+	// keeps the forecast out.
 	// 0 disables it. Default 10.
 	// +kubebuilder:validation:Minimum=0
 	// +kubebuilder:validation:Maximum=99

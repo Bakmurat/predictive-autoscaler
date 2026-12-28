@@ -167,6 +167,10 @@ func (in *CentralForecastStatus) DeepCopyInto(out *CentralForecastStatus) {
 		*out = make([]CentralForecastDay, len(*in))
 		copy(*out, *in)
 	}
+	if in.ClockJumped != nil {
+		in, out := &in.ClockJumped, &out.ClockJumped
+		*out = (*in).DeepCopy()
+	}
 	if in.LastLook != nil {
 		in, out := &in.LastLook, &out.LastLook
 		*out = (*in).DeepCopy()

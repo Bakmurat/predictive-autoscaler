@@ -148,7 +148,7 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 | `DataUnavailable` | The recorded days are being loaded from your store. The message counts them. |
 | `LeadInsufficient` | "Too late to issue": the autoscaler was created at the end of a minute. The next decision has a forecast. |
 | `HistoryInsufficient` | The request rate of one day earlier is not known yet. |
-| `EvidenceCollecting` | There are fewer than three days to judge the forecast by. The message says what is missing. |
+| `EvidenceCollecting` | The forecast cannot be judged yet, as a rule because there are fewer than three days for it. The message says what is missing. |
 | `NoNetBenefit` | On the last days the forecast would have cost more than it saved, or it has cost too much today. It stays out. |
 | `NetBenefit` (True) | The forecast is in use. |
 

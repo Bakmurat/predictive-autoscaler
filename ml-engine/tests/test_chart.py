@@ -40,12 +40,12 @@ def _merge(a, b):
     return out
 
 
-def helm(values, tmp_path, release="pa", check=True, chart=CHART):
+def helm(values, tmp_path, release="pa", check=True, chart=CHART, flags=()):
     f = tmp_path / f"values-{abs(hash(json.dumps(values, sort_keys=True)))}.yaml"
     f.write_text(yaml.safe_dump(values))
     try:
         p = subprocess.run(["helm", "template", release, str(chart), "-n", NS, "--include-crds", "--kube-version", "1.35.0",
-                            "-f", str(f)], capture_output=True, text=True, timeout=60)
+                            "-f", str(f), *flags], capture_output=True, text=True, timeout=60)
     except OSError as e:
         if os.environ.get("CI"):
             pytest.fail(f"helm is required in CI: {e}")
@@ -1038,6 +1038,9 @@ def test_both_scrapes_keep_the_workload_namespace_label(render):
             seen.add((kind, d["metadata"]["name"].rsplit("-", 1)[-1]))
             relabel = ep["relabelings" if kind == "ServiceMonitor" else "relabelConfigs"]
             assert relabel == [{"sourceLabels": ["__meta_kubernetes_namespace"], "targetLabel": "pa_install_namespace"}]
+            # Every metric of a pod gets the same labels. The query for an HPA goes by that: it compares two of them on all labels
+            # (docs/predictive-scaling.md, section 8).
+            assert not {"metricRelabelings", "metricRelabelConfigs"} & set(ep), d
     assert seen == {(k, c) for k in ("ServiceMonitor", "VMServiceScrape") for c in ("operator", "forecaster")}
 
 
@@ -1158,6 +1161,79 @@ def test_an_upgrade_changes_the_engine_unless_the_values_name_the_older_one(tmp_
     assert "the next upgrade without it installs the statistical engine" in " ".join(kept.split())   # Helm does not store it
     (tmp_path / "chart" / "templates" / "notes-under-test.yaml").unlink()
     assert engine(helm(BASE, tmp_path, chart=tmp_path / "chart")) == "legacyLstm"
+
+
+def said_engine(docs):
+    return forecaster_of(docs)["spec"]["template"]["metadata"]["annotations"]["autoscaling.devkuban.com/forecaster-engine"]
+
+
+@pytest.mark.parametrize("values", [f for f in CI_VALUES if "engine" not in yaml.safe_load(f.read_text()).get("forecaster", {})], ids=lambda f: f.name)
+def test_an_engine_without_a_value_is_the_default_one(tmp_path, values):
+    """engine: null, or engine: with nothing behind it. Helm takes such a key away before the schema sees the values, and no template
+    finds it. Every object, every alert and the notes are those of the default, and so is the engine that the Deployment names."""
+    plain = yaml.safe_load(values.read_text())
+    empty = _merge(plain, {"forecaster": {"engine": None}})
+    docs, default = ([d for d in helm(v, tmp_path) if d["kind"] != "Secret"] for v in (empty, plain))     # each rendering has its own certificate
+    assert docs == default and said_engine(docs) == "statistical"
+    assert _render_notes(tmp_path, empty, upgrade=True) == _render_notes(tmp_path, plain, upgrade=True)
+
+
+@pytest.mark.parametrize("values,flags", [({"forecaster": {"engine": None}}, ()), ({}, ("--set", "forecaster.engine=null"))], ids=["file", "flag"])
+def test_an_engine_without_a_value_never_installs_the_older_one(tmp_path, values, flags):
+    """Not beside its trainings either: they are refused, as with the default. Whoever then takes the first way that the message names
+    gets the default service, although the values still have the image of the older one."""
+    of = lambda name: _merge(yaml.safe_load((CHART / "ci" / f"{name}-values.yaml").read_text()), values)      # noqa: E731
+    installed = lambda docs: ({c["image"].rsplit("/", 1)[1].split(":")[0] for _, pod in pod_specs(docs) for c in pod["containers"]},      # noqa: E731
+                              len(by_kind(docs, "CronJob")))
+    default = {"predictive-autoscaler-operator", "predictive-autoscaler-forecaster-statistical"}, 0
+    assert installed(helm(of("default"), tmp_path, flags=flags)) == default
+    older = _merge(of("legacy"), {"images": {"forecaster": {"repository": "registry.example.com/ml-api", "tag": "v9"}}})
+    refused = helm(older, tmp_path, check=False, flags=flags)
+    assert refused.returncode != 0 and not refused.stdout
+    assert "Remove training.targets and name images.statisticalForecaster" in refused.stderr and "or set forecaster.engine: legacyLstm" in refused.stderr
+    assert installed(helm(_merge(older, {"training": {"targets": []}}), tmp_path, flags=flags)) == default
+
+
+@pytest.mark.parametrize("flag", [False, True], ids=["file", "flag"])
+@pytest.mark.parametrize("key", ["forecaster.tls.source", "forecaster.tls.selfSigned.validityDays", "forecaster.statistical.persistence.retain",
+                                 "forecaster.persistence.retain", "networkPolicy.enabled"])
+def test_a_key_without_a_value_is_refused_where_it_would_do_damage(tmp_path, key, flag):
+    """Helm takes the key away, and what is left was no default: an upgrade deleted the certificate that both pods mount, or made one that
+    ended in the same second; a volume lost its protection; and both network policies were gone."""
+    *parents, last = key.split(".")
+    values = {last: None}
+    for parent in reversed(parents):
+        values = {parent: values}
+    p = helm(BASE if flag else _merge(BASE, values), tmp_path, check=False, flags=("--set", f"{key}=null") if flag else ())
+    assert p.returncode != 0 and not p.stdout and "/" + "/".join(parents) in p.stderr and f"'{last}'" in p.stderr, p.stderr
+
+
+def test_an_upgrade_that_reuses_values_without_an_engine_installs_the_default_or_nothing(tmp_path):
+    """--reuse-values renders with the values of the release, and the defaults it was installed with, in the place of this chart's
+    defaults. An upgrade never changes the engine of such a release without a word: either somebody takes the engine away in this
+    very command, or the upgrade is refused."""
+    defaults = yaml.safe_load((ROOT / "ml-engine" / "tests" / "fixtures" / "chart-values-f7807fa.yaml").read_text())
+    chart, empty = shutil.copytree(CHART, tmp_path / "chart"), _merge(BASE, {"forecaster": {"engine": None}})
+
+    def upgrade(values, *gone, check=True):
+        old = json.loads(json.dumps(defaults))
+        for part, key in gone:
+            del old[part][key]
+        (chart / "values.yaml").write_text(yaml.safe_dump(old))
+        return helm(values, tmp_path, check=check, chart=chart)
+
+    # A release of the previous chart, whose default was the older engine. --set forecaster.engine=null means this chart's default.
+    assert said_engine(upgrade(BASE)) == "legacyLstm"
+    docs = upgrade(empty)
+    assert said_engine(docs) == "statistical" and "forecaster-statistical:" in forecaster_of(docs)["spec"]["template"]["spec"]["containers"][0]["image"]
+    trained = upgrade(_merge(empty, {"training": LEGACY["training"]}), check=False)
+    assert trained.returncode != 0 and "has no trainers" in trained.stderr
+    # One that has had the null in its own values: no default is on record, Helm keeps the null, and the schema refuses it.
+    kept = upgrade(empty, ("forecaster", "engine"), check=False)
+    assert kept.returncode != 0 and "/forecaster/engine" in kept.stderr and "'legacyLstm', 'statistical'" in kept.stderr
+    # One of the first charts, which had only the older engine: no such setting, and no value for the statistical service either.
+    first = upgrade(BASE, ("forecaster", "engine"), ("forecaster", "statistical"), ("images", "statisticalForecaster"), check=False)
+    assert first.returncode != 0 and not first.stdout
 
 
 @pytest.mark.parametrize("persistence,kept", [({}, True), ({"retain": False}, False), ({"retain": False, "existingClaim": "models"}, True)],

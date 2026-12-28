@@ -37,7 +37,9 @@ const (
 	// every new autoscaler and refuses spec.behavior.centralForecast without the fields that now have defaults), and
 	// status.prediction.decisionIntervalSeconds, and startup.replicaSetUID and starts in it (an older CRD would prune them, and a
 	// restart would forget the measured starts);
-	// 12: spec.scaleTargetRef, status.targetKind and status.targetName (an older CRD refuses an autoscaler that names its target there)
+	// 12: spec.scaleTargetRef, status.targetKind and status.targetName (an older CRD refuses an autoscaler that names its target there), the
+	// uid of a pod in status.prediction.startup.starts (an older CRD would prune it, and a restart would forget the measured starts), and
+	// status.centralForecast.clockJumped (an older CRD would prune it, and a restart would forget that the clock has jumped)
 )
 
 // applyCRD is what to do about an older CRD. --force-conflicts, because Helm created the CRD as another field manager:

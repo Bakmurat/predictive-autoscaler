@@ -54,6 +54,9 @@ in Recommend mode: they publish recommendations and change nothing until `spec.m
 
 The older forecasting engine, which trains a neural network, needs other values: [legacy-engine.md](legacy-engine.md).
 
+A key with nothing behind it (`source:`, or `null`) is not the default: Helm takes the key away. The chart refuses the upgrade
+where that would do damage: without `forecaster.tls.source`, for example, it would delete the certificate that both pods mount.
+
 ## A metrics store that needs credentials, a tenant header or a private CA
 
 The operator and the forecasting service both read your metrics store, and so does the older engine's trainer. These
@@ -279,7 +282,8 @@ operator:
   11 = makes `statistical` the default of `spec.prediction.engine` and 60 that of `updateIntervalSeconds` and
   `sampleIntervalSeconds` beside it, and adds `decisionIntervalSeconds`, `startup.replicaSetUID` and `startup.starts`
   to `status.prediction` ([before you apply it](upgrading.md#the-statistical-engine-is-the-default-crd-revision-11));
-  12 = adds `spec.scaleTargetRef`, `status.targetKind` and `status.targetName`.
+  12 = adds `spec.scaleTargetRef`, `status.targetKind`, `status.targetName`, `status.centralForecast.clockJumped`, and the
+  pod's `uid` in each of the `startup.starts`.
   While the installed CRD is older than it needs, the operator starts no controller and does not campaign for leadership: its liveness probe passes and its readiness probe fails, with the
   reason in the log.
 - `helm uninstall` keeps the CRD, and with it every PredictiveAutoscaler. Delete the CRD by hand only if you want them
@@ -388,6 +392,11 @@ every 40 minutes. This says how the two keep up, and nothing about your cluster.
 After a start of the forecasting service the recorded days of all autoscalers are read again, four autoscalers at a time. With 64
 and a store that needs a quarter of a second 58 had a forecast in the first minute, and all of them in the second. A first
 installation takes some minutes longer, because every autoscaler's days then go into the journal.
+
+**Many autoscalers in one namespace?** At every decision the operator looks for other writers of the same target, and for that it
+lists all autoscalers and HorizontalPodAutoscalers of the namespace. This work grows with the square of the number of autoscalers in
+one namespace: the operator used 0.07 of a processor with 64, and 0.7 with 256. Spread that many over several namespaces, or raise
+`operator.resources.requests.cpu` (100m by default).
 
 **More than 64?** Install the chart a second time, with another release name and in another namespace, and give each installation
 its own namespaces in `operator.watchNamespaces`. They share the CRD.
@@ -619,7 +628,14 @@ Operator) scrapes the operator (port 8080) and the forecasting service (port 844
 `forecaster.auth.enabled: false`). Both scrapes keep the metrics' own
 `namespace` label (the autoscaler's and its workload's namespace; `honorLabels`), so it is not renamed to
 `exported_namespace` even for a workload outside the chart's namespace. Both add `pa_install_namespace`, the namespace
-the chart is installed in; together with `job` (the Service name) it identifies one installation.
+the chart is installed in; together with `job` (the Service name) it identifies one installation within a cluster.
+
+**Do your alert rules or your Grafana read a store that holds several clusters?** Then `job` has to differ between them,
+because the rules and the dashboard tell installations apart by these two labels only. Give the release another name in each
+cluster (its first 40 characters count, and a `fullnameOverride` that they share makes them equal again), and look:
+`count by (job) (up{job=~".+-operator-metrics"})` shows one line for each cluster. With the same `job` they take both for one:
+an operator that hangs raises no alert for an autoscaler that the other cluster has under the same name. A running release
+cannot be renamed: that takes a new installation, with new volumes.
 
 **A monitoring operator loads only the objects that its selectors match, and reports no other.** `metrics.labels` puts
 labels on all of them, the scrape objects and the rule objects. kube-prometheus-stack with its default values needs its
@@ -728,8 +744,8 @@ The certificate comes from `forecaster.tls.source`:
 | `existingSecret` | certificates managed elsewhere | yours: a Secret with `tls.crt`, `tls.key` and `ca.crt` |
 
 When the certificate files change, the forecasting service restarts itself within about a minute to load them, and
-the operator reloads the CA. For those seconds decisions are reactive (the older engine can go on with its last
-forecast). The smoke test runs a rotation.
+the operator reloads the CA. Until both have, for two to three minutes, decisions are reactive (the older engine can go
+on with its last forecast). The smoke test runs a rotation.
 
 **Extra certificate names and routes.** `forecaster.tls.extraDNSNames` adds names to the certificate, so the operator
 can dial the forecaster through a named route (`operator.forecasterAddress`, for example the C2.8 evaluation's
@@ -739,10 +755,10 @@ so the new names are absent until you rotate. To rotate:
 
 1. Delete the Secret `<release>-predictive-autoscaler-forecaster-tls`.
 2. Run `helm upgrade` with the new names.
-3. Wait for the forecasting service to reload, and the operator its CA (about a minute).
+3. Wait for the forecasting service to reload, and the operator its CA (two to three minutes).
 4. Check the served certificate's SANs, for example with `openssl s_client -connect <route>:8443 -servername <route>`.
 
-During those seconds the operator falls back as described above. With `certManager`, the Certificate's `dnsNames`
+Meanwhile the operator falls back as described above. With `certManager`, the Certificate's `dnsNames`
 change on upgrade and cert-manager reissues it. With `existingSecret`, you issue the names yourself.
 
 `forecaster.auth.enabled: false` goes back to plain HTTP on port 8000, with the network policies as the only boundary.

@@ -46,9 +46,10 @@ production-ready. Known limits, most important first:
    and single events are not known. The reactive rule applies on all these days. `prediction.predictiveExtra` limits the
    pods a wrong forecast asks for. While it has cost 5 % of a day's pod time more than it saved since midnight UTC it is out,
    and after a day on which it lost more than 1 % it stays out for a day. The pods that it has added leave some minutes after
-   that. The check compares calculated pod counts, not latency, and
-   the method was tuned offline on public traces; it is not validated for any release. How to use it:
-   [predictive-scaling.md](predictive-scaling.md).
+   that. While they are not Ready they hold the scale-down, and those that the headroom covers can stay when something else
+   has had a say in the count, such as a restart of the operator ([what can](configuration.md#decision-rule)). The check
+   compares calculated pod counts, not latency, and the method was tuned offline on public traces; it is not validated for
+   any release. How to use it: [predictive-scaling.md](predictive-scaling.md).
 
    **What the check does not see** ([the rules](configuration.md#central-forecast-preview)):
    - A Deployment that is at 0 replicas for more than a tenth of every day never collects evidence, so its forecast is never

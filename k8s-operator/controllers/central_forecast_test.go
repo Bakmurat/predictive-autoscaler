@@ -599,15 +599,19 @@ func TestNoPodIsReadySoonerAfterARestartOrAnotherClock(t *testing.T) {
 	if got := burst(func(v *evidenceRun) { set(v, time.Second) }); got.saved != 122 { // two pods for 61 seconds
 		t.Errorf("a clock that is put right by a second is none that was set: %+v", got)
 	}
-	for _, by := range []time.Duration{0, -5 * time.Minute, -70 * time.Second, -time.Minute, -30 * time.Second, 2 * time.Second, 30 * time.Second, 2 * time.Minute, 4 * time.Minute} {
+	for _, by := range []time.Duration{0, -5 * time.Minute, -4 * time.Minute, -70 * time.Second, -time.Minute, -30 * time.Second, 2 * time.Second,
+		30 * time.Second, 2 * time.Minute, 4 * time.Minute} {
 		for _, restart := range []bool{true, false} {
 			got := burst(func(v *evidenceRun) {
 				if set(v, by); restart {
 					v.restart()
 				}
 			})
-			after := 60 * math.Ceil((19*time.Minute - by).Minutes()) // so long on the new clock, of which the first minute is not counted
-			if (restart || by != 0) && (got.saved != 0 || got.extra < 0 || got.measured != 10*60+after-60) {
+			before, after := 600., 60*math.Ceil((19*time.Minute-by).Minutes())    // so long on the new clock, of which the first minute is not counted
+			if by == -5*time.Minute || !restart && max(by, -by) > 3*time.Minute { // what was compared before is forgotten. Another process sees the minute less
+				before = 0
+			}
+			if (restart || by != 0) && (got.saved != 0 || got.extra < 0 || got.measured != before+after-60) {
 				t.Errorf("a restart %v, the clock is set by %v: %+v, without that %+v", restart, by, got, usual)
 			}
 		}

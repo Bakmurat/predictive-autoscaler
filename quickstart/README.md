@@ -29,7 +29,8 @@ quickstart/kind.sh down
 ```
 
 `up` takes about five minutes, and both autoscalers start in Recommend mode. `active` lets both scale their application.
-`compare` shows what each of them did in every traffic wave so far: repeat it later.
+`compare` shows what each of them did in every traffic wave so far: repeat it later. Keep the computer awake meanwhile. When
+it has slept for more than three minutes, the forecast stays out until the second midnight UTC after that.
 
 Nothing is trained: the forecast is the demand of one day earlier. Two copies of one small web application get the same
 requests at the same moments. One pod serves about 40 requests a second and no more, a new pod needs 45 seconds before

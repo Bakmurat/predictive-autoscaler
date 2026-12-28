@@ -168,8 +168,8 @@ kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler get sec
   -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -enddate
 ```
 
-For a new one, delete this Secret right before the `helm upgrade`. Until both pods have loaded it, for about a minute, decisions are
-made without a forecast.
+For a new one, delete this Secret right before the `helm upgrade`. Until both pods have loaded it, for two to three minutes,
+decisions are made without a forecast.
 
 ## Several autoscalers at the same time (the CRD stays the same)
 
@@ -198,8 +198,9 @@ answers. Fewer requests are left out, and with a very slow store some still are.
 An autoscaler can now name its target in `spec.scaleTargetRef`, as an HPA does: a Deployment, or
 [an Argo Rollout](configuration.md#an-argo-rollout). `status.targetKind` and `status.targetName` say which one it is.
 
-**Your autoscalers stay as they are**, and nothing has to be done before you apply the new CRD. `spec.targetDeployment`
-goes on meaning the same. The chart grants nothing new until you set `operator.rbac.argoRollouts: true`.
+**Your autoscalers stay as they are**: `spec.targetDeployment` goes on meaning the same. Before you apply the new CRD, check
+`behavior.startup.fallbackDelaySeconds` (the last point below). The chart grants nothing new until you set
+`operator.rbac.argoRollouts: true`.
 
 - **Do you read `.spec.targetDeployment` in a script?** An autoscaler with a `scaleTargetRef` does not have it. The column
   `Target` of `kubectl get pa` shows the name from either field.
@@ -209,13 +210,20 @@ goes on meaning the same. The chart grants nothing new until you set `operator.r
 - **Does a Deployment with an autoscaler become a Rollout?** [In this order](user-guide.md#a-deployment-that-becomes-a-rollout)
   there are enough pods all the time.
 - **An older version does not know `scaleTargetRef`**, and scales nothing for such an autoscaler: [going back](#going-back).
+- **The measured start times begin again, once.** Each start in `status.prediction.startup.starts` now has the UID of its pod.
+  Those that a version with revision 11 wrote have none and are left out. Until the operator has watched 20 starts again,
+  `behavior.startup.fallbackDelaySeconds` applies, so it should be
+  [close to what your pods take](predictive-scaling.md#how-long-a-pod-takes-to-start). Without it the autoscaler has no forecast
+  until then (`LeadInsufficient`). If it is much too long, an autoscaler without `behavior.centralForecast` goes on looking that
+  far ahead afterwards, because its lead never gets shorter by itself.
 
 ## The pods of a forecast leave with it (the CRD stays the same)
 
-This is about `operator.useCentralForecast: true`. While the evidence keeps the forecast out, the scale-down headroom keeps no pod
-that only a forecast has added. Until now it kept one for as long as the demand did not fall, also for days on which the forecast
-was out. The report in the status, `status.centralForecast.history`, shows from the next replay on what the operator does with both
-this rule and the limit of a day. There is nothing to set, and the evidence stays.
+This is about `operator.useCentralForecast: true`. While the evidence keeps the forecast out, the scale-down headroom keeps, as a
+rule, no pod that only a forecast has added ([the exceptions](configuration.md#decision-rule)). Until now it kept one for as long
+as the demand did not fall, also for days on which the forecast was out. The report in the status,
+`status.centralForecast.history`, shows from the next replay on what the operator does with both this rule and the limit of a day.
+There is nothing to set, and the evidence stays.
 
 ## A forecast that costs too much today is out today (the CRD stays the same)
 
@@ -230,6 +238,13 @@ There is nothing to set, and the evidence stays.
 respects the highest rate of the last ten minutes. Short dips remove no pods any more, and after every peak the pods stay ten
 minutes longer. For the former behaviour write `demandMemorySeconds: 0`. The evidence for a forecast belongs to these settings, so
 it is collected anew once, from the days that your metrics store has.
+
+**The pods can stay for longer than that.** The ten minutes begin again when the operator restarts, and when two measurements in a
+row are missing, because nobody knows the rate of that time. A single missing measurement begins the last five minutes again. Where
+one of these happens every few minutes, no pod is removed for as long as it goes on, however low the demand is. A lower
+`maxReplicas` is not held back by missing measurements: the count goes down to it in the usual steps, the first one five to ten
+minutes later. After a restart the first step takes ten minutes, so an operator that restarts more often than that does not lower
+the count at all.
 
 ## The statistical engine is the default (CRD revision 11)
 
@@ -332,10 +347,13 @@ kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler delete 
 **What `helm upgrade` does with `forecaster.engine`:**
 
 - With `-f my-values.yaml`, without any values, or with `--reset-then-reuse-values`, the new default applies: the
-  statistical service replaces the older one, unless your values name that. If they still have `training.targets`, the
-  chart refuses, and the release stays as it is.
+  statistical service replaces the older one, unless your values name that. `engine:` with nothing behind it, or `null`,
+  names none. If your values still have `training.targets`, the chart refuses, and the release stays as it is.
 - With `--reuse-values` the release keeps every value it has, also the defaults of the chart it was installed from. So
-  the older engine stays, for this one upgrade: the next one without the flag takes the new default. An autoscaler that
+  the older engine stays, for this one upgrade: the next one without the flag takes the new default. An empty `engine:`
+  among the values of the release is refused here, because it does not say which engine runs: name one. An empty `engine:`
+  in the command itself, in a file behind `-f` or as `--set forecaster.engine=null`, names none either: the statistical
+  service then replaces the older one. An autoscaler that
   names no engine is a statistical one all the same, and gets no forecast. `PredictionReady` and `ForecastAvailable`
   then name the two engines, or, for an autoscaler without `behavior.startup`, ask for a start time and name the older
   engine. Name the engine in the autoscaler or in the values.

@@ -81,9 +81,9 @@ type scaleState struct {
 	overrideActive     bool      // True when overestimate cap fired; bypasses stabilization (OPER-03)
 	windowDue          bool      // True after the target could not serve, or may not have: the next scale-down waits the window, override or not
 	demand             demandMemory
-	asked              []askedCount // what the decisions of the last scaleDownStabilization asked for
-	left               int32        // the count after the last decision
-	forecasts          bool         // every pod that the target has more than the policy without forecasts is one that a forecast has added (tell)
+	asked              []askedCount   // what the decisions of the last scaleDownStabilization asked for
+	left               int32          // the count that the last decision left, when the policy alone made it and it took effect (0: something else had a say)
+	without            *targetWithout // the target as it would be now without forecasts (nil: as it is, for none of its pods is a forecast's; tell)
 	// The state belongs to one mode and one target object: it is reset when either changes, so hypothetical
 	// (Recommend-mode) history never carries into Active mode and a re-created target starts clean. Its
 	// signal-dependent part also belongs to one compiled query (signal = its hash) and restarts when that changes.
@@ -116,27 +116,67 @@ func (s *scaleState) ask(now time.Time, n int32) {
 	}), askedCount{now, n})
 }
 
-// tell notes whose the pods are that the target has more than the policy without forecasts (without; nil: it does not decide now). They are a forecast's
-// once the target had no more than that: from then on both decide on the same rates, and nothing but a forecast tells them apart. That ends when somebody
-// else sets the count, and when the target needs more pods in a decision that the other one does not make. When in doubt they are not a forecast's,
-// and the headroom keeps them.
-func (s *scaleState) tell(current, desired int32, without *int32) {
-	switch {
-	case without != nil && current <= *without:
-		s.forecasts = true
-	case current != s.left, without == nil && desired > current:
-		s.forecasts = false
+// targetWithout is the target as it would be now if no forecast had asked for more pods.
+type targetWithout struct {
+	state         scaleState
+	count, before int32     // after the last decision, and before it
+	at            time.Time // the last decision
+	apart         time.Time // the last decision at which the two had different counts, or a forecast asked for more pods than the rate
+}
+
+// tell says how many pods the target would have now without forecasts (nil: as many as it has). What it has more is a forecast's, and nothing else is.
+//
+// It counts them beside the target, from the first decision on in which a forecast asks for more pods than the rate: the same policy goes on without
+// forecasts, from the same count, with the same waits and on the same rates. (The virtual fleet of the evidence cannot say it. It knows nothing of what
+// holds the target alone, and may have fewer pods after that without any forecast.)
+//
+// The count ends as soon as anything but the policy has a say in the target's (left): somebody who sets it, a release, another writer, the allowlist, a
+// write that fails or may have failed, a query that is invalid or another one, a target that cannot be read or is another one, a pause, Recommend mode, a
+// time without spec.behavior.centralForecast, a restart. Any of the pods may be there for that reason then. So none of them is a forecast's until one asks
+// for more again: when in doubt the headroom keeps them. Pods that are not Ready do not end it: this count holds for them by itself.
+//
+// So it is not always the count that the target would have. It takes the pods of a forecast that still start for its own, holds for them and begins its wait
+// anew. It goes down some minutes later then, or not at all when the headroom holds again before that. More rarely it goes down sooner: when pods that the rate
+// has asked for would still start, when crashed pods leave with a scale-down of the target alone, or by one decision when only this count changes (wrote).
+//
+// It also ends when the two have been alike for a quarter of an hour. The policy waits for ten minutes at the most, five after a scale-up and then five
+// below the count. So nothing that a forecast has done tells them apart any more.
+func (r *PredictiveAutoscalerReconciler) tell(s *scaleState, p policyParams, pods podCount, desired int32, rpm *float64) *int32 {
+	now, w, left := r.now(), s.without, s.left
+	s.without, s.left = nil, 0 // until this decision has taken effect
+	alike := w != nil && w.count == pods.current && w.at.Sub(w.apart) >= 3*scaleDownStabilization
+	if w == nil || left != pods.current || alike {
+		w = &targetWithout{state: *s, count: pods.current}
+		w.state.demand.samples, w.state.asked = slices.Clone(s.demand.samples), slices.Clone(s.asked)
 	}
+	d := r.policyStep(&w.state, p, w.count, rpm, nil, nil)
+	// A smaller fleet is held sooner when some pods are not Ready. Nobody knows which pods a forecast has added, so this count takes all pods that are
+	// not Ready as its own.
+	if floor := readinessFloor(w.count-pods.current+pods.ready, pods.lost, d.Reactive, w.count, p.Max); d.Desired < w.count && floor >= d.Applied {
+		d.Applied, w.state.belowCurrentSince = floor, time.Time{}
+	}
+	if desired > d.Desired || pods.current != w.count {
+		w.apart = now
+	}
+	if w.apart.IsZero() { // no forecast has asked for more
+		return nil
+	}
+	w.count, w.before, w.at, s.without = d.Applied, w.count, now, w
+	return &w.count
 }
 
 // wrote starts the timers of a write from one count to another at now: after it was applied, and also when its outcome is not
 // known (writeUnknown). It may have been applied then, and the next decision, seconds later, must not remove more pods as if
-// nothing had happened.
+// nothing had happened. A write takes time, and a wait can end one decision later for it. So the target without forecasts, if this decision changes
+// its count as well, has written in the same moment. (When this decision writes nothing, its waits begin with the decision.)
 func (s *scaleState) wrote(from, to int32, now time.Time) {
 	if to > from {
 		s.lastScaleUp, s.belowCurrentSince = now, time.Time{}
 	} else {
 		s.lastScaleDown, s.overrideActive, s.windowDue = now, false, false // the override ends with a scale-down (per D-12)
+	}
+	if w := s.without; w != nil && w.count != w.before {
+		w.state.wrote(w.before, w.count, now)
 	}
 }
 
@@ -437,7 +477,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if !stagesPublished {
 			clearReconcileStages(autoscaler.Namespace, autoscaler.Name)
 			if st := mine.scale; st != nil {
-				st.belowCurrentSince, st.windowDue = time.Time{}, true
+				st.belowCurrentSince, st.windowDue, st.left = time.Time{}, true, 0
 			}
 			if e := mine.central; e != nil { // the virtual fleets are to do what the target would
 				e.fleets.without.state.belowCurrentSince, e.fleets.with.state.belowCurrentSince = time.Time{}, time.Time{}
@@ -527,7 +567,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		// signal; the real write timestamps (lastScaleUp/lastScaleDown) stay, so cooldowns still apply.
 		st.overestimateStreak, st.overrideActive, st.lastRPM, st.reEvalCounter = 0, false, 0, 0
 		st.belowCurrentSince = time.Time{}
-		st.demand = demandMemory{} // rates of the previous query say nothing about this one
+		st.demand, st.left = demandMemory{}, 0 // rates of the previous query say nothing about this one
 		st.signal = compiled.SHA256
 	}
 	wantSource := &autoscalerv1alpha1.MetricSourceStatus{Query: compiled.Query, SHA256: compiled.SHA256,
@@ -621,9 +661,13 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	if v2Scheduled {
 		decisionInterval = time.Duration(v2C) * time.Second
 	}
+	policy := policyParams{Min: autoscaler.Spec.MinReplicas, Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM,
+		HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(), DemandMemorySeconds: autoscaler.Spec.ScaleDownDemandMemorySeconds(),
+		DecisionIntervalSeconds: int32(decisionInterval / time.Second)}
+	var rate *float64
 	if needMeasured {
-		r.getOrCreateScaleState(key).demand.remember(r.now(), currentRPM,
-			time.Duration(autoscaler.Spec.ScaleDownDemandMemorySeconds())*time.Second, decisionInterval)
+		rate = &currentRPM
+		r.getOrCreateScaleState(key).demand.remember(r.now(), currentRPM, time.Duration(policy.DemandMemorySeconds)*time.Second, decisionInterval)
 	}
 
 	// The v2 predictive term: ceil(U / capacity), capped at the predictive extra above the reactive need. No confidence
@@ -636,15 +680,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if reason, detail := centralGap(v2out, capacityOK && autoscaler.Status.MetricSource != nil, paused); reason != "" {
 			v2out.central = r.skipCentral(key, &autoscaler, reason, detail, pods)
 		} else {
-			var rate *float64
-			if needMeasured {
-				rate = &currentRPM
-			}
-			v2out.central = r.runCentral(key, &autoscaler, v2out, string(workload.UID), policyParams{Min: autoscaler.Spec.MinReplicas,
-				Max: autoscaler.Spec.MaxReplicas, CapacityRPM: capacityRPM, HeadroomPercent: autoscaler.Spec.ScaleDownHeadroomPercent(),
-				MaxExtraReplicas: v2out.Settings.ExtraMaxReplicas, MaxExtraPercent: v2out.Settings.ExtraMaxPercent,
-				DemandMemorySeconds:     autoscaler.Spec.ScaleDownDemandMemorySeconds(),
-				DecisionIntervalSeconds: int32(decisionInterval / time.Second)}, pods, rate)
+			policy.MaxExtraReplicas, policy.MaxExtraPercent = v2out.Settings.ExtraMaxReplicas, v2out.Settings.ExtraMaxPercent
+			v2out.central = r.runCentral(key, &autoscaler, v2out, string(workload.UID), policy, pods, rate)
 		}
 		if central = v2out.central; central.Use {
 			dec.ForecastStatus = "used"
@@ -972,14 +1009,13 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		return r.retryFailedWrite(ctx, key, &autoscaler, err, v2out, central)
 	}
 
+	var without *int32 // nil: the headroom keeps what it keeps for any other pod
+	if central == nil {
+		state.without = nil
+	} else if n := r.tell(state, policy, pods, desiredReplicas, rate); central.leave {
+		without = n
+	}
 	state.ask(r.now(), desiredReplicas)
-	var without *int32
-	if central != nil {
-		without = central.without
-	}
-	if state.tell(currentReplicas, desiredReplicas, without); central == nil || !central.leave || !state.forecasts {
-		without = nil // the headroom keeps what it keeps for any other pod
-	}
 
 	if err := ctx.Err(); err != nil {
 		return ctrl.Result{}, err // the operator stops: what it could not read any more is no decision
@@ -1096,8 +1132,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		r.recordDecision(dec, action, currentReplicas)
 		stabilized = currentReplicas
 	}
-	if state.left = currentReplicas; applied > 0 {
-		state.left = applied
+	// The next decision goes on from this one, if nothing has had a say in it that tell does not know. stabilized is 0 when nothing was decided for this
+	// target, and when its write was aborted.
+	if workload.Hold == "" {
+		state.left = stabilized
 	}
 
 	// Update status
@@ -2164,6 +2202,9 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	if in.v2 != nil {
 		st.Prediction = in.v2.predictionStatus(in.v2Policy, in.capacityOK, in.mode)
 		ok, reason, msg := in.v2.readiness(in.capacityOK, in.mode)
+		if in.v2.Err != nil && in.telemetry != "measured" { // the service waits for the same store, and says of itself that it is busy
+			msg += ". The current request rate was not measured either (TelemetryAvailable): look at the metrics store first, the forecasting service reads from it too"
+		}
 		set("PredictionReady", ok, reason, msg)
 	} else {
 		st.Prediction = nil

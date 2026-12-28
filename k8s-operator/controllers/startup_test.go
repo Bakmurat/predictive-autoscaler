@@ -524,11 +524,7 @@ func TestStartupARestartChangesNoBudget(t *testing.T) {
 		if count := min(n, 40); before.SampleCount != count || (before.P90 != nil) != (n >= 20) || n == 55 && *before.P90 != 51 {
 			t.Fatalf("%d watched starts: %+v", n, before)
 		}
-		raw, err := json.Marshal(autoscalerv1alpha1.PredictionStatus{Startup: before.status(0, "", false)})
-		published := &autoscalerv1alpha1.PredictionStatus{}
-		if err != nil || json.Unmarshal(raw, published) != nil {
-			t.Fatal(err)
-		}
+		published := asStored(t, before)
 		other := startupReconciler(t, pods...) // it sees every pod Ready, and no start of it
 		after := other.observeStartup(ctx, "k", dep, published, startupNow)
 		if !apiequality.Semantic.DeepEqual(after, before) {
@@ -565,6 +561,226 @@ func TestStartupARestartChangesNoBudget(t *testing.T) {
 		if of := startupReconciler(t).observeStartup(ctx, "k", dep, published, startupNow); of.SampleCount != 0 || len(of.Starts) != 0 || of.ReplicaSet != "rs-h2" {
 			t.Errorf("%d watched starts of another ReplicaSet: %+v", n, of)
 		}
+	}
+}
+
+// asStored is what another operator process reads in the status after this observation.
+func asStored(t *testing.T, obs startupObservation) *autoscalerv1alpha1.PredictionStatus {
+	t.Helper()
+	raw, err := json.Marshal(autoscalerv1alpha1.PredictionStatus{Startup: obs.status(0, "", false)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	published := &autoscalerv1alpha1.PredictionStatus{}
+	if err := json.Unmarshal(raw, published); err != nil {
+		t.Fatal(err)
+	}
+	return published
+}
+
+// What the operator has seen of a pod counts for the lost pods and for the starts alike, also when another ReplicaSet was current in between, or a release in
+// which nothing is measured. Without that one look found this pod lost and starting, and its recovery after half an hour was a start of 1800 seconds.
+func TestStartupAPodThatWasReadyIsNoStartAfterARollbackOrARelease(t *testing.T) {
+	ctx := context.Background()
+	old, next, back := startupDeployment(), startupDeployment(), startupDeployment()
+	next.Spec.Template.Spec.Containers[0].Image, next.Annotations[revisionAnnotation], back.Annotations[revisionAnnotation] = "nginx:3", "3", "4"
+	ready := podSpec{name: "x", hash: "h2", readyAfter: time.Second}
+	lost, again := ready, ready
+	lost.lostReadyAgo, again.readyAfter = -2*time.Second, 30*time.Minute
+	for name, between := range map[string]func(look func(*appsv1.Deployment, string, bool, time.Duration, ...podSpec) startupObservation) *appsv1.Deployment{
+		"another ReplicaSet, and back": func(look func(*appsv1.Deployment, string, bool, time.Duration, ...podSpec) startupObservation) *appsv1.Deployment {
+			look(old, "2", false, time.Second, ready)
+			look(old, "2", false, time.Minute, lost)
+			look(next, "2", false, 2*time.Minute, lost)
+			return back
+		},
+		"a release that is given up": func(look func(*appsv1.Deployment, string, bool, time.Duration, ...podSpec) startupObservation) *appsv1.Deployment {
+			look(old, "2", true, time.Second, ready)
+			look(old, "2", true, time.Minute, lost)
+			return old
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			known := map[string]*memory{}
+			look := func(dep *appsv1.Deployment, revision string, releasing bool, after time.Duration, pods ...podSpec) startupObservation {
+				r := startupReconcilerWith(t, []client.Object{startupReplicaSet("h2", revision, old.Spec.Template, old.UID),
+					startupReplicaSet("h3", "3", next.Spec.Template, old.UID)})
+				for _, p := range pods {
+					if err := r.Create(ctx, startupPod(p)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				r.memories = known
+				w := deploymentWorkload(dep)
+				w.Releasing = releasing
+				return r.observePods(ctx, "k", w, nil, startupNow.Add(after))
+			}
+			look(old, "2", false, -time.Minute) // before the pod is there
+			now := between(look)
+			if obs := look(now, now.Annotations[revisionAnnotation], false, 3*time.Minute, lost); obs.Lost != 1 || obs.Pending != nil || len(obs.Starts) != 0 {
+				t.Errorf("the pod is lost, and nothing waits for its start: %+v", obs)
+			}
+			if obs := look(now, now.Annotations[revisionAnnotation], false, 31*time.Minute, again); obs.Lost != 0 || obs.Pending != nil || len(obs.Starts) != 0 {
+				t.Errorf("its recovery is no start: %+v", obs)
+			}
+		})
+	}
+}
+
+// One pod has one start, whichever process saw it. This pod was Ready after a second and lost that in the next one. From then on its status looks like that
+// of a pod that was never Ready (readyFirstReportSlack). The process that saw it Ready knows better, and so does the one after it, because only a pod
+// that was Ready has a published start. So the pod is lost, and nothing waits for its start. When it is Ready again, that is no second start: taken for one,
+// it made twenty starts of nineteen, and a measure of them took the place of the configured budget.
+func TestStartupAPodHasOneStartAlsoAfterARestart(t *testing.T) {
+	ctx, dep := context.Background(), startupDeployment()
+	with := func(p podSpec) []*corev1.Pod {
+		pods := []*corev1.Pod{startupPod(p)}
+		for i := range startupMinSamples - 2 {
+			pods = append(pods, startupPod(podSpec{name: fmt.Sprintf("p%02d", i), hash: "h2", createdAgo: time.Hour, readyAfter: 30 * time.Second}))
+		}
+		return pods
+	}
+	flap := podSpec{name: "flap", hash: "h2", createdAgo: 80 * time.Second, readyAfter: time.Second}
+	one := watchedStarts(t, "k", with(flap)...)
+	before := one.observeStartup(ctx, "k", dep, nil, startupNow)
+	if before.SampleCount != startupMinSamples-1 || before.P90 != nil {
+		t.Fatalf("precondition: %+v", before)
+	}
+	lost, again := flap, flap
+	lost.lostReadyAgo, again.readyAfter = 78*time.Second, 80*time.Second
+	released := startupDeployment()
+	released.Spec.Template.Spec.Containers[0].Image, released.Annotations[revisionAnnotation] = "nginx:3", "3"
+	for process, known := range map[string]map[string]*memory{"the same process": one.memories, "another process": {}} {
+		look := func(dep *appsv1.Deployment, p podSpec) startupObservation {
+			r := startupReconcilerWith(t, []client.Object{startupReplicaSet("h2", "2", startupDeployment().Spec.Template, dep.UID),
+				startupReplicaSet("h3", "3", released.Spec.Template, dep.UID)}, with(p)...)
+			r.memories = known
+			return r.observeStartup(ctx, "k", dep, asStored(t, before), startupNow)
+		}
+		if obs := look(dep, lost); obs.Pending != nil || obs.Lost != 1 || !apiequality.Semantic.DeepEqual(obs.Starts, before.Starts) {
+			t.Errorf("%s, the pod is not Ready: a pending start %v, %d lost, %d starts", process, obs.Pending != nil, obs.Lost, len(obs.Starts))
+		}
+		if obs := look(dep, again); obs.P90 != nil || !apiequality.Semantic.DeepEqual(obs.Starts, before.Starts) {
+			last := obs.Starts[len(obs.Starts)-2:]
+			t.Errorf("%s, the pod is Ready again: %d starts of %d pods, measured=%v, the last two took %d and %d s", process, len(obs.Starts),
+				startupMinSamples-1, obs.P90 != nil, last[0].Seconds, last[1].Seconds)
+		}
+		// A rollout forgets the starts. The pods that it has not replaced yet are lost as before.
+		if obs := look(released, lost); !obs.Observable || obs.ReplicaSet != "rs-h3" || len(obs.Starts) != 0 || obs.Lost != 1 {
+			t.Errorf("%s, after a rollout: %+v", process, obs)
+		}
+	}
+	// A process that begins in the rollout knows that, too.
+	r := startupReconcilerWith(t, []client.Object{startupReplicaSet("h2", "2", dep.Spec.Template, dep.UID),
+		startupReplicaSet("h3", "3", released.Spec.Template, dep.UID)}, with(lost)...)
+	if obs := r.observeStartup(ctx, "k", released, asStored(t, before), startupNow); obs.ReplicaSet != "rs-h3" || len(obs.Starts) != 0 || obs.Lost != 1 {
+		t.Errorf("a process that begins in the rollout: %+v", obs)
+	}
+}
+
+// The pods of one scale-out are often created in the same second. Which of them still belong to the newest forty must not be a matter of chance, or the
+// budget would be another one after a restart. Nor may the order of the list, or the status would be written at every look.
+func TestStartupWhatIsDroppedIsNoMatterOfChance(t *testing.T) {
+	ctx, dep := context.Background(), startupDeployment()
+	pod := func(i int, took time.Duration) *corev1.Pod {
+		return startupPod(podSpec{name: fmt.Sprintf("p%02d", i), hash: "h2", createdAgo: 100 * time.Second, readyAfter: took})
+	}
+	starting, ready := pod(20, 0), pod(20, 2*time.Minute)
+	pods, want := []*corev1.Pod{starting}, []string(nil)
+	for i := range startupMaxSamples + 1 { // four of the others took 90 seconds, and the rest 30
+		if i%10 == 5 {
+			pods = append(pods, pod(i, 90*time.Second))
+		} else if i != 20 {
+			pods = append(pods, pod(i, 30*time.Second))
+		}
+		if i > 0 { // the first one goes: it has the smallest UID
+			want = append(want, fmt.Sprintf("uid-p%02d", i))
+		}
+	}
+	one := watchedStarts(t, "k", pods...)
+	before := one.observeStartup(ctx, "k", dep, nil, startupNow)
+	if before.SampleCount != startupMaxSamples || *before.P90 != 30 {
+		t.Fatalf("precondition: %+v", before)
+	}
+	next := func(known map[string]*memory) startupObservation { // the last pod is Ready, and nothing happens in the minute after that
+		var looks [2]startupObservation
+		for i := range looks {
+			r := startupReconciler(t, ready)
+			r.memories = known
+			looks[i] = r.observeStartup(ctx, "k", dep, nil, startupNow.Add(time.Duration(i+1)*time.Minute))
+		}
+		if !apiequality.Semantic.DeepEqual(looks[0].Starts, looks[1].Starts) {
+			t.Fatalf("nothing has happened, and the list is another one:\n%+v\n%+v", looks[0].Starts, looks[1].Starts)
+		}
+		return looks[1]
+	}
+	never, listed := next(one.memories), []string(nil)
+	for _, s := range never.Starts {
+		listed = append(listed, string(s.UID))
+	}
+	if !slices.Equal(listed, want) {
+		t.Errorf("without a restart the list is\n%q\nwant\n%q", listed, want)
+	}
+	differ, measured := 0, map[int64]int{}
+	for range 100 {
+		other := startupReconciler(t, starting)
+		other.observeStartup(ctx, "k", dep, asStored(t, before), startupNow)
+		obs := next(other.memories)
+		if measured[*obs.P90]++; !apiequality.Semantic.DeepEqual(obs.Starts, never.Starts) {
+			differ++
+		}
+	}
+	if differ > 0 || measured[90] != 100 {
+		t.Errorf("the same forty starts and the same one more, each time after a restart: %d of 100 lists are not the one without a restart, and the "+
+			"90th percentile is %v (seconds:times), want 90 s", differ, measured)
+	}
+}
+
+// Nobody can say of which pod a start without a UID is, as a version from before the UIDs wrote it. It might count twice, so it is left out, and the
+// configured budget applies until enough starts are known.
+func TestStartupAStartWithoutAUIDIsLeftOut(t *testing.T) {
+	published, want := &autoscalerv1alpha1.StartupStatus{ReplicaSetUID: "rs-h2"}, []autoscalerv1alpha1.PodStart(nil)
+	for i := range startupMaxSamples {
+		start := autoscalerv1alpha1.PodStart{CreatedAt: metav1.NewTime(startupNow.Add(time.Duration(i-60) * time.Minute)), Seconds: int32(i)}
+		if i%4 == 0 {
+			start.UID = types.UID(fmt.Sprintf("uid-%02d", i))
+			want = append(want, start)
+		}
+		published.Starts = append(published.Starts, start)
+	}
+	obs := startupReconciler(t).observeStartup(context.Background(), "k", startupDeployment(), &autoscalerv1alpha1.PredictionStatus{Startup: published}, startupNow)
+	if obs.SampleCount != startupMaxSamples/4 || obs.P90 != nil || !apiequality.Semantic.DeepEqual(obs.Starts, want) {
+		t.Fatalf("%+v, want the starts %+v", obs, want)
+	}
+}
+
+// While nothing happens the status is not written, however many starts of the same second it lists, and another process does not write it again either.
+func TestTheSameStartsAreWrittenOnce(t *testing.T) {
+	f := v2Harness(t, autoscalerv1alpha1.ModeRecommend, "3000")
+	serveCurrentReplicaSet(t, f)
+	f.stub.set("status:503", 0) // with a forecast there would be another time in the status at each decision
+	f.reconcile(t)
+	for i := range startupMaxSamples + 5 {
+		f.r.of(f.req.String()).startup.samples[types.UID(fmt.Sprintf("pod-%02d", i))] = startupSample{created: f.now, seconds: int64(20 + i%3)}
+	}
+	f.at(310)
+	f.reconcile(t)
+	first, writes := f.pa(t).Status.Prediction.Startup, 0
+	if first.SampleCount != startupMaxSamples || len(first.Starts) != startupMaxSamples {
+		t.Fatalf("precondition: %+v", first)
+	}
+	wrapClient(f.r, interceptor.Funcs{SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+		writes++
+		return c.SubResource(sub).Update(ctx, obj, opts...)
+	}})
+	for i := range 20 {
+		if f.at(610 + 300*i); i == 10 {
+			f.restart()
+		}
+		f.reconcile(t)
+	}
+	if now := f.pa(t).Status.Prediction.Startup; writes != 0 || !apiequality.Semantic.DeepEqual(now, first) {
+		t.Errorf("nothing has happened for 20 decisions, and the status was written %d times:\n%+v\nwas\n%+v", writes, now, first)
 	}
 }
 

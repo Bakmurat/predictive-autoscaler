@@ -45,7 +45,7 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       annotations:
-        autoscaling.devkuban.com/forecaster-engine: {{ .Values.forecaster.engine }}
+        autoscaling.devkuban.com/forecaster-engine: {{ include "pa.engine" . }}
         {{- with .Values.forecaster.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

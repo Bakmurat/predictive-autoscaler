@@ -603,6 +603,47 @@ func TestRecommendModeReportsConflictsAndChangesNothing(t *testing.T) {
 	}
 }
 
+// docs/helm.md says what many autoscalers in one namespace cost: every decision reads all of them, and all HorizontalPodAutoscalers
+// of the namespace, also when nothing is to be written. So twice as many read four times as much. Those of another namespace add nothing.
+func TestEveryDecisionReadsAllAutoscalersOfTheNamespace(t *testing.T) {
+	const want = "At every decision the operator looks for other writers of the same target, and for that it lists all autoscalers and HorizontalPodAutoscalers of the namespace."
+	if !strings.Contains(strings.Join(strings.Fields(guide(t, "helm.md")), " "), want) {
+		t.Errorf("docs/helm.md does not say: %s", want)
+	}
+	for _, n := range []int{3, 6} {
+		r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeRecommend, "3000")
+		reqs := fleet(t, r, req, n)
+		for i := range n {
+			name := fmt.Sprintf("other-%d", i)
+			for _, o := range []client.Object{hpaObj(name, req.Namespace, "StatefulSet", "apps/v1", "db"), hpaObj(name, "elsewhere", "Deployment", "apps/v1", req.Name),
+				paObj(name, "elsewhere", req.Name, autoscalerv1alpha1.ModeActive)} {
+				if err := r.Create(context.Background(), o); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		read := map[string]int{}
+		r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+			List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+				err := c.List(ctx, list, opts...)
+				read[listKind(list)] += meta.LenList(list)
+				return err
+			},
+		})
+		for round := 1; round <= 2; round++ {
+			clear(read)
+			for _, q := range reqs {
+				if d := runRPMReconcile(t, r, q, path); d.Action != "recommend" || len(d.Conflicts) != 0 {
+					t.Fatalf("%s: %+v", q.Name, d)
+				}
+			}
+			if a, h := read["PredictiveAutoscalerList"], read["HorizontalPodAutoscalerList"]; a != n*n || h != n*n {
+				t.Errorf("round %d of %d autoscalers read %d autoscalers and %d HorizontalPodAutoscalers, want %d of each", round, n, a, h, n*n)
+			}
+		}
+	}
+}
+
 func TestAFailedCoexistenceCheckBlocksWrites(t *testing.T) {
 	r, req, path, rec := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
 	r.APIReader = failingLists(r.Client.(client.WithWatch), map[string]error{

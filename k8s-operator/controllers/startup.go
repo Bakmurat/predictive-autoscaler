@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"sort"
@@ -36,8 +37,10 @@ import (
 // the budget alone (classifyNotReady). A new current ReplicaSet (a rollout, a rollback) discards the samples. When the
 // current ReplicaSet cannot be identified with certainty, or while a release may still go either way
 // (workload.Releasing), nothing is measured and nothing is attributed: the configured budget applies. The samples are
-// published, and another operator process goes on from them: a restart changes no budget, and so neither a lead nor the
-// evidence for the central forecast, whose virtual pods take this long to start.
+// published with the UIDs of their pods, and another operator process goes on from them: no pod counts twice, and a restart
+// changes no budget, and so neither a lead nor the evidence for the central forecast, whose virtual pods take this long to start.
+// (There is one exception. The start of a pod that was Ready for a second or two and is not Ready any more has to be among those that are published. When
+// 40 newer ones have taken its place, the pod counts as starting after a restart, and the budget is longer than it need be.)
 //
 // The same observation surfaces scale-outs that cannot complete: pods of the current ReplicaSet (in a release, of every
 // one that serves) the scheduler cannot place (Unschedulable) and pods the ReplicaSet cannot create (the target's
@@ -64,15 +67,15 @@ type startupSample struct {
 	seconds int64
 }
 
-// startupTracker holds what is known of the starts of one target's pods. A new process begins with the published samples; what it has
-// not seen of the pods themselves it learns again.
+// startupTracker holds what is known of the starts of one target's pods. A new process begins with the published samples, which also say that
+// their pods have been Ready (observePods); what else it has not seen of the pods themselves it learns again.
 type startupTracker struct {
 	targetUID types.UID
 	rsUID     types.UID // the current ReplicaSet the samples belong to
 	samples   map[types.UID]startupSample
 	// seenReady holds the listed pods of the current ReplicaSet this process has seen Ready, restarted or not (samples
-	// leave out restarted pods). It is proof that a pod served, never that another did not: it is empty after an
-	// operator restart.
+	// leave out restarted pods). It is proof that a pod served, never that another did not: after an operator restart it
+	// has only the pods whose start is published.
 	seenReady map[types.UID]struct{}
 	// starting holds the listed pods this process has seen while they had, by classifyNotReady's inference, never been
 	// Ready. Only such a pod's next Ready transition is sampled as a completed start.
@@ -81,7 +84,7 @@ type startupTracker struct {
 	// is not in it was created since then.
 	listed map[types.UID]struct{}
 	// served holds the listed pods of all the target's ReplicaSets this process has seen Ready, for lostReadiness: a rollout
-	// forgets seenReady, but a pod that it is about to replace is still lost.
+	// forgets seenReady, but a pod that it is about to replace is still lost. After an operator restart it begins like seenReady.
 	served map[types.UID]struct{}
 	lost   int32 // at the last successful look, which was at lostAt
 	lostAt time.Time
@@ -131,8 +134,8 @@ const (
 	pendingUncertain  = "uncertain"
 	// readyFirstReportSlack is how far Ready's lastTransitionTime may be from status.startTime and still be the kubelet's
 	// first report. The kubelet stamps both in one call, Ready first, and the API stores whole seconds, so they differ by
-	// at most one second, either way. A pod that became Ready and lost readiness again inside the slack is taken for one
-	// that never was Ready: a pending start, the safe side.
+	// at most one second, either way. Unless the operator saw it Ready (seen), a pod that became Ready and lost readiness again
+	// inside the slack is taken for one that never was Ready: a pending start, the safe side.
 	readyFirstReportSlack = 2 * time.Second
 )
 
@@ -146,7 +149,7 @@ const (
 
 // classifyNotReady decides whether a pod that is not Ready now (and is neither terminal nor terminating) is still
 // starting or served before. Only a pod that has never been Ready is a pending start. The evidence is bound to the pod
-// (its UID): what this process saw of it, and what the kubelet recorded in the pod object, which also holds after an
+// (its UID): what the operator saw of it (seen), and what the kubelet recorded in the pod object, which also holds after an
 // operator restart. The pod object is not a readiness history: it holds one transition time per condition, and the
 // rows below that read it are a conservative inference from how the kubelet writes them, good for deciding whether a
 // pod that is not Ready now has ever been Ready, and for nothing else (in particular not for when a Ready pod first
@@ -156,7 +159,8 @@ const (
 // updateLastTransitionTime; the node lifecycle controller's MarkPodsNotReady keeps the time of an unchanged status too).
 //
 //	evidence                                                              classification       proven?
-//	this process saw the pod Ready (seen)                                 was Ready            yes (lost by a restart)
+//	the operator saw the pod Ready (seen: this process did, or the        was Ready            yes (after a restart only
+//	  one before it published the pod's start)                                                 with a published start)
 //	no Ready condition and no startTime (no kubelet has reported it)      never Ready          yes
 //	Ready=False since the first report (|lastTransitionTime - startTime|  never Ready          yes
 //	  within readyFirstReportSlack)
@@ -169,9 +173,9 @@ const (
 //	  Ready transition (Ready needs ContainersReady, so that was not
 //	  a kubelet's status)
 //
-// Not evidence: absence from seen or from the samples (both are empty after an operator restart), a restart count (a
-// pod can crash-loop without ever serving, and a pod that served can restart), and the pod's creation time (a pod can
-// wait for a node for long before the kubelet's first report). Uncertain counts as pending because that is the
+// Not evidence: absence from seen or from the samples (after an operator restart both have only the pods with a published
+// start), a restart count (a pod can crash-loop without ever serving, and a pod that served can restart), and the pod's
+// creation time (a pod can wait for a node for long before the kubelet's first report). Uncertain counts as pending because that is the
 // classification that cannot shorten the lead: at worst the lead is longer than needed, or there is none
 // (LeadInsufficient) and the decision is reactive.
 func classifyNotReady(p *corev1.Pod, seen bool) notReadyClass {
@@ -251,6 +255,12 @@ func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, 
 // and blockers.
 // published is what was published last: a new process goes on from the samples in it. They belong to one ReplicaSet, and with another
 // current one they are dropped below like those in memory.
+//
+// A published sample is taken over under the UID of its pod. So the pod gives no second one, and it is known to have been Ready, whatever its
+// status says now. That holds in every case: a sample is only made at a look that finds the pod Ready, and no other pod ever gets its UID.
+// A sample without a UID, from an operator that did not publish them yet, is left out, because nobody can say whose it is. The CRD lets it in
+// all the same. If the UID were required there, the API server would refuse such an operator its whole status. As the key of the list it would
+// also stop every change of an autoscaler that has such a sample stored.
 func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key string, target *workload,
 	published *autoscalerv1alpha1.PredictionStatus, now time.Time) startupObservation {
 	m := r.of(key)
@@ -259,9 +269,14 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 		tr = &startupTracker{targetUID: target.UID, samples: map[types.UID]startupSample{}}
 		if published != nil && published.Startup != nil {
 			tr.rsUID = published.Startup.ReplicaSetUID
-			for i, s := range published.Startup.Starts {
-				tr.samples[types.UID(fmt.Sprintf("published-%d", i))] = startupSample{created: s.CreatedAt.Time, seconds: int64(s.Seconds)}
+			seen := map[types.UID]struct{}{}
+			for _, s := range published.Startup.Starts {
+				if s.UID != "" {
+					tr.samples[s.UID] = startupSample{created: s.CreatedAt.Time, seconds: int64(s.Seconds)}
+					seen[s.UID] = struct{}{}
+				}
 			}
+			tr.seenReady, tr.served = seen, seen // each look replaces them, and nothing changes them
 		}
 		m.startup = tr
 	}
@@ -282,10 +297,11 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 		err = r.reader().List(lctx, &pods, client.InNamespace(target.Namespace), client.MatchingLabelsSelector{Selector: target.Selector})
 		cancel()
 	}
+	served := tr.served // the pods that were Ready before this look
 	// The pods that stopped serving are looked for by their owner alone: between a change of the template and its ReplicaSet no
 	// start can be attributed, but an outage does not end there.
 	if err == nil {
-		tr.lost, tr.served = lostReadiness(pods.Items, serving, tr.served)
+		tr.lost, tr.served = lostReadiness(pods.Items, serving, served)
 		tr.lostAt = now
 	}
 	if now.Sub(tr.lostAt) <= lostReadinessMemory {
@@ -310,29 +326,27 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 		if tr.rsUID != rs.UID { // a rollout or rollback: per-replica startup may have changed with the template
 			tr.rsUID, tr.samples, tr.seenReady, tr.starting, tr.listed = rs.UID, map[types.UID]startupSample{}, nil, nil, nil
 		}
-		r.recordStartups(tr, rs.UID, pods.Items, now, &obs)
+		r.recordStartups(tr, rs.UID, pods.Items, served, now, &obs)
 	}
 	for uid, s := range tr.samples {
 		if now.Sub(s.created) > startupWindow {
 			delete(tr.samples, uid)
 		}
 	}
-	for len(tr.samples) > startupMaxSamples {
-		var oldest types.UID
-		for uid, s := range tr.samples {
-			if oldest == "" || s.created.Before(tr.samples[oldest].created) {
-				oldest = uid
-			}
-		}
-		delete(tr.samples, oldest)
+	// Oldest first. The pods of one scale-out are often created in the same second, and there the UID decides, which has nothing to do with how
+	// long a pod took. Otherwise it would be the order of a Go map, which is another one at every look: chance would say which samples are dropped
+	// at the limit, and the status would be written again and again only because its list has another order.
+	uids := slices.SortedFunc(maps.Keys(tr.samples), func(a, b types.UID) int {
+		return cmp.Or(tr.samples[a].created.Compare(tr.samples[b].created), cmp.Compare(a, b))
+	})
+	for ; len(uids) > startupMaxSamples; uids = uids[1:] {
+		delete(tr.samples, uids[0])
 	}
 	obs.ReplicaSet = tr.rsUID
-	for _, s := range tr.samples {
-		obs.Starts = append(obs.Starts, autoscalerv1alpha1.PodStart{CreatedAt: metav1.NewTime(s.created), Seconds: *int32Ptr(s.seconds)})
+	for _, uid := range uids {
+		s := tr.samples[uid]
+		obs.Starts = append(obs.Starts, autoscalerv1alpha1.PodStart{UID: uid, CreatedAt: metav1.NewTime(s.created), Seconds: *int32Ptr(s.seconds)})
 	}
-	slices.SortFunc(obs.Starts, func(a, b autoscalerv1alpha1.PodStart) int {
-		return cmp.Or(a.CreatedAt.Time.Compare(b.CreatedAt.Time), cmp.Compare(a.Seconds, b.Seconds))
-	})
 	obs.SampleCount = len(tr.samples)
 	if !obs.Observable {
 		obs.SampleCount = 0 // nothing attributable this time: the configured budget applies
@@ -356,11 +370,13 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 //
 // A completed start is sampled only for a pod this process watched: at the last look it had never been Ready (tr.starting) or
 // was not there (tr.listed: a pod that starts in a few seconds is never seen starting), it was never seen Ready before
-// (tr.seenReady), and it has no restart. Ready's lastTransitionTime is then its first readiness, or at worst a recovery
-// since that look, so the sample can only be too long by less than the time between two looks, never too short. Without that
-// evidence there is no sample: a Ready pod's lastTransitionTime alone is its latest transition, and after a readiness loss and
-// recovery it is far from the first (a pod that started in 20 s would be sampled as 1200 s).
-func (r *PredictiveAutoscalerReconciler) recordStartups(tr *startupTracker, rsUID types.UID, pods []corev1.Pod, now time.Time, obs *startupObservation) {
+// (tr.seenReady, or served: that one also knows the pods of a time in which nothing was measured, a release or another current ReplicaSet), and
+// it has no restart. Ready's lastTransitionTime is then its first readiness, or at worst a recovery since that look, so the sample is never too short, and
+// too long by less than the time between two looks. Only a pod that is Ready for a second or two between two looks, and then no more, looks as if it had
+// never been: its recovery is sampled. Without that evidence there is no sample: a Ready pod's lastTransitionTime alone is its latest transition, and after a
+// readiness loss and recovery it is far from the first (a pod that started in 20 s would be sampled as 1200 s).
+func (r *PredictiveAutoscalerReconciler) recordStartups(tr *startupTracker, rsUID types.UID, pods []corev1.Pod, served map[types.UID]struct{}, now time.Time,
+	obs *startupObservation) {
 	// The sets are rebuilt from the listed pods, so they never outgrow the ReplicaSet.
 	seenReady, starting, listed := map[types.UID]struct{}{}, map[types.UID]struct{}{}, map[types.UID]struct{}{}
 	for i := range pods {
@@ -375,6 +391,9 @@ func (r *PredictiveAutoscalerReconciler) recordStartups(tr *startupTracker, rsUI
 		}
 		ready := podCondition(p, corev1.PodReady)
 		_, wasSeenReady := tr.seenReady[p.UID]
+		if _, ok := served[p.UID]; ok {
+			wasSeenReady = true
+		}
 		if ready != nil && ready.Status == corev1.ConditionTrue {
 			seenReady[p.UID] = struct{}{}
 			_, watched := tr.starting[p.UID]

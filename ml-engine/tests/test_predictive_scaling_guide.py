@@ -614,18 +614,54 @@ def test_an_hpa_that_stays_reads_the_count_and_takes_nothing_for_nothing():
     assert set(re.findall(r"predictive_autoscaler_\w+", trigger["query"])) <= set(published)
 
 
-@pytest.mark.parametrize("tool", ["promtool", "vmalert-tool"])
+COUNT, LAST = ("predictive_autoscaler_" + n for n in ("calculated_replicas", "last_decision_timestamp_seconds"))
+ZERO = {"promtool": 0, "vmalert-tool": 946684800}      # what time() is at the start of a test
+both_stores = pytest.mark.parametrize("tool", ["promtool", "vmalert-tool"])
+
+
+@both_stores
 def test_the_count_for_an_hpa_is_there_while_the_operator_decides_and_gone_afterwards(tmp_path, tool):
     """Two operators during an upgrade, the first one gone after five minutes; the second one hangs after the tenth: it is scraped as before."""
-    count, last = ("predictive_autoscaler_" + n for n in ("calculated_replicas", "last_decision_timestamp_seconds"))
     of = lambda pod: f'{{namespace="shop",autoscaler="web-pa",pod="{pod}"}}'      # noqa: E731
     other = '{namespace="shop",autoscaler="other",pod="b"}'
-    query, zero = count_query()["query"], {"promtool": 0, "vmalert-tool": 946684800}[tool]      # what time() is at the start
+    query, zero = count_query()["query"], ZERO[tool]
     engine(tool, tmp_path, 60, {
-        count + of("a"): "3x5 stale", last + of("a"): f"{zero}+60x5 stale",
-        count + of("b"): "_x3 5x40", last + of("b"): f"_x3 {zero + 240}+60x6 {zero + 600}x34",
-        count + other: "9x40", last + other: f"{zero}+60x40"},
+        COUNT + of("a"): "3x5 stale", LAST + of("a"): f"{zero}+60x5 stale",
+        COUNT + of("b"): "_x3 5x40", LAST + of("b"): f"_x3 {zero + 240}+60x6 {zero + 600}x34",
+        COUNT + other: "9x40", LAST + other: f"{zero}+60x40"},
         [(query, 120, [3]), (query, 300, [5]), (query, 600, [5]), (query, 899, [5]), (query, 900, []), (query, 1500, [])])
+
+
+@both_stores
+def test_an_old_count_for_an_hpa_does_not_pass_by_the_decision_of_another_operator(tmp_path, tool):
+    """The first operator hangs after minute 5 and is scraped as before, with its last count, 9. The second one decides from minute 6 on:
+    5 pods. At minute 15 a reconcile of it ends before its decision. It takes its count back then, and the time of its last decision stays
+    (clearReconcileStages): one minute old, beside a count that is ten minutes old. From minute 24 on it needs 4 pods."""
+    of = lambda pod: f'{{namespace="shop",autoscaler="web-pa",pod="{pod}"}}'      # noqa: E731
+    query, zero = count_query()["query"], ZERO[tool]
+    engine(tool, tmp_path, 60, {
+        COUNT + of("a"): "9x40", LAST + of("a"): f"{zero}+60x5 {zero + 300}x34",
+        COUNT + of("b"): "_x6 5x8 stale _x8 4x16", LAST + of("b"): f"_x6 {zero + 360}+60x8 {zero + 840}x8 {zero + 1440}+60x16"},
+        [(query, 540, [9]), (query, 840, [5]), (query, 900, []), (query, 1080, []), (query, 1500, [4])])
+
+
+@both_stores
+def test_the_count_for_an_hpa_in_a_store_with_other_clusters_and_installations(tmp_path, tool):
+    """Another one has an autoscaler of the same name that needs 14 pods, and its operator goes on deciding. The own one needs 4, and hangs
+    after minute 10. The labels are the ones that the page adds, and it adds none to the timestamps."""
+    (cluster, installation), (place,) = (re.findall(p, paragraph(section(PAGE, "### Keep it, and give it the forecast"), "**Does your store hold more than one"))
+                                         for p in (r'`(\w+="[\w-]+")`', r"`(\{<<.LabelMatchers>>,[^`]+\})`"))
+    assert place == f"{{<<.LabelMatchers>>,{cluster}}}" and installation.split("=")[0] == "pa_install_namespace"
+    query, rule, zero = count_query()["query"], kept()[1]["metricsQuery"], ZERO[tool]
+    for label in (cluster, installation):
+        name = label.split("=")[0]
+        own, other = (f'{{namespace="shop",autoscaler="web-pa",pod="a",{x}}}' for x in (label, f'{name}="another"'))
+        with_label = query.replace('autoscaler="web-pa"}', f'autoscaler="web-pa",{label}}}')
+        adapter = rule.replace("<<.Series>>", COUNT).replace("{<<.LabelMatchers>>}", f'{{namespace="shop",autoscaler="web-pa",{label}}}')
+        assert with_label.count(label) == adapter.count(label) == 1
+        engine(tool, tmp_path, 60, {
+            COUNT + own: "4x40", LAST + own: f"{zero}+60x10 {zero + 600}x29", COUNT + other: "14x40", LAST + other: f"{zero}+60x40"},
+            [(query, 600, [14]), *((q, at, want) for q in (with_label, f"max({adapter})") for at, want in ((600, [4]), (1080, [])))])
 
 
 def test_the_reference_gives_each_store_its_own_form():
@@ -943,6 +979,30 @@ def test_the_reference_gives_the_verdict_with_the_operators_numbers():
     assert constant("centralMaxGap") == 300 and "After more than five minutes without a recorded rate" in text
 
 
+def test_the_pages_say_that_the_forecast_is_out_after_a_jump_of_the_clock():
+    """Which jumps count, for how long the forecast is out then, and where the status has it."""
+    text = said(DOCS / "configuration.md", "#### Evidence from the recorded demand")
+    (rule,) = re.findall(r"\*\*After a jump of the clock the forecast stays out until the operator has watched a whole UTC day anew\.\*\*(.*?) "
+                         r"\*\*What stays unknown", text)
+    assert WORDS["three"] * 60 == constant("centralHistoryMargin", "central_history.go") and constant("centralMinMeasured") == 0.9 * 86400
+    for said_so in ("When the operator's clock jumps by more than three minutes, ahead or back,", "Its own comparison (`live`) begins anew,",
+                    "the forecast is out (`EvidenceCollecting`) until this comparison has at least 90 % of yesterday.",
+                    "When its clock is more than three minutes behind that, it has jumped.", "Jumps of up to three minutes do not count",
+                    "An operator that is away for more than a tenth of every day never has such a day.",
+                    "When the clock goes back by more than three minutes, or to a time before the end of the last replay, that replay is forgotten as well."):
+        assert said_so in rule, said_so
+    assert "A clock that stays wrong after a jump is taken for right**, too, as soon as the operator has watched a day on it." in text
+    status = said(DOCS / "configuration.md", "#### The evidence in the status")
+    assert "**`clockJumped`** is when the operator's clock has jumped" in re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", status) and "clockJumped" in CENTRAL
+    assert "The forecast is out until `live` has at least 90 % of yesterday, and then this field goes." in status
+    # The other page has it at the reason, and with what must be true for a forecast that pays.
+    row = next(line for line in PAGE.read_text().splitlines() if line.startswith("| `EvidenceCollecting`"))
+    assert "the operator's clock has jumped; then the forecast is out until the operator has watched a whole UTC day anew" in row
+    (more,) = re.findall(r"^Six more things must be true, or it stays out today although it pays:\n\n((?:- .*\n(?:  .*\n)*)+)", PAGE.read_text(), re.M)
+    assert more.count("\n- ") == 5 and "The operator's clock has not jumped by more than three minutes since yesterday (UTC) began." in more
+    assert "`status.centralForecast.clockJumped`" in more
+
+
 def test_the_pages_say_that_an_outage_can_only_keep_the_forecast_out():
     text = said(DOCS / "configuration.md", "#### Evidence from the recorded demand")
     (rule,) = re.findall(r"\*\*An outage that the operator saw\*\* (.*?) \*\*When it asks\.\*\*", text)
@@ -1146,6 +1206,17 @@ def test_going_back_to_the_other_engine_does_not_rely_on_a_helm_rollback():
     assert "`helm upgrade -f" in switching and re.search(r"`helm rollback`[^.]*3\.22", switching)
     # It has changed objects by then, and the next upgrade would keep parts of the service that it leaves running.
     assert "change nothing" not in " ".join(switching.split()) and "delete the forecasting service's Deployment" in " ".join(switching.split())
+
+
+def test_what_many_autoscalers_in_one_namespace_cost_is_said_with_a_way_out():
+    """Why they cost it is tested on the Go side (TestEveryDecisionReadsAllAutoscalersOfTheNamespace). The first figure is the table's."""
+    text = section(DOCS / "helm.md", "## How many autoscalers")
+    note = paragraph(text, "**Many autoscalers in one namespace?**")
+    first, most = re.search(r"used (0\.\d+) of a processor with 64, and (0\.\d+) with 256", note).groups()
+    table = [int(m) / 1000 for m in re.findall(r"^\| 64 \| .*? \| (\d+)m CPU, ", text, re.M)]
+    assert len(table) == 2 and {f"{m:.2f}" for m in table} == {first} and float(most) > 4 * float(first)
+    assert re.search(r"raise `(operator\.resources\.requests\.cpu)` \((\w+) by default\)", note)[2] == VALUES["operator"]["resources"]["requests"]["cpu"]
+    assert "several namespaces" in note
 
 
 def test_argo_cd_is_told_which_certificate_it_needs():

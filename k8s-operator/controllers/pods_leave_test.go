@@ -84,35 +84,138 @@ func TestTheHeadroomHoldsUntilTheEvidenceIsAgainstTheForecast(t *testing.T) {
 	}
 }
 
-// Whose the pods are that the target has more than the policy without forecasts.
+// How many pods the target would have now without forecasts. The rate needs 5.0 pods, or 6.9 when that is said, and the headroom would keep six, or eight.
 func TestTheHeadroomKnowsThePodsOfAForecast(t *testing.T) {
 	type decision struct {
+		minute           int
+		need             float64
 		current, desired int32
-		without          *int32 // nil: the policy without forecasts did not decide
-		applied          int32
-		want             bool
+		left             int32 // what the decision leaves: 0 when anything but the policy has a say
+		want             int32 // 0: as many as the target has
 	}
-	five, six, seven, eight := int32(5), int32(6), int32(7), int32(8)
-	for name, steps := range map[string][]decision{
-		"a forecast adds two, and the demand follows":     {{5, 7, &five, 7, true}, {7, 5, &five, 7, true}, {7, 7, &seven, 7, true}, {7, 8, &eight, 8, true}},
-		"the first decision of a process finds more pods": {{7, 5, &five, 7, false}, {7, 5, &five, 6, false}, {6, 5, &six, 6, true}, {6, 7, &six, 7, true}},
-		"somebody else adds one":                          {{5, 5, &five, 5, true}, {6, 5, &five, 6, false}, {6, 5, &five, 6, false}, {6, 6, &six, 6, true}},
-		"somebody else takes one away":                    {{5, 7, &five, 7, true}, {6, 5, &five, 6, false}, {6, 5, &five, 5, false}, {5, 5, &five, 5, true}},
-		"somebody else takes all of them away":            {{5, 7, &five, 7, true}, {5, 5, &five, 5, true}},
-		"the demand adds one in an outage":                {{5, 5, &five, 5, true}, {5, 6, nil, 6, false}, {6, 5, &five, 6, false}},
-		"an outage in which none is added":                {{5, 7, &five, 7, true}, {7, 7, nil, 7, true}, {7, 5, nil, 7, true}, {7, 5, &five, 7, true}},
-		"the write fails":                                 {{5, 7, &five, 0, true}, {5, 7, &five, 7, true}, {7, 5, &five, 7, true}},
+	for name, decisions := range map[string][]decision{
+		"no forecast asks for more":       {{0, 5, 5, 5, 5, 0}, {1, 6.9, 5, 7, 7, 0}, {2, 5, 7, 5, 7, 0}, {30, 5, 7, 5, 7, 0}},
+		"a forecast asks for two more":    {{0, 5, 5, 7, 7, 5}, {1, 5, 7, 7, 7, 5}, {2, 5, 7, 5, 7, 5}, {30, 5, 7, 5, 5, 5}, {31, 5, 5, 5, 5, 5}},
+		"the demand comes after it":       {{0, 5, 5, 7, 7, 5}, {1, 6.9, 7, 7, 7, 7}, {2, 6.9, 7, 7, 7, 7}},
+		"it asks for no more than others": {{0, 6.9, 5, 7, 7, 0}, {1, 6.9, 7, 7, 7, 0}},
+		// To the decision of minute 1 the two have come with other counts. A quarter of an hour later they are still alike, and then none of their waits differs.
+		"they have long been alike": {{0, 5, 5, 7, 7, 5}, {1, 6.9, 7, 7, 7, 7}, {15, 6.9, 7, 7, 7, 7}, {16, 6.9, 7, 7, 7, 7}, {17, 6.9, 7, 7, 7, 0},
+			{18, 6.9, 7, 9, 9, 7}},
+		// The demand comes in minute 6 and is gone in minute 7. The next decision is that of minute 22. The target has waited its five minutes since the need fell,
+		// and goes down to six. Without the forecast the last scale-up was that of minute 6, and the wait begins only now.
+		"no decision for a quarter of an hour": {{0, 5, 5, 7, 7, 5}, {6, 6.9, 7, 7, 7, 7}, {7, 5, 7, 5, 7, 7}, {22, 5, 7, 5, 6, 7},
+			{23, 5, 6, 5, 6, 7}, {27, 5, 6, 5, 6, 6}},
+		// The policy goes on from the seven that are there then: they wait ten minutes after their last step, as they would after any other.
+		"anything else has a say": {{0, 5, 5, 7, 0, 5}, {1, 5, 7, 5, 7, 0}, {2, 5, 7, 7, 7, 7}, {7, 5, 7, 7, 7, 7}, {11, 5, 7, 7, 7, 7},
+			{12, 5, 7, 7, 7, 6}},
+		"somebody else adds one":           {{0, 5, 5, 7, 7, 5}, {1, 5, 8, 5, 8, 0}, {2, 5, 8, 5, 8, 0}},
+		"somebody else takes one away":     {{0, 5, 5, 7, 7, 5}, {1, 5, 6, 5, 6, 0}, {2, 5, 6, 7, 7, 6}},
+		"somebody else takes both away":    {{0, 5, 5, 7, 7, 5}, {1, 5, 5, 5, 5, 0}, {2, 5, 5, 7, 7, 5}},
+		"nobody has decided anything yet":  {{0, 5, 7, 5, 7, 0}, {1, 5, 7, 5, 7, 0}},
+		"a forecast in the first decision": {{0, 5, 7, 8, 8, 7}, {1, 5, 8, 5, 8, 7}},
 	} {
-		s := &scaleState{}
-		for i, d := range steps {
-			if s.tell(d.current, d.desired, d.without); s.forecasts != d.want {
-				t.Errorf("%s, decision %d: a forecast's: %v, want %v", name, i, s.forecasts, d.want)
+		start := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+		now := start
+		r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
+		p, s := policyParams{Min: 1, Max: 20, CapacityRPM: 600, HeadroomPercent: 10}, &scaleState{lastScaleUp: start, lastScaleDown: start}
+		for i, d := range decisions {
+			now = start.Add(time.Duration(d.minute) * time.Minute)
+			got := int32(0)
+			if n := r.tell(s, p, podCount{ready: d.current, current: d.current}, d.desired, f64(600*d.need)); n != nil {
+				got = *n
 			}
-			if s.left = d.current; d.applied > 0 {
-				s.left = d.applied
+			if got != d.want {
+				t.Errorf("%s, decision %d: %d, want %d", name, i, got, d.want)
+			}
+			s.ask(now, d.desired)
+			s.left = d.left
+		}
+	}
+}
+
+// Nothing but the policy decides here: the demand moves, and is not known now and then, forecasts come or not, the evidence is for them or against them,
+// and some decisions come late. Then the count without forecasts is that of the virtual fleet without them, and where there is none, no pod of the target
+// is a forecast's. So the target does what the virtual fleet with the forecast does, which is the target in the report.
+func TestTheCountWithoutForecastsIsThatOfTheVirtualFleet(t *testing.T) {
+	counted, ended, left := 0, 0, 0
+	for seed := range int64(150) {
+		rng := rand.New(rand.NewSource(seed))
+		one := func(n int) bool { return rng.Intn(n) == 0 }
+		p := policyParams{Min: 1 + rng.Int31n(3), Max: []int32{12, 40, 100}[rng.Intn(3)], CapacityRPM: 600, HeadroomPercent: []int32{0, 10, 10, 25}[rng.Intn(4)],
+			MaxExtraReplicas: 4, MaxExtraPercent: 100, DemandMemorySeconds: []int32{0, 180, 600}[rng.Intn(3)], DecisionIntervalSeconds: []int32{60, 120}[seed%2]}
+		now := time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC)
+		r := &PredictiveAutoscalerReconciler{Clock: func() time.Time { return now }}
+		fleets, target := shadowPair{without: newShadowFleet(now, 5), with: newShadowFleet(now, 5)}, newShadowFleet(now, 5)
+		need, goal, comes, blind := 5.0, 5.0, false, 0
+		for step := range 1500 {
+			if now = now.Add(p.decisionInterval()); one(100) {
+				now = now.Add(time.Duration(rng.Intn(600)) * time.Second)
+			}
+			if one(60) {
+				goal = 1 + 0.8*float64(p.Max)*rng.Float64()
+			}
+			need += max(-1.5, min(1.5, goal-need))
+			if one(30) {
+				comes = !comes
+			}
+			if one(60) {
+				fleets.leave = !fleets.leave
+			}
+			if blind = max(0, blind-1); one(200) {
+				blind = 1 + rng.Intn(8)
+			}
+			rate, forecast := f64(600*need*(1+0.02*rng.NormFloat64())), (*float64)(nil)
+			if comes && !fleets.leave {
+				forecast = f64(*rate / 60 * (0.8 + 0.5*rng.Float64()))
+			}
+			if blind > 0 {
+				rate, forecast = nil, nil
+			}
+			fleets.decide(r, p, 90*time.Second, rate, forecast)
+
+			unaware := target.state
+			unaware.demand.samples, unaware.asked = slices.Clone(unaware.demand.samples), slices.Clone(unaware.asked)
+			free, had := r.policyStep(&unaware, p, target.count, rate, forecast, nil), target.state.without
+			without := r.tell(&target.state, p, podCount{ready: target.count, current: target.count}, free.Desired, rate)
+			if w := target.state.without; w != nil && w != had && len(target.state.asked) > 0 && len(target.state.demand.samples) > 0 &&
+				(&w.state.asked[0] == &target.state.asked[0] || &w.state.demand.samples[0] == &target.state.demand.samples[0]) {
+				t.Fatalf("seed %d, step %d: the two write into the same memory", seed, step)
+			}
+			limit := without
+			if !fleets.leave {
+				limit = nil
+			}
+			target.count = r.policyStep(&target.state, p, target.count, rate, forecast, limit).Applied
+			target.state.left = target.count
+			switch {
+			case without != nil:
+				counted++
+			case had != nil:
+				ended++
+			}
+			if without == nil {
+				without = &target.count
+			}
+			if *without != fleets.without.count || target.count != fleets.with.count {
+				t.Fatalf("seed %d, step %d: %d pods, %d of them without forecasts, and the virtual fleets have %d and %d", seed, step, target.count, *without,
+					fleets.with.count, fleets.without.count)
+			}
+			if target.count < free.Applied {
+				left++
 			}
 		}
 	}
+	if counted < 20000 || ended < 500 || left < 200 {
+		t.Fatalf("setup: a count in %d decisions, it ended %d times, and pods of a forecast left in %d decisions", counted, ended, left)
+	}
+}
+
+// counted is the count without forecasts in the last decision (nil: there was none).
+func (m *movingDemand) counted() *int32 {
+	if w := m.r.of(m.req.String()).scale.without; w != nil {
+		return &w.count
+	}
+	return nil
 }
 
 // Whatever has happened before, the count without forecasts only ends the headroom: a decision that knows it asks for the same, removes no pod
@@ -172,42 +275,48 @@ func TestTheCountWithoutForecastsOnlyEndsTheHeadroom(t *testing.T) {
 	}
 }
 
-// The pods of a forecast are to leave while the evidence keeps the forecast out (leave), on an operator that may use forecasts. The policy without them has a
-// count whenever it has decided: with a rate, and not in an outage or a pause.
+// The pods of a forecast are to leave while the evidence keeps the forecast out, on an operator that may use forecasts, but not in an outage. In a pause
+// nothing is decided.
 func TestWhenThePodsOfAForecastAreToLeave(t *testing.T) {
 	start := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
 	rate, forecast := f64(1200), f64(80)
 	good := func(v *evidenceRun, saved float64) { v.evidence().know(v.now, goodDays(v.now, saved, 60000)) }
 	for name, tc := range map[string]struct {
-		change         func(v *evidenceRun, minute int) *centralOutcome // the reconcile of the minutes 20 to 24
-		leave, decided string                                           // the minutes in which they are to leave, and those with a count
+		change func(v *evidenceRun, minute int) *centralOutcome // the reconcile of the minutes 20 to 24
+		want   string                                           // the minutes in which they are to leave
 	}{
-		"nothing happens": {func(v *evidenceRun, _ int) *centralOutcome { return v.decide(rate, forecast, false) }, "0-49", "0-49"},
+		"nothing happens": {func(v *evidenceRun, _ int) *centralOutcome { return v.decide(rate, forecast, false) }, "0-49"},
 		"it is in use for five minutes": {func(v *evidenceRun, minute int) *centralOutcome {
 			if good(v, 600); minute == 24 {
 				defer good(v, 0)
 			}
 			return v.decide(rate, forecast, false)
-		}, "0-19 25-49", "0-49"},
+		}, "0-19 25-49"},
 		"it would be used, but there is none": {func(v *evidenceRun, minute int) *centralOutcome {
 			if good(v, 600); minute == 24 {
 				defer good(v, 0)
 			}
 			return v.decide(rate, nil, false)
-		}, "0-19 25-49", "0-49"},
+		}, "0-19 25-49"},
 		"it may not be used here": {func(v *evidenceRun, minute int) *centralOutcome {
 			if v.r.CentralForecastUse = false; minute == 22 {
 				good(v, 600)
 			}
 			return v.decide(rate, forecast, false)
-		}, "0-19", "0-49"},
-		"an outage": {func(v *evidenceRun, _ int) *centralOutcome { return v.decide(rate, forecast, true) }, "0-49", "0-19 25-49"},
-		"no rate":   {func(v *evidenceRun, _ int) *centralOutcome { return v.decide(nil, forecast, false) }, "0-49", "0-19 25-49"},
+		}, "0-19"},
+		"it is in use for two minutes, and then the clock has jumped": {func(v *evidenceRun, minute int) *centralOutcome {
+			if good(v, 600); minute == 22 {
+				v.evidence().jumped = v.now
+			}
+			return v.decide(rate, forecast, false)
+		}, "0-19 22-49"},
+		"an outage": {func(v *evidenceRun, _ int) *centralOutcome { return v.decide(rate, forecast, true) }, "0-19 25-49"},
+		"no rate":   {func(v *evidenceRun, _ int) *centralOutcome { return v.decide(nil, forecast, false) }, "0-49"},
 		"a pause": {func(v *evidenceRun, _ int) *centralOutcome {
 			return v.r.skipCentral("shop/web", v.a, "NotEvaluated", "", v.pods(false))
-		}, "0-19 25-49", "0-19 25-49"},
+		}, "0-19 25-49"},
 	} {
-		v, leave, decided := newEvidenceRun(start, 120), minutes{}, minutes{}
+		v, leave := newEvidenceRun(start, 120), minutes{}
 		for minute := range 50 {
 			var c *centralOutcome
 			if v.now = start.Add(time.Duration(minute) * time.Minute); minute >= 20 && minute < 25 {
@@ -215,14 +324,12 @@ func TestWhenThePodsOfAForecastAreToLeave(t *testing.T) {
 			} else {
 				c = v.decide(rate, forecast, false)
 			}
-			leave.note(minute, c.leave)
-			decided.note(minute, c.without != nil)
-			if c.leave && c.Use || c.without != nil && *c.without != v.evidence().fleets.without.count {
-				t.Fatalf("%s: minute %d: %+v, the virtual fleet has %d", name, minute, c, v.evidence().fleets.without.count)
+			if leave.note(minute, c.leave); c.leave && c.Use {
+				t.Fatalf("%s: minute %d: %+v", name, minute, c)
 			}
 		}
-		if leave.String() != tc.leave || decided.String() != tc.decided {
-			t.Errorf("%s: to leave in the minutes %s, want %s; a count in %s, want %s", name, leave, tc.leave, decided, tc.decided)
+		if leave.String() != tc.want {
+			t.Errorf("%s: to leave in the minutes %s, want %s", name, leave, tc.want)
 		}
 	}
 }

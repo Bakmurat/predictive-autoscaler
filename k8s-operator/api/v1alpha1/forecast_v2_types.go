@@ -270,6 +270,10 @@ type PredictionLead struct {
 
 // PodStart is one start of a pod that the operator watched.
 type PodStart struct {
+	// UID is that of the pod. No pod has more than one start in the list, whichever operator process saw it. After a restart the
+	// operator leaves out a start without a UID.
+	// +optional
+	UID types.UID `json:"uid,omitempty"`
 	// CreatedAt is the time at which the pod was created.
 	CreatedAt metav1.Time `json:"createdAt"`
 	// Seconds is the time from then until the pod was Ready.
@@ -289,10 +293,8 @@ type StartupStatus struct {
 	// +optional
 	Method string `json:"method,omitempty"`
 	// SampleCount is the number of completed starts of the current ReplicaSet's pods in the last 7 days, at most the newest 40,
-	// that the operator watched (it saw the pod before it was Ready, then Ready). Pods that were already Ready when first
-	// seen, for example after an operator restart, and pods that recovered readiness are not samples. The samples are
-	// therefore observed starts only, not an unbiased sample of the startup distribution: a slow start is more likely
-	// to be watched than a fast one, so they skew towards slow starts.
+	// that the operator watched: at its look before, the pod had not been Ready yet, or was not there. A pod that was there
+	// already when the operator first looked, for example after a restart, and one that recovered readiness are not samples.
 	SampleCount int32 `json:"sampleCount"`
 	// MeasuredP90Seconds is the 90th percentile of those starts (absent with fewer than 20).
 	// +optional
@@ -300,7 +302,8 @@ type StartupStatus struct {
 	// ReplicaSetUID names the ReplicaSet whose pods the starts are of.
 	// +optional
 	ReplicaSetUID types.UID `json:"replicaSetUID,omitempty"`
-	// Starts are these samples, oldest first. After a restart the operator goes on from them while the ReplicaSet is the same.
+	// Starts are these samples, oldest first, and by UID where pods were created in the same second. After a restart the operator goes on
+	// from them while the ReplicaSet is the same.
 	// +listType=atomic
 	// +kubebuilder:validation:MaxItems=40
 	// +optional
