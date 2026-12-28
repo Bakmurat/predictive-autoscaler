@@ -156,6 +156,21 @@ def program_exchanged(w, r):
         w.at(r.choice((3, 15, 60, 600)), lambda: held.update(data=reviewed))
 
 
+def held_by_somebody(w, r):
+    """A finalizer on an object of the guard, or of the permission: every deletion of it is answered with 200, and it stays."""
+    ours = [k for k in w.objects if (k[2].startswith(T.PREFIX) or k[2] == T.PERMISSION) and k[0] != "Pod"]
+    if ours:
+        key = r.choice(ours)
+        w.objects[key]["metadata"]["finalizers"] = ["example.com/keep"]
+        w.at(r.choice((20, 300, 2000)), lambda: w.let_go(*key))
+
+
+def policy_comes(w, r):
+    """The cluster lets no ServiceAccount delete a RoleBinding, whatever its rights are, for a while."""
+    w.policy = "ValidatingAdmissionPolicy 'x'"
+    w.at(r.choice((30, 400, 4000)), lambda: setattr(w, "policy", ""))
+
+
 def pod_changed(w, r):
     """The watchdog's pod was made from another template than the reviewed one."""
     pod = w.obj("Pod", f"{T.PREFIX}-watchdog-act1-0", CTL)
@@ -227,7 +242,8 @@ def operator_down(w, r):
 EVENTS = (api_away, kill, reboot, pod_dies, no_node, binding_deleted, binding_by_hand, role_widened, foreign_binding,
           harmless_right, clock_set, target_replaced, object_deleted, settings_changed, guard_object_deleted,
           guard_object_changed, role_named_as_well, pod_stands_still, server_replaced, facts_changed, lease_scribbled,
-          scaled_by_hand, pods_not_ready, lock_taken, operator_down, program_exchanged, pod_changed)
+          scaled_by_hand, pods_not_ready, lock_taken, operator_down, program_exchanged, pod_changed, held_by_somebody,
+          policy_comes)
 
 
 # --- one run --------------------------------------------------------------------------------------------------------
@@ -244,9 +260,10 @@ def explore(path, doc, seed):
         w.at(r.uniform(10, 200), lambda: happens(no_node))
     if r.random() < 0.15:                                       # while the first `arm` waits for the watchdog's pod
         w.at(r.uniform(0, 30), lambda: happens(program_exchanged))
-    if r.random() < 0.15:                                       # in the seconds in which `grant` and `activate` prove and write
-        w.at(r.uniform(25, 50), lambda: happens(r.choice((role_named_as_well, guard_object_changed, guard_object_deleted,
-                                                          pod_changed))))
+    if r.random() < 0.25:                                       # in the seconds in which `grant` and `activate` prove and write
+        w.at(r.uniform(25, 50), lambda: happens(r.choice((
+            role_named_as_well, guard_object_changed, guard_object_deleted, pod_changed, held_by_somebody, policy_comes,
+            settings_changed, binding_deleted))))
     if r.random() < 0.15:                                       # and while `stop` waits for what was let in
         for _ in range(3):
             w.at(r.uniform(0, 2500), lambda: happens(r.choice((server_replaced, facts_changed))))
@@ -296,6 +313,9 @@ def explore(path, doc, seed):
         over.append(True)
         w.fault, w.pod_faults, w.away_until, w.no_pods, w.ready_limit = \
             lambda *_a: None, 0, min(w.away_until, w.t + 400), False, None
+        w.policy = ""
+        for key in list(w.objects):
+            w.let_go(*key)
         free(w)
         facts_again(w)
         for _ in range(3):

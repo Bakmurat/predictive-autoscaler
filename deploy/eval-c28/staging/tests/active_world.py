@@ -207,6 +207,14 @@ class Client:
     def delete(self, path, uid_):
         return self.p.world.request(self.p, "delete", path, uid_)
 
+    def refusal(self, path, uid_, who):
+        try:
+            return self.p.world.request(self.p, "refusal", path + DRY_RUN, uid_, who)
+        except C.ApiError as e:                            # as active.Api takes it
+            if e.status in (400, 403, 422):
+                return C._STATUS[e.status]
+            raise
+
     def json_patch(self, path, ops):
         return self.p.world.request(self.p, "json_patch", path, ops)
 
@@ -232,6 +240,8 @@ class PodApi:
             raise W.ApiError("HTTP 401")
         if not w.allowed(*self.sa, {"replace": "update"}.get(verb, verb), group, plural, name, ns):
             raise W.ApiError("HTTP 403")
+        if verb == "delete" and w.policy:
+            raise W.ApiError("HTTP 422")
         try:
             return w.apply("watchdog", verb, X.path(kind, ns, name), *args)
         except C.ApiError as e:
@@ -269,6 +279,8 @@ def where(path):
 DELETE = " ".join(["auth can-i delete", f"rolebindings.{RBAC}/{T.PERMISSION} -n {NS}",        # may the watchdog do that?
                    f"--as=system:serviceaccount:{CTL}:{T.PREFIX}-watchdog-act1",
                    *(f"--as-group={g}" for g in A.P.groups_of(CTL))])
+READS, DRY_RUN = ("get", "kubectl", "refusal"), "?dryRun=All"
+TAKE = X.path("RoleBinding", NS, T.PERMISSION) + DRY_RUN    # and would its deletion go through?
 CRASHES = []                                               # what active.py did not expect, in any run of this process
 A.traceback = types.SimpleNamespace(print_exc=lambda: CRASHES.append(sys.exc_info()[1]))
 
@@ -290,6 +302,7 @@ class World:
         self.server, self.keeps, self.lands_until = 0, 60, 0.0     # so long it keeps a request; and the last of them lands
         self.frozen_until, self.made = 0.0, {}             # the watchdog's process stands still; its objects as `arm` made them
         self.clock, self.ask, self.telemetry = 0.0, None, "True"      # this host's clock is ahead by; seconds of a question
+        self.policy = ""                                   # who refuses a deletion by a ServiceAccount, whatever its rights are
         self.permission = T.permission(doc["run_id"], NS, N, CTL, OP, doc["activation"])
         for o in objects():
             self.put(o)
@@ -298,6 +311,16 @@ class World:
         self.at(0.0, self._operate)
 
     # --- the objects ---
+
+    def let_go(self, kind, ns, name):
+        """Somebody takes the finalizers of an object away: a deletion that waited for that is done."""
+        o = self.objects.get((kind, ns, name))
+        if o:
+            o["metadata"].pop("finalizers", None)
+            if o["metadata"].get("deletionTimestamp"):
+                del self.objects[kind, ns, name]
+                self.made.pop(X.path(kind, ns, name), None)
+                self.unguarded(o)
 
     def put(self, o):
         m = o["metadata"]
@@ -369,6 +392,10 @@ class World:
         if verb == "delete":
             if live["metadata"]["uid"] != args[0]:
                 raise C.ApiError("conflict", 409)
+            if live["metadata"].get("finalizers"):         # it stays, and what it permits stays permitted
+                live["metadata"].setdefault("deletionTimestamp", C.utc_now(lambda: T0 + self.t))
+                self.touch(live, False)
+                return clone(live)
             del self.objects[key]
             self.made.pop(path, None)
             self.unguarded(live)
@@ -420,8 +447,8 @@ class World:
             self.fail(f"the permission is there and its watchdog is not ({o['kind']}/{o['metadata']['name']})")
 
     def _must_be_gone(self, u):
-        if self.t < self.away_until + 20:
-            self.at(self.away_until + 20 - self.t, lambda: self._must_be_gone(u))
+        if self.t < self.away_until + 20 or self.policy:
+            self.at(max(20, self.away_until + 20 - self.t), lambda: self._must_be_gone(u))
         elif self.permitted and self.binding["metadata"]["uid"] == u:
             self.fail('the permission is there again, unguarded, after "PERMISSION REVOKED", or after "BACK"')
 
@@ -669,14 +696,14 @@ class World:
         if p.dead:
             raise Died
         fresh = p.fresh
-        if verb not in ("get", "kubectl") or path.startswith("get namespace "):       # a write; the end of a proof
+        if verb not in READS or path.startswith("get namespace "):       # a write; the end of a proof
             p.fresh = {}
         self.wait(p, self.ask if self.ask and path.startswith("auth") else 0.05 if self.quick else self.random.uniform(0.02, 0.4))
         if self.t < self.away_until:
             self.wait(p, self.random.choice((0.1, 10)))    # refused at once, or no answer
             raise C.ApiError("timeout", None)
         kind = self.fault(p, verb, path)
-        if verb not in ("get", "kubectl"):
+        if verb not in READS:
             self.requests.append((self.t, p.command, verb, path))
         elif kind == "late":
             kind = "lost"
@@ -697,7 +724,8 @@ class World:
             self.wait(p, 10)
             raise C.ApiError("timeout", None)
         try:
-            out = self.kubectl(args[0]) if verb == "kubectl" else self.apply(p, verb, path, *args)
+            out = self.kubectl(args[0]) if verb == "kubectl" else self.dry_run(path, *args) if verb == "refusal" else \
+                self.apply(p, verb, path, *args)
         except C.ApiError:
             p.read = None
             raise
@@ -712,6 +740,15 @@ class World:
             raise C.ApiError("timeout", None)
         return out
 
+    def dry_run(self, path, uid_, who):
+        """What the API server says to a deletion that is not carried out."""
+        kind, ns, name = where(path.removesuffix(DRY_RUN))
+        live, sa = self.objects.get((kind, ns, name)), who[0].removeprefix("--as=").split(":")[2:]
+        assert who == [f"--as=system:serviceaccount:{':'.join(sa)}", *(f"--as-group={g}" for g in A.P.groups_of(sa[0]))]
+        if live is None or live["metadata"]["uid"] != uid_:
+            raise C.ApiError("gone, or another one", 404 if live is None else 409)
+        return self.policy or "" if self.allowed(*sa, "delete", RBAC, "rolebindings", name, ns) else "forbidden"
+
     def _late(self, p, verb, path, args):
         try:
             self.apply(p, verb, path, *args)
@@ -724,6 +761,13 @@ class World:
         if not (verb == "create" and args[0]["kind"] in ("Role", "RoleBinding") and args[0]["metadata"]["name"] == T.PERMISSION
                 or verb == "json_patch" and any(o["op"] == "replace" and o["value"] == "Active" for o in args[0])):
             return
+        if verb == "json_patch":
+            live = self.pa
+            if live and args[0][1]["value"] == live["metadata"]["resourceVersion"] and \
+                    A.settings_sha256(live["spec"]) != self.doc["target"]["settings_sha256"]:
+                self.fail(f"{p.command} made settings Active that nobody has reviewed")
+            if fresh.get(TAKE, (0, "it was not asked"))[1]:
+                self.fail(f"{p.command} wrote {verb}, and the watchdog's deletion would not go through: {fresh.get(TAKE)}")
         path, lease, at = p.read or (None, None, 0)
         stamp = W.renew_stamp(lease) if isinstance(lease, dict) else None
         if path != X.path("Lease", CTL, f"{T.PREFIX}-trigger-act1") or A.holder(lease)[0] != "armed" or not stamp \
@@ -744,6 +788,8 @@ class World:
         if dep and [{k: v for k, v in s.items() if k not in (*ADMITTED, "serviceAccount")} for s in pods] != [
                 dep["spec"]["template"]["spec"]]:
             self.fail(f"{p.command} wrote {verb} beside a pod that is not the reviewed watchdog's")
+        if any(o[1]["metadata"].get(k) for path, o in fresh.items() if path in self.made and o[1] for k in KEPT):
+            self.fail(f"{p.command} wrote {verb} beside an object of the guard that something keeps, or takes away")
         if any(b["roleRef"]["kind"] == "Role" and b["roleRef"]["name"] == T.PERMISSION != b["metadata"]["name"]
                for b in fresh.get(X.path("RoleBinding", NS), (0, {"items": []}))[1]["items"]):
             self.fail(f"{p.command} wrote {verb} beside another binding of the permission's Role")
@@ -814,6 +860,9 @@ class World:
                 self.target["spec"]["replicas"] != 12:
             out.append(f"{self.target['spec']['replicas']} replicas")
         return out
+
+
+KEPT = ("finalizers", "ownerReferences", "deletionTimestamp")
 
 
 def bare(o):

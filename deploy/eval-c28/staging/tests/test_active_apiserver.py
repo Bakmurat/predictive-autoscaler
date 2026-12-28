@@ -5,10 +5,12 @@ program out of its own ConfigMap, if the command of its container takes it, as a
 
 Times are real. C28_TIME_SCALE (3) shortens the decision interval of a minute and the outages alike; with 1 the API server
 is away for 30 seconds, 2 minutes and 5 minutes. A loaded machine needs the seconds that a higher scale would save."""
+import base64
 import http.client
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -30,12 +32,14 @@ STAGING = os.path.dirname(os.path.abspath(A.__file__))
 CHART = os.path.join(STAGING, "..", "..", "..", "charts", "predictive-autoscaler")
 RBAC, APPS, PAS, LEASES = (f"/apis/{g}/namespaces" for g in ("rbac.authorization.k8s.io/v1", "apps/v1",
                                                              "autoscaling.devkuban.com/v1alpha1", "coordination.k8s.io/v1"))
-BINDING = f"{RBAC}/{NS}/rolebindings/{T.PERMISSION}"
+BINDING, ADMISSION = f"{RBAC}/{NS}/rolebindings/{T.PERMISSION}", "/apis/admissionregistration.k8s.io/v1"
+DELETIONS = {"apiGroups": [AW.RBAC], "apiVersions": ["v1"], "operations": ["DELETE"], "resources": ["rolebindings"]}
 VERBS = ("get", "list", "watch", "create", "update", "patch", "delete", "deletecollection", "bind", "escalate",
          "impersonate", "use", "approve", "sign", "*")
 # The pod's file paths are the defaults of KubeApi; here they are this ServiceAccount's token and this server's certificate.
 IN_POD = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import transition_watchdog as W; "
-          "W.KubeApi.__init__.__defaults__ = (sys.argv.pop(1), sys.argv.pop(1), W.CALL_TIMEOUT_SECONDS); sys.exit(W.main())")
+          "W.KubeApi.__init__.__defaults__ = (sys.argv.pop(1), sys.argv.pop(1), *W.KubeApi.__init__.__defaults__[2:]); "
+          "sys.exit(W.main())")
 
 
 class Cluster:
@@ -382,6 +386,62 @@ def test_a_program_that_was_exchanged_and_put_back_is_never_the_watchdog(cluster
     put(script)
     out = arm.communicate(timeout=300)[0]
     assert arm.returncode == 2 and "never restarted" in out and "ARMED" not in out, out
+
+
+def test_a_deletion_that_would_not_take_the_permission_away_is_found_before_it_is_needed(cluster):
+    """A policy lets no ServiceAccount delete a RoleBinding, and the authorizer says yes all the same: `grant` asks for the
+    deletion itself, as a dry run in the watchdog's name. Then somebody puts a finalizer on the binding: the API server answers
+    every deletion with 200, and the operator could go on writing."""
+    c, name = cluster, "keep-rolebindings"
+    c.post(f"{ADMISSION}/validatingadmissionpolicies", {"metadata": {"name": name}, "spec": {
+        "matchConstraints": {"resourceRules": [DELETIONS]}, "validations": [{
+            "expression": "!request.userInfo.username.startsWith('system:serviceaccount:')", "message": "it was not found"}]}})
+    c.post(f"{ADMISSION}/validatingadmissionpolicybindings", {"metadata": {"name": name}, "spec": {
+        "policyName": name, "validationActions": ["Deny"]}})
+    c.there()
+    out = c.run("grant", code=2)
+    assert f"the watchdog could not delete the permission: refused (ValidatingAdmissionPolicy '{name}')" in out, out
+    assert "it is taken back" in out and "PERMISSION REVOKED, and proven" in out and c.get(BINDING) is None
+    c.run("back")
+    assert c.admin.call("DELETE", f"{ADMISSION}/validatingadmissionpolicybindings/{name}")[0] == 200
+    watch = c.there("grant")
+    assert c.get(BINDING) and c.scale(N, 11) == 200
+    assert c.admin.call("PATCH", BINDING, {"metadata": {"finalizers": ["example.com/keep"]}},
+                        "application/merge-patch+json")[0] == 200
+    c.until(2 * INTERVAL, lambda: c.scale(N, 10) == 403)       # `watch` sees it in its next look, and takes the Role away
+    assert c.get(BINDING)["metadata"]["deletionTimestamp"] and watch.poll() is None
+    assert c.admin.call("PATCH", BINDING, {"metadata": {"finalizers": None}}, "application/merge-patch+json")[0] == 200
+    out = watch.communicate(timeout=300)[0]
+    assert watch.returncode == 3 and "it differs at /metadata/finalizers" in out, out
+    assert "stays for as long as it has the finalizers ['example.com/keep']" in out and c.at_rest()
+
+
+def test_a_webhook_that_does_not_answer_holds_up_no_deletion(cluster):
+    """The policy engine of the cluster hangs. It may be ignored, and before that the API server waits ten seconds for it, with
+    every deletion of a RoleBinding. The watchdog hung up after two, and the API server deleted nothing."""
+    c = cluster
+    watch = c.there("grant")
+    with socket.socket() as hangs, open(c.server.ca, "rb") as ca:
+        hangs.bind(("127.0.0.1", 0))
+        hangs.listen(64)                                       # the kernel takes every connection, and nobody answers
+        c.post(f"{ADMISSION}/validatingwebhookconfigurations", {"metadata": {"name": "policy-engine"}, "webhooks": [{
+            "name": "validate.policy.example.com", "failurePolicy": "Ignore", "timeoutSeconds": 10, "sideEffects": "None",
+            "admissionReviewVersions": ["v1"], "rules": [DELETIONS], "clientConfig": {
+                "url": f"https://127.0.0.1:{hangs.getsockname()[1]}/", "caBundle": base64.b64encode(ca.read()).decode()}}]})
+        time.sleep(3)
+        watch.kill()
+        c.until(5 * INTERVAL, lambda: c.holder() == ("triggered", "stale-heartbeat"))
+        began = time.time()
+        c.until(30, lambda: c.get(BINDING) is None)
+        assert time.time() - began > 5 and c.scale(N, 7) == 403                       # it did wait for the webhook
+        for p in c.dogs.values():                              # and now this host alone, without the watchdog
+            p.kill()
+        a = A.Active(c.doc, None)
+        for kind, o in zip(("roles", "rolebindings"), a.permission()):
+            c.get(f"{RBAC}/{NS}/{kind}/{T.PERMISSION}") or c.post(f"{RBAC}/{NS}/{kind}", o)
+        assert c.scale(N, 7) == 200
+        out = c.run("stop")
+        assert "PERMISSION REVOKED, and proven" in out and c.scale(N, 7) == 403 and c.at_rest(), out
 
 
 def test_a_right_of_another_session_holds_up_only_the_last_step(cluster):

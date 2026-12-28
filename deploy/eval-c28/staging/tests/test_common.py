@@ -4,6 +4,8 @@ hash-chained receipt log and the sanitizer."""
 import json
 import os
 
+import threading
+
 import pytest
 
 import common_records as C
@@ -88,6 +90,23 @@ def test_evidence_is_written_once_and_receipts_are_chained(tmp_path):
     open(path, "w").write("\n".join(lines) + "\n")
     with pytest.raises(C.StagingError, match="hash chain"):
         C.read_receipts(path)
+
+
+def test_two_that_write_one_journal_at_the_same_time_do_it_one_after_the_other(tmp_path, monkeypatch):
+    """Both had read the same last entry, and both wrote one after it. From then on every command refused the broken chain, and
+    a rollback that Helm had executed could not be recorded."""
+    rec, real, others = record(tmp_path), C.assert_clean, []
+
+    def between(text, *secrets):                              # the chain is read, and nothing is written yet
+        if not others:
+            others.append(threading.Thread(target=C.append_receipt, args=(rec, "legacy", "the other", {})))
+            others[0].start()
+            others[0].join(0.3)
+        return real(text, *secrets)
+    monkeypatch.setattr(C, "assert_clean", between)
+    C.append_receipt(rec, "legacy", "the first", {})
+    others[0].join(10)
+    assert [r["event"] for r in C.read_receipts(C.receipts_path(rec, "legacy"))] == ["the first", "the other"]
 
 
 def test_the_cluster_identity_is_checked(tmp_path):

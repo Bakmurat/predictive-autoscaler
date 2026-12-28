@@ -29,8 +29,8 @@ What it guarantees, each covered by a test with harmless local commands:
   Failures of the runner itself, an interrupt included, come back as `Result.runner_error` (the first exception's
   class name, never a message that could quote output); termination, reaping and the final group check still run, and
   an attempt that is interrupted is followed by another, which goes on to SIGKILL. `started` is set before the gate is
-  written, so an interrupted write is never reported as "never executed". One case is certain: the shell that waits at the
-  gate was killed meanwhile, and nobody is left who could have read the line.
+  written, so an interrupted write is never reported as "never executed". When the write itself fails because the shell that
+  waited is gone (it was killed meanwhile), nobody has read the line, and `started` is False again.
 
 `group_state(identity)` answers later, from the recorded identity alone, whether that group can still hold a live
 process: "empty", "alive" or "unknown" (another host or boot, an unreadable /proc). Recovery uses it: the shared

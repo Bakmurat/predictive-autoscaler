@@ -977,10 +977,10 @@ class RawServer:
         self.listener.close()
 
 
-def real_api(server, tmp_path, timeout=0.2):
+def real_api(server, tmp_path, timeout=0.2, **kw):
     token = tmp_path / "token"
     token.write_text("t")
-    return W.KubeApi(f"http://127.0.0.1:{server.port}", token_file=str(token), ca_file=None, timeout=timeout)
+    return W.KubeApi(f"http://127.0.0.1:{server.port}", token_file=str(token), ca_file=None, timeout=timeout, **kw)
 
 
 def reply(conn, status, obj=None, extra=b""):
@@ -1063,6 +1063,59 @@ def test_stalled_lease_requests_do_not_keep_the_binding_from_being_deleted(tmp_p
         server.close()
 
 
+@pytest.mark.parametrize("limits, taken", [({}, True), ({"delete_answer": 0.2}, False)])
+def test_the_deletion_waits_for_the_webhooks_that_the_api_server_asks_first(tmp_path, limits, taken):
+    # Before it deletes, the API server waits for the cluster's admission webhooks: here for 0.6 s, three times what any other
+    # call may take. When the client has hung up by then, nothing is deleted, and with one limit for all calls the binding
+    # stayed for as long as a webhook was slow (the second case).
+    import socket
+    import time
+    there = [True]
+
+    def behave(_server, conn, method, path):
+        if method == "DELETE":
+            time.sleep(0.6)
+            conn.setblocking(False)
+            try:
+                hung_up = conn.recv(1, socket.MSG_PEEK) == b""
+            except BlockingIOError:
+                hung_up = False
+            conn.setblocking(True)
+            there[0] = there[0] and hung_up
+        if "/leases/" in path or method == "DELETE":
+            reply(conn, b"200 OK", {})
+        else:
+            reply(conn, *((b"200 OK", {"metadata": {"name": BINDING, "uid": "b-1"}}) if there[0] else (b"404 Not Found", {})))
+    server = RawServer(behave)
+    try:
+        w = W.Watchdog(real_api(server, tmp_path, **limits), activation="act1", deadline=time.time() + 600, binding_ns=NS,
+                       binding=BINDING, lease_ns=CTL, trigger_lease=TRIGGER, trigger_uid=UID, heartbeat_lease=HEARTBEAT,
+                       nonce="n1", log=lambda _r: None)
+        assert w.step() == W.REVOCATION and w.last_binding == ("deleted" if taken else "present-undeleted")
+        w.step()
+        assert there[0] != taken and w.last_binding == ("absent" if taken else "present-undeleted")
+    finally:
+        server.close()
+
+
+def test_only_the_answer_to_a_deletion_may_take_longer_and_that_has_an_end_too(tmp_path):
+    import time
+    server = RawServer(lambda s, conn, _m, _p: s.stall(conn))
+    try:
+        api, took = real_api(server, tmp_path, delete_answer=0.6), []
+        for call, limit in ((lambda: api.get_binding(NS, BINDING), 0.2), (lambda: api.delete_binding(NS, BINDING, "b-1"), 0.6),
+                            (lambda: api.update_lease(CTL, TRIGGER, {}), 0.2)):
+            began = time.monotonic()
+            with pytest.raises(W.ApiError):
+                call()
+            took.append(time.monotonic() - began)
+            assert limit <= took[-1] < limit + 0.3, took
+        # An API server ends a request after 60 s by itself: until then a deletion may still go through.
+        assert real_api(server, tmp_path).delete_answer == W.DELETE_ANSWER_SECONDS > 60 > W.CALL_TIMEOUT_SECONDS
+    finally:
+        server.close()
+
+
 def test_a_complete_answer_does_not_wait_for_the_server_to_close(tmp_path):
     # Keep-alive servers: the call ends when the answer is whole (by length or by the last chunk), not at the deadline.
     import time
@@ -1137,6 +1190,8 @@ def test_the_client_refuses_an_address_or_timeout_it_cannot_bound(tmp_path):
     for bad in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             W.KubeApi("http://127.0.0.1:1", token_file=str(token), ca_file=None, timeout=bad)
+        with pytest.raises(ValueError):
+            W.KubeApi("http://127.0.0.1:1", token_file=str(token), ca_file=None, delete_answer=bad)
 
 
 # --- third code review: no name resolution, real chunk framing, TLS --------------------------------------------------
@@ -1329,7 +1384,9 @@ def test_tls_a_stalled_handshake_ends_at_the_total_deadline(certs, tmp_path):
             began = time.monotonic()
             with pytest.raises(W.ApiError):
                 api.get_lease(CTL, TRIGGER)
-            assert time.monotonic() - began < 0.5
+            with pytest.raises(W.ApiError):                               # the longer time of a deletion begins when it is sent
+                api.delete_binding(NS, BINDING, "b-1")
+            assert time.monotonic() - began < 0.8
     finally:
         listener.close()
         for c in held:

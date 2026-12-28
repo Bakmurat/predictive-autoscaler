@@ -33,6 +33,10 @@ Rules this file enforces (each has a test in tests/test_transition_watchdog.py):
   socket in the calling thread: an answer that trickles in, headers or body, cannot stretch a call, and nothing is
   left running after one. Calls that time out cannot pile up or take anything the deletion needs. The API is reached
   by a numeric address only (a name would be resolved by a blocking call that no timeout bounds).
+- The deletion waits longer for its answer than any other call. Before the API server deletes something it asks every
+  admission webhook of the cluster that wants to know, for ten seconds each by default and thirty at most, also when it
+  goes on without an answer (failurePolicy Ignore). When its client hangs up meanwhile, it deletes nothing. So the
+  watchdog stays until the API server itself would give the request up.
 - The duration limit is the absolute deadline AND the same remaining time on this process's monotonic clock, so a wall
   clock stepped backwards cannot extend it. Non-finite or non-positive timing values are refused at start.
 - The heartbeat is a spec.renewTime that is a valid timestamp and ADVANCED since this process last looked (the first one,
@@ -64,6 +68,7 @@ MONITORING, REVOCATION = "monitoring", "revocation"
 RANK = {"unarmed": 0, "armed": 1, "triggered": 2}
 READ_ATTEMPTS = 3              # bounded reads of the trigger Lease at the start, before it counts as unreadable
 CALL_TIMEOUT_SECONDS = 2.0     # the TOTAL time one API call may take
+DELETE_ANSWER_SECONDS = 65.0   # ... but for the answer to a deletion, once it is sent: the API server ends a request after 60
 MAX_ANSWER_BYTES = 4 * 1024 * 1024
 NEVER = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)      # earlier than every renewTime
 SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
@@ -141,7 +146,8 @@ class KubeApi:
     while the answer's HEADERS are still arriving; a call abandoned in a thread stayed alive as long as bytes trickled.)
     """
 
-    def __init__(self, base, token_file=SA_DIR + "/token", ca_file=SA_DIR + "/ca.crt", timeout=CALL_TIMEOUT_SECONDS):
+    def __init__(self, base, token_file=SA_DIR + "/token", ca_file=SA_DIR + "/ca.crt", timeout=CALL_TIMEOUT_SECONDS,
+                 delete_answer=DELETE_ANSWER_SECONDS):
         url = urllib.parse.urlsplit(base)
         if url.scheme not in ("http", "https") or not url.hostname:
             raise ValueError("the API address must be http(s)://<IP address>[:port]")
@@ -153,22 +159,23 @@ class KubeApi:
             raise ValueError("the API address must be a numeric IPv4 or IPv6 address, not a name") from None
         if "%" in url.hostname:
             raise ValueError("an IPv6 address with a zone is not accepted")
-        if not (math.isfinite(timeout) and timeout > 0):
+        if not all(math.isfinite(t) and t > 0 for t in (timeout, delete_answer)):
             raise ValueError("the call timeout must be finite and positive")
         self.tls, self.host, self.netloc = url.scheme == "https", url.hostname, url.netloc
         self.port = url.port or (443 if self.tls else 80)
         self.family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
         self.address = (self.host, self.port, 0, 0) if address.version == 6 else (self.host, self.port)
-        self.token_file, self.timeout = token_file, float(timeout)
+        self.token_file, self.timeout, self.delete_answer = token_file, float(timeout), float(delete_answer)
         self.context = ssl.create_default_context(cafile=ca_file) if self.tls else None
 
     def _call(self, method, path, body=None):
-        deadline = time.monotonic() + self.timeout
+        limit = self.timeout
+        deadline = time.monotonic() + limit
 
         def left():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ApiError(f"{method} {path}: no answer within {self.timeout} s (outcome unknown)")
+                raise ApiError(f"{method} {path}: no answer within {limit} s (outcome unknown)")
             return remaining
 
         sock = None
@@ -190,6 +197,9 @@ class KubeApi:
             while view:
                 sock.settimeout(left())
                 view = view[sock.send(view):]
+            if method == "DELETE":                   # it is sent: `left` counts anew from here
+                limit = self.delete_answer
+                deadline = time.monotonic() + limit
             response = http.client.HTTPResponse(_Answer(sock, left), method=method)
             response.begin()
             status, payload = response.status, response.read(MAX_ANSWER_BYTES)

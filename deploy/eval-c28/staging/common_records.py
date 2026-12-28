@@ -32,6 +32,7 @@ resourceVersion); nothing here selects objects by a label, a name substring or a
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as _dt
 import errno
@@ -417,20 +418,26 @@ def read_receipts(path: str) -> List[Dict]:
 
 def append_receipt(rec: Mapping, helper: str, event: str, data: Mapping, clock=None,
                    secrets: Iterable[str] = ()) -> Dict:
-    """Append one receipt to the helper's hash-chained log (append-only; the chain is verified first)."""
+    """Append one receipt to the helper's hash-chained log (append-only; the chain is verified first). Two processes that
+    write at the same time do it one after the other: two entries after the same one would break the chain for good."""
     path = receipts_path(rec, helper)
-    prior = read_receipts(path)
-    body = {"schema": RECEIPT_SCHEMA, "helper": helper, "run_id": rec["run_id"], "event": event,
-            "at": utc_now(clock), "prev": prior[-1]["sha256"] if prior else "0" * 64, "data": data}
-    r = dict(body, sha256=digest(body))
-    line = json.dumps(r, sort_keys=True)
-    assert_clean(line, secrets)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a") as fh:                  # crash-safe: on disk before the caller acts on it
-        fh.write(line + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    return r
+    folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX)       # until the descriptor is closed
+        prior = read_receipts(path)
+        body = {"schema": RECEIPT_SCHEMA, "helper": helper, "run_id": rec["run_id"], "event": event,
+                "at": utc_now(clock), "prev": prior[-1]["sha256"] if prior else "0" * 64, "data": data}
+        r = dict(body, sha256=digest(body))
+        line = json.dumps(r, sort_keys=True)
+        assert_clean(line, secrets)
+        with open(path, "a") as fh:              # crash-safe: on disk before the caller acts on it
+            fh.write(line + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        return r
+    finally:
+        os.close(folder)
 
 
 def lock_path(rec: Mapping, scope: str) -> str:
@@ -853,7 +860,10 @@ class recovery_guard:
             todo = sorted({RECOVER_COMMANDS.get(j, f"the {j} tool's recover") for j in left})
             raise StagingError(f"unresolved intents remain under this lock {left}: the lock stays; run "
                                f"{' and '.join(todo)} first")
-        os.unlink(self.path)
+        with contextlib.suppress(FileNotFoundError):      # somebody has taken it away already
+            if sha256_file(self.path) != self.sha:
+                raise StagingError("the lock file is another one now: it belongs to a helper that began meanwhile, and stays")
+            os.unlink(self.path)
 
     def __exit__(self, exc_type, exc, tb):
         try:

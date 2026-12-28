@@ -748,21 +748,31 @@ clean executing checkout.
   cluster (`lookup`, `.Capabilities`). The one reviewed `lookup` keeps the forecaster's TLS Secret across
   upgrades (the plan binds that Secret's live UID and resourceVersion for the read-back). It is accepted by CONTENT:
   the template and the helpers it includes must have the reviewed sha256; another template with a lookup, or that
-  file changed, is refused until reviewed. Capabilities must be bound in the record.
+  file changed, is refused until reviewed. Capabilities must be bound in the record. An offline rendering is always that of
+  an installation, so a template that asks for `.Release.IsInstall`, `.IsUpgrade` or `.Revision` is refused (the notes may).
 - **Also bound:** the release's history (each description as a class and a sha256, never its text), the storage
   Secret of the installed revision by UID and version (metadata only), both chart trees (extracted once under the evidence
   directory and verified file by file against git's listing), the live forecaster against the installed rendering
-  (every field, minus enumerated server defaults), the release's pods with their restarts (not for a rollback: those of the
-  version that it takes back may be crashing), the other helpers' safety conditions, the permission proof for the operator,
-  the forecaster AND the trainer, and the argument array, whose options are an exact ordered list.
+  (every field, minus enumerated server defaults), the TLS Secret's metadata and the release's pods with their restarts (both
+  not for a rollback: the pods of the version that it takes back may be crashing), the other helpers' safety conditions, the
+  permission proof for the operator, the forecaster AND the trainer, and the argument array, whose options are an exact
+  ordered list.
 - **The call** is journalled with the shared intent protocol (unsafe, the intent, the launch identity, then the
   release of the command), so every other helper's "no open intent" gate sees it.
 - **The last look.** The apply makes the plan again, but the proofs in it take minutes, and Helm acts on what is there when it
-  runs. So when Helm's process exists and waits at its gate, this is asked once more: the other helpers' safety conditions, an
-  Active period, the live release, the history and the storage Secrets, and last the files of this host that Helm opens next.
-  When anything has changed the gate stays closed: nothing was executed, and the journal says why. Two things are not asked
-  again: the release's pods, and the permission proof, which takes the minutes. Whether an identity may write replicas does
-  not depend on Helm, and no rendering brings such a right.
+  runs. So while Helm's process waits at its gate, there is a last look. It asks the cluster again: which APIs it serves (there
+  may be another kind of autoscaler now), the other helpers' safety conditions, an open Active period, and all that the plan
+  has bound of the release, the history and the storage Secrets last. Then the files of this host: the charts, the values, the
+  checkout and the Helm binary, and whether the lock file and the kubeconfig are still the ones that this command began with.
+  When anything has changed the gate stays closed: nothing was executed, the journal and `status` say why, and the same command
+  may be typed again. What does not answer is asked again for twenty seconds. A look that took more than a minute is none: a
+  helper that was stopped in it (Ctrl-Z) would let Helm act on what it saw before.
+  For a **rollback** the look leaves out the safety conditions, the charts, the values and the checkout. Helm does not read them
+  then, and an edited file or another load is no reason to keep a bad release. The plan of a rollback does ask for them: while
+  one of them fails, a node under memory pressure for instance, there is no plan, and what to do is a person's decision.
+  Not asked again are the release's pods and the permission proof, which takes the minutes: whether an identity may write
+  replicas does not depend on Helm, and no rendering brings such a right. And nobody sees what changes in the moment between
+  the look and Helm's first request; afterwards the history and the storage Secrets are compared once more.
 - **The outcome is read, not inferred from the exit status.** `applied` needs revision from+1 as the newest,
   `deployed`, with a storage Secret that carries this operation's identifier (a Helm release label) and the UID
   first seen, and the installed revision's storage Secret still present at its bound UID. A `failed` or
@@ -781,8 +791,9 @@ clean executing checkout.
   the expected revision appeared as a rollback to the destination. If the helper is interrupted after the rollback's `applied`
   receipt, the next `plan-rollback` is a `finalize` plan: it records the reconciliation and releases the lock without
   running Helm.
-- **Recovery** decides only what is proven: an intent without a launch receipt never executed; a released upgrade
-  is done only when its own revision is deployed and its process group is gone; everything else stays unresolved.
+- **Recovery** decides only what is proven, and nothing while a helper is at work: an intent without a launch receipt never
+  executed; a released upgrade is done only when its own revision is deployed and its process group is gone; everything else
+  stays unresolved.
 - **Disposition.** An interrupted rollback whose revision exists is settled by a reviewed disposition, which runs no
   Helm and changes nothing in the cluster. `plan-dispose` gathers the evidence and refuses unless all of it holds:
   only this helper's intents are open and each one's process group is gone; every released command's revision is in
@@ -881,8 +892,9 @@ lock file and keep it until that file is dealt with; `arm`, `grant`, `activate` 
 beside each other, whatever directories their records name, and also when the helper that started that Helm was killed:
 whoever comes second is refused and has done nothing, and `ss -xap | grep <uid>` shows the PID of the first. Nobody waits for
 it, and `stop` and `watch` never ask for it. A helper that stops a load (`session.py`, `bounded.py`, `calibrate.py`) takes
-only its lock file, because `back` can hold the host lock for half an hour and a load must not run on for that. Only
-`bounded.py restore`, which brings the target back as well, takes it like the others. A crashed helper leaves its lock file:
+only its lock file, because `back` can hold the host lock for half an hour and a load must not run on for that.
+`bounded.py restore`, which brings the target back as well, takes it like the others, and so does `boundary.py`. A crashed
+helper leaves its lock file:
 `arm`, `grant` and `activate` refuse while it is there, and `back` goes past it. The record of `active.py` names the helpers'
 own record by path and sha256, and the folder of the lock file is read there. The legacy scope, whose readers work for hours,
 does not take the host lock.

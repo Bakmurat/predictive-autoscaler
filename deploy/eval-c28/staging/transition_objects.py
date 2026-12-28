@@ -138,8 +138,9 @@ def deployment(run, binding_name, control_ns, target_ns, activation, *, image, s
                excluded_nodes, interval_seconds=60, stale_intervals=3, pass_seconds=5):
     """One replica, Recreate, no expiry: after a trigger the watchdog must keep running until `active.py back`
     removes it. The absolute deadline and the trigger Lease's UID are arguments in the pod template, so they survive a
-    restart of the pod (a restart is itself a trigger: the watchdog's own rule). The template names all that the pod has, the
-    token too: whoever compares the two needs to know nothing about what a cluster adds."""
+    restart of the pod (a restart is itself a trigger: the watchdog's own rule). The template names the token's volume as
+    well, which a cluster would add under a name of its own. What is left of a cluster's own additions is in calibrate.py's
+    short tables (the server's defaults, two tolerations, the node and its priority)."""
     n = names(activation)
     _require(isinstance(image, str) and DIGEST_IMAGE.match(image), "the image must be pinned by digest (@sha256:...)")
     _require(isinstance(deadline_epoch, (int, float)) and not isinstance(deadline_epoch, bool)
@@ -184,7 +185,8 @@ def deployment(run, binding_name, control_ns, target_ns, activation, *, image, s
                              {"name": "token", "mountPath": TOKEN_DIR, "readOnly": True}],
         }],
         "volumes": [{"name": "script", "configMap": {"name": n["watchdog"], "defaultMode": 0o444}},
-                    # what Kubernetes mounts for a pod by itself, and for the same time: 3607 seconds
+                    # what Kubernetes would mount for a pod by itself, and for the same time, 3607 seconds; but for the file
+                    # `namespace`, which the program does not read
                     {"name": "token", "projected": {"defaultMode": 0o644, "sources": [
                         {"serviceAccountToken": {"path": "token", "expirationSeconds": 3607}},
                         {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}]}}],

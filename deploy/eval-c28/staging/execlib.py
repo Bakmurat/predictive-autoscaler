@@ -22,7 +22,7 @@ legacy_allowlist names the legacy API group. This module only adds what part 2 n
     PredictiveAutoscaler API groups, with optional APIs skipped only when discovery shows them absent.
   * Durable intents on common_records' protocol: mutating() holds the host lock, which active.py takes as well
     (alone), and under it the ONE shared lock of the evaluation scope (exclusive_lock(rec, "evaluation") in the record's
-    lock_dir) for reserve, prepare, session and calibrate; every
+    lock_dir) for all of PART2_HELPERS; every
     create, replace and delete goes through mutation_step (intent-<n> with the validated pre-state BEFORE the call, step-<n>
     after); an unknown outcome keeps the lock; recover() takes the host lock and recovery_guard (owner proven terminated), writes
     reconciled-<n> for what it can decide from the live objects, and releases the stale lock only when nothing stays
@@ -426,8 +426,8 @@ def reconcile(kube: "Kube", d: Dict, record: Optional["Record"] = None) -> Dict:
 
 
 def recover_plan(record: "Record", kube: "Kube") -> Dict:
-    """Read-only: the held lock (with its sha256, which recovery must be given) and every unresolved intent of the
-    part-2 helpers, observed against the live state."""
+    """The held lock (with its sha256, which recovery must be given) and every unresolved intent of the part-2 helpers,
+    observed against the live state. It changes nothing there; a reconciler may note in its own journal what it saw first."""
     actions = []
     for helper in PART2_HELPERS:
         for it in open_intents(receipts(record, helper)):
@@ -444,12 +444,13 @@ def recover_plan(record: "Record", kube: "Kube") -> Dict:
 def recover(record: "Record", kube: "Kube", reviewed: Dict, reviewed_digest: str,
             follow_up: Optional[Callable[[List[Dict]], None]] = None, *,
             image_transition: Optional[str] = None) -> Dict:
-    """The host lock (alone) and common_records.recovery_guard (one recoverer, the lock's executor proven
-    terminated), then reconciled-<n> for every decided outcome; the stale lock is released only when nothing stays
-    unresolved."""
-    live = recover_plan(record, kube)
-    require_live(reviewed, reviewed_digest, "recover", record, live)
-    with alone(record), C.recovery_guard(record.doc, LOCK_SCOPE, live["lock_sha256"]) as guard:
+    """The host lock (alone), and under it the plan once more: nobody else of this host is at work any more. Then
+    common_records.recovery_guard (one recoverer, the lock's executor proven terminated), and reconciled-<n> for every
+    decided outcome; the stale lock is released only when nothing stays unresolved."""
+    with alone(record), contextlib.ExitStack() as held:
+        live = recover_plan(record, kube)
+        require_live(reviewed, reviewed_digest, "recover", record, live)
+        guard = held.enter_context(C.recovery_guard(record.doc, LOCK_SCOPE, live["lock_sha256"]))
         C.require_cluster(kube.api, record.cluster_uid)
         # An open image transition fences recovery's follow-up too (it acts on the installation): only the recovery
         # of THAT transition (image_transition: its id, passed by imageroll) may run one. Reconciling intents and
@@ -500,6 +501,10 @@ class Kube:
         if self._groups is None:
             self._groups = C.discover_groups(self.api)
         return group_of(kind) in self._groups
+
+    def forget_served(self) -> None:
+        """The next served() asks the cluster again: an API group may have come since it answered."""
+        self._groups = None
 
     def discover_fresh(self) -> Dict[str, List[str]]:
         """UNCACHED API discovery (GET /apis now; served() keeps its per-instance cache). Only a successful, well-formed
