@@ -423,7 +423,8 @@ shown as `BoundsEnforced` instead of `TelemetryHold`.
 Before you switch:
 - compare the recommendations (`Calculated`, `forecastReplicas`) with what you expect for a while;
 - remove or pause every other replica writer: HPAs, KEDA ScaledObjects (`autoscaling.keda.sh/paused: "true"`), and
-  GitOps applying a fixed `replicas` ([section 10](#10-running-next-to-hpa-keda-vpa-and-gitops)).
+  GitOps applying a fixed `replicas` ([section 10](#10-running-next-to-hpa-keda-vpa-and-gitops));
+- make sure that a pod can go without losing requests ([how](#pods-that-come-and-go-lose-no-request)).
 
 Then write `mode: Active` into the autoscaler's file, and apply it again. (A `kubectl patch` would hold only until
 somebody applies the file for another change.)
@@ -509,6 +510,62 @@ Scaling down is deliberately slow and bounded; scaling up is immediate.
   2-minute cooldown under an overestimate override. This state lives in memory.
 
 The full rule with its formulas: [configuration.md, Decision rule](configuration.md#decision-rule).
+
+### Pods that come and go: lose no request
+
+An autoscaler adds and removes pods many times a day. Whether your users notice depends on **your application** and its
+Deployment. This is what an application that answers requests needs:
+
+**A pod that comes** gets requests as soon as it is Ready. So it needs a readiness probe that succeeds only when it can really
+serve.
+
+**A pod that goes** is told to end, and is taken out of the Service
+[at the same time](https://kubernetes.io/docs/concepts/workloads/pods/pod-termination/). For a moment new requests still
+reach it, and fail when it has already ended. Two things help:
+
+1. **A pause before the end.** The pod goes on serving while everybody learns to stop sending to it:
+
+   ```yaml
+   spec:
+     template:
+       spec:
+         containers:
+           - name: web
+             lifecycle:
+               preStop:
+                 sleep: {seconds: 10}
+   ```
+
+   This needs nothing in the image, and it works on every Kubernetes version that this chart supports. Ten seconds are a value to
+   start with. How long requests still come depends on your Service, ingress, load balancer or mesh, so measure it there.
+2. **A graceful shutdown.** On the stop signal, normally SIGTERM, which comes after the pause, the application finishes the
+   requests it has, closes the connections that its clients keep open, and only then ends. Most web servers have a setting
+   for it. The pause and the longest request together have to fit into `terminationGracePeriodSeconds` (30 by default).
+
+In our test neither was enough alone. It was a small web server behind a Service, on a cluster of one node, with a pause
+of five seconds. In each case 24 pods were removed under a steady load:
+
+| On SIGTERM the application | Without a pause | With a pause |
+|---|---|---|
+| ends at once | requests were lost | requests were lost, on connections that a client had kept open |
+| finishes its requests first | requests were lost | none was lost |
+
+An application that takes its work from a queue needs the same care in another form: on the stop signal it takes nothing new,
+and finishes what it has begun or gives it back.
+
+**Try it before you switch to Active**, in a test environment, with requests like your real ones and at least one pod more
+than they need. In Recommend mode the autoscaler leaves your count alone. Take one pod away, look for errors where your users
+would see them, and put it back. With four pods:
+
+```sh
+kubectl --kubeconfig <file> --context <context> -n shop scale deployment web --current-replicas=4 --replicas=3
+kubectl --kubeconfig <file> --context <context> -n shop scale deployment web --current-replicas=3 --replicas=4
+```
+
+`--current-replicas` refuses the change when the count is another one by then.
+
+A PodDisruptionBudget does not help here: it limits evictions, not a lower replica count. With a sidecar proxy (a service
+mesh) the proxy has to live as long as the application; the documentation of the mesh says how.
 
 ## 10. Running next to HPA, KEDA, VPA and GitOps
 
@@ -914,6 +971,7 @@ table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
 | `ScalingActive=False`, `TargetPaused`; the Deployment stays at 0 | The Deployment has 0 desired replicas, so the operator leaves it alone. | Set a positive replica count to resume ([Pausing a target](#pausing-a-target)). |
 | Replicas flip back and forth | Another writer (GitOps `replicas`, a CI job, `kubectl scale`) that the operator cannot detect. | Remove `replicas` from the managed manifest or ignore the field in GitOps. |
 | No scale-down although traffic dropped | Stabilization, cooldown, the headroom floor (`ScaleDownHeadroom=True`), a target that is not ready (`ScaleDownReadiness=True`), or a forecast that still asks for more pods. | Wait for the windows; look at the pods that are not Ready; compare `forecastReplicas`; see [section 9](#9-scale-down-behaviour-and-headroom). |
+| Your users see a few errors at each `ScaledDown` | The pods end while requests still reach them. | A pause before the end and a graceful shutdown, both in your application ([how](#pods-that-come-and-go-lose-no-request)). |
 | Replicas stay at `maxReplicas`, `ScalingLimited=True` | The decision needs more replicas than `maxReplicas`. | Raise `maxReplicas` if the cluster and the workload's dependencies allow it, or check that `capacityPerReplica` is not too low. |
 | `Ready=False`, `ScalingError` | The API server refused the write to `/scale` or did not answer. The operator decides again every 15 seconds. | Read the condition message and check the operator's permission to update `deployments/scale`, or `rollouts/scale` for a Rollout. |
 | Operator pod unready after an upgrade | The CRD is older than the operator needs (revision gate). | Apply the new CRD ([section 13](#13-upgrading-and-the-api-group-migration)). |

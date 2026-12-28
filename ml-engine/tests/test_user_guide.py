@@ -8,9 +8,11 @@ type and reason."""
 
 import json
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
+import yaml
 
 from tests.test_chart import BASE, _merge, by_kind, helm, render  # noqa: F401  (render is a fixture)
 
@@ -283,6 +285,25 @@ def test_a_deployment_becomes_a_rollout_in_an_order_that_keeps_the_pods():
 def test_the_guides_say_what_an_argo_rollout_asks_of_its_user(page, said):
     text = " ".join((ROOT / "docs" / page).read_text().split())
     assert not [words for words in said if words not in text]
+
+
+def test_before_active_every_guide_says_how_a_pod_goes_without_losing_a_request():
+    """A pod is told to end and taken out of the Service at the same moment. In our test a pause alone, or a graceful shutdown alone, lost requests.
+    Whoever tries it takes one pod away, never the count to zero: at zero the autoscaler leaves the Deployment alone."""
+    section = GUIDE.read_text().split("\n### Pods that come and go: lose no request\n", 1)[1].split("\n## ", 1)[0]
+    (block,) = re.findall(r"^( *)```yaml\n(.*?)^\1```$", section, re.S | re.M)
+    pod = yaml.safe_load(textwrap.dedent(block[1]))["spec"]["template"]["spec"]
+    pause = pod["containers"][0]["lifecycle"]["preStop"]["sleep"]["seconds"]
+    assert 5 <= pause <= 15 and "terminationGracePeriodSeconds" not in pod        # so the default, 30 s, leaves room for the requests
+    words = " ".join(section.split())
+    for said in ("`terminationGracePeriodSeconds` (30 by default)", "readiness probe", "In our test neither was enough alone", "so measure it there", "in a test environment", "from a queue"):
+        assert said in words, said
+    steps = [tuple(map(int, x)) for x in re.findall(r"scale deployment web --current-replicas=(\d+) --replicas=(\d+)", section)]
+    assert len(steps) == section.count(" scale deployment ") == 2 and steps[0] == steps[1][::-1] and steps[0][0] - steps[0][1] == 1 and min(steps[0]) >= 2, steps
+    for name in ("user-guide.md", "getting-started.md", "predictive-scaling.md"):
+        before = (GUIDE.parent / name).read_text().split("rite `mode: Active` into ", 1)[0]
+        assert "#pods-that-come-and-go-lose-no-request)" in before, name
+    assert re.search(r"^\| Your users see a few errors at each `ScaledDown` \|.*\(#pods-that-come-and-go-lose-no-request\)", GUIDE.read_text(), re.M)
 
 
 def test_the_guide_keeps_the_status_statement_and_its_links_resolve():
