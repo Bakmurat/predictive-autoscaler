@@ -444,9 +444,10 @@ def recover_plan(record: "Record", kube: "Kube") -> Dict:
 def recover(record: "Record", kube: "Kube", reviewed: Dict, reviewed_digest: str,
             follow_up: Optional[Callable[[List[Dict]], None]] = None, *,
             image_transition: Optional[str] = None) -> Dict:
-    """The host lock (alone), and under it the plan once more: nobody else of this host is at work any more. Then
-    common_records.recovery_guard (one recoverer, the lock's executor proven terminated), and reconciled-<n> for every
-    decided outcome; the stale lock is released only when nothing stays unresolved."""
+    """The host lock (alone), and under it the plan once more: nobody of this host is at work any more, but perhaps a helper
+    that stops a load, which takes only the lock file. Then common_records.recovery_guard (one recoverer, the lock's executor
+    proven terminated: it refuses while such a helper lives), and reconciled-<n> for every decided outcome; the stale lock is
+    released only when nothing stays unresolved."""
     with alone(record), contextlib.ExitStack() as held:
         live = recover_plan(record, kube)
         require_live(reviewed, reviewed_digest, "recover", record, live)
@@ -725,7 +726,7 @@ class mutating:
         try:
             self.kube.journal = None
             unresolved = [(h, it["step"]) for h in PART2_HELPERS for it in open_intents(receipts(self.record, h))]
-            if self.lock.safe and not unresolved and os.path.exists(self.lock.path):
+            if self.lock.safe and not unresolved and self.lock.mine():
                 os.unlink(self.lock.path)
         finally:
             self.alone.__exit__()              # last: the lock file is gone, or it stays for `recover`

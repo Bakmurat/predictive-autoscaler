@@ -405,6 +405,7 @@ def test_a_deletion_that_would_not_take_the_permission_away_is_found_before_it_i
     c.run("back")
     assert c.admin.call("DELETE", f"{ADMISSION}/validatingadmissionpolicybindings/{name}")[0] == 200
     watch = c.there("grant")
+    assert c.admin.call("DELETE", BINDING + "?dryRun=All")[0] == 200                   # a proxy that drops the body: still dry
     assert c.get(BINDING) and c.scale(N, 11) == 200
     assert c.admin.call("PATCH", BINDING, {"metadata": {"finalizers": ["example.com/keep"]}},
                         "application/merge-patch+json")[0] == 200
@@ -418,15 +419,17 @@ def test_a_deletion_that_would_not_take_the_permission_away_is_found_before_it_i
 
 def test_a_webhook_that_does_not_answer_holds_up_no_deletion(cluster):
     """The policy engine of the cluster hangs. It may be ignored, and before that the API server waits ten seconds for it, with
-    every deletion of a RoleBinding. The watchdog hung up after two, and the API server deleted nothing."""
-    c = cluster
+    every deletion of a RoleBinding and every patch of a Deployment. The watchdog hung up after two, and the API server deleted
+    nothing; `stop` after ten, and the target stayed at the operator's last count."""
+    c, patches = cluster, dict(DELETIONS, apiGroups=["apps"], operations=["UPDATE"], resources=["deployments"])
     watch = c.there("grant")
+    assert c.scale(N, 4) == 200
     with socket.socket() as hangs, open(c.server.ca, "rb") as ca:
         hangs.bind(("127.0.0.1", 0))
         hangs.listen(64)                                       # the kernel takes every connection, and nobody answers
         c.post(f"{ADMISSION}/validatingwebhookconfigurations", {"metadata": {"name": "policy-engine"}, "webhooks": [{
             "name": "validate.policy.example.com", "failurePolicy": "Ignore", "timeoutSeconds": 10, "sideEffects": "None",
-            "admissionReviewVersions": ["v1"], "rules": [DELETIONS], "clientConfig": {
+            "admissionReviewVersions": ["v1"], "rules": [DELETIONS, patches], "clientConfig": {
                 "url": f"https://127.0.0.1:{hangs.getsockname()[1]}/", "caBundle": base64.b64encode(ca.read()).decode()}}]})
         time.sleep(3)
         watch.kill()
@@ -472,10 +475,10 @@ def test_a_right_of_another_session_holds_up_only_the_last_step(cluster):
 
 @pytest.mark.parametrize("reason", ["stale-heartbeat", "deadline", "a-person"])
 def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterwards(cluster, reason):
-    c = cluster
-    c.doc = dict(c.doc, decision_interval_seconds=2)
+    c, tick = cluster, int(12 / SCALE)
+    c.doc = dict(c.doc, decision_interval_seconds=tick)
     a = A.Active(c.doc, A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw)), "x")
-    deadline, trigger = time.time() + (14 if reason == "deadline" else 3600), "-"
+    deadline, trigger = time.time() + (7 * tick if reason == "deadline" else 3600), "-"
     for i in range(len(a.guard())):
         made = a.ensure(a.guard(deadline, trigger)[i])
         trigger = made["metadata"]["uid"] if i == 0 else trigger
@@ -490,7 +493,7 @@ def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterward
         "metadata": {k: former["metadata"][k] for k in ("name", "labels")}})
     for o in a.permission():
         a.ensure(o)
-    beats = time.time() + (100 if reason == "deadline" else 7)
+    beats = time.time() + (300 if reason == "deadline" else 3.5 * tick)
     while c.get(BINDING) and time.time() < beats:
         a.beat(a.get("Lease", a.n["heartbeat"], CTL))
         time.sleep(0.5)
@@ -500,7 +503,7 @@ def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterward
         assert c.get(BINDING)                                                         # it lives as long as it is watched
         if reason == "a-person":                               # the watchdog may renew the Lease in that moment
             c.until(8, lambda: a.until(1, lambda: a.trip(reason) or True, every=0.2))
-        c.until(6 + 8, lambda: c.get(BINDING) is None)
+        c.until(3 * tick + 8, lambda: c.get(BINDING) is None)
     assert c.holder() == ("triggered", reason)
     for _ in range(2):
         a.ensure(a.permission()[1])

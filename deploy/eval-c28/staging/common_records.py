@@ -45,6 +45,7 @@ import secrets
 import socket
 import stat as _stat
 import subprocess
+import time
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 RECORD_SCHEMA = "c28-preparation/v1"
@@ -407,7 +408,11 @@ def read_receipts(path: str) -> List[Dict]:
         return out
     with open(path) as fh:
         for n, line in enumerate(fh, 1):
-            r = json.loads(line)
+            try:
+                r = json.loads(line)
+            except ValueError:
+                raise StagingError(f"{path}: line {n} is no whole receipt (a crash or a full disk while it was written): keep "
+                                   "a copy of the file, take that line out, and type the command again") from None
             body = {k: v for k, v in r.items() if k != "sha256"}
             if r.get("prev") != prev or digest(body) != r.get("sha256"):
                 raise StagingError(f"{path}: receipt {n} breaks the hash chain")
@@ -416,25 +421,48 @@ def read_receipts(path: str) -> List[Dict]:
     return out
 
 
+TURN_S = 10                               # so long a receipt waits for that of another process
+
+
+def _turn(folder: int, path: str) -> None:
+    """The folder's lock, until its descriptor is closed. Another process has it for milliseconds, unless it was stopped."""
+    end = time.monotonic() + TURN_S
+    while True:
+        try:
+            return fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                raise StagingError(f"another process has been writing a receipt beside {path} for {TURN_S} s, and nothing was "
+                                   "written here: was it stopped with Ctrl-Z?") from None
+            time.sleep(0.05)
+
+
 def append_receipt(rec: Mapping, helper: str, event: str, data: Mapping, clock=None,
                    secrets: Iterable[str] = ()) -> Dict:
     """Append one receipt to the helper's hash-chained log (append-only; the chain is verified first). Two processes that
-    write at the same time do it one after the other: two entries after the same one would break the chain for good."""
+    write at the same time do it one after the other: two entries after the same one would break the chain for good, and so
+    would a part of one, which is taken back."""
     path = receipts_path(rec, helper)
     os.makedirs(os.path.dirname(path), exist_ok=True)
     folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
-        fcntl.flock(folder, fcntl.LOCK_EX)       # until the descriptor is closed
+        _turn(folder, path)
         prior = read_receipts(path)
         body = {"schema": RECEIPT_SCHEMA, "helper": helper, "run_id": rec["run_id"], "event": event,
                 "at": utc_now(clock), "prev": prior[-1]["sha256"] if prior else "0" * 64, "data": data}
         r = dict(body, sha256=digest(body))
         line = json.dumps(r, sort_keys=True)
         assert_clean(line, secrets)
-        with open(path, "a") as fh:              # crash-safe: on disk before the caller acts on it
-            fh.write(line + "\n")
-            fh.flush()
-            os.fsync(fh.fileno())
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        try:
+            with open(path, "a") as fh:          # on disk before the caller acts on it
+                fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:                    # a full disk, for instance
+            with contextlib.suppress(OSError):
+                os.truncate(path, size)
+            raise
         return r
     finally:
         os.close(folder)
@@ -675,8 +703,17 @@ class exclusive_lock:
         self._entered = body
         return self
 
+    def mine(self) -> bool:
+        """Whether the lock file is still the one that this process made: somebody may have deleted it, and then another helper
+        may have made its own."""
+        try:
+            with open(self.path) as fh:
+                return fh.read() == self._entered
+        except FileNotFoundError:
+            return False
+
     def __exit__(self, exc_type, exc, tb):
-        if exc_type is None or self.safe:
+        if (exc_type is None or self.safe) and self.mine():
             os.unlink(self.path)
         return False
 
@@ -695,7 +732,7 @@ class recovery_guard:
     3. looks at <lock>.recovery, the guard record of a recovery in progress. None: fine. One left behind by a
        recoverer that is PROVEN terminated (owner_state on its complete record): it is taken over, and that is
        journalled durably first (`recover` journal, recovery-guard-takeover, with the old guard's sha256 and owner).
-       Anything else (a live owner, another host or boot, an empty or unreadable record) refuses;
+       Anything else (a live owner, another host, a boot that cannot be told, an empty or unreadable record) refuses;
     4. publishes its own complete guard record atomically (a fsynced temporary file, then an exclusive link or, for
        a takeover, a rename; the directory synced): who recovers which lock of which record, with a fresh token.
 
@@ -712,7 +749,9 @@ class recovery_guard:
 
     def __enter__(self):
         if not os.path.exists(self.path):
-            raise StagingError("no mutation lock is held: nothing to recover")
+            raise StagingError("no mutation lock is held: nothing to recover. If an intent is still open, somebody has deleted "
+                               "the lock file: type the command of the helper that failed once more (it is refused, and leaves "
+                               "one), then plan again")
         # The descriptor is this object's from the moment it exists: whatever interrupts the acquisition or anything
         # after it, the one cleanup below closes it (which is what releases the flock).
         self._fd = os.open(self.coordination, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o640)

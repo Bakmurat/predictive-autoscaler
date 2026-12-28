@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -198,6 +199,8 @@ NOT_GUARDED = {
     **OBJECTS,
     "its pod is gone": (lambda w: w.objects.pop(("Pod", CTL, f"{DOG}-0")), "not exactly one watchdog pod"),
     "its pod was restarted": (lambda w: pod(w, restartCount=1), "not exactly one watchdog pod"),
+    "its pod is being deleted": (lambda w: w.obj("Pod", f"{DOG}-0", CTL)["metadata"].update(
+        deletionTimestamp="2027-01-01T00:00:00Z"), "not exactly one watchdog pod"),
     "its pod was made from another Deployment": (
         lambda w: w.obj("Pod", f"{DOG}-0", CTL)["spec"]["containers"][0]["args"].__setitem__(3, "1.8e9"), ANOTHER_POD),
     "the authorizer says no": (denied, "may the watchdog delete the binding: no, not yes"),
@@ -334,6 +337,37 @@ def test_the_record_of_an_open_period_is_the_copy_that_arm_made(tmp_path):
     assert A.load(path, "stop")[0]["file"] == path
 
 
+def test_only_stop_goes_on_without_the_copy_of_the_record(tmp_path, capsys):
+    """`arm` was typed by somebody whose files nobody else may read. `back` went on with R, put the next record's activation
+    away, which was not there, and said that no watchdog was left."""
+    path, doc = AW.record(str(tmp_path))
+    with open(path + ".armed", "w") as fh:
+        json.dump(doc, fh)
+    os.chmod(path + ".armed", 0)
+    for command in ("status", "watch", "grant", "activate", "back"):
+        with pytest.raises(C.StagingError, match=r"cannot be used: .*record\.json\.armed: PermissionError"):
+            A.load(path, command)
+    assert capsys.readouterr().out == "" and A.load(path, "stop")[0]["file"] == path
+    assert "not used: " in (told := capsys.readouterr().out) and "record.json.armed: PermissionError" in told
+
+
+@pytest.mark.parametrize("command", ["arm", "grant", "activate"])
+def test_nothing_begins_with_files_that_are_not_the_reviewed_ones(w, command):
+    """A fault that a test run had left in transition_watchdog.py beside active.py: every command succeeded, the pod ran it, the
+    host died, and the operator could go on."""
+    steps = ("arm", "watch", "grant", "activate")
+    w.there(*steps[:steps.index(command)]) if command != "arm" else None
+    good, there = w.doc["programs"], w.permitted
+    for programs, name in (({**good, "active.py": "0" * 64}, "active.py"), ({**good, T.SCRIPT_KEY: "0" * 64}, T.SCRIPT_KEY),
+                           ({"active.py": good["active.py"]}, T.SCRIPT_KEY)):
+        w.doc = dict(w.doc, programs=programs)
+        p = refused(w, command, f"{name} in {os.path.dirname(os.path.abspath(A.__file__))} is not the file that the record names")
+        assert said(p).count("is not the file that the record names") == 1
+    w.doc = dict(w.doc, programs={**good, "gone.py": "0" * 64})
+    refused(w, command, "No such file or directory")
+    assert w.permitted == there and w.run("status").code == 0 and w.run("back").code == 0 and w.shadow() == []
+
+
 # --- kubectl ---------------------------------------------------------------------------------------------------------
 
 def answers(code, err="", out=""):
@@ -367,15 +401,16 @@ def test_only_an_answer_that_names_the_object_says_that_it_is_absent(err):
 
 
 def test_every_kubectl_has_a_time_limit_and_holds_the_lock():
-    api, calls = answers(0, out="{}")
+    api, calls = answers(0, out=json.dumps({"kind": "Deployment", "metadata": {"name": N}}))
     api.get("/x")
     api.kubectl(["auth", "can-i"])
     assert [(k["timeout"], k["pass_fds"]) for _, k in calls] == [(A.CALL_S, (7,))] * 2
     assert "--request-timeout=10s" in calls[0][0]
-    api.delete("/x/y", "u")                                    # the watchdog waits as long for the answer to a deletion
-    api.refusal("/x/y", "u", ["--as=x"])
-    assert [(k["timeout"], k["pass_fds"]) for _, k in calls[2:]] == [(75, (7,))] * 2 and W.DELETE_ANSWER_SECONDS == 65
-    assert [[a for a in args if "timeout" in a] for args, _ in calls[2:]] == [["--request-timeout=65s"]] * 2
+    for write in (lambda: api.delete("/x/y", "u"), lambda: api.refusal("/x/y", "u", ["--as=x"]), lambda: api.create("/x", {}),
+                  lambda: api.replace("/x/y", {}), lambda: api.json_patch(X.path("Deployment", NS, N), [])):
+        write()                                                # the API server asks its webhooks first, and gives up after 34 s
+    assert [(k["timeout"], k["pass_fds"]) for _, k in calls[2:]] == [(50, (7,))] * 5 and W.PATIENCE_SECONDS[1] == 40 > 34
+    assert [[a for a in args if "timeout" in a] for args, _ in calls[2:]] == [["--request-timeout=40s"]] * 5
     with pytest.raises(C.ApiError) as e:
         answers("timeout")[0].get("/x")
     assert e.value.status is None
@@ -400,14 +435,14 @@ UNCLEAR = {
 
 def test_the_deletion_itself_is_asked_for_and_nothing_is_deleted():
     """The authorizer knows nothing of the policies and webhooks of the cluster. A `?dryRun` in the address does not count beside
-    a body; and what kubectl prints is not shown, only who refused."""
+    a body, and a proxy may drop the body: it is in both. What kubectl prints is not shown, only who refused."""
     path, who = X.path("RoleBinding", NS, T.PERMISSION), ["--as=system:serviceaccount:a:b", "--as-group=c"]
     api, calls = answers(0, out="{}")
     assert api.refusal(path, AW.uid(1), who) == ""
     (args, kw), = calls
     assert json.loads(kw["input"]) == {"kind": "DeleteOptions", "apiVersion": "v1", "dryRun": ["All"],
                                        "preconditions": {"uid": AW.uid(1)}}
-    assert args[args.index("delete"):] == ["delete", "--raw", path, "-f", "-", *who]
+    assert args[args.index("delete"):] == ["delete", "--raw", path + "?dryRun=All", "-f", "-", *who]
     for err, by in REFUSALS.items():
         assert answers(1, err)[0].refusal(path, AW.uid(1), who) == by
     for err, what in UNCLEAR.items():
@@ -806,7 +841,7 @@ def test_arm_names_the_pod_of_the_last_watchdog_that_does_not_go(w):
     """It counts as a second one. `arm` made everything, said "not exactly one watchdog pod", and `status` named `back`, and so
     on in a circle."""
     dead_node(w)
-    p = refused(w, "arm", f"the last watchdog's pod is still there ({DOG}-0 on worker-other)")
+    p = refused(w, "arm", f"the last watchdog's pod is still there ({DOG}-0 on worker-other): `back` first")
     assert "proof: " not in said(p) and w.next()[0] is None
     always(w, "get", f"/{CTL}/pods", 500)                      # whether one is there cannot be read
     refused(w, "arm", "refused 500")
@@ -914,8 +949,42 @@ def test_arm_refuses_beside_the_watchdog_of_another_activation(w):
     w.put(dict(T.leases("c28-demo-1", CTL, "act0")[1]))
     w.put({"kind": "Lease", "metadata": {"name": "operator-leader", "namespace": CTL}})
     refused(w, "arm", "Lease/c28-transition-trigger-act0 is another activation's")
+    command, p = w.next()
+    assert command is None and "AS WELL     Lease/c28-transition-trigger-act0 is another activation's" in said(p), said(p)
     del w.objects["Lease", CTL, "c28-transition-trigger-act0"]
     assert w.run("arm").code == 0 and w.run("arm").code == 0
+    w.start("watch", unit=True)
+    w.sleep(5)
+    w.put(dict(T.leases("c28-demo-1", CTL, "act0")[1]))
+    refused(w, "grant", "Lease/c28-transition-trigger-act0 is another activation's")
+    always(w, "get", f"/{CTL}/leases", 500)
+    refused(w, "grant", "refused 500")
+
+
+@pytest.mark.parametrize("upto, code", [(("arm",), 1), (("arm", "watch", "grant", "activate"), 2)])
+def test_back_with_the_record_of_another_activation_says_whose_watchdog_it_left(w, upto, code):
+    """It said "no permission and no watchdog", and ended with 0; release.py then sent the person in a circle."""
+    w.there(*upto)
+    ours, w.doc = w.doc, dict(w.doc, activation="act2")
+    assert "AS WELL     Lease/" + TRIGGER in said(w.next()[1])
+    p = w.run("back")
+    assert p.code == code and f"Lease/{TRIGGER} is another activation's" in p.said[-1] and w.binding is None, said(p)
+    assert w.trigger is not None and "and no watchdog of act2 in prodcluster" in said(p)
+    w.doc = ours
+    assert w.next()[0] and w.run("back").code == 0 and w.shadow() == []
+
+
+@pytest.mark.parametrize("nth", [1, 2])
+def test_two_hosts_that_arm_with_two_activations_do_not_both_succeed(w, nth):
+    """Neither saw the other's Lease before its proof, and both said ARMED. nth: whose Lease was made first."""
+    theirs = dict(T.leases("c28-demo-1", CTL, "act2")[1])
+    once(w, "create", f"/{CTL}/leases", lambda _p: w.put(AW.clone(theirs)) and None, nth)
+    p = w.run("arm")
+    if nth == 1:
+        assert p.code == 2 and "Lease/c28-transition-trigger-act2 is another activation's" in p.said[-1], said(p)
+        assert writes(w) == [("create", "leases"), ("delete", TRIGGER)] and w.trigger is None      # its own, and nothing else
+    else:                                                      # that host sees ours, which was there before
+        assert p.code == 0 and w.armed
 
 
 def test_arm_creates_the_trigger_lease_first_and_leaves_a_copy_of_the_record(w):
@@ -1128,11 +1197,25 @@ def test_activate_asks_whether_the_watchdogs_deletion_goes_through(w, when, code
     assert w.pa["metadata"]["generation"] == 1
 
 
-def test_watch_finds_a_policy_against_the_watchdogs_deletion_within_the_hour(w):
+def test_watch_finds_a_policy_against_the_watchdogs_deletion_in_its_next_look(w):
     unit = w.there()
+    w.sleep(600)
     w.policy = POLICY
-    w.sleep(3600 + 300)
-    assert unit.code == 3 and HELD in said(unit) and w.binding is None
+    w.sleep(40)
+    assert HELD in said(unit) and w.binding is None
+    w.sleep(150)
+    assert unit.code == 3 and at_rest(w)
+
+
+def test_a_grant_that_was_killed_is_proven_by_watch_at_once(w):
+    """Between the binding and the questions about it. It used to take up to an hour."""
+    unit = w.there("arm", "watch")
+    w.sleep(600)
+    once(w, "create", f"/{NS}/rolebindings", "applied, died", command="grant")
+    assert w.run("grant").code == "died" and w.binding
+    w.fault = lambda *_a: None
+    w.sleep(45)
+    assert "proof: exact" in said(unit) and not unit.gone and w.next()[0] == "activate"
 
 
 @pytest.mark.parametrize("command, nth", [("grant", 1), ("activate", 2)])
@@ -1150,12 +1233,12 @@ def test_a_question_about_the_deletion_that_nobody_answers_is_no_yes(w):
     assert p.code == 2 and len(left) > 3 and "not Active, it is taken back: \n  refused 500" in said(p), said(p)
     w.fault = lambda *_a: None
     w.run("back")
-    unit = w.there()
-    always(w, "refusal", T.PERMISSION, 500)                    # `watch` asks again every five minutes, for two hours
-    w.sleep(2 * 3600 - 600)
-    assert not unit.gone and "not a clean look: refused 500" in said(unit)
-    w.sleep(1800)
-    assert unit.code == 3 and "nothing was proven for two hours" in said(unit) and w.binding is None
+    unit = w.there()                                           # and `watch`: a webhook that must be asked is down
+    for seconds, over in ((120, False), (300, False), (400, True)):
+        always(w, "refusal", T.PERMISSION, 500) if seconds != 300 else setattr(w, "fault", lambda *_a: None)
+        w.sleep(seconds)
+        assert (w.binding is None) == over and "not a clean look: refused 500" in said(unit)
+    assert unit.code == 3 and at_rest(w)
 
 
 @pytest.mark.parametrize("kind, ns, name", [
@@ -1173,6 +1256,9 @@ def test_stop_names_a_finalizer_that_keeps_the_permission_and_takes_its_role_awa
     alone(w, w.there())
     w.binding["metadata"]["finalizers"] = ["example.com/keep"]
     p = w.run("stop")
+    by_hand = ["patch", "rolebinding", T.PERMISSION, "--type=merge", "-p", '{"metadata":{"finalizers":null}}']
+    assert shlex.split(p.said[-1].split("or by hand: ")[1].split("\n")[0]) == [      # a deletion once more would do nothing
+        "kubectl", "--kubeconfig", "/nowhere/eval.kubeconfig", "--context", "prodcluster", "-n", NS, *by_hand]
     assert p.code == 2 and "UNRESOLVED after 15 minutes: the permission may be there" in p.said[-1] and REVOKED not in said(p)
     assert "the RoleBinding was there and is deleted, but stays for as long as it has the finalizers ['example.com/keep']" in \
         p.said[-1], said(p)
@@ -1288,9 +1374,10 @@ def test_grant_refuses_while_anything_may_write_replicas(w):
 
 def test_the_watchdogs_program_is_the_one_that_was_there_when_the_command_began(w, tmp_path, monkeypatch):
     """Somebody checks out another commit during the week: a `watch` that runs does not mind, and nothing new is given."""
+    for path in (A.__file__, A.W.__file__):
+        with open(path) as fh:
+            (tmp_path / os.path.basename(path)).write_text(fh.read())
     monkeypatch.setattr(A, "__file__", str(tmp_path / "active.py"))
-    with open(A.W.__file__) as fh:
-        (tmp_path / T.SCRIPT_KEY).write_text(fh.read())
     unit = w.there("arm", "watch")
     (tmp_path / T.SCRIPT_KEY).write_text("pass\n")
     w.sleep(100)
@@ -1514,6 +1601,58 @@ def test_activate_looks_at_the_guard_again_before_every_try(w):
     assert w.pa["metadata"]["generation"] == 1
 
 
+@pytest.mark.parametrize("kind, nth, change, phrase", [
+    ("predictiveautoscalers/" + N, 3, lambda w: pa_changed(w, N, mode="Active", maxReplicas=100),
+     "the settings of the target autoscaler are not the reviewed ones"),          # by somebody else, just now
+    ("rolebindings/" + T.PERMISSION, 3, lambda w: w.binding["metadata"].update(finalizers=["example.com/keep"]),
+     f"RoleBinding/{T.PERMISSION} is not the reviewed one: it differs at /metadata/finalizers"),
+    ("rolebindings/" + T.PERMISSION, 3, lambda w: replaced(w, "RoleBinding", T.PERMISSION),
+     "the permission that was proven is not there any more")])
+def test_activate_judges_the_very_objects_that_its_patch_rests_on(w, kind, nth, change, phrase):
+    """Between its last look and the patch. nth: the reads of that object by `activate`."""
+    w.there("arm", "watch", "grant")
+    once(w, "get", kind, lambda _p: change(w) and None, nth, command="activate")
+    p = w.run("activate")
+    assert p.code == 2 and f"not Active, it is taken back: \n  {phrase}" in said(p), said(p)
+    assert not [r for r in w.requests if r[1:3] == ("activate", "json_patch") and "predictiveautoscalers" in r[3]][1:]
+    w.sleep(200)
+    assert w.pa["spec"]["mode"] == "Recommend" and not w.permitted
+
+
+@pytest.mark.parametrize("command, tries", [("activate", 2), ("stop", 1)])
+def test_only_activate_insists_on_the_version_that_it_has_judged(w, command, tries):
+    """A webhook holds every patch up for ten seconds, and in that time the operator writes a new status: on the way back the
+    version that was read was an old one every time, and the target was never at rest."""
+    w.there("arm", "watch", "grant", *["activate"] * (command == "stop"))
+    real, sent = w.apply, []
+
+    def held_up(who, verb, path, *args):
+        if verb == "json_patch":
+            sent.append(path)
+            if command == "stop" or len(sent) == 1:
+                w.touch(w.obj(AW.where(path)[0], N), False)
+        return real(who, verb, path, *args)
+    w.apply = held_up
+    assert w.run(command).code == 0 and len([p for p in sent if "predictiveautoscalers" in p]) == tries
+    assert command == "activate" or at_rest(w)
+
+
+@pytest.mark.parametrize("what, phrase", [("telemetry", "TelemetryAvailable is False, not True"),
+                                          ("another autoscaler", "ConflictDetected is True, not False")])
+def test_activate_reads_what_the_operator_says_when_its_proof_is_made(w, what, phrase):
+    """The proof takes a while, and the autoscaler in hand says that the operator does not decide any more: it was patched,
+    waited for in vain, and the period was over."""
+    w.there("arm", "watch", "grant")
+    w.sleep(40)
+
+    def change(_p):
+        w.telemetry, w.conflict = ("False", "False") if what == "telemetry" else ("True", "True")
+    w.ask = 1.0
+    once(w, "kubectl", "auth can-i", change, command="activate", nth=5)          # after the four about the watchdog
+    p = w.run("activate")
+    assert p.code == 2 and phrase in said(p) and "it is taken back" in said(p) and w.pa["metadata"]["generation"] == 1, said(p)
+
+
 def test_a_patch_that_was_answered_is_done_whatever_cannot_be_read_afterwards(w):
     w.there("arm", "watch", "grant")
     done = []
@@ -1541,14 +1680,15 @@ def test_a_mode_patch_is_tried_three_times_after_a_refusal_and_never_after_a_los
     w.sleep(100)                                               # `watch` ends as well
     dep_changed(w, N, replicas=3)
     w.fault = lambda _p, verb, _path: tries.append(1) or "lost" if verb == "json_patch" else None
-    p = w.run("stop", limit=14)                                # one pass: one request, and the next pass decides again
+    p = w.run("stop", limit=44)                                # one pass: one request, and the next pass decides again
     assert len(tries) == 1 and "the count is not 12 yet: Deployment/c28-demo-pa-n does not show replicas 12" in said(p)
 
 
 @pytest.mark.parametrize("trouble, code, phrase", [
     (lambda w: None, 0, "ACTIVE: the operator scales demo/c28-demo-pa-n"),
     (lambda w: setattr(w, "telemetry", "False"), 2, "TelemetryAvailable is False, not True"),
-    (lambda w: always(w, "kubectl", "auth can-i", "lost"), 0, "ACTIVE:"),                    # no proof is asked
+    (lambda w: setattr(w, "fault", lambda p, verb, _path: "lost" if (p.command, verb) == ("activate", "kubectl") else None),
+     0, "ACTIVE:"),                                                                          # no proof is asked
     (lambda w: setattr(w, "operator_down", True), 2, "the operator's last decision with a forecast is older than 5")])
 def test_activate_typed_again_in_a_running_period_only_looks(w, trouble, code, phrase):
     """`watch` guards the period, and it bears what is wrong here. A dead operator is not called active either."""
@@ -1603,8 +1743,8 @@ def test_watch_beats_twice_in_an_interval_and_proves_every_hour(w):
     (lambda w: w.binding["subjects"].append({"kind": "Group", "name": "x"}),
      "RoleBinding/pa-demo-active is not the reviewed"),
     (lambda w: w.trigger["spec"].update(holderIdentity="armed:other"), "the watchdog is not armed any more"),
-    (lambda w: w.kill_pod(), "the watchdog is not armed any more: triggered watchdog-restart"),
-    (lambda w: (setattr(w, "no_pods", True), w.kill_pod()), "the watchdog shows no sign of life")])
+    (lambda w: w.kill_pod(), "not exactly one watchdog pod"), (lambda w: w.kill_pod(back_in=0), "triggered watchdog-restart"),
+    (lambda w: setattr(w, "frozen_until", w.t + 9000), "the watchdog shows no sign of life")])
 def test_watch_ends_the_period_on_a_violation(w, change):
     unit = w.there()
     change[0](w)
@@ -1622,10 +1762,11 @@ def test_watch_finds_a_foreign_binding_within_the_hour(w):
     assert unit.code == 3 and "RoleBinding/demo/helper" in said(unit) and "NOT REVOKED" in said(unit) and w.binding is None
 
 
-@pytest.mark.parametrize("name", OBJECTS)
+@pytest.mark.parametrize("name", NOT_GUARDED)
 def test_watch_ends_the_period_in_its_next_look_when_the_guard_is_not_whole(w, name):
-    """It used to notice within the hour, and only what the authorizer says."""
-    change, phrase = OBJECTS[name]
+    """It used to notice within the hour, and only what the authorizer says. Without this look nobody would know until this host
+    is gone: the watchdog goes on renewing its Lease."""
+    change, phrase = NOT_GUARDED[name]
     unit = w.there()
     change(w)
     w.sleep(40)
@@ -1655,7 +1796,7 @@ def test_an_object_of_the_guard_that_cannot_be_read_is_no_violation(w):
     assert not unit.gone and w.armed and w.binding is not None
     always(w, "get", f"/{NS}/roles/{DOG}", 500)
     w.sleep(400)
-    assert unit.code == 3 and "no clean look for 3 decision intervals: refused 500" in said(unit) and w.binding is None
+    assert unit.code == 3 and w.binding is None and at_rest(w)           # it, or the watchdog, whoever is first
 
 
 def test_watch_finds_somebody_elses_binding_of_the_role_in_its_next_look(w):
@@ -1668,13 +1809,14 @@ def test_watch_finds_somebody_elses_binding_of_the_role_in_its_next_look(w):
     assert unit.code == 3 and at_rest(w)
 
 
-def test_watch_finds_within_the_hour_that_the_watchdog_could_not_take_the_permission_away(w):
-    """Its objects are the reviewed ones and it goes on renewing its Lease; without this question nobody would know until
-    this host is gone."""
-    unit = w.there()
+def test_without_a_permission_the_watchdog_is_asked_for_once_an_hour(w):
+    """And not before: `arm` may still wait for its pod."""
+    unit = w.there("arm", "watch")
     denied(w)
-    w.sleep(3600 + 300)
-    assert unit.code == 3 and "may the watchdog delete the binding: no, not yes" in said(unit) and w.binding is None
+    w.sleep(3000)
+    assert not unit.gone and w.armed
+    w.sleep(900)
+    assert unit.code == 3 and "may the watchdog delete the binding: no, not yes" in said(unit)
 
 
 def test_an_unanswered_question_about_the_watchdog_is_asked_again(w):
@@ -1697,7 +1839,7 @@ def test_watch_and_the_watchdog_bear_an_outage_of_minutes_and_no_more(w, seconds
 
 
 def test_a_look_is_short_enough_to_beat_twice_in_every_interval(w):
-    """18 requests: three seconds on prod. Here every one of them takes a second."""
+    """24 requests: about four seconds on prod. Here every one of them takes a second."""
     unit = w.there("arm", "watch", "grant")
     w.sleep(100)                                               # its first proof is over
     asked = []
@@ -1707,7 +1849,7 @@ def test_a_look_is_short_enough_to_beat_twice_in_every_interval(w):
     beats = [at for at, command, _, path in w.requests if command == "watch" and "heartbeat" in path and at > t]
     assert len(beats) >= 58 and max(b - a for a, b in zip(beats, beats[1:])) < 35 and not unit.gone
     look = asked[asked.index("/api/v1/namespaces/kube-system"):]
-    assert look[1:].index("/api/v1/namespaces/kube-system") == 18                      # and the beat
+    assert look[1:].index("/api/v1/namespaces/kube-system") == 24                      # and the beat
 
 
 def test_a_look_that_is_not_clean_renews_nothing(w):
@@ -1739,10 +1881,10 @@ def test_watch_ends_the_period_when_it_could_not_look_for_three_minutes(w):
 
 
 def test_a_proof_that_cannot_be_made_ends_the_period_after_two_hours_and_not_before(w):
-    """The looks are clean, and only the many questions of the proof find no answer in time."""
+    """The looks are clean, and only one question of the proof finds no answer."""
     unit = w.there()
     w.sleep(3500)
-    always(w, "kubectl", "auth can-i", "lost")
+    always(w, "kubectl", "get clusterroles", "lost")
     w.sleep(3600)
     assert not unit.gone and said(unit).count("proof: unproven") > 5
     w.sleep(600)
@@ -1779,11 +1921,13 @@ def test_the_first_proof_takes_no_time_away_from_a_late_start(w):
     assert not unit.gone and w.armed and said(unit).count("proof: pass") == 1
 
 
-def test_a_proof_that_takes_too_long_is_broken_off_before_the_watchdog_loses_patience(w):
+@pytest.mark.parametrize("ask", [3.0, 12.0, 20.0])
+def test_a_proof_that_takes_too_long_is_broken_off_before_the_watchdog_loses_patience(w, ask):
+    """ask: the seconds of one question. Every look asks four of them, so with slow answers less time is left for the proof."""
     unit = w.there("arm", "watch", "grant")
-    w.ask = 12.0                                               # seconds of one question
-    w.sleep(2 * 3600)
-    assert said(unit).count("proof: unproven") > 5 and not unit.gone and w.armed and w.binding is not None
+    w.ask = ask
+    w.sleep(5400)
+    assert (said(unit).count("proof: unproven") > 5) == (ask > 3) and not unit.gone and w.armed and w.binding is not None
 
 
 def test_an_outage_that_begins_during_the_hourly_proof_is_borne_as_any_other(w):
@@ -1804,12 +1948,50 @@ def test_a_clock_of_this_host_that_was_set_back_does_not_end_the_period(w, back)
 
 @pytest.mark.parametrize("lost", [0.0, 0.03, 0.05])
 def test_a_dead_watchdog_is_noticed_within_minutes_on_a_way_that_loses_requests(w, lost):
+    """Its pod is there and ready, and its process does nothing."""
     unit = w.there()
     w.fault = lambda p, _verb, _path: "lost" if p.command == "watch" and w.chance(lost) else None
-    w.no_pods = True
-    w.kill_pod()
+    w.frozen_until = w.t + 9000
     w.sleep(480)
     assert w.binding is None and "the watchdog shows no sign of life" in said(unit), said(unit)
+
+
+@pytest.mark.parametrize("minutes", [3, 10, 60])
+def test_watch_goes_on_until_the_target_is_at_rest(w, minutes):
+    """The permission ends at the deadline, by night, while a webhook that every patch has to pass hangs. `watch` proved that the
+    permission was gone and ended; the target stayed at the operator's last count."""
+    unit = w.there()
+    w.sleep(300)
+    w.fault = lambda _p, verb, _path: 500 if verb == "json_patch" else None
+    w.trigger["spec"].update(holderIdentity="triggered:deadline")
+    w.sleep(60 * minutes)
+    assert w.binding is None and not at_rest(w) and not unit.gone
+    w.fault = lambda *_a: None
+    w.sleep(300)
+    assert at_rest(w) and unit.code == 3 and REVOKED in said(unit) and w.next()[0] == "back"
+    assert minutes == 3 or said(unit).count("the target is not at rest yet, `watch` goes on") == 1
+
+
+def test_a_watch_that_goes_on_leaves_a_new_period_alone(w):
+    unit = w.there()
+    w.fault = lambda p, verb, _path: 500 if (p.command, verb) == ("watch", "json_patch") else None
+    w.run("stop")
+    w.sleep(300)
+    assert "the target is not at rest yet" not in said(unit)                 # somebody has put it at rest, and `watch` ends
+    assert unit.code == 3
+    unit = None
+    assert w.run("back").code == 0
+    unit = w.there()
+    w.fault = lambda p, verb, _path: 500 if (p.command, verb) == ("watch", "json_patch") else None
+    w.trigger["spec"].update(holderIdentity="triggered:deadline")
+    w.sleep(400)
+    assert not unit.gone and not at_rest(w) and "the target is not at rest yet" in said(unit)
+    assert w.run("back").code == 0 and w.run("arm").code == 0                # with a unit that nobody restarted
+    pa_changed(w, N, mode="Active")
+    w.fault = lambda *_a: None
+    w.sleep(100)
+    assert unit.code == 3 and w.pa["spec"]["mode"] == "Active"               # whatever it is: it belongs to the new period
+    pa_changed(w, N, mode="Recommend")
 
 
 def test_a_watchdog_that_stood_still_for_longer_than_three_intervals_never_goes_on(w):
@@ -2293,7 +2475,7 @@ def test_back_puts_everything_away_and_the_guard_last(w):
                                         ("json_patch", N), ("json_patch", N)]
     assert did[5][:2] == ("delete", f"{T.PREFIX}-watchdog-act1") and "deployments" in did[5][2]
     assert did[-1][:2] == ("delete", TRIGGER) and len(did) == 14
-    assert "BACK: Recommend, no permission and no watchdog in prodcluster; c28-demo-pa-n has 12 replicas" in p.said[-1]
+    assert "BACK: Recommend, no permission, and no watchdog of act1 in prodcluster; c28-demo-pa-n has 12 replicas" in p.said[-1]
     assert w.obj("Deployment", R)["spec"]["replicas"] == 12
 
 

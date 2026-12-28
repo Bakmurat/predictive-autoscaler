@@ -23,6 +23,7 @@ import re
 PERMISSION = "pa-demo-active"
 PREFIX = "c28-transition"
 ROLE_LABEL, WATCHDOG = "c28.devkuban.com/role", "transition-watchdog"      # the traffic observer knows its pod by this
+ACTIVATION_LABEL = "c28.devkuban.com/activation"
 SCRIPT_KEY, TOKEN_DIR = "transition_watchdog.py", "/var/run/secrets/kubernetes.io/serviceaccount"
 WATCHDOG_UID = 10001                    # the forecaster image's non-root user
 NO_SIDECAR = {"sidecar.istio.io/inject": "false"}      # like every pod of the evaluation; a second container is refused
@@ -56,7 +57,7 @@ def names(activation):
 
 
 def labels(run, activation, role=WATCHDOG):
-    return {"c28.devkuban.com/run": run, ROLE_LABEL: role, "c28.devkuban.com/activation": activation}
+    return {"c28.devkuban.com/run": run, ROLE_LABEL: role, ACTIVATION_LABEL: activation}
 
 
 def permission(run, target_ns, deployment, control_ns, service_account, activation):

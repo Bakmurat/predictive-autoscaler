@@ -13,25 +13,32 @@
 
 What permits a write. The operator's environment names the one Deployment by UID (SCALE_WRITE_ALLOWLIST, installed by an
 ordinary upgrade); that permits nothing by itself. The permission is a Role and a RoleBinding, demo/pa-demo-active. This
-program alone makes and deletes them; no Helm revision holds them, so no upgrade or rollback brings them back.
+program alone makes them; no Helm revision holds them, so no upgrade or rollback brings them back.
 
-There: arm, watch, grant, activate. So the guard is there before the permission, and it goes last. The watchdog deletes
-the binding when `watch` is silent for three decision intervals, at the deadline, when it reads "triggered" in its Lease,
-and when its own pod restarts: do not drain its node. From then on it deletes one that appears again, until `back` removes
-it. `grant` and `activate` look at all of the watchdog again right before every write, because their proof takes a while:
-its objects, its pod, what the API server lets it do, its Lease. `activate` changes only the very version of the autoscaler
-that it has judged. Of an object everything is compared but its status, and what somebody added is a difference; of its
-metadata the reviewed labels, and whether anything keeps it or takes it away (finalizers, owners, a deletion that has begun).
-The two Leases are in use: of their content the holder and the times count. The pod's command names its program by the
-sha256: it runs the reviewed one or none, whatever was in the ConfigMap when it started.
+There: arm, watch, grant, activate. So the guard is there before the permission, and it goes last. Only whether its deletion
+goes through cannot be asked before there is something to delete: `grant` asks as soon as it has made the permission, while
+the mode is Recommend. `activate` wants a quiet hour: it refuses while the schedule asks for more than 40 % of its peak
+within the next 60 minutes, and names the next such hour. What either of them cannot prove, or does not see confirmed, it
+takes back with `stop`: then that period is over, and `back` and `arm` begin another.
 
-`watch` compares the objects twice in every interval, and proves every hour that the operator may write this one count and
-nothing else, that the pod is the reviewed one, and that the watchdog could take the permission away. For that the API server
-is asked for the deletion itself, in the watchdog's name and as a dry run: what the cluster's rights allow, a policy or a
-webhook may still refuse. Another RoleBinding that names the permission's Role is wrong as well: its subjects would have the
-right too, and the watchdog deletes only the one. When something is wrong, or when the watchdog has ended the period, `watch`
-does what `stop` does. All this finds what was changed. It holds back no administrator who means harm: that person could give
-the right too.
+The watchdog deletes the binding when `watch` is silent for three decision intervals, at the deadline, when it reads
+"triggered" in its Lease, and when its own pod restarts: do not drain its node. From then on it deletes one that appears
+again, until `back` removes it. `grant` and `activate` look at all of the watchdog again right before every write, because
+their proof takes a while: its objects, its pod, what the API server lets it do, its Lease. `activate` changes only the very
+version of the autoscaler that it has judged. Of an object everything is compared but its status, and what somebody added is
+a difference; of its metadata the reviewed labels, and whether anything keeps it or takes it away (finalizers, owners, a
+deletion that has begun). The two Leases are in use: of their content the holder and the times count. The record names the
+sha256 of the reviewed program, and so does the pod's command: `arm` creates no other one, and the pod runs that one or
+none, whatever was in the ConfigMap when it started.
+
+`watch` looks at all of this twice in every interval, for as long as the permission is there, and asks whether the watchdog
+could take it away. For that the API server is asked for the deletion itself, in the watchdog's name and as a dry run: what
+the cluster's rights allow, a policy or a webhook may still refuse. What has no clear answer for three intervals counts as a
+no. Every hour it proves that the operator may write this one count and nothing else; when that cannot be proven for two
+hours the period ends as well. Another RoleBinding that names the permission's Role is wrong too: its subjects would have the
+right, and the watchdog deletes only the one. When something is wrong, or when the watchdog has ended the period, `watch`
+does what `stop` does, and goes on until the target is at rest. All this finds what was changed. It holds back no
+administrator who means harm: that person could give the right too.
 
 A period is meant to cover seven whole UTC days. The watchdog's deadline is two hours after a UTC midnight, at most nine days
 after `arm` made its Lease, the first of its objects, by the clock of the API server, which has written that time into the
@@ -50,7 +57,8 @@ there: arm, grant and activate refuse that, `back` does not. stop and watch ask 
 asks only for the file.
 
   0  done and proven    1  refused, nothing was changed    2  half-way or not proven: read the last line (a mistyped
-  command ends with 2 as well, and did nothing)    3  `watch`: the period is over
+  command ends with 2 as well, and did nothing)    3  `watch`: the period is over, and the target at rest
+  `status` ends with 0 whatever it finds: read what it says.
 
 Without this host, from anywhere:
   kubectl --context prodcluster -n demo delete rolebinding pa-demo-active
@@ -61,25 +69,29 @@ REVOKED" comes only when the permission was absent in every look for as long as 
 proof then finds nothing that lets the operator write. How long that is follows from the record (apiserver) and from
 what the API servers run with; the longest that was verified counts. `arm` refuses when nothing verifies it. When
 nothing does later on, `stop` looks for ten minutes, claims nothing and ends with 2, and `back` leaves the watchdog
-there: put right what it names, in the cluster or in the file, and type the command again. Typed before `arm`, `stop`
-changes nothing and shows whether the proof passes. One thing `stop` cannot see: somebody else who gives the permission
-again between two of its looks, when the watchdog takes it away before the second one. A finalizer that somebody puts on the
-binding keeps it there after its deletion, and its subjects keep the right: `stop` names it, and deletes the Role as well,
-without which the binding permits nothing.
+there: put right what it names, in the cluster or in the file, and type the command again. Typed before `arm`, `stop` finds
+nothing to take away, puts a target at rest that is not, and shows whether the proof passes. One thing it cannot see:
+somebody else who gives the permission again between two of its looks, when the watchdog takes it away before the second
+one. A finalizer that somebody puts on the binding keeps it there after its deletion, and its subjects keep the right:
+`stop` names it, and deletes the Role as well, without which the binding permits nothing. Take the finalizer away, and type
+`stop` again.
 
 `watch` is a systemd user unit, ~/.config/systemd/user/pa-active-watch.service:
   [Unit]     StartLimitIntervalSec=0
   [Service]  ExecStart=python3 -B .../active.py --record R watch
              Environment=PATH=...
              Restart=on-failure
+             RestartForceExitStatus=SIGTERM SIGINT SIGHUP SIGPIPE
              RestartPreventExitStatus=3
              RestartSec=5
   [Install]  WantedBy=default.target
-Once: loginctl enable-linger (it comes back after a restart of the host), systemctl --user daemon-reload and enable
-pa-active-watch. After each `arm`: systemctl --user restart pa-active-watch. When the period is over it stays "failed",
-with status 3, whoever ended it. After `back`: systemctl --user disable pa-active-watch. Until then leave this directory
-as it is: with another transition_watchdog.py in it a restarted `watch` finds that the one in the cluster is not the
-reviewed one, and ends the period.
+The second line of Restart is for a `kill` of the wrong process: systemd calls that a clean end. Once: loginctl
+enable-linger (it comes back after a restart of the host), systemctl --user daemon-reload and enable pa-active-watch. After
+each `arm`: systemctl --user restart pa-active-watch. When the period is over it stays "failed", with status 3, whoever
+ended it. After `back`: systemctl --user disable pa-active-watch. Until then leave this directory and the files that the
+record names as they are, the kubeconfig and its credential among them: with another transition_watchdog.py a restarted
+`watch` finds that the one in the cluster is not the reviewed one, and without the rules nothing is proven any more; either
+ends the period.
 
 Around it. The traffic observer must judge with args-active.json before `activate`. It has to know the watchdog's pod by
 its label c28.devkuban.com/role=transition-watchdog (its edition of 2026-12-25T21:27Z does): an older one stops the
@@ -93,14 +105,17 @@ The record is one JSON file, reviewed by its sha256, and every path in it is abs
     lock file is, and nothing else does: whoever reviews this compares the path with the one that those helpers are called with
   cluster_uid (of kube-system), kubeconfig {path, context}, control_namespace, target_namespace
   operator {deployment, service_account}, count, bounds {min, max}, decision_interval_seconds, reserved_nodes
-  target, copy {name, uid, autoscaler_uid, settings_sha256 (of the autoscaler's spec without its mode)}
+  target, copy {name, uid, autoscaler_uid, settings_sha256 (of the autoscaler's spec without its mode, as JSON with sorted
+    keys and no spaces)}
   watchdog_image (by digest), apiserver {control_plane_nodes [{name, uid}], defaults}   (transition_drain.py)
   operator_rules {path, sha256}: a JSON list of RBAC rules, those the chart renders for the operator, and a reviewed one
     that reaches every ServiceAccount of the cluster (on prod: sealed-secrets' service-proxier)
   schedule {path, sha256}: the traffic generator's config.json
+  programs {file: sha256}: the reviewed files of this directory, transition_watchdog.py among them. arm, grant and activate
+    refuse when one of them is another one now
 `arm` puts a copy beside it, R.armed. Until `back` is done every other command reads that copy: R may already become the
-next record. Every command prints the file it read, its sha256 and the cluster. The evidence (active.jsonl, the proofs)
-is for people: no command decides from it.
+next record. When the copy cannot be used only `stop` goes on, with R. Every command prints the file it read, its sha256
+and the cluster. The evidence (active.jsonl, the proofs) is for people: no command decides from it.
 """
 import argparse
 import contextlib
@@ -124,8 +139,8 @@ import transition_drain as D
 import transition_objects as T
 import transition_watchdog as W
 
-LOOK_S, CALL_S = 5.0, 20                # between two looks at the same thing; the longest time one kubectl may take,
-DELETE_S = int(W.DELETE_ANSWER_SECONDS)     # and the longest wait for the answer to a deletion: the watchdog's own
+LOOK_S, CALL_S = 5.0, 20                # between two looks at the same thing; the longest time one kubectl may take
+WRITE_S = int(W.PATIENCE_SECONDS[1])    # ... but one that writes: the cluster's webhooks are asked first (see the watchdog)
 STOP_S, UNVERIFIED_S = 900, 600         # how long `stop` goes on; and looks when no API server's limit is verified
 ARM_S, COUNT_S, PROOF_S = 600, 900, 300     # how long the watchdog may take to arm, the pods to serve, one proof to finish
 STALE, SETTLE = 3, 5                    # decision intervals: without a clean look (as the watchdog); to confirm a mode
@@ -143,16 +158,18 @@ DENIED = re.compile(r"""(admission webhook "[^"]+"|ValidatingAdmissionPolicy '[^
 RECORD = ("run_id", "activation", "evidence_dir", "cluster_uid", "kubeconfig.path", "kubeconfig.context", "control_namespace",
           "target_namespace", "operator.deployment", "operator.service_account", "count", "bounds.min", "bounds.max",
           "decision_interval_seconds", "reserved_nodes", "target.name", "copy.name", "watchdog_image",
-          "apiserver.control_plane_nodes",
+          "apiserver.control_plane_nodes", "programs",
           *(f"{t}.{k}" for t in ("target", "copy") for k in ("uid", "autoscaler_uid", "settings_sha256")),
           *(f"{f}.{k}" for f in ("evaluation_record", "operator_rules", "schedule") for k in ("path", "sha256")))
 
 
 def load(path, command):
     """(the record, the sha256 of its file). `arm` reads R and puts a copy beside it, R.armed: while that is there a period
-    is open, and every other command reads it, because R may already be the next record. "file" and "data": what was read."""
-    why = []
-    for p in [path] if command == "arm" or not os.path.exists(path + ".armed") else [path + ".armed", path]:
+    is open, and every other command reads it, because R may already be the next record. When the copy cannot be used, only
+    `stop` goes on with R: it says so, and takes away the same permission. "file" and "data": what was read."""
+    why, copy = [], path + ".armed"
+    open_ = command != "arm" and os.path.exists(copy)
+    for p in [copy] * open_ + [path] * (not open_ or command == "stop"):
         try:
             with open(p, "rb") as fh:
                 data = fh.read()
@@ -163,6 +180,8 @@ def load(path, command):
                 return value and (str(value).startswith("/") or not field.endswith(("path", "_dir")))
             bad = [f for f in RECORD if not says(f)]
             if not bad:
+                if why:
+                    tell(f"not used: {'; '.join(why)}")
                 return dict(r, file=p, data=data), hashlib.sha256(data).hexdigest()
             why.append(f"{p} does not say {', '.join(bad)} (a path must be absolute)")
         except (OSError, ValueError) as e:
@@ -186,13 +205,13 @@ class Api(C.KubectlApi):
 
     def _limited(self, args, **kw):
         n, limit = len(self.base), CALL_S
-        if args[n] == "delete":
-            args, limit = [*args[:n - 1], f"--request-timeout={DELETE_S}s", *args[n:]], DELETE_S + 10
+        if args[n] not in ("get", "auth"):
+            args, limit = [*args[:n - 1], f"--request-timeout={WRITE_S}s", *args[n:]], WRITE_S + 10
         try:
             p = self._subprocess(args, timeout=limit, pass_fds=self.fds, **kw)
         except subprocess.TimeoutExpired:
             return subprocess.CompletedProcess(args, 1, "", "")
-        named = any(f'"{a.rsplit("/", 1)[-1]}" not found' in p.stderr for a in args[len(self.base):])
+        named = any(f'"{a.rsplit("/", 1)[-1].partition("?")[0]}" not found' in p.stderr for a in args[n:])
         if p.returncode and not named and re.search("not ?found", p.stderr, re.I) and not DENIED.search(p.stderr):
             p.stderr = ""
         return p
@@ -211,9 +230,10 @@ class Api(C.KubectlApi):
         """Why the API server would not delete this object for `who` (kubectl's options) now; "" when it would. It is a dry
         run: rights, policies and webhooks are asked, and nothing is deleted. No clear answer is an ApiError."""
         body = {"kind": "DeleteOptions", "apiVersion": "v1", "dryRun": ["All"], "preconditions": {"uid": uid}}
-        # dryRun is in the body because the API server does not read it from the address when there is a body
-        p = self.run([*self.base, "delete", "--raw", path, "-f", "-", *who], input=json.dumps(body), capture_output=True,
-                     text=True)
+        # In the body, because beside one the API server does not read the address; and in the address, for a proxy on the way
+        # that drops the body of a DELETE.
+        p = self.run([*self.base, "delete", "--raw", path + "?dryRun=All", "-f", "-", *who], input=json.dumps(body),
+                     capture_output=True, text=True)
         if p.returncode == 0:
             return ""
         by = DENIED.search(p.stderr)
@@ -324,6 +344,7 @@ class Active:
         self.now, self.mono, self.sleep, self.out = now, mono, sleep, out
         self.ns, self.ctl, self.n = record["target_namespace"], record["control_namespace"], T.names(record["activation"])
         self.wrote, self.created = False, None                # created: the UID of what this command made last
+        self.kept = set()                                     # of the permission's two objects: what a finalizer keeps there
         self.as_watchdog = [f"--as=system:serviceaccount:{self.ctl}:{self.n['watchdog']}",
                             *(f"--as-group={g}" for g in P.groups_of(self.ctl))]
 
@@ -402,7 +423,7 @@ class Active:
             raise C.StagingError("another arm, grant, activate or back is at work, or a helper of the evaluation lock "
                                  "(release.py, or a Helm that outlived it: let it finish), or a kubectl that outlived one (a "
                                  "minute or so). One that was stopped with Ctrl-Z counts too: `ss -xap | grep "
-                                 f"{self.r['cluster_uid']}` shows its PID; `fg`, or kill it. `stop` works at any time")
+                                 f"{self.r['cluster_uid']}` shows its PID; `fg`, or `kill -9`. `stop` works at any time")
         write = self.write
 
         class Taken(BaseException):
@@ -458,14 +479,16 @@ class Active:
             self.sleep(every)
 
     def problems(self, check):
-        """What check() finds. While something cannot be read it is asked again, for half a minute; then that is the problem."""
-        end = self.mono() + SIGN_S
+        """What check() finds. While something cannot be read it is asked again, for half a minute and once more at least,
+        because one answer alone may take longer than that; then that is the problem."""
+        end, first = self.mono() + SIGN_S, True
         while True:
             try:
                 return check()
             except C.ApiError as e:
-                if self.mono() >= end:
+                if self.mono() >= end and not first:
                     return [str(e)]
+            first = False
             self.sleep(LOOK_S)
 
     def same_cluster(self):
@@ -554,34 +577,39 @@ class Active:
         return live
 
     def set_field(self, kind, name, field, want, uid=None, guarded=None):
-        """spec.<field> by a patch that the API server applies only to exactly the version that was read: three times at
-        most, and only after a definitive refusal. After a lost answer nothing is sent again: the object says what
-        happened. guarded: the look that `activate` began with. Before every try everything is looked at again, and at last
-        what the patch rests on: this very version of the autoscaler, the permission that was proven, the watchdog's Lease,
-        and the hour."""
+        """spec.<field> by a patch that the API server applies only to the object that was read, with the value that was read:
+        three times at most, and only after a definitive refusal. After a lost answer nothing is sent again: the object says
+        what happened. guarded: the look that `activate` began with. Then the version has to be the one that was read, too.
+        Before every try everything is looked at again, and at last what the patch rests on: this very version of the
+        autoscaler and what the operator says in it, the permission that was proven, the watchdog's Lease, and the hour. (The
+        way back does not ask for the version: while a webhook holds its patch up for seconds, a new status of the operator
+        would make it another one every time.)"""
         left = 3
         while True:
             if guarded and left:
                 self.last_look(guarded)                       # first, because the object changes in the seconds it takes
             live = self.get(kind, name, self.ns)
+            if guarded:                                       # also when somebody else has made it Active just now
+                self.refuse(self.wrong({"target autoscaler": live}))
             if live is None or live["spec"].get(field) == want:
                 return
             if uid and uid_of(live) != uid:
                 raise C.StagingError(f"{kind}/{name} was replaced")
             if not left:
                 raise C.StagingError(f"{kind}/{name} does not show {field} {want}")
+            tests = {"/metadata/uid": uid_of(live), f"/spec/{field}": live["spec"].get(field)}
             if guarded:
-                gone = uid_of(self.get("RoleBinding", T.PERMISSION, self.ns)) != uid_of(guarded["binding"])
-                self.refuse(["the permission that was proven is not there any more"] * gone + self.wrong(
-                    {"target autoscaler": live}))
+                tests["/metadata/resourceVersion"] = live["metadata"]["resourceVersion"]
+                self.refuse(not_deciding(live, self.r["target"]["uid"], self.r["decision_interval_seconds"], self.now()))
+                binding = self.get("RoleBinding", T.PERMISSION, self.ns)
+                gone = uid_of(binding) != uid_of(guarded["binding"])
+                self.refuse(["the permission that was proven is not there any more"] * gone + self.wrong({"binding": binding}))
                 self.armed_now(guarded)
                 self.refuse(not_quiet(self.pinned("schedule"), self.now()))
             left -= 1
             try:
                 self.write("json_patch", kind, name, self.ns, [
-                    {"op": "test", "path": "/metadata/uid", "value": uid_of(live)},
-                    {"op": "test", "path": "/metadata/resourceVersion", "value": live["metadata"]["resourceVersion"]},
-                    {"op": "test", "path": f"/spec/{field}", "value": live["spec"].get(field)},
+                    *({"op": "test", "path": path, "value": value} for path, value in tests.items()),
                     {"op": "replace", "path": f"/spec/{field}", "value": want}])
                 return
             except C.ApiError as e:
@@ -630,9 +658,27 @@ class Active:
                 for key, o in zip(("trigger", "heartbeat", *map(ref, want[2:])), want) if key in s
                 for d in differences(o, s[key])]
 
+    def edited(self):
+        """Which of this program's files is not the reviewed one. The watchdog's program has to be among them, and counts as it
+        would be created, whatever is on the disk by now."""
+        here, files = os.path.dirname(os.path.abspath(__file__)), self.r["programs"]
+        now = dict({name: C.sha256_file(os.path.join(here, name)) for name in files},
+                   **{T.SCRIPT_KEY: T.script_sha256(self.script)})
+        return [f"{name} in {here} is not the file that the record names" for name in sorted(now)
+                if now[name] != files.get(name)]
+
+    def foreign(self):
+        """The watchdogs of other activations: each of them would delete this permission as well. One of the two Leases of
+        each is named, the trigger if it is there."""
+        items = sorted((o["metadata"] for o in C.list_items(self.api, "leases", self.ctl)), key=lambda m: m["name"])
+        theirs = {m["labels"].get(T.ACTIVATION_LABEL): m["name"] for m in items
+                  if (m.get("labels") or {}).get(T.ROLE_LABEL) == T.WATCHDOG and m["name"] not in self.n.values()}
+        return [f"Lease/{name} is another activation's, whose watchdog would delete this permission: `back` with its record "
+                "first" for name in theirs.values()]
+
     def unready(self, s):
         """Why arm, grant and activate may not start: what was not read, what is wrong, and what is not at rest."""
-        out = s["unread"] + self.wrong(s) + list(filter(None, [self.helpers_lock()]))
+        out = s["unread"] + self.wrong(s) + list(filter(None, [self.helpers_lock()])) + self.edited() + self.foreign()
         if out:
             return out
         for key, want in (("operator", s["operator"]["spec"].get("replicas")), ("target", self.r["count"]),
@@ -647,8 +693,9 @@ class Active:
         wrote it)."""
         (state, word), beat = holder(s["trigger"]), W.renew_stamp(s["heartbeat"])
         return ([] if state == "armed" else [f"the watchdog is not armed ({state} {word})"]) + \
-            ([] if beat and self.now() - beat.timestamp() <= self.r["decision_interval_seconds"]
-             else ["nobody renews the heartbeat: `watch` does not run, or its proof takes longer than an interval"])
+            ([] if beat and abs(self.now() - beat.timestamp()) <= self.r["decision_interval_seconds"] else [
+                "nobody renews the heartbeat: `watch` does not run, or its proof takes longer than an interval, or this host's "
+                "clock was set back"])
 
     def armed_now(self, s):
         """The last read before a write that needs the guard: the Lease, armed by the process of the look `s`, renewed
@@ -668,7 +715,7 @@ class Active:
         """Right before a write that gives the right, because the proof took a while. Once more: whether the watchdog could
         delete the permission that is there, first, because a webhook may take its time with that; all that wrong() judges;
         the watchdog's pod and its rights; and its Lease as the very last. Not once more: the heartbeat (without one the
-        watchdog ends the period by itself) and whether the target's pods serve."""
+        watchdog ends the period by itself), whether the pods serve, and whether the operator has confirmed Recommend."""
         def found():
             held, again = self.cannot_take(s.get("binding")), self.look()
             if again["unread"]:
@@ -756,7 +803,8 @@ class Active:
                 say(t, f"{s[t]['spec'].get('replicas')} replicas, {ready} ready, {mode}")
         proofs = sorted(glob.glob(os.path.join(self.r["evidence_dir"], "active-proof-*.json")))
         say("last proof", os.path.basename(proofs[-1])[13:-5] if proofs else "none")
-        for what, texts in (("NOT READ", s["unread"]), ("WRONG", self.wrong(s)), ("TOO LATE", self.too_late(s))):
+        for what, texts in (("NOT READ", s["unread"]), ("WRONG", self.wrong(s)), ("TOO LATE", self.too_late(s)),
+                            ("AS WELL", [] if s["unread"] else self.problems(self.foreign))):
             for text in texts:
                 say(what, text)
         command = self.next(s)
@@ -819,21 +867,20 @@ class Active:
             # The pod of a period that has just ended needs some seconds. That of a dead node stays, and counts as a second one.
             if s["trigger"] is None and not self.until(SIGN_S, lambda: not self.watchdogs()[0]):
                 old = ", ".join(f"{p['metadata']['name']} on {p['spec'].get('nodeName')}" for p in self.watchdogs()[0])
-                raise C.StagingError(f"the last watchdog's pod is still there ({old}). It goes when its node answers again; if "
-                                     "that node is gone for good, only `kubectl delete pod --force` takes it away")
-            self.refuse([f"Lease/{m['name']} is another activation's, whose watchdog would delete this permission: `back` "
-                         "with its record first" for m in (o["metadata"] for o in C.list_items(self.api, "leases", self.ctl))
-                         if (m.get("labels") or {}).get(T.ROLE_LABEL) == T.WATCHDOG and m["name"] not in self.n.values()])
+                raise C.StagingError(f"the last watchdog's pod is still there ({old}): `back` first. If `status` finds nothing "
+                                     "left, it goes when its node answers again; if that node is gone for good, only `kubectl "
+                                     "delete pod --force` takes it away")
             self.prove()
             s = {"trigger": self.copied(lambda: self.ensure(self.guard()[0]))}
             mine, near = uid_of(s["trigger"]) == self.created, self.too_near(s)
-            if self.deadline(s) > self.now() + LONGEST_S + SIGN_S or mine and near:
-                if mine:                                      # its time stays wrong, and later nothing would show that
-                    with contextlib.suppress(C.ApiError):
-                        self.write("delete", "Lease", self.n["trigger"], self.ctl, self.created)
-                raise C.StagingError("the API server's clock is not this host's: by the Lease the watchdog would run until "
-                                     f"{C.utc_now(lambda: self.deadline(s))}. Look at both clocks first")
-            self.refuse(near)
+            # Asked again now that this Lease is there: of two hosts that arm in the same minute, one sees the other's.
+            why = self.foreign() or ["the API server's clock is not this host's: by the Lease the watchdog would run until "
+                                     f"{C.utc_now(lambda: self.deadline(s))}. Look at both clocks first"] * (
+                self.deadline(s) > self.now() + LONGEST_S + SIGN_S or mine and bool(near))
+            if why and mine:                                  # its time stays wrong, and later nothing would show that
+                with contextlib.suppress(C.ApiError):
+                    self.write("delete", "Lease", self.n["trigger"], self.ctl, self.created)
+            self.refuse(why or near)
             for o in self.reviewed(s)[1:]:
                 self.ensure(o)
             self.note(f"waiting for the watchdog's pod, {ARM_S // 60} minutes at most")
@@ -890,8 +937,10 @@ class Active:
         (pods, status), template = self.watchdogs(), self.reviewed(s)[-1]["spec"]["template"]
         out = [w for p in pods for w in K.pod_problems("the watchdog's pod", template, p)]
         if len(pods) != 1 or len(status) != 1 or status[0].get("ready") is not True or status[0].get("restartCount") != 0 \
+                or pods[0]["metadata"].get("deletionTimestamp") \
                 or pods[0]["spec"].get("nodeName") in (None, *self.r["reserved_nodes"]):
-            out.append("not exactly one watchdog pod, one container, ready, never restarted, off the reserved nodes")
+            out.append("not exactly one watchdog pod, one container, ready, never restarted, not being deleted, off the "
+                       "reserved nodes")
         question = [f"rolebindings.rbac.authorization.k8s.io/{T.PERMISSION}", "-n", self.ns, *self.as_watchdog]
         for verb, may in (("get", "yes"), ("delete", "yes"), ("create", "no"), ("update", "no")):
             rc, said = self.api.kubectl(["auth", "can-i", verb, *question])
@@ -909,12 +958,17 @@ class Active:
         why = binding and self.api.refusal(path, uid_of(binding), self.as_watchdog)
         return [f"the watchdog could not delete the permission: refused ({why})"] if why else []
 
+    def void(self, s):
+        """Why grant and activate do not begin beside this watchdog, and that waiting does not help."""
+        why = self.not_the_watchdog(s) + self.cannot_take(s["binding"])
+        return why + ["beside such a watchdog nothing is given: put that right, then `back` and `arm`"] * bool(why)
+
     def grant(self):
         """The Role, then the RoleBinding, then the proof that they allow exactly this one write. Until something of them is
         there a refusal changes nothing; whatever else happens after the first write ends in `stop`."""
         with self.alone():
             s = self.look()
-            self.refuse(self.unready(s) or self.unguarded(s) or self.too_late(s) or self.not_the_watchdog(s))
+            self.refuse(self.unready(s) or self.unguarded(s) or self.too_late(s) or self.void(s))
             if s["binding"] is None:
                 self.prove()
             there = s["role"] or s["binding"]
@@ -951,7 +1005,7 @@ class Active:
             if not again:
                 self.refuse(self.unready(s) + not_deciding(s["target autoscaler"], t["uid"], interval, self.now())
                             + not_quiet(self.pinned("schedule"), self.now()) + self.too_late(s)
-                            or self.not_the_watchdog(s) + self.cannot_take(s["binding"]))
+                            or self.void(s))
             try:
                 if not again:
                     self.prove(uid_of(s["binding"]))
@@ -971,17 +1025,18 @@ class Active:
             return 2
 
     def watch(self):
-        """Look, then beat, twice in every decision interval, and once an hour the whole proof. What cannot be read is no
-        violation and no heartbeat, for three intervals at most; a proof that cannot be made is none either, for two hours.
-        When the watchdog is not armed any more, whoever ended the period, this finishes the way back to 12 pods as well."""
+        """Look; ask whether the watchdog could take away a permission that is there; then beat: twice in every decision
+        interval. Once an hour, and for every new permission, the proof. What cannot be read or answered is no violation and no
+        heartbeat, for three intervals at most; a proof that cannot be made is none either, for two hours. When the watchdog
+        is not armed any more, whoever ended the period, this finishes the way back to 12 pods too, however long it takes."""
         interval = self.r["decision_interval_seconds"]
         clean = proved = due = sign = self.mono()
-        nonce = stamp = None
+        nonce = stamp = known = own = None                    # own: the UID of this period's trigger Lease
         while True:
             began, s, why = self.mono(), self.look(), []
             unread, uid = s["unread"], uid_of(s.get("binding"))
             if "trigger" in s and "binding" in s:
-                state, word = holder(s["trigger"])
+                (state, word), own = holder(s["trigger"]), own or uid_of(s["trigger"])
                 if nonce is None and uid is None and state in ("absent", "unarmed"):
                     self.note(f"nothing to watch: the watchdog is {state} {word}, and there is no permission")
                     return 1 if state == "unarmed" else 0
@@ -998,13 +1053,18 @@ class Active:
                 ["nothing was proven for two hours"] * (self.mono() - proved > 2 * PROOF_EVERY_S)
             if not why and not unread:
                 try:
-                    self.beat(s["heartbeat"])
+                    why = self.not_the_watchdog(s) + self.cannot_take(s["binding"]) if uid else []
+                    if not why:
+                        self.beat(s["heartbeat"])
                     clean = self.mono()                       # an outage that ends the proof begins after this
-                    if clean >= due:
-                        v, due = self.proof(uid, 2 * interval), self.mono() + AGAIN_S
+                    if not why and (clean >= due or uid not in (None, known)):
+                        # The next beat comes after the proof and one more look, before the watchdog loses its patience.
+                        limit = min(2 * interval, (STALE - 0.5) * interval - (clean - began))
+                        known, v, due = uid, self.proof(uid, limit), self.mono() + AGAIN_S
                         after = uid_of(self.get("RoleBinding", T.PERMISSION, self.ns))
                         if v["verdict"] != "unproven" and after == uid:     # else granted, or gone, while it was asked
-                            why = v["refused"] or self.not_the_watchdog(s) + self.cannot_take(s["binding"])
+                            # Without a permission the watchdog is asked for only now: `arm` may have waited for its pod.
+                            why = v["refused"] or ([] if uid else self.not_the_watchdog(s))
                             proved, due = self.mono(), self.mono() + PROOF_EVERY_S
                 except C.ApiError as e:
                     unread = [str(e)]
@@ -1014,10 +1074,28 @@ class Active:
             if why:
                 self.note("THE PERIOD ENDS:\n  " + "\n  ".join(why))
                 self.stop("watch-" + why[0])
+                self.settle(own)
                 return 3
             if unread:
                 self.note(f"not a clean look: {'; '.join(unread)}")
             self.sleep(LOOK_S if unread else max(0, began + interval / 2 - self.mono()))
+
+    def settle(self, own):
+        """The last of `watch`: the target at rest, for as long as that takes, because nobody reads the last line of a unit. A
+        new period, whose Lease has another UID than this one's (own), is none of its business."""
+        told = None
+        while True:
+            try:
+                lease = self.get("Lease", self.n["trigger"], self.ctl)
+                if lease is None or uid_of(lease) == own:
+                    self.recommend()
+                    self.restore()
+                return
+            except Exception as e:                            # whatever it is: it is tried again
+                if str(e) != told:
+                    told = str(e)
+                    self.note(f"the target is not at rest yet, `watch` goes on: {e}")
+            self.sleep(SIGN_S)
 
     def beat(self, lease):
         """The one write that is not on record: spec.renewTime of the heartbeat Lease as it was just read. It advances
@@ -1043,6 +1121,7 @@ class Active:
         """Delete one of the two objects of the permission. What was there, if it was."""
         live = self.erase(kind, T.PERMISSION, self.ns)
         held = live and live["metadata"].get("finalizers")
+        (self.kept.add if held else self.kept.discard)(kind)
         stays = f", but stays for as long as it has the finalizers {held}" * bool(held)
         return [f"the {kind} was there and is deleted{stays}"] if live else None
 
@@ -1119,8 +1198,10 @@ class Active:
                 break
             self.sleep(LOOK_S)
         if since is None:
+            hand = [f"patch {kind.lower()} {T.PERMISSION} --type=merge -p '{{\"metadata\":{{\"finalizers\":null}}}}'"
+                    for kind in sorted(self.kept)] or [f"delete rolebinding {T.PERMISSION}"]
             text = f"the permission may be there ({'; '.join(row)}). Type `stop` again, or by hand: kubectl --kubeconfig " \
-                   f"{k['path']} --context {k['context']} -n {self.ns} delete rolebinding {T.PERMISSION}"
+                   f"{k['path']} --context {k['context']} -n {self.ns} {', and the same with '.join(hand)}"
         else:
             unclear = [] if v["verdict"] == "pass" else ["the proof has no clear answer (above)"]
             unclear += [] if sure else [f"how long an API server keeps a write that it has let in is {why}"]
@@ -1163,9 +1244,11 @@ class Active:
             dep = self.get("Deployment", t["name"], self.ns)
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(self.r["file"].removesuffix(".armed") + ".armed")
-            self.note(f"BACK: Recommend, no permission and no watchdog in {self.r['kubeconfig']['context']}; " + (
-                f"{t['name']} has {dep['spec'].get('replicas')} replicas" if uid_of(dep) == t["uid"] else
-                f"{t['name']} is gone or was replaced: its count is a person's decision"))
+            self.note(f"BACK: Recommend, no permission, and no watchdog of {self.r['activation']} in "
+                      f"{self.r['kubeconfig']['context']}; " + (
+                          f"{t['name']} has {dep['spec'].get('replicas')} replicas" if uid_of(dep) == t["uid"] else
+                          f"{t['name']} is gone or was replaced: its count is a person's decision"))
+            self.refuse(self.foreign())                       # this record was not that of the period that is open there
         return 0
 
 

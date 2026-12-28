@@ -614,7 +614,8 @@ def kube(tmp_path):
     token = tmp_path / "token"
     token.write_text("tok-1\n")
     ca = ssl.get_default_verify_paths().cafile or ssl.get_default_verify_paths().openssl_cafile
-    api = W.KubeApi(f"http://127.0.0.1:{server.server_address[1]}", token_file=str(token), ca_file=ca, timeout=0.3)
+    api = W.KubeApi(f"http://127.0.0.1:{server.server_address[1]}", token_file=str(token), ca_file=ca, timeout=0.3,
+                    patience=(0.3, 0.3))
     yield api, seen, answers, token
     server.shutdown()
     server.server_close()
@@ -702,7 +703,8 @@ def test_a_trickled_answer_cannot_outlast_the_total_deadline(tmp_path):
     token = tmp_path / "token"
     token.write_text("t")
     ca = ssl.get_default_verify_paths().cafile or ssl.get_default_verify_paths().openssl_cafile
-    api = W.KubeApi(f"http://127.0.0.1:{listener.getsockname()[1]}", token_file=str(token), ca_file=ca, timeout=0.2)
+    api = W.KubeApi(f"http://127.0.0.1:{listener.getsockname()[1]}", token_file=str(token), ca_file=ca, timeout=0.2,
+                    patience=(0.2, 0.2))
     began = time.monotonic()
     with pytest.raises(W.ApiError):
         api.get_binding(NS, BINDING)
@@ -874,7 +876,7 @@ def test_a_wall_clock_stepped_backwards_does_not_extend_the_limit():
 
 def test_only_an_advancing_valid_renew_time_is_a_heartbeat():
     # Finding 5: changing only the resourceVersion kept it monitoring for 600 s with renewTime unchanged.
-    for kind in ("metadata-only", "not-a-timestamp", "missing-field", "naive-timestamp", "backwards", "same"):
+    for kind in ("metadata-only", "not-a-timestamp", "missing-field", "naive-timestamp", "backwards", "same", "back-and-again"):
         api, clock = FakeApi(), Clock()
         w = dog(api, clock)
         w.step()
@@ -886,7 +888,7 @@ def test_only_an_advancing_valid_renew_time_is_a_heartbeat():
         assert w.step() == W.MONITORING                                   # a real heartbeat: the limit counts from here
         good = api.leases[HEARTBEAT]["spec"]["renewTime"]
         outcome = None
-        for _ in range(40):                                               # 200 s of churn, limit 180 s
+        for n in range(40):                                               # 200 s of churn, limit 180 s
             clock.advance(5)
             if kind == "metadata-only":
                 api.beat(touch_only=True)
@@ -897,7 +899,7 @@ def test_only_an_advancing_valid_renew_time_is_a_heartbeat():
                 api.leases[HEARTBEAT]["spec"].pop("renewTime", None)
             elif kind == "naive-timestamp":
                 api.beat(renew_time="2026-11-16T20:00:00.000000")
-            elif kind == "backwards":
+            elif kind == "backwards" or kind == "back-and-again" and n % 2 == 0:
                 api.beat(renew_time=W.micro_time(999_000))
             else:
                 api.beat(renew_time=good)
@@ -1063,7 +1065,7 @@ def test_stalled_lease_requests_do_not_keep_the_binding_from_being_deleted(tmp_p
         server.close()
 
 
-@pytest.mark.parametrize("limits, taken", [({}, True), ({"delete_answer": 0.2}, False)])
+@pytest.mark.parametrize("limits, taken", [({}, True), ({"patience": (0.2, 0.2)}, False)])
 def test_the_deletion_waits_for_the_webhooks_that_the_api_server_asks_first(tmp_path, limits, taken):
     # Before it deletes, the API server waits for the cluster's admission webhooks: here for 0.6 s, three times what any other
     # call may take. When the client has hung up by then, nothing is deleted, and with one limit for all calls the binding
@@ -1098,20 +1100,43 @@ def test_the_deletion_waits_for_the_webhooks_that_the_api_server_asks_first(tmp_
         server.close()
 
 
-def test_only_the_answer_to_a_deletion_may_take_longer_and_that_has_an_end_too(tmp_path):
+def test_a_slow_api_server_still_loses_the_permission(tmp_path):
+    # Every answer takes 0.4 s, twice what the Leases are given. The operator, whose client is patient, went on writing, and the
+    # watchdog never came to its deletion, because the read of the binding before it was cut off every time.
+    import time
+    there = [True]
+
+    def behave(_server, conn, method, path):
+        time.sleep(0.4)
+        there[0] = there[0] and method != "DELETE"
+        found = "/leases/" not in path and there[0]
+        reply(conn, *((b"200 OK", {"metadata": {"name": BINDING, "uid": "b-1"}}) if found else (b"404 Not Found", {})))
+    server = RawServer(behave)
+    try:
+        w = W.Watchdog(real_api(server, tmp_path, patience=(0.2, 5.0)), activation="act1", deadline=time.time() + 600,
+                       binding_ns=NS, binding=BINDING, lease_ns=CTL, trigger_lease=TRIGGER, trigger_uid=UID,
+                       heartbeat_lease=HEARTBEAT, nonce="n1", log=lambda _r: None)
+        assert w.step() == W.REVOCATION and w.reason == "trigger-state-unreadable" and w.last_binding == "deleted"
+        w.step()
+        assert not there[0] and w.last_binding == "absent" and w.deletions == 1
+    finally:
+        server.close()
+
+
+def test_only_the_deletion_and_the_read_before_it_may_take_longer_and_that_has_an_end_too(tmp_path):
     import time
     server = RawServer(lambda s, conn, _m, _p: s.stall(conn))
     try:
-        api, took = real_api(server, tmp_path, delete_answer=0.6), []
-        for call, limit in ((lambda: api.get_binding(NS, BINDING), 0.2), (lambda: api.delete_binding(NS, BINDING, "b-1"), 0.6),
-                            (lambda: api.update_lease(CTL, TRIGGER, {}), 0.2)):
+        api, took = real_api(server, tmp_path, patience=(0.2, 0.6)), []
+        for call, limit in ((lambda: api.get_binding(NS, BINDING), 0.6), (lambda: api.delete_binding(NS, BINDING, "b-1"), 0.6),
+                            (lambda: api.update_lease(CTL, TRIGGER, {}), 0.2), (lambda: api.get_lease(CTL, TRIGGER), 0.2)):
             began = time.monotonic()
             with pytest.raises(W.ApiError):
                 call()
             took.append(time.monotonic() - began)
             assert limit <= took[-1] < limit + 0.3, took
         # An API server ends a request after 60 s by itself: until then a deletion may still go through.
-        assert real_api(server, tmp_path).delete_answer == W.DELETE_ANSWER_SECONDS > 60 > W.CALL_TIMEOUT_SECONDS
+        assert real_api(server, tmp_path).patience == W.PATIENCE_SECONDS == (10.0, 40.0)    # the API server gives up after 34 s
     finally:
         server.close()
 
@@ -1190,8 +1215,9 @@ def test_the_client_refuses_an_address_or_timeout_it_cannot_bound(tmp_path):
     for bad in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             W.KubeApi("http://127.0.0.1:1", token_file=str(token), ca_file=None, timeout=bad)
-        with pytest.raises(ValueError):
-            W.KubeApi("http://127.0.0.1:1", token_file=str(token), ca_file=None, delete_answer=bad)
+        for patience in ((bad, 1.0), (1.0, bad)):
+            with pytest.raises(ValueError):
+                W.KubeApi("http://127.0.0.1:1", token_file=str(token), ca_file=None, patience=patience)
 
 
 # --- third code review: no name resolution, real chunk framing, TLS --------------------------------------------------
@@ -1379,7 +1405,7 @@ def test_tls_a_stalled_handshake_ends_at_the_total_deadline(certs, tmp_path):
     threading.Thread(target=accept, daemon=True).start()
     try:
         api = W.KubeApi(f"https://127.0.0.1:{listener.getsockname()[1]}", token_file=str(token),
-                        ca_file=str(certs / "ca.crt"), timeout=0.2)
+                        ca_file=str(certs / "ca.crt"), timeout=0.2, patience=(0.2, 9.0))
         for _ in range(5):
             began = time.monotonic()
             with pytest.raises(W.ApiError):

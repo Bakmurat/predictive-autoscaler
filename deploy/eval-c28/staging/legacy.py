@@ -1131,7 +1131,7 @@ def _outcomes(receipts: List[Dict]) -> (Dict[str, Dict], List[str]):
 
 def recover(api, rec: Mapping, lock_sha: str, clock=None) -> Dict:
     """The recovery procedure for an ambiguous outcome. With the exact lock file's sha256 it takes the recovery guard
-    (one recoverer; the lock's executor proven terminated: same host and boot, PID gone or reused), observes every
+    (one recoverer; the lock's executor proven terminated: its PID gone or reused, or the host restarted), observes every
     unresolved intent of quiesce, park and restore against the live object and records decided outcomes as
     reconciled-<n>. The stale lock is released only when every intent is decided; an unresolved one keeps it (fail
     closed)."""

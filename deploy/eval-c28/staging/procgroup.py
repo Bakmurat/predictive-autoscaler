@@ -33,8 +33,8 @@ What it guarantees, each covered by a test with harmless local commands:
   waited is gone (it was killed meanwhile), nobody has read the line, and `started` is False again.
 
 `group_state(identity)` answers later, from the recorded identity alone, whether that group can still hold a live
-process: "empty", "alive" or "unknown" (another host or boot, an unreadable /proc). Recovery uses it: the shared
-recovery guard proves only the PARENT gone.
+process: "empty" (after a restart of this host as well), "alive" or "unknown" (another host, an unreadable /proc). Recovery
+uses it: the shared recovery guard proves only the PARENT gone.
 """
 from __future__ import annotations
 

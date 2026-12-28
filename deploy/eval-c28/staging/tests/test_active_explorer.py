@@ -171,6 +171,32 @@ def policy_comes(w, r):
     w.at(r.choice((30, 400, 4000)), lambda: setattr(w, "policy", ""))
 
 
+def webhook_down(w, r):
+    """One that every deletion and every patch has to pass (failurePolicy Fail): nobody can take the permission away."""
+    w.hook_down_until = w.t + r.choice((30, 170, 400, 4000))
+
+
+def operator_finds(w, r):
+    """Another autoscaler beside the operator, or no telemetry: it does not scale then, and says so."""
+    what, was = r.choice((("telemetry", "True"), ("conflict", "False")))
+    setattr(w, what, "False" if was == "True" else "True")
+    w.at(r.choice((20, 100, 1000)), lambda: setattr(w, what, was))
+
+
+def another_activation(w, r):
+    """Somebody arms with the record of another one, from another host."""
+    w.put(dict(T.leases("c28-demo-1", CTL, "act0")[1]))
+    w.at(r.choice((60, 600)), lambda: w.objects.pop(OTHER, None))
+
+
+def pod_goes(w, _r):
+    """Its deletion has begun, and it still runs."""
+    pod = w.obj("Pod", f"{T.PREFIX}-watchdog-act1-0", CTL)
+    if pod:
+        pod["metadata"]["deletionTimestamp"] = "2027-01-01T00:00:00Z"
+        w.at(30, lambda: w.kill_pod(f"{T.PREFIX}-watchdog-act1"))
+
+
 def pod_changed(w, r):
     """The watchdog's pod was made from another template than the reviewed one."""
     pod = w.obj("Pod", f"{T.PREFIX}-watchdog-act1-0", CTL)
@@ -243,7 +269,8 @@ EVENTS = (api_away, kill, reboot, pod_dies, no_node, binding_deleted, binding_by
           harmless_right, clock_set, target_replaced, object_deleted, settings_changed, guard_object_deleted,
           guard_object_changed, role_named_as_well, pod_stands_still, server_replaced, facts_changed, lease_scribbled,
           scaled_by_hand, pods_not_ready, lock_taken, operator_down, program_exchanged, pod_changed, held_by_somebody,
-          policy_comes)
+          policy_comes, webhook_down, operator_finds, another_activation, pod_goes)
+OTHER = "Lease", CTL, f"{T.PREFIX}-trigger-act0"
 
 
 # --- one run --------------------------------------------------------------------------------------------------------
@@ -263,7 +290,7 @@ def explore(path, doc, seed):
     if r.random() < 0.25:                                       # in the seconds in which `grant` and `activate` prove and write
         w.at(r.uniform(25, 50), lambda: happens(r.choice((
             role_named_as_well, guard_object_changed, guard_object_deleted, pod_changed, held_by_somebody, policy_comes,
-            settings_changed, binding_deleted))))
+            settings_changed, binding_deleted, webhook_down, operator_finds, another_activation, pod_goes))))
     if r.random() < 0.15:                                       # and while `stop` waits for what was let in
         for _ in range(3):
             w.at(r.uniform(0, 2500), lambda: happens(r.choice((server_replaced, facts_changed))))
@@ -313,7 +340,8 @@ def explore(path, doc, seed):
         over.append(True)
         w.fault, w.pod_faults, w.away_until, w.no_pods, w.ready_limit = \
             lambda *_a: None, 0, min(w.away_until, w.t + 400), False, None
-        w.policy = ""
+        w.policy, w.hook_down_until, w.telemetry, w.conflict = "", 0.0, "True", "False"
+        w.objects.pop(OTHER, None)
         for key in list(w.objects):
             w.let_go(*key)
         free(w)
