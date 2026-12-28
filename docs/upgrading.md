@@ -89,10 +89,11 @@ release is upgraded once. Nothing that is not listed here has to be done.
 |---|---|---|
 | 4 to 10 | **before** the CRD | [Decide which engine every autoscaler uses](#the-statistical-engine-is-the-default-crd-revision-11). An autoscaler that does not say it changes to the statistical engine the moment the CRD is there. |
 | 3 or older | before the CRD, and right after it | [The same](#the-statistical-engine-is-the-default-crd-revision-11). Your CRD does not know the field yet: make the list before, and write the engine after. The old operator does not know the field either, and goes on as before. |
-| 10 or older | in `my-values.yaml` | [The image of the new forecasting service, no `training.targets`, and `operator.useCentralForecast: true`](#the-statistical-engine-is-the-default-crd-revision-11). |
+| 10 or older | in `my-values.yaml` | [The image of the new forecasting service, and no `training.targets`](#the-statistical-engine-is-the-default-crd-revision-11). |
 | 5 or older | in `my-values.yaml` | No user name and password in `prometheus.url`: [name a Secret](#access-to-the-metrics-store-no-new-crd-revision). |
 | 2 or older | between the CRD and the release | [Give a capacity](#capacityperreplica-replaces-the-hidden-defaults-crd-revision-3) to every autoscaler that has none. The new operator does not scale without one. |
-| 10 or older | after the upgrade | [Allow the forecast](#allow-the-forecast) in every autoscaler that shall have one. **Until then no forecast adds a pod.** |
+| 10, and an autoscaler sets `behavior.centralForecast` | in `my-values.yaml` | [Its forecast may act from the upgrade on](#forecasts-may-act-without-a-switch-in-the-chart-the-crd-stays-the-same), also through an HPA or KEDA that reads its number. `operator: {useCentralForecast: false}` keeps it out. |
+| 10 or older | after the upgrade | [Allow the forecast](#allow-the-forecast) in every autoscaler that shall have one and does not set `behavior.centralForecast` yet. **Until then no forecast adds a pod for it.** |
 | 2 or older | after the upgrade | [`targetRPS` becomes `capacityPerReplica`](#capacityperreplica-replaces-the-hidden-defaults-crd-revision-3), when it suits you. |
 | no such CRD, but `predictiveautoscalers.autoscaler.example.com` | instead of all this | [The hand-over from the legacy API group](#from-the-legacy-api-group-autoscalerexamplecom-to-autoscalingdevkubancom). |
 
@@ -140,6 +141,20 @@ drops every field that it does not know from the autoscalers that are stored, an
    cannot go on with the journal of a newer one. It still answers until the first forecast it made itself has its outcome, about twelve
    minutes. After that it answers HTTP 500 and decisions are reactive. Move `/state/journal.sqlite*` away on its volume and restart
    it. It then starts without evidence.
+
+## Forecasts may act without a switch in the chart (the CRD stays the same)
+
+`operator.useCentralForecast` is `true` unless your values say otherwise; it was `false`. It concerns only autoscalers that set
+`behavior.centralForecast`, and only days on which their evidence says that the forecast pays. From the first decision after the
+upgrade on, such an autoscaler can ask for more pods:
+
+- In `mode: Active` it adds them.
+- In `mode: Recommend` its recommendation and its published number rise. **An HPA or KEDA that
+  [reads this number](predictive-scaling.md#keep-it-and-give-it-the-forecast) then adds the pods**, although the operator writes
+  nothing.
+
+To go on without, write `operator: {useCentralForecast: false}` in your values before the upgrade. (`--reuse-values` keeps the
+former default.)
 
 ## What the operator says and measures (the CRD stays the same)
 
@@ -219,7 +234,7 @@ An autoscaler can now name its target in `spec.scaleTargetRef`, as an HPA does: 
 
 ## The pods of a forecast leave with it (the CRD stays the same)
 
-This is about `operator.useCentralForecast: true`. While the evidence keeps the forecast out, the scale-down headroom keeps, as a
+This is about autoscalers with `behavior.centralForecast`. While the evidence keeps the forecast out, the scale-down headroom keeps, as a
 rule, no pod that only a forecast has added ([the exceptions](configuration.md#decision-rule)). Until now it kept one for as long
 as the demand did not fall, also for days on which the forecast was out. The report in the status,
 `status.centralForecast.history`, shows from the next replay on what the operator does with both this rule and the limit of a day.
@@ -227,7 +242,7 @@ There is nothing to set, and the evidence stays.
 
 ## A forecast that costs too much today is out today (the CRD stays the same)
 
-This is about `operator.useCentralForecast: true`. While a forecast has cost more than it saved since midnight UTC, by more than
+This is about autoscalers with `behavior.centralForecast`. While a forecast has cost more than it saved since midnight UTC, by more than
 5 % of yesterday's replica-time, no decision uses it: `NoNetBenefit`, with the numbers in the message. It is in use again when it
 has saved enough, and otherwise from the next day on that its evidence allows. Until now nothing ended a bad day before midnight.
 There is nothing to set, and the evidence stays.
@@ -293,7 +308,6 @@ that. An operator older than revision 4 does not know the field: it goes on with
 3. **To take the new one**, in `my-values.yaml`:
    - Name its image (`images.statisticalForecaster`), and remove `training.targets`. What you set for the older service's volume and
      resources does not count for this one.
-   - **Set `operator.useCentralForecast: true`**, so that decisions may use a forecast. Without it you would upgrade the release twice.
    - Without a default storage class in your cluster, set `forecaster.statistical.persistence.storageClass`. For more than eight
      autoscalers, raise `forecaster.statistical.maxAutoscalers` ([what to raise with it](helm.md#how-many-autoscalers)).
    - **Only with `forecaster.persistence.retain: false`:** the upgrade then deletes the volume with every trained model. If you may want
@@ -306,7 +320,8 @@ that. An operator older than revision 4 does not know the field: it goes on with
 
 ### Allow the forecast
 
-After the upgrade, for the old CRD refuses these fields. An autoscaler needs two numbers of yours:
+After the upgrade: a CRD older than revision 10 does not know `centralForecast`, and revision 10 takes it only from an autoscaler that
+names the statistical engine. An autoscaler needs two numbers of yours:
 
 ```sh
 kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type=merge \
@@ -395,8 +410,8 @@ Nothing changes for an autoscaler that does not set `behavior.centralForecast`. 
 - **The API server accepts it only** with `prediction.engine: statistical`, and with `prediction.sampleIntervalSeconds` and
   `prediction.updateIntervalSeconds` of 60 (up to 120 each). From revision 11 on these are the defaults, and only another
   value is refused.
-- **No decision uses it** unless the operator is installed with `operator.useCentralForecast: true`. Without that the
-  evidence is only collected and published.
+- **No decision uses it** while the operator is installed with `operator.useCentralForecast: false`, which was the default at
+  first. The evidence is only collected and published then.
 - **It can act within minutes.** The demand that your metrics store already holds is the evidence. So with
   `spec.mode: Active`, `prediction.families: [seasonalNaive]`, which is the default since revision 11, four complete UTC days
   in the store and an operator that is released for it, a central forecast that paid for itself on these days raises the

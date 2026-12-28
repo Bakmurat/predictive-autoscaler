@@ -59,8 +59,6 @@ networkPolicy:
   prometheus:                                       # the pods behind that Service
     namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
     ports: [9090]                                   # the port of the pods, which can differ from the Service's
-operator:
-  useCentralForecast: true                          # forecasts may act, where an autoscaler asks for it (step 6)
 ```
 
 ```sh

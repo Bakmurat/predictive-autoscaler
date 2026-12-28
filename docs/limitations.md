@@ -40,8 +40,8 @@ production-ready. Known limits, most important first:
      it, and the move from a Deployment. A test client divided the requests as the Ingress of the canary says. Not tried:
      NGINX or any other router itself, Istio's subsets, the `istio` preset and mirrored requests with a Rollout, the alerts
      about one, KEDA on a Rollout, other versions of Argo Rollouts, and a real application.
-6. **The forecast knows a daily pattern only** (it raises a decision only with `behavior.centralForecast`; a preview,
-   off by default). It is yesterday's traffic at the same time: Monday is predicted from Sunday and Saturday from
+6. **The forecast knows a daily pattern only** (a preview; it raises a decision only of an autoscaler that sets
+   `behavior.centralForecast`). It is yesterday's traffic at the same time: Monday is predicted from Sunday and Saturday from
    Friday. With quiet weekends it adds nothing on Monday, and on Saturday it can add pods nobody needs. Holidays, trends
    and single events are not known. The reactive rule applies on all these days. `prediction.predictiveExtra` limits the
    pods a wrong forecast asks for. While it has cost 5 % of a day's pod time more than it saved since midnight UTC it is out,

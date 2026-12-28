@@ -115,8 +115,6 @@ prometheus:
 networkPolicy:
   prometheus:                                               # where it runs (or networkPolicy.enabled: false)
     namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
-operator:
-  useCentralForecast: true                                  # forecasts may act, where an autoscaler asks for it
 ```
 
 ```sh
@@ -223,8 +221,8 @@ The fields that matter:
 - **`behavior.centralForecast.shortageCost`** (preview): lets the forecast raise the decision on days it recently paid
   for itself ([configuration.md](configuration.md#central-forecast-preview)): how many minutes of one idle pod you would
   pay to avoid one minute with a pod too few. Without the block the forecast is only published. Not used for decisions with
-  other `prediction.families` than `[seasonalNaive]`, with `prediction.historyDays` below 9, or unless the operator was
-  installed with `operator.useCentralForecast: true`.
+  other `prediction.families` than `[seasonalNaive]`, with `prediction.historyDays` below 9, or when the operator was
+  installed with `operator.useCentralForecast: false`.
 
 What the example leaves out has a default that fits: one decision a minute, a forecast from the day before, and the
 engine that the chart installs ([the list](predictive-scaling.md#4-install-and-create-the-autoscaler)). The CRD accepts
@@ -392,8 +390,8 @@ and then asks only for what is new. The forecast for the next minutes is the req
    `LeadInsufficient`.
 
 **What it needs to raise a decision.** Your permission, and evidence. You allow it in the autoscaler
-(`behavior.centralForecast.shortageCost`) and in the chart (`operator.useCentralForecast: true`). The operator collects
-the evidence: it compares every day with the forecast and without. It needs three measured days out of the last seven,
+(`behavior.centralForecast.shortageCost`); with `operator.useCentralForecast: false` in the chart none may act. The operator
+collects the evidence: it compares every day with the forecast and without. It needs three measured days out of the last seven,
 and on these together the forecast must have saved more than it cost, at your price. With the day before them that makes
 about four days of history. Days that your metrics store already holds count. On every other day, and in every
 minute without a forecast, the reactive rule decides. A forecast adds at most the pods that

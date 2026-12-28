@@ -44,7 +44,7 @@ results.
 | `behavior.startup.fallbackDelaySeconds` | int 1–3600 | no | **none** | yes (engine `statistical`) | Scale-out-to-Ready budget used until enough starts are measured (20 completed starts of the current pod template in 7 days). Without it, and without measurements, no predictive lead is chosen and decisions stay reactive (`LeadInsufficient`). |
 | `behavior.startup.minimumDelaySeconds` | int 0–3600 | no | 0 | yes | A floor for the budget, kept even when measurements are lower. |
 | `behavior.startup.actuationAllowanceSeconds` | int 0–300 | no | 15 | yes | Time for the forecast request and the `/scale` write. |
-| `behavior.centralForecast.shortageCost` | int 1–100000 | yes, when `centralForecast` is set | none | evidence only, unless the operator releases it | Preview. Uses the forecast's central value instead of its upper bound, on days it paid for itself ([below](#central-forecast-preview)). Replica-minutes of idle capacity that one replica-minute of shortage is worth. The defaults of `prediction` fit it. The API server refuses it with `prediction.engine: legacyLstm`, and with a `sampleIntervalSeconds` or `updateIntervalSeconds` above 120. It is used only with `prediction.families: [seasonalNaive]` and `prediction.historyDays` of 9 or more, which are the defaults too. |
+| `behavior.centralForecast.shortageCost` | int 1–100000 | yes, when `centralForecast` is set | none | yes, on days when it pays | Preview. Uses the forecast's central value instead of its upper bound, on days it paid for itself ([below](#central-forecast-preview)). Replica-minutes of idle capacity that one replica-minute of shortage is worth. The defaults of `prediction` fit it. The API server refuses it with `prediction.engine: legacyLstm`, and with a `sampleIntervalSeconds` or `updateIntervalSeconds` above 120. It is used only with `prediction.families: [seasonalNaive]` and `prediction.historyDays` of 9 or more, which are the defaults too. |
 | `behavior.scaleDown.headroomPercent` | int 0–99 | no | 10 | yes | Spare request capacity a scale-down must leave in the resulting fleet at the measured rate (see the decision rule). `0` disables it. |
 | `behavior.scaleDown.demandMemorySeconds` | int 0–3600 | no | 600 | yes | A scale-down respects the highest rate measured in the last this many seconds instead of the current one. Keeps capacity through short dips of bursty traffic; pods stay that much longer after every peak. `0` switches it off. |
 | `resources.*` | — | no | 100 m / 128 MB / 10,000 rpm | **no** | Accepted, ignored. |
@@ -737,9 +737,9 @@ coverage trust does not apply to the central value. It has evidence of its own:
   the measured time judges all days anew, usually on the next morning. With fewer than 20 starts in seven days, or between
   two releases, the fallback always counts. Without a fallback there is no lead until then, and nothing is replayed. A
   restart of the operator changes none of this: it goes on from `status.prediction.startup.starts`.
-- **No decision uses it by default**: the operator needs `CENTRAL_FORECAST_USE=enabled` (chart:
-  `operator.useCentralForecast: true`). Without it the evidence is only collected, every message says so, and the reason is
-  `NotReleased` once the evidence is positive.
+- **The operator has a switch for all of them**: `CENTRAL_FORECAST_USE=enabled`, which the chart sets unless
+  `operator.useCentralForecast` is `false`. Without it no decision uses a forecast: the evidence is only collected, every
+  message says so, and the reason is `NotReleased` once the evidence is positive.
 
 This limits what a bad forecast can cost; it does not prove a forecast right, and shortage is a capacity proxy, not
 latency. `shortageCost` is a business decision: 120 says that being one replica short for a minute is as bad as keeping

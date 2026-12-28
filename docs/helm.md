@@ -48,7 +48,7 @@ in Recommend mode: they publish recommendations and change nothing until `spec.m
 | `networkPolicy.dns` | `kube-dns` in `kube-system` | Your cluster's DNS pods have another label or namespace. |
 | `networkPolicy.kubeAPI` | any address, on ports 443 and 6443 | Your API server listens on another port, or you want to allow its addresses only ([network policies](#network-policies)). |
 | `forecaster.tls.source` | `selfSigned` | You use Argo CD ([certificates](#authentication-between-the-operator-and-the-forecasting-service)). |
-| `operator.useCentralForecast` | `false` | Forecasts may act, where an autoscaler asks for it. |
+| `operator.useCentralForecast` | `true` | No forecast may act yet, whatever the autoscalers ask for: `false` collects the evidence only. |
 | `forecaster.statistical.maxAutoscalers` | `8` | You have more autoscalers ([what to raise with it](#how-many-autoscalers)). |
 | `operator.workers` | `8` | Your metrics store takes long to answer ([how many autoscalers](#how-many-autoscalers)). |
 
@@ -412,8 +412,8 @@ without TensorFlow, Keras, CUDA, pandas or scikit-learn, and started as `python 
   (`ALLOW_BENCHMARK_EXPERIMENTS`, `SEASONAL_EXPERIMENT`, ...) stop it from starting.
 - **How decisions use it (a preview):** the operator asks it for a forecast for every autoscaler, except those that name
   the older engine.
-  - The forecast's **central value** may raise a decision when the autoscaler sets `spec.behavior.centralForecast` and the
-    release `operator.useCentralForecast: true`, on days when it recently paid for itself. The walkthrough:
+  - The forecast's **central value** may raise a decision when the autoscaler sets `spec.behavior.centralForecast`, on days
+    when it recently paid for itself (`operator.useCentralForecast: false` keeps all of them out). The walkthrough:
     [predictive-scaling.md](predictive-scaling.md).
   - Its calibrated **upper bound** may not: the service issues it, calibrates it on matured windows and reports its quality
     (the `predictive_autoscaler_forecast_*` metrics), but every answer has `predictive_eligible: false` until the release

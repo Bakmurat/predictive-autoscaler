@@ -9,7 +9,7 @@ prometheus:
 operator:
   replicas: 1
   watchNamespaces: [shop, payments]
-  useCentralForecast: true
+  useCentralForecast: false
   forecastLedger: {enabled: true, persistence: {existingClaim: pa-ledger}}
   podAnnotations: {example.com/team: platform}
   nodeSelector: {kubernetes.io/os: linux}
