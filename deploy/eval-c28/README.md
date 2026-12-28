@@ -192,8 +192,7 @@ It is not real business demand, not a comparison result, and it earns no confirm
 study. It is a stage of these tools (`harness/c28/demo.py`, `demo_reduce.py`, `load/c28-demo.js`,
 `staging/prepare.py` with `prepare.stage: "demonstration"`), with no experiment-only field and no dummy value.
 
-**Not in this stage:** the Active period of one autoscaler (a tool of its own, whose text is its operator's page:
-[staging/active.py](staging/active.py); this version of it does nothing, because its review is not finished), the
+**Not in this stage:** the Active period of one autoscaler ([below](#the-active-period-of-one-autoscaler)), the
 demonstration qualification and its mount, the chart's `operator.rbac.scaleTargets`, the dashboard, and the admission
 exercise's executor. Every PredictiveAutoscaler is rendered in Recommend and the release overlay withholds the scale write.
 
@@ -715,12 +714,17 @@ declared change set, planned with the operator in Recommend and no replica-write
 | `forecaster` (default) | the forecaster's image and one added environment entry, `WATCH_NAMESPACES=<the demonstration namespace>` |
 | `operator` | the operator's image; with `"forecaster_image": true` also the forecaster's (a new version of the product is both); with `"central_forecast": true` also the one added entry `CENTRAL_FORECAST_USE=enabled`; with `write_allowlist` (namespace, name, UID of ONE Deployment) also its `SCALE_WRITE_ALLOWLIST` entry, which permits nothing by itself |
 | `operator-config` | on the same image, that one entry `CENTRAL_FORECAST_USE=enabled`: added (`"central_forecast": true`) or taken out (`false`) |
+| `version` | a new version of the chart as a whole: both images, and whatever else differs, word for word as `declared` in the record says it: `{object, path, installed, new}`, each place once. What differs and is not declared is refused, and so is what is declared and does not differ. Refused whatever is declared: an added object, a Secret that differs or goes, a hook, and a difference in something that the sanitizer does not show (a credential, the contents of a ConfigMap) |
 
-No rendering may let the operator write replicas: that permission is two objects of their own, which
-[staging/active.py](staging/active.py) alone creates. While they or their watchdog exist, this helper plans nothing that
-Helm may run.
+No rendering may let the operator write replicas: that permission is two objects of their own, which exist only during
+[an Active period](#the-active-period-of-one-autoscaler). While they are there, this helper plans nothing that Helm may run.
 
-For `operator` the live CRD must already BE the new chart's own CRD: the same revision label, the same whole spec (an old
+For `version` a first plan with `"declared": []` prints under `difference.found` what there is to review. A person reads it and
+copies it into the record. What one rendering does not have lacks its word, `installed` or `new`. When a list of named things
+(environment entries, containers, volumes) gets another order, a new member or loses one, all its names in both orders are a place
+of their own, `[order]`: an environment entry can refer to one that stands before it.
+
+For `operator` and `version` the live CRD must already BE the new chart's own CRD: the same revision label, the same whole spec (an old
 schema under the new label is refused, and so is a newer revision) and Established; the plan binds both digests and the
 apply computes them again. Helm never upgrades a CRD: `kubectl apply --server-side` of that file is a separate reviewed
 step before the plan. The live forecaster must
@@ -772,9 +776,9 @@ commit, values and the sha256 of the rendering.
   Secret of the installed revision by UID and version (metadata only), both chart trees (extracted once under the evidence
   directory and verified file by file against git's listing), the live forecaster against the installed rendering
   (every field, minus enumerated server defaults), the TLS Secret's metadata and the release's pods with their restarts, the
-  other helpers' safety conditions, the permission proof for the operator, the forecaster AND the trainer (the evaluation's
-  release has one; with this commit's chart a statistical release has none, and no plan is made for it), and the argument
-  array, whose options are an exact ordered list. Not for a rollback: the pods, because those of the version that it takes back
+  other helpers' safety conditions, the permission proof for the operator, the forecaster AND the trainer (which a
+  statistical release of this commit's chart no longer has: with `version` it is asked for as long as its ServiceAccount is
+  there), and the argument array, whose options are an exact ordered list. Not for a rollback: the pods, because those of the version that it takes back
   may be crashing, and the Secret, because Helm puts the old certificate and key back, whatever is there now (the plan says so).
   A release that crashes is rolled back first: an upgrade needs pods that stay the same between its plan and its apply.
 - **The call** is journalled with the shared intent protocol (unsafe, the intent, the launch identity, then the
@@ -885,6 +889,39 @@ lab cluster's timing or admission webhooks, or the application after an upgrade.
 locally can be used through an owned local registry for development (`REGISTRY_MIRROR`); a qualifying run uses
 published digests.
 
+## The Active period of one autoscaler
+
+For a limited time one autoscaler of the demonstration may change the replica count of its Deployment. The release never holds
+that permission. It is made of three objects in the demonstration's namespace, all with the name `pa-demo-active`:
+
+| Object | What it is |
+|---|---|
+| Job ([active/job.yaml](active/job.yaml)) | the time limit. It starts no pod (`parallelism: 0`). It has a deadline (`activeDeadlineSeconds`), and `ttlSecondsAfterFinished: 0`: when the deadline has passed, it has failed and is deleted at once |
+| Role and RoleBinding ([active/permission.yaml](active/permission.yaml)) | the permission: `update` on the scale of ONE Deployment, for the operator's ServiceAccount. Both belong to the Job (`ownerReferences`), so the garbage collector deletes them when the Job goes |
+
+So the permission has an end from the moment it exists, and no program has to be there to take it away. Measured on Kubernetes
+1.35: gone within a second after the deadline, and within half a second when somebody deletes the Job, or when it is made for a Job that is no
+longer there.
+
+```sh
+active/grant.sh KUBECONFIG CONTEXT 2027-01-09T00:25:00Z
+```
+
+- **[grant.sh](active/grant.sh) makes the permission last**, and each step only when the one before it has succeeded. The deadline counts
+  from the Job's `status.startTime`: a Job that no controller has seen yet has no end. And a RoleBinding that names the Role
+  `pa-demo-active` already gives its subject the right as soon as the Role is there, so there must be none before. When it ends
+  without being sure, it says so, with the command that takes the permission away.
+- **To end it at once**, from any host: `kubectl -n demo delete rolebinding,job pa-demo-active`. The RoleBinding is the right itself. Without
+  it nothing can be written, also while no controller manager is there to clean up after the Job.
+- **Prove it before the autoscaler becomes Active, and again during the period:** `permissions.exact_grant` accepts this one right and nothing
+  else, `permissions.verdict` its absence. Compare the Job's start and deadline with the end that you have kept: the deadline and the
+  Job's own note can both be patched.
+- **While the deadline passes with a steady demand, nothing shows it:** the operator has nothing to write. Its status says so with the first
+  write that is refused. So end the period yourself, and let the deadline be the net.
+- **Do not delete the Job with `--cascade=orphan`**, or through the API without a propagation policy (for a Job of `batch/v1` that means the
+  same): the permission then stays without an end.
+- `release.py` refuses to change the release while the RoleBinding is there.
+
 ## Before a run: the shared lock directory (`staging/lockdir.py`)
 
 Every helper that changes the cluster takes the one mutation lock in the record's `lock_dir`. A pre-flight looks at
@@ -911,18 +948,13 @@ intents or obligations: those are each helper's own `status`.
 
 Beside these entries there is the host lock, which is no file: the kernel keeps it under the UID of the cluster, and it ends
 with the last process that holds it. `clear` does not speak about it. The helpers of the evaluation scope take it before their
-lock file and keep it until that file is dealt with; `arm`, `grant`, `activate` and `back` of
-[staging/active.py](staging/active.py) hold it too, and so does Helm while it runs. So on one host Helm and an `arm` never run
-beside each other, whatever directories their records name, and also when the helper that started that Helm was killed:
-whoever comes second is refused and has done nothing, and `ss -xap | grep <uid>` shows the PID of the first. Nobody waits for
-it, and `stop` and `watch` never ask for it. A helper that stops a load (`session.py`, `bounded.py`, `calibrate.py`) takes
-only its lock file, because `back` can hold the host lock for half an hour and a load must not run on for that. (For its turn
-to write a receipt every helper waits ten seconds at most.)
+lock file and keep it until that file is dealt with, and so does Helm while it runs. So on one host no helper runs beside that
+Helm, whatever directories their records name, and also when the helper that started it was killed: whoever comes second is
+refused and has done nothing, and `ss -xap | grep <uid>` shows the PID of the first. Nobody waits for it. A helper that stops a
+load (`session.py`, `bounded.py`, `calibrate.py`) takes only its lock file, because another one can hold the host lock for
+minutes and a load must not run on for that. (For its turn to write a receipt every helper waits ten seconds at most.)
 `bounded.py restore`, which brings the target back as well, takes it like the others, and so does `boundary.py`. A crashed
-helper leaves its lock file:
-`arm`, `grant` and `activate` refuse while it is there, and `back` goes past it. The record of `active.py` names the helpers'
-own record by path and sha256, and the folder of the lock file is read there. The legacy scope, whose readers work for hours,
-does not take the host lock.
+helper leaves its lock file. The legacy scope, whose readers work for hours, does not take the host lock.
 
 ## Restore to the common starting count
 

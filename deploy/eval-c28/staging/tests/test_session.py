@@ -428,8 +428,8 @@ def test_watchdog_stops_on_a_manifest_stop(world):
 
 
 @pytest.mark.parametrize("who", ["the watchdog", "a person"])
-def test_the_load_is_stopped_while_a_command_of_active_py_holds_the_host_lock(world, who):
-    """The watchdog ends when its stop is refused, and `active.py back` can take half an hour."""
+def test_the_load_is_stopped_while_another_helper_holds_the_host_lock(world, who):
+    """The watchdog ends when its stop is refused, and another helper can take many minutes."""
     record = session_record(world)
     c, digest, started = start_session(world, record)
     fd = C.host_lock(record.cluster_uid)

@@ -19,8 +19,8 @@ Every helper (inventory, archive, sanitize-render, legacy; reserve, prepare, fre
     scope, lock_sha256) (exclusive, owner proven terminated) and writes reconciled-<n> only for outcomes it can
     decide; anything else stays unresolved and keeps the lock. recovery_guard.release_stale() refuses while ANY
     journal of the owning record (unresolved_intents: every tool that wrote under the lock) has an unresolved intent.
-    host_lock() is the one exclusion of this host for a cluster's evaluation scope, and active.py takes it too. The lock file
-    of that scope comes and goes under it, except when a helper stops a load: that one asks only for the file.
+    host_lock() is the one exclusion of this host for a cluster's evaluation scope. The lock file of that scope comes and
+    goes under it, except when a helper stops a load: that one asks only for the file.
   * SANITIZING: sanitize_object() turns any API object into a reviewable record: no Secret data (Secrets are reduced
     to a stub), no ConfigMap contents (per-key sha256 only), no managedFields, no last-applied configuration, no
     literal credential env values or credential flags, no URL user-info. assert_clean() is the last guard on every
@@ -479,10 +479,9 @@ def lock_path(rec: Mapping, scope: str) -> str:
 
 
 def host_lock(cluster_uid: str) -> Optional[int]:
-    """The one exclusion of this host between the helpers of a cluster's evaluation scope (execlib.alone) and active.py's
-    arm, grant, activate and back, never waited for. It is named after the CLUSTER and after no path: both sides compare the
-    UID with the live cluster before they do anything there, so they exclude each other whatever directories their records
-    name. It is a name that the kernel knows (an abstract UNIX socket that is bound and never used), one for all processes
+    """The one exclusion of this host between the helpers of a cluster's evaluation scope (execlib.alone), never waited for.
+    It is named after the CLUSTER and after no path: every helper compares the UID with the live cluster before it does
+    anything there, so they exclude each other whatever directories their records name. It is a name that the kernel knows (an abstract UNIX socket that is bound and never used), one for all processes
     that share this host's network. Returns the descriptor that holds it, or None while another one does, be it this
     process's own. There is nothing to create and nothing that could be left behind: it is free when the last process with
     this descriptor is gone, and a child has it only when it is handed over. The legacy scope has nothing to do with it."""

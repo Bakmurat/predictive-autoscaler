@@ -19,10 +19,10 @@ with "yes" or exit 1 with "no"; the answering cluster's kube-system UID must be 
 And from the RBAC objects of the WHOLE cluster (ClusterRoles, Roles, ClusterRoleBindings, RoleBindings of every
 namespace; no other kind is read): every binding whose subject is the ServiceAccount, its username or one of its groups
 is resolved to its role, and any rule there that reaches the scale subresource, Deployments or pods with a write verb
-is a finding, name-restricted or not. active.py gives the verdict a POSITIVE list instead (rules: the reviewed rules, those
-the chart renders for the operator): any rule that does more than read and is not one of them, nor one of the self-reviews
-of every user, is a finding. So a right to other scales, to bind, to impersonate, to make a token or to read one is one
-too, which the list of forbidden writes does not know.
+is a finding, name-restricted or not. verdict() takes a POSITIVE list instead (rules: the reviewed rules, those the
+chart renders for the operator), which is how an Active period is judged (exact_grant): any rule that does more than
+read and is not one of them, nor one of the self-reviews of every user, is a finding. So a right to other scales, to
+bind, to impersonate, to make a token or to read one is one too, which the list of forbidden writes does not know.
 
 Verdict: REFUSED (exit 1) on any yes to a write or any such grant; UNPROVEN (exit 3) on an unclear or missing answer,
 an API or impersonation error, a failed control, an RBAC list that could not be read, or no target; PASS (exit 0)

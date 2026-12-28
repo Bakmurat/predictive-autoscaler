@@ -1,0 +1,35 @@
+# The time limit of the permission pa-demo-active. This Job starts no pod (parallelism 0); it is only there to end.
+# The Role and the RoleBinding of permission.yaml belong to it (ownerReferences). When its deadline has passed, or when anybody
+# deletes it, Kubernetes' own controllers delete them. To end the period at once, whoever you are:
+#   kubectl --context prodcluster -n demo delete rolebinding,job pa-demo-active
+# The RoleBinding is the right itself. Without it nothing can be written, also while no controller is there to clean up after the Job.
+# Not the Job alone with another tool: without a propagation policy the API server orphans what belongs to a Job, and the right would stay.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pa-demo-active
+  namespace: demo
+  labels: {app.kubernetes.io/name: pa-demo-active}
+  annotations:
+    until: "@@UNTIL@@"             # what was wanted, for whoever reads this; the end is the Job's start plus its deadline
+    what: "While this Job exists, the predictive autoscaler under evaluation may scale the Deployment c28-demo-pa-n. To take the permission away: kubectl -n demo delete rolebinding,job pa-demo-active"
+spec:
+  parallelism: 0
+  backoffLimit: 0
+  activeDeadlineSeconds: @@SECONDS@@
+  ttlSecondsAfterFinished: 0
+  template:                      # required by the API; a pod of it would fail at once, and that would end the period too
+    metadata:
+      labels: {app.kubernetes.io/name: pa-demo-active}
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext: {runAsNonRoot: true, runAsUser: 65532, seccompProfile: {type: RuntimeDefault}}
+      containers:
+      - name: never-started
+        image: harbor.devkuban.com/autoscaler/operator@sha256:b5e74319a3f42709bf80c7a262b2ea5d35b0034f46c4e3a26339a46c99c68550
+        command: ["/never-started"]
+        securityContext: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 10m, memory: 16Mi}

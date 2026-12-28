@@ -58,10 +58,9 @@ envtest:
 	@assets=$$($(ENVTEST_ASSETS)) && \
 	cd k8s-operator && env -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT KUBECONFIG=/dev/null KUBEBUILDER_ASSETS="$$assets" ENVTEST_REQUIRED=1 go test -race -count=1 -run Envtest -v ./controllers/
 
-# The evaluation tooling against the same API server binaries: its conditional JSON Patch, and the whole Active period
-# (active.py, a quarter of an hour; needs helm). A throwaway kube-apiserver and etcd on 127.0.0.1, started by the tests
-# themselves; kubectl comes from the same directory.
+# The evaluation tooling against the same API server binaries: its conditional JSON Patch. A throwaway kube-apiserver and etcd
+# on 127.0.0.1, started by the tests themselves; kubectl comes from the same directory.
 ENVTEST_PYTHON ?= python3
 envtest-python:
 	@assets=$$($(ENVTEST_ASSETS)) && \
-	cd deploy/eval-c28/staging && env -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT KUBECONFIG=/dev/null C28_ENVTEST_ASSETS="$$assets" C28_ENVTEST_REQUIRED=1 $(ENVTEST_PYTHON) -m pytest -q -p no:cacheprovider tests/test_json_patch_apiserver.py tests/test_active_apiserver.py
+	cd deploy/eval-c28/staging && env -u KUBERNETES_SERVICE_HOST -u KUBERNETES_SERVICE_PORT KUBECONFIG=/dev/null C28_ENVTEST_ASSETS="$$assets" C28_ENVTEST_REQUIRED=1 $(ENVTEST_PYTHON) -m pytest -q -p no:cacheprovider tests/test_json_patch_apiserver.py

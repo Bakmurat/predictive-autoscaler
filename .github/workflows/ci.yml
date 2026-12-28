@@ -35,7 +35,7 @@ jobs:
   envtest:
     name: operator write path (envtest, Kubernetes 1.35 API server)
     runs-on: ubuntu-24.04
-    timeout-minutes: 40                                                # the Active period alone takes 10 to 20: its times are real
+    timeout-minutes: 30
     env:                                    # Helm 3: only there does an upgrade that failed leave something behind
       HELM_VERSION: v3.22.0
       HELM_SHA256: 1e4ab49e429626cf6c6958d914248b78c9730803c2751b87627e171dc800e7bb
@@ -60,7 +60,7 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97   # v7.0.0
         with:
           python-version: "3.12"
-      - name: envtest (evaluation tooling, the conditional JSON Patch and the Active period)
+      - name: envtest (evaluation tooling, the conditional JSON Patch)
         run: python -m pip install pytest && make envtest-python ENVTEST_PYTHON=python
 
   python:

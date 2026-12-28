@@ -204,19 +204,7 @@ def test_subset_diff():
     assert X.subset_diff({"spec": {"replicas": 2}}, {"spec": {"replicas": 5}}, ignore=["/spec/replicas"]) == []
 
 
-def test_a_lease_has_a_namespaced_path_in_the_coordination_group():
-    # The heartbeat and trigger Leases of the Active period (transition_objects.leases) are read and written by kind.
-    base = "/apis/coordination.k8s.io/v1/namespaces/pa-eval-system/leases"
-    assert X.path("Lease", "pa-eval-system") == base
-    assert X.path("Lease", "pa-eval-system", "c28-transition-trigger-reh1") == base + "/c28-transition-trigger-reh1"
-    assert X.group_of("Lease") == "coordination.k8s.io"
-    with pytest.raises(X.StagingError, match="needs a namespace"):
-        X.path("Lease", None, "c28-transition-trigger-reh1")              # a Lease is namespaced
-    assert X.path("RoleBinding", "demo", "pa-demo-active") == (
-        "/apis/rbac.authorization.k8s.io/v1/namespaces/demo/rolebindings/pa-demo-active")
-
-
-# --- the host lock (active.py takes the same one: test_release.py, test_active.py) ---------------------------------------
+# --- the host lock (test_release.py: a helper that runs Helm) ------------------------------------------------------------
 
 def free(record):
     """Whether nobody holds it now."""
@@ -313,7 +301,7 @@ def test_a_second_helper_is_refused_in_the_same_process_too_and_takes_nothing_fr
 
 
 def test_who_stops_a_load_goes_past_the_host_lock_and_not_past_the_lock_file(api, make_record):
-    """`active.py back` can hold the host lock for half an hour, and a watcher whose stop is refused gives up."""
+    """A helper can hold the host lock for minutes, and a watcher whose stop is refused gives up."""
     record = X.load_record(make_record())
     k = record.kube(api)
     with X.mutating(record, k, "prepare"):                   # as release.py while Helm runs
@@ -356,7 +344,7 @@ def test_a_recovery_holds_the_host_lock_and_waits_for_nobody_either(api, make_re
     record, seen = X.load_record(make_record()), []
     k = record.kube(api)
     plan = crashed(record, k, api)
-    fd = C.host_lock(record.cluster_uid)                     # an `active.py back` is at work
+    fd = C.host_lock(record.cluster_uid)                     # another helper is at work
     with pytest.raises(X.StagingError, match="nothing was done"):
         X.recover(record, k, *plan)
     assert [e["event"] for e in X.receipts(record, "prepare")] == ["intent-1"] and X.receipts(record, "recover") == []

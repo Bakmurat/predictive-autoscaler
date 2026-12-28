@@ -23,14 +23,20 @@ An upgrade is ONE declared change set (release_upgrade.change); every other diff
                 this upgrade changes its image or leaves it alone.
     operator-config   on the image the operator already runs: the one entry CENTRAL_FORECAST_USE=enabled, added
                 ("central_forecast": true) or taken out (false), and nothing else
+    version     a new version of the chart as a whole: both images, and whatever else differs between the two renderings, word
+                for word as release_upgrade.declared says it: {object, path, installed, new}, each place once; what one of the
+                two does not have lacks that word. What differs and is not declared is refused, and so is what is declared and
+                does not differ. Refused whatever is declared: an added object; a Secret that differs or goes; and a difference
+                in something that the sanitizer would not show, such as a credential or the contents of a ConfigMap. The plan
+                prints what may be declared, so that a first plan with an empty list shows a person what there is to review.
+                The live CRD as for "operator".
 
 The plan renders the installed chart tree with the installed values and the new chart tree with the new values,
 offline, and refuses any other difference (an added or removed object, a Role, a NetworkPolicy, a ConfigMap, another
 field), and what Helm would do beside it (a hook; an object that comes out differently in an upgrade than in an
-installation). No rendering may hold a role that writes replicas: that permission is active.py's alone. While it exists, or
-its watchdog is there, Helm does not run. From the first check until the outcome is known this helper holds the host lock of
-active.py's arm, grant, activate and back (execlib.alone), and Helm holds it too, for as long as it lives, also when its
-helper was killed: of the two sides only one is ever at work on this host.
+installation). No rendering may hold a role that writes replicas: that permission exists beside the release, for the days of
+an Active period (PERMISSION). While it is there Helm does not run. From the first check until the outcome is known this
+helper holds the host lock (execlib.alone), and Helm holds it too, for as long as it lives, also when its helper was killed.
 
 "Installed" is what the record says (release_upgrade.from), and that is a person's word. Of the cluster only the Deployments
 named above are compared with that rendering. Helm goes by the manifests that it has STORED: an upgrade deletes what is in
@@ -120,19 +126,20 @@ import imageroll
 import permissions
 import prepare
 import procgroup
-import transition_objects
 
 HELPER = "release"
 UPGRADE_OP, ROLLBACK_OP = "helm-upgrade", "helm-rollback"
 OP_LABEL = "c28.devkuban.com/release-op"
 CHART = "charts/predictive-autoscaler"
+PERMISSION = "pa-demo-active"             # the RoleBinding of an Active period: it lets the operator scale one target until it ends
 COMPONENT_LABEL, INSTANCE_LABEL = "app.kubernetes.io/component", "app.kubernetes.io/instance"
 FORECASTER, WATCH_ENV = "forecaster", "WATCH_NAMESPACES"
 OPERATOR, CENTRAL_ENV, CRD_REVISION = "operator", "CENTRAL_FORECAST_USE", "autoscaling.devkuban.com/crd-revision"
 OPERATOR_CONFIG, ALLOWLIST_ENV = "operator-config", "SCALE_WRITE_ALLOWLIST"
+VERSION, ABSENT = "version", object()        # the change set of a new chart; and, in memory, a place that one rendering does not have
 # change set -> (the Deployment it changes, the record's image for it, what else must equal its rendering live)
 CHANGES = {FORECASTER: (FORECASTER, "statistical_image", ()),
-           **{c: (OPERATOR, "operator_image", (FORECASTER,)) for c in (OPERATOR, OPERATOR_CONFIG)}}
+           **{c: (OPERATOR, "operator_image", (FORECASTER,)) for c in (OPERATOR, OPERATOR_CONFIG, VERSION)}}
 IMAGE_NAMES = {FORECASTER: "statistical", OPERATOR: "operator"}
 # What a rollback of each change set restores, for its plan.
 RESTORES = {FORECASTER: "the unfixed forecaster",
@@ -140,6 +147,7 @@ RESTORES = {FORECASTER: "the unfixed forecaster",
                       "revision, and the previous operator's first status write erases status fields it does not know "
                       "(the central forecast's evidence days)",
             OPERATOR_CONFIG: "the operator's previous environment"}
+RESTORES[VERSION] = RESTORES[OPERATOR] + "; and every object that the new version no longer had"
 MARGIN_S, READ_DEADLINE_S, HISTORY_MAX, HISTORY_BYTES, RENDER_BYTES, META_BYTES = 90, 120, 20, 1 << 20, 8 << 20, 1 << 16
 # Flags that must never reach a mutating Helm call of this helper.
 FORBIDDEN = ("--atomic", "--rollback-on-failure", "--cleanup-on-fail", "--force", "--take-ownership", "--install",
@@ -156,7 +164,7 @@ TLS_TYPE = "kubernetes.io/tls"
 # The ONE reviewed use of `lookup`: the forecaster's TLS Secret is kept across upgrades by looking up the existing
 # Secret of the release's own namespace. The exception is this template CONTENT (and the helpers it includes), by
 # sha256: a changed template, or another lookup under the same file name, is not covered and needs a new review. Both
-# charts of an upgrade are read: the installed one (source 0c125cc, later the first with the Active period's tools) and
+# charts of an upgrade are read: the installed one (source 0c125cc, later that of release revision 3) and
 # this commit's.
 REVIEWED_LOOKUP = {"templates/forecaster-tls.yaml": {
     "sha256": ("e106607acb395f1965acec2ead357658b66e0ca024b0b357bc128fc950af0418",),
@@ -204,6 +212,12 @@ class Ctx:
         self.both = self.cfg.get("forecaster_image", False)
         if not isinstance(self.both, bool) or (self.both and self.change != OPERATOR):
             raise X.StagingError("release_upgrade.forecaster_image is true or false, and true only with the operator change")
+        self.declared = self.cfg.get("declared")
+        if (self.change == VERSION) != (self.declared is not None) or not (self.declared is None or isinstance(self.declared, list) and all(
+                isinstance(x, dict) and isinstance(x.get("object"), str) and isinstance(x.get("path"), str) and
+                {"object", "path"} < set(x) <= {"object", "path", "installed", "new"} for x in self.declared)):
+            raise X.StagingError("release_upgrade.declared belongs to the change set version, which must state it: a list of "
+                                 "{object, path, installed, new}")
         self.c28 = X.import_harness()
         self.ns, self.control_ns, self.release = (self.params["namespace"], self.params["control_namespace"],
                                                   self.params["release"])
@@ -273,8 +287,16 @@ class _Capture:
         self.overflow = self.overflow or len(chunk) > room
 
 
+def identities(c: Ctx) -> List[str]:
+    """The identities of the release that exist now. A release with the statistical service of a newer chart has no trainer, so before
+    the change set `version` there are three and after it two. Nobody can act as an account that is not there. The other two are
+    never taken to be absent, and for the other change sets neither is the trainer."""
+    there = c.change != VERSION or c.kube.get("ServiceAccount", f"{c.release}-predictive-autoscaler-trainer", c.control_ns) is not None
+    return [r for r in ROLES if r != "trainer" or there]
+
+
 def _permissions(c: Ctx) -> Dict[str, Dict]:
-    """The permissions helper's proof, in process, for each of the release's three identities."""
+    """The permissions helper's proof, in process, for each of the release's identities."""
     targets = c.c28.demo.target_names(c.params)
 
     def kubectl(args):
@@ -282,7 +304,7 @@ def _permissions(c: Ctx) -> Dict[str, Dict]:
                             "--request-timeout=30s", *args], capture_output=True, text=True, timeout=120)
         return p.returncode, p.stdout or ""
     out = {}
-    for role in ROLES:
+    for role in identities(c):
         sa = f"{c.release}-predictive-autoscaler-{role}"
         out[role] = permissions.verdict(permissions.collect(kubectl, c.control_ns, sa, c.ns, targets, role),
                                         c.control_ns, sa, targets, c.record.cluster_uid)
@@ -529,16 +551,16 @@ def _secret_shape(d: Dict) -> Dict:
 
 def _same(key: str, a: Dict, b: Dict, tls_key: str) -> bool:
     """Whether two renderings of one object are equal, compared in memory on the UNSANITIZED documents (a redacted
-    value equals every other redacted value, so the sanitized ones cannot show equality). The one exception is the
-    forecaster's generated TLS Secret: offline there is no lookup, each rendering makes a new certificate, and only
-    its shape is compared."""
+    value equals every other redacted value, so the sanitized ones cannot show equality), and by digest: for Python
+    True is 1 and 1 is 1.0. The one exception is the forecaster's generated TLS Secret: offline there is no lookup,
+    each rendering makes a new certificate, and only its shape is compared."""
     if a.get("kind") != "Secret" or b.get("kind") != "Secret":
-        return a == b
-    if _secret_shape(a) != _secret_shape(b):
+        return _sha(a) == _sha(b)
+    if _sha(_secret_shape(a)) != _sha(_secret_shape(b)):
         return False
     if key == tls_key and a.get("type") == TLS_TYPE:
         return True
-    return (a.get("data"), a.get("stringData")) == (b.get("data"), b.get("stringData"))
+    return _sha([a.get("data"), a.get("stringData")]) == _sha([b.get("data"), b.get("stringData")])
 
 
 def _unlike(a: Dict, b: Dict, tls_key: str) -> List[str]:
@@ -568,6 +590,86 @@ def _image_problems(what: str, old: Dict, new: Dict, want_to: str) -> List[str]:
     return out
 
 
+def _named(x) -> bool:
+    return isinstance(x, list) and bool(x) and all(isinstance(e, dict) and isinstance(e.get("name"), str) for e in x) and \
+        len({e["name"] for e in x}) == len(x)
+
+
+def _places(a, b, path_: str = ""):
+    """Every place in which two documents differ: [path, a's value, b's value], ABSENT for what one of them does not have.
+    Lists of things with a name (containers, environment entries, volumes, ports) are compared by name, and all their names in
+    their order are a place of their own when they are not the same: an environment entry can refer to one that stands before
+    it, so it matters where a new one goes. Any other list is one value."""
+    if isinstance(a, dict) and isinstance(b, dict):
+        for k in sorted({*a, *b}):
+            yield from _places(a.get(k, ABSENT), b.get(k, ABSENT), f"{path_}/{k}")
+    elif _named(a) and _named(b):
+        x, y = {e["name"]: e for e in a}, {e["name"]: e for e in b}
+        for n in sorted({*x, *y}):
+            yield from _places(x.get(n, ABSENT), y.get(n, ABSENT), f"{path_}[{n}]")
+        if list(x) != list(y):
+            yield [f"{path_}[order]", list(x), list(y)]
+    elif a is ABSENT or b is ABSENT or _sha(a) != _sha(b):  # and not a != b: True is 1 there
+        yield [path_, a, b]
+
+
+def _entry(key: str, path_: str, old, new) -> Dict:
+    """One difference as the plan shows it and the record declares it. What one rendering does not have lacks its word."""
+    return {"object": key, "path": path_, **({} if old is ABSENT else {"installed": old}), **({} if new is ABSENT else {"new": new})}
+
+
+def _differences(key: str, a: Dict, b: Dict) -> Tuple[List[Dict], List[str]]:
+    """What differs between two renderings of one object, and the paths of what may not be shown: the places are looked for in
+    the documents as they are, in memory, and one is shown only when the sanitizer leaves exactly that place as it is."""
+    shown = {_sha(_entry(key, *x)) for x in _places(C.sanitize_object(a), C.sanitize_object(b))}
+    entries = [_entry(key, *x) for x in _places(a, b)]
+    return [x for x in entries if _sha(x) in shown], [x["path"] for x in entries if _sha(x) not in shown]
+
+
+def version_difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
+    """What a new version of the chart changes, and why it is refused: both images go from one digest to the record's; every other
+    place in which the renderings differ, and every object that goes, is in release_upgrade.declared, and nothing more is there.
+    The result is written into the plan: it holds no value that the sanitizer would not show."""
+    a, b, tls_key = _index(frm["raw"]), _index(to["raw"]), _tls_key(frm["raw"])
+    keys = {what: _key(_component(frm["raw"], what)) for what in (OPERATOR, FORECASTER)}
+    diff = {"added": sorted(set(b) - set(a)), "removed": sorted(set(a) - set(b)),
+            "changed": sorted(k for k in set(a) & set(b) if not _same(k, a[k], b[k], tls_key)), **keys,
+            "tls_exception": tls_key if a.get(tls_key, {}).get("type") == TLS_TYPE and tls_key in b else None}
+    problems, found = [f"the new rendering adds {k}" for k in diff["added"]], []
+    for k in diff["removed"]:
+        if a[k].get("kind") == "Secret":
+            problems.append(f"the new rendering removes {k}, and a Secret is never declared")
+        else:
+            found.append(_entry(k, "", "the object", ABSENT))
+    was = {k: copy.deepcopy(a[k]) for k in diff["changed"]}
+    for what, k in keys.items():
+        if k not in b:
+            problems.append(f"the new rendering removes {k}")
+            continue
+        old, new, want_to = _container(a[k], what), _container(b[k], what), c.s["release"][CHANGES[what][1]]
+        problems += _image_problems(what, old, new, want_to)
+        diff[f"{what}_images"] = [old.get("image"), new.get("image")]
+        if k in was:
+            _container(was[k], what)["image"] = want_to
+    for k in diff["changed"]:
+        if a[k].get("kind") == "Secret":
+            problems.append(f"{k} differs between the renderings, and a Secret is never declared")
+        else:
+            entries, hidden = _differences(k, was[k], b[k])
+            found += entries
+            problems += [f"{k} differs between the renderings at {p} in something that is not shown, and that is never declared" for p in hidden]
+    there, declared = [_sha(x) for x in found], [_sha(x) for x in c.declared]
+    problems += [f"not declared: {x['object']} differs between the renderings at {x['path'] or 'the object itself'}"
+                 for x, sha in zip(found, there) if sha not in declared]
+    problems += [f"declared, but not so in the renderings: {x['object']} at {x['path'] or 'the object itself'}"
+                 for x, sha in zip(c.declared, declared) if sha not in there]
+    if len({(x["object"], x["path"]) for x in c.declared}) != len(c.declared):         # whatever values they name
+        problems.append("release_upgrade.declared names a place twice")
+    if len({(x["object"], x["path"]) for x in found}) != len(found):
+        problems.append("two places that differ have the same path: they cannot be told apart")
+    return {**diff, "found": found}, problems
+
+
 def difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
     """What the upgrade changes, and why it is refused if it is anything but the declared change set: the subject
     container's image (installed digest -> the record's image for it; operator-config: the same image) and the set's
@@ -575,6 +677,8 @@ def difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
     exactly one added or taken out); and, when the operator's set says so, the forecaster container's image and nothing
     else of that Deployment. Every document of both renderings takes part, Secrets included; the result names objects,
     never values."""
+    if c.change == VERSION:
+        return version_difference(c, frm, to)
     a, b = _index(frm["raw"]), _index(to["raw"])
     subject, what, config = _component(frm["raw"], c.subject), c.subject, c.change == OPERATOR_CONFIG
     key, tls_key, also = _key(subject), _tls_key(frm["raw"]), _key(_forecaster(frm["raw"])) if c.both else None
@@ -594,7 +698,7 @@ def difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
         expected = copy.deepcopy(a[also])
         _container(expected)["image"] = want_to
         problems += _image_problems(FORECASTER, old, new, want_to)
-        if expected != b[also]:
+        if _sha(expected) != _sha(b[also]):
             problems.append("the forecaster Deployment differs in more than its image")
         diff[FORECASTER], diff["forecaster_images"] = also, [old.get("image"), new.get("image")]
     if key not in b:
@@ -620,7 +724,7 @@ def difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
     if config and (old.get("image") != want_to or "@sha256:" not in str(want_to)):
         problems.append(f"operator-config keeps the image: the installed rendering does not run the record's "
                         f"{IMAGE_NAMES[what]} image")
-    if expected != b[key]:
+    if _sha(expected) != _sha(b[key]):
         problems.append(f"the {what} Deployment differs in more than its {allowed}" if config else
                         f"the {what} Deployment differs in more than its image" +
                         (" and that environment entry" if entries else ""))
@@ -815,19 +919,18 @@ def safety_problems(c: Ctx, admit: Optional[Dict[str, List[str]]] = None) -> Lis
     if left != (admit or {}):
         out.append(f"intents with unknown outcomes {left}: recover first")
     perms = c.permission_check()
-    for role in ROLES:                                     # each of the release's identities, none assumed
+    for role in identities(c):                             # none of them assumed
         p = perms.get(role) or {}
         if p.get("verdict") != "pass" or p.get("write_grants"):
             out.append(f"the {role}'s replica-write permission is not proven absent (verdict {p.get('verdict')})")
-    # Last, because the proofs take minutes: an `arm` of this host is held off meanwhile (X.alone), one of another is not.
+    # Last, because the proofs take minutes, and an Active period may have begun meanwhile.
     return out + period_problems(c)
 
 
 def period_problems(c: Ctx) -> List[str]:
-    if c.kube.get("RoleBinding", transition_objects.PERMISSION, c.ns) is None and \
-            not c.kube.list("Lease", c.control_ns, {transition_objects.ROLE_LABEL: transition_objects.WATCHDOG}, strict=True):
+    if c.kube.get("RoleBinding", PERMISSION, c.ns) is None:
         return []
-    return ["an Active period is open: its permission or its watchdog is there (active.py status, then back)"]
+    return [f"an Active period is open: RoleBinding/{c.ns}/{PERMISSION} is there. End the period first"]
 
 
 def _gap(hist: List[Dict]) -> bool:
@@ -934,7 +1037,7 @@ def _upgrade(c: Ctx) -> Tuple[Dict, Callable[[List[str]], Dict]]:
     def read(why: List[str]) -> Dict:
         out, found = live_release(c, frm_r["raw"])
         why += found
-        if c.change == OPERATOR:
+        if c.change in (OPERATOR, VERSION):
             out["crd"], found = crd_state(c, charts["to"]["dir"])
             why += found
         if c.allowlist:
@@ -1439,7 +1542,7 @@ def plan_dispose(c: Ctx) -> Dict:
     Anything else is refused: bring the release into one of the two states by hand, then plan again."""
     bound, problems, charts, frm_r, to_r = _common(c)
     perms = c.permission_check()                           # first, because it takes minutes: what follows is read after it
-    for role in ROLES:
+    for role in identities(c):
         p = perms.get(role) or {}
         if p.get("verdict") != "pass" or p.get("write_grants"):
             problems.append(f"the {role}'s replica-write permission is not proven absent (verdict {p.get('verdict')})")
