@@ -1064,7 +1064,7 @@ def test_the_pages_say_what_a_replay_needs():
                  said(DOCS / "upgrading.md", "## Central forecast, preview (CRD revision 10)")):
         assert "`prediction.families: [seasonalNaive]`" in text and f"`prediction.historyDays` of {least} or more" in text, text[:80]
     guide = " ".join((DOCS / "user-guide.md").read_text().split())
-    assert f"Not used for decisions with other `prediction.families` than `[seasonalNaive]`, with `prediction.historyDays` below {least}, or unless" in guide
+    assert f"Not used for decisions with other `prediction.families` than `[seasonalNaive]`, with `prediction.historyDays` below {least}, or when" in guide
     notes = (CHART / "templates" / "NOTES.txt").read_text()
     assert "spec.prediction.families: [seasonalNaive]" in notes
     settings = resolve_settings(autoscaler())                              # it leaves both defaults
@@ -1108,7 +1108,7 @@ def test_the_upgrade_to_the_new_engine_names_what_the_old_values_do_not_have():
     note = section(UPGRADING, ENGINE_NOTE)
     values = re.search(r"\*\*To take the new one\*\*, in `my-values.yaml`:(.*?)\n4\. ", note, re.S)[1]
     named = [v.split(":")[0] for v in re.findall(r"`([\w.]+(?:: \w+)?)`", values)]
-    assert named == ["images.statisticalForecaster", "training.targets", "operator.useCentralForecast", "forecaster.statistical.persistence.storageClass",
+    assert named == ["images.statisticalForecaster", "training.targets", "forecaster.statistical.persistence.storageClass",
                      "forecaster.statistical.maxAutoscalers", "forecaster.persistence.retain"] and not [v for v in named if not chart_value(v)]
     # The old CRD refuses a central forecast without the fields that have a default now, and 300 is stored.
     own = " ".join(section(UPGRADING, "### Allow the forecast").split())

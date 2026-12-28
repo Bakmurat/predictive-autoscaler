@@ -94,7 +94,7 @@ def test_the_default_install_is_the_operator_and_the_statistical_forecaster(tmp_
     spec = crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
     values = yaml.safe_load((CHART / "values.yaml").read_text())
     assert values["forecaster"]["engine"] == spec["prediction"]["properties"]["engine"]["default"] == "statistical"
-    assert values["operator"]["useCentralForecast"] is False
+    assert values["operator"]["useCentralForecast"] is True
 
 
 # --- RBAC: a service account for each component, least privilege -----------------------------------------------------
@@ -377,8 +377,8 @@ def test_scale_target_names_are_dns_1123_subdomains_label_by_label(tmp_path, ski
     assert run([f"d{i}" for i in range(64)]).returncode == 0
 
 
-def test_central_forecasts_are_released_only_on_request(render, tmp_path):
-    assert "CENTRAL_FORECAST_USE" not in _operator_env(render())
+def test_central_forecasts_are_released_unless_the_chart_says_no(render, tmp_path):
+    assert _operator_env(render())["CENTRAL_FORECAST_USE"] == "enabled"
     assert _operator_env(render({"operator": {"useCentralForecast": True}}))["CENTRAL_FORECAST_USE"] == "enabled"
     assert "CENTRAL_FORECAST_USE" not in _operator_env(render({"operator": {"useCentralForecast": False}}))
     for bad in ("true", "enabled", 1):
@@ -1126,9 +1126,9 @@ def test_the_notes_say_what_a_forecast_needs_and_never_ask_for_a_training(tmp_pa
                                                          "spec.behavior.startup.fallbackDelaySeconds",
                                                          "spec.behavior.centralForecast.shortageCost"]
     # Whether the operator may use what the autoscalers collect: the one setting that is not on the autoscaler.
-    assert "operator.useCentralForecast is false" in notes and "NotReleased" in notes
-    released = _render_notes(tmp_path, _merge(BASE, {"operator": {"useCentralForecast": True}}))
-    assert "operator.useCentralForecast is true" in released and "NotReleased" not in released
+    assert "operator.useCentralForecast is true" in notes and "NotReleased" not in notes
+    collected = _render_notes(tmp_path, _merge(BASE, {"operator": {"useCentralForecast": False}}))
+    assert "operator.useCentralForecast is false" in collected and "NotReleased" in collected
 
 
 def test_the_notes_of_the_older_engine_ask_for_a_training_and_for_the_engine_in_each_autoscaler(tmp_path):
@@ -1622,8 +1622,8 @@ def test_an_upgrade_that_reuses_values_from_before_these_settings_renders_as_bef
 def test_an_upgrade_that_reuses_the_values_of_the_previous_chart_renders_as_a_fresh_one(tmp_path, engine, extra):
     # helm upgrade --reuse-values puts the old release's values, defaults included, in the place of this chart's values.yaml:
     # a value added since has no default at all. Without one a rule had no duration, and three alerts fired at once. The
-    # engine is named here, because its default is another one now.
-    values = _merge(BASE, _merge({"forecaster": {"tls": {"source": "existingSecret", "existingSecret": "tls"}}}, extra))
+    # engine and the switch for forecasts are named here, because their defaults are others now.
+    values = _merge(BASE, _merge({"forecaster": {"tls": {"source": "existingSecret", "existingSecret": "tls"}}, "operator": {"useCentralForecast": False}}, extra))
     values = _merge(values, engine or {"forecaster": {"engine": "statistical"}})
     fresh, notes = helm(values, tmp_path), _render_notes(tmp_path, values, upgrade=True)
     shutil.copy(ROOT / "ml-engine" / "tests" / "fixtures" / "chart-values-f7807fa.yaml", tmp_path / "chart" / "values.yaml")

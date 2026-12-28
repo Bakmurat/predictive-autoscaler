@@ -33,7 +33,7 @@ def image(value):
 print(json.dumps({
     "images": {"operator": image(sys.argv[1]), "statisticalForecaster": image(sys.argv[2]), "pullPolicy": "Never"},
     "prometheus": {"url": "http://vm.monitoring.svc:8428"},
-    "operator": {"watchNamespaces": ["demo"], "useCentralForecast": True},
+    "operator": {"watchNamespaces": ["demo"]},
     "networkPolicy": {"kubeAPI": {"cidrs": [sys.argv[3] + "/32"], "ports": [int(sys.argv[4])]},
                       "prometheus": {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}},
                                      "podSelector": {"matchLabels": {"app": "vm"}}, "ports": [8428]}}}, indent=1))
