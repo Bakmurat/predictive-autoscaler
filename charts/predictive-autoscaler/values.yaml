@@ -48,9 +48,10 @@ operator:
   # -o jsonpath='{.metadata.uid}'): entries of namespace, name and uid. Empty: no such restriction. With entries,
   # every replica write, reactive ones included, is refused for a Deployment that is not listed or whose UID differs
   # (it was deleted and created again): its autoscaler reports ScalingActive=False, reason TargetNotAllowed, and
-  # keeps publishing its decisions. This closes what scaleTargets cannot (RBAC binds names); use both. Needs
-  # scaleWrite true; each entry must be within watchNamespaces and scaleTargets when those are set. After a reviewed
-  # replacement, update the uid here: the operator restarts with the new list.
+  # keeps publishing its decisions. This closes what scaleTargets cannot (RBAC binds names); use both. It grants
+  # nothing: with scaleWrite false no write is authorized, and the list only stands ready for a permission given
+  # outside this chart. Each entry must be within watchNamespaces and scaleTargets when those are set. After a
+  # reviewed replacement, update the uid here: the operator restarts with the new list.
   writeAllowlist: []
   # true releases central forecasts (spec.behavior.centralForecast) for decisions, on the days for which the evidence of
   # the week before says that they pay. false (default): the operator collects and publishes that evidence, and no

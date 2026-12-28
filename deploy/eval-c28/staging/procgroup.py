@@ -23,16 +23,18 @@ What it guarantees, each covered by a test with harmless local commands:
   nothing else (bounding and dropping it is the caller's business); stderr never has a sink.
 - **No surprises from the environment.** `env` is the complete environment: nothing is inherited, and the variable the
   trampoline shell would add (PWD) is removed again; an `env` that itself names PWD or OLDPWD is refused. stdin is
-  /dev/null.
+  /dev/null. `pass_fds` names the descriptors that the command keeps beside its three: a lock that is to last for as long
+  as the command lives, also when its caller does not.
 - **It does not raise for anything the command does, and an interruption cannot leave the command behind.**
   Failures of the runner itself, an interrupt included, come back as `Result.runner_error` (the first exception's
   class name, never a message that could quote output); termination, reaping and the final group check still run, and
   an attempt that is interrupted is followed by another, which goes on to SIGKILL. `started` is set before the gate is
-  written, so an interrupted write is never reported as "never executed".
+  written, so an interrupted write is never reported as "never executed". When the write itself fails because the shell that
+  waited is gone (it was killed meanwhile), nobody has read the line, and `started` is False again.
 
 `group_state(identity)` answers later, from the recorded identity alone, whether that group can still hold a live
-process: "empty", "alive" or "unknown" (another host or boot, an unreadable /proc). Recovery uses it: the shared
-recovery guard proves only the PARENT gone.
+process: "empty" (after a restart of this host as well), "alive" or "unknown" (another host, an unreadable /proc). Recovery
+uses it: the shared recovery guard proves only the PARENT gone.
 """
 from __future__ import annotations
 
@@ -44,7 +46,7 @@ import subprocess
 import threading
 import time
 from dataclasses import asdict, dataclass, field
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Sequence
 
 PROC = "/proc"
 CHUNK = 65536
@@ -58,7 +60,7 @@ _TRAMPOLINE = 'IFS= read -r _ || exit %d; unset PWD OLDPWD; exec "$@" </dev/null
 @dataclass
 class Result:
     started: bool = False                    # the identity was recorded and the gate MAY have been opened: the
-    #                                          command may have run. False only when the gate was provably never opened
+    #                                          command may have run. False only when it was provably never let through
     identity: Optional[Dict] = None          # {pid, pgid, start, host, boot_id}
     exit_kind: Optional[str] = None          # "exited" | "signaled" | None (never reaped)
     exit_status: Optional[int] = None        # the exit status, or the signal number
@@ -133,11 +135,14 @@ def members(pgid: int) -> Optional[List[int]]:
 def group_state(identity: Dict) -> str:
     """"empty" | "alive" | "unknown" for a recorded identity. A process group id can be reused after its group has
     ended, so "alive" is claimed only while the recorded leader (same PID and start time) or a process of the group
-    exists; another host or another boot cannot be judged here."""
+    exists. No process outlives a boot, so a group of another boot of this host is empty; another host cannot be judged
+    here, nor can anything when a boot id is missing."""
     try:
-        if identity.get("host") != socket.gethostname() or not identity.get("boot_id") or \
-                identity.get("boot_id") != boot_id():
+        mine = boot_id()
+        if identity.get("host") != socket.gethostname() or not identity.get("boot_id") or not mine:
             return "unknown"
+        if identity["boot_id"] != mine:
+            return "empty" if int(identity["pgid"]) > 0 and int(identity["pid"]) > 0 else "unknown"
         pgid, pid = int(identity["pgid"]), int(identity["pid"])
         leader = _stat(pid)
     except (OSError, KeyError, TypeError, ValueError):
@@ -195,7 +200,7 @@ def _wait_empty(pgid: int, seconds: float, sleep: Callable[[float], None]) -> Op
 def run(argv: List[str], *, env: Dict[str, str], cwd: str, deadline_s: float, record: Callable[[Dict], None],
         grace_s: float = 10.0, linger_s: float = 5.0, reap_s: float = 10.0,
         sleep: Callable[[float], None] = time.sleep,
-        stdout_sink: Optional[Callable[[bytes], None]] = None) -> Result:
+        stdout_sink: Optional[Callable[[bytes], None]] = None, pass_fds: Sequence[int] = ()) -> Result:
     """Run argv as described in the module docstring. `record(identity)` must make the identity durable and return;
     if it raises, the command is never executed. argv[0] must be an absolute path (nothing is searched)."""
     res = Result()
@@ -209,7 +214,7 @@ def run(argv: List[str], *, env: Dict[str, str], cwd: str, deadline_s: float, re
         # The gate is the trampoline's stdin; the command itself gets /dev/null (see _TRAMPOLINE).
         proc = subprocess.Popen(["/bin/sh", "-c", _TRAMPOLINE, "sh"] + list(argv), env=dict(env), cwd=cwd,
                                 stdin=gate_r, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                start_new_session=True, close_fds=True)
+                                start_new_session=True, close_fds=True, pass_fds=tuple(pass_fds))
         os.close(gate_r)
         gate_r = -1
         drains = [_Drain(proc.stdout, stdout_sink), _Drain(proc.stderr)]
@@ -221,7 +226,11 @@ def run(argv: List[str], *, env: Dict[str, str], cwd: str, deadline_s: float, re
         res.identity = ident
         record(dict(ident))                                    # durable BEFORE the gate opens; raising keeps it closed
         res.started = True                                     # from here on the command MAY run: set before the write,
-        os.write(gate_w, b"go\n")                              # so an interrupted write is never "never executed"
+        try:                                                   # so an interrupted write is never "never executed"
+            os.write(gate_w, b"go\n")
+        except BrokenPipeError:                                # nobody reads: the shell has ended, and read no line
+            res.started = False
+            raise
     except BaseException as e:                                 # before `started`: the gate stays closed, nothing ran
         res.runner_error = type(e).__name__
     finally:

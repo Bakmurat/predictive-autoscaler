@@ -1,7 +1,11 @@
 """common_records: the preparation record, the explicit kubectl client, reviewed plans, write-once evidence, the
 hash-chained receipt log and the sanitizer."""
 
+import fcntl
 import json
+import os
+import resource
+import threading
 
 import pytest
 
@@ -89,6 +93,67 @@ def test_evidence_is_written_once_and_receipts_are_chained(tmp_path):
         C.read_receipts(path)
 
 
+def test_two_that_write_one_journal_at_the_same_time_do_it_one_after_the_other(tmp_path, monkeypatch):
+    """Both had read the same last entry, and both wrote one after it. From then on every command refused the broken chain, and
+    a rollback that Helm had executed could not be recorded."""
+    rec, real, others = record(tmp_path), C.assert_clean, []
+
+    def between(text, *secrets):                              # the chain is read, and nothing is written yet
+        if not others:
+            others.append(threading.Thread(target=C.append_receipt, args=(rec, "legacy", "the other", {})))
+            others[0].start()
+            others[0].join(0.3)
+        return real(text, *secrets)
+    monkeypatch.setattr(C, "assert_clean", between)
+    C.append_receipt(rec, "legacy", "the first", {})
+    others[0].join(10)
+    assert [r["event"] for r in C.read_receipts(C.receipts_path(rec, "legacy"))] == ["the first", "the other"]
+
+
+def test_a_receipt_does_not_wait_for_ever_for_another_process(tmp_path, monkeypatch):
+    """That one was stopped with Ctrl-Z in the middle of its receipt. The launch of a Helm waited for it, on a look that was an
+    hour old in the end, and a helper that stops a load hung without a word."""
+    rec = record(tmp_path)
+    C.append_receipt(rec, "legacy", "one", {})
+    monkeypatch.setattr(C, "TURN_S", 0.3)
+    folder = os.open(os.path.dirname(C.receipts_path(rec, "legacy")), os.O_RDONLY)
+    late = threading.Timer(5, fcntl.flock, (folder, fcntl.LOCK_UN))      # a receipt that waits for ever fails here, and does not hang
+    try:
+        fcntl.flock(folder, fcntl.LOCK_EX)
+        late.start()
+        with pytest.raises(C.StagingError, match="another process has been writing a receipt beside .*legacy.jsonl for 0.3 s"):
+            C.append_receipt(rec, "legacy", "two", {})
+    finally:
+        late.cancel()
+        os.close(folder)
+    C.append_receipt(rec, "legacy", "three", {})
+    assert [r["event"] for r in C.read_receipts(C.receipts_path(rec, "legacy"))] == ["one", "three"]
+
+
+@pytest.mark.parametrize("before", [0, 1])
+def test_a_full_disk_leaves_no_part_of_a_receipt(tmp_path, before):
+    """A part of a line broke the journal for good, and every command ended in a traceback, the rollback too. A limit on the
+    size of a file stands for the full disk."""
+    rec = record(tmp_path)
+    path = C.receipts_path(rec, "legacy")
+    for _ in range(before):
+        C.append_receipt(rec, "legacy", "one", {})
+    size, (soft, hard) = os.path.getsize(path) if before else 0, resource.getrlimit(resource.RLIMIT_FSIZE)
+    try:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (size + 40, hard))
+        with pytest.raises(OSError):
+            C.append_receipt(rec, "legacy", "two", {"n": "x" * 9000})
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+    assert os.path.getsize(path) == size
+    C.append_receipt(rec, "legacy", "three", {})             # there is room again
+    assert [r["event"] for r in C.read_receipts(path)] == ["one"] * before + ["three"]
+    with open(path, "a") as fh:
+        fh.write('{"data": {"n": "xx')                       # and what a crash in that moment leaves is named
+    with pytest.raises(C.StagingError, match=rf"legacy.jsonl: line {before + 2} is no whole receipt .*take that line out"):
+        C.read_receipts(path)
+
+
 def test_the_cluster_identity_is_checked(tmp_path):
     from fakes import legacy_cluster
     api = legacy_cluster()
@@ -151,6 +216,20 @@ def test_kubectl_stderr_never_reaches_an_error_message():
         assert "hunter2" not in str(e.value) and "SECRETPAYLOAD" not in str(e.value) and e.value.status == status
 
 
+@pytest.mark.parametrize("what", ["deleted", "another helper's"])
+def test_the_exclusive_lock_takes_only_its_own_file_away(tmp_path, what):
+    rec = record(tmp_path)
+    path = C.lock_path(rec, "legacy")
+    with C.exclusive_lock(rec, "legacy") as lock:
+        assert lock.mine()
+        os.unlink(path)                                      # somebody does that, and a helper begins
+        if what != "deleted":
+            with open(path, "w") as fh:
+                fh.write("another one")
+        assert not lock.mine()
+    assert os.path.exists(path) == (what != "deleted")
+
+
 def test_the_exclusive_lock_survives_an_in_flight_mutation(tmp_path):
     rec = record(tmp_path)
     assert C.lock_path(rec, "legacy").endswith(f"{CLUSTER}-legacy.lock")
@@ -167,6 +246,26 @@ def test_the_exclusive_lock_survives_an_in_flight_mutation(tmp_path):
         with C.exclusive_lock(rec, "legacy"):
             pass
 
+
+def test_the_host_lock_is_one_descriptor_that_is_named_after_the_cluster(monkeypatch):
+    fd, other = C.host_lock(CLUSTER), C.host_lock(CLUSTER.replace("-", "0"))
+    open_files = len(os.listdir("/proc/self/fd"))
+    assert not os.get_inheritable(fd) and C.host_lock(CLUSTER) is None and C.host_lock(CLUSTER) is None
+    os.close(fd)                                             # the refused attempts did not free it
+    os.close(other)                                          # another cluster is another lock
+
+    class Interrupted(C.socket.socket):
+        def bind(self, address):
+            super().bind(address)
+            raise KeyboardInterrupt                          # taken, and interrupted before anybody knows of it
+    monkeypatch.setattr(C.socket, "socket", Interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        C.host_lock(CLUSTER)
+    monkeypatch.undo()
+    assert len(os.listdir("/proc/self/fd")) == open_files - 2       # and none of the three has left a descriptor open
+    os.close(C.host_lock(CLUSTER))
+    with pytest.raises(OSError, match="too long"):           # what cannot be a name is an error, and not a lock that is free
+        C.host_lock("x" * 200)
 
 
 # --- C2.8f: the helper's own exclude_secrets switch ---------------------------------------------------------------

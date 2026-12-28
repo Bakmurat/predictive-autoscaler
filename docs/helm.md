@@ -200,8 +200,8 @@ operator:
   `SCALE_WRITE_ALLOWLIST` (`namespace/name=uid`, comma-separated); an operator that cannot read it exactly does not
   start.
 - Refused at render time: an entry outside `operator.watchNamespaces` or, when names are set, outside
-  `operator.rbac.scaleTargets` (it could never be written); a Deployment listed twice; more than 64 entries; any
-  entry with `scaleWrite: false`.
+  `operator.rbac.scaleTargets` (it could never be written); a Deployment listed twice; more than 64 entries. With
+  `scaleWrite: false` the list may be set and grants nothing: it stands ready for a permission given outside the chart.
 - This is an operator-side check, not a permission. Keep `scaleTargets` and `watchNamespaces` as the RBAC bound: the
   allowlist narrows what the operator does within it.
 

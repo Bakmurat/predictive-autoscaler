@@ -35,7 +35,8 @@ def smoke(tmp_path, scenario="A", stages=("A",)):
         (tmp_path / tool).write_text(f"#!/bin/sh\necho {tool}\n")
         (tmp_path / tool).chmod(0o755)
     a = argparse.Namespace(work=str(tmp_path / "work"), kubeconfig=str(tmp_path / "kubeconfig"), context="kind-x",
-                           images=str(images), new_statistical=NEW, helm=str(tmp_path / "helm"),
+                           images=str(images), new_statistical="" if scenario == "O" else NEW,
+                           new_operator=NEW if scenario == "O" else "", same_crd=False, helm=str(tmp_path / "helm"),
                            secretmeta=str(tmp_path / "secretmeta"), from_commit="f" * 40, replicas=2,
                            helm_timeout="5m", scenario=scenario, stages=list(stages), query_api="")
     return RS.Scenarios(a)
@@ -598,6 +599,88 @@ def test_the_driver_reaps_even_when_a_scenario_fails_and_refuses_a_stage_of_anot
     assert RS.main(argv + ["--scenario", "D", "D"]) == 1 and checks() == ["cleanup:"] * 3
 
 
+# --- scenario O: the operator's change set ------------------------------------------------------------------------------
+
+OPK = RS.deployment("operator")
+
+
+def operator_cluster(image, pods="one"):
+    """cluster() with the operator under its real name, its ReplicaSet, pod and metrics EndpointSlice."""
+    doc = {k: o for k, o in cluster(NEW).items() if o["metadata"]["name"] not in ("operator", "operator-1")}
+    meta = lambda name, uid, **extra: {"name": name, "namespace": RS.CONTROL_NS, "uid": uid,  # noqa: E731
+                                       "resourceVersion": pods, **extra}
+    new = [{"kind": "Deployment", "metadata": meta(RS.OPERATOR, "dep-op", generation=1),
+            "spec": {"replicas": 1, "template": {"spec": {"containers": [{"name": "operator", "image": image}]}}}},
+           {"kind": "ReplicaSet", "metadata": meta(f"{RS.OPERATOR}-{pods}", f"ors-{pods}",
+                                                   ownerReferences=[{"uid": "dep-op"}])},
+           {"kind": "Pod", "metadata": meta(f"{RS.OPERATOR}-{pods}-x", f"opod-{pods}",
+                                            ownerReferences=[{"uid": f"ors-{pods}"}]),
+            "status": {"containerStatuses": [{"name": "operator", "containerID": pods, "restartCount": 0}]}},
+           {"kind": "EndpointSlice", "metadata": meta(f"{RS.OPERATOR}-metrics-a", "oes", labels={
+               "kubernetes.io/service-name": f"{RS.OPERATOR}-metrics"})}]
+    return {**doc, **{RS.okey(o): o for o in new}}
+
+
+def test_an_operator_upgrade_changes_the_operators_image_and_nothing_of_the_forecaster():
+    before, after = operator_cluster(OLD), operator_cluster(NEW, "two")
+    out = RS.Smoke.compare(before, after, OLD, NEW, None, component="operator")
+    assert out["operator_family"] == 5 and out["unchanged_objects"] == 10          # the forecaster's four among them
+    after[DEP]["metadata"]["resourceVersion"] = "11"
+    with pytest.raises(RS.Failed, match="objects other than the operator's changed"):
+        RS.Smoke.compare(before, after, OLD, NEW, None, component="operator")
+    after = operator_cluster(NEW, "two")
+    after[OPK]["spec"]["template"]["spec"]["containers"][0]["env"] = [dict(ENTRY)]
+    with pytest.raises(RS.Failed, match="the operator Deployment changed in more than its image$"):
+        RS.Smoke.compare(before, after, OLD, NEW, None, component="operator")
+
+
+def operator_run(tmp_path, monkeypatch, live=1, problems=("apply that CRD first",), rc=1):
+    """Scenario O up to the CRD's application, against a fake plan and a fake CRD."""
+    s = smoke(tmp_path, "O", ("O",))
+    ran = []
+    monkeypatch.setattr(s, "guard", lambda: None)
+    monkeypatch.setattr(s, "crd_revision", lambda: (live, "uid"))
+    monkeypatch.setattr(s, "plan", lambda cmd: ({}, {"problems": list(problems)}))
+    monkeypatch.setattr(s, "apply", lambda cmd, saved: (rc, None, ""))
+    monkeypatch.setattr(s, "history", lambda: [{"revision": 1}])
+    monkeypatch.setattr(s, "k", lambda *a, **k: ran.append(a))
+    return s, ran
+
+
+@pytest.mark.parametrize("world,text", [
+    ({"problems": ()}, "not exactly the CRD's"), ({"problems": ("apply that CRD first", "x")}, "not exactly the CRD's"),
+    ({"rc": 0}, "refused on the older CRD was applied"), ({"live": 99}, "already revision 99")])
+def test_the_operator_scenario_needs_the_refusal_on_the_older_crd(tmp_path, monkeypatch, world, text):
+    s, ran = operator_run(tmp_path, monkeypatch, **world)
+    with pytest.raises(RS.Failed, match=text):
+        s.O()
+    assert ran == []                                                     # the CRD was not applied
+
+
+def test_the_operator_scenario_applies_the_crd_without_force_and_checks_what_is_installed(tmp_path, monkeypatch):
+    s, ran = operator_run(tmp_path, monkeypatch)                         # a CRD that stays at 1 after the apply
+    with pytest.raises(RS.Failed, match="the CRD is not revision"):
+        s.O()
+    assert len(ran) == 1 and ran[0][:3] == ("apply", "--server-side", "-f") and len(ran[0]) == 4
+
+
+def test_the_operator_candidate_changes_the_operators_image_and_declares_it(tmp_path):
+    s, rec, _values = candidate(tmp_path, "O")
+    assert rec["release_upgrade"]["change"] == "operator" and rec["prepare"]["release"] == {
+        "statistical_image": OLD, "operator_image": NEW}
+    new = yaml.safe_load(open(rec["release_upgrade"]["to"]["values"]))["images"]
+    assert (new["operator"]["digest"], new["statisticalForecaster"]["digest"]) == (NEW.rsplit("@")[1], OLD.rsplit("@")[1])
+
+
+@pytest.mark.parametrize("scenario,given", [("O", "--new-statistical"), ("A", "--new-operator")])
+def test_each_scenario_takes_its_own_image_only(tmp_path, scenario, given):
+    b = smoke(tmp_path)
+    argv = ["--work", b.work, "--kubeconfig", b.kcfg, "--context", "kind-x", "--images", b.a.images, given, NEW,
+            "--helm", b.helm, "--secretmeta", b.meta, "--from-commit", "f" * 40, "--scenario", scenario, scenario]
+    with pytest.raises(SystemExit):
+        RS.main(argv)
+
+
 # --- the candidate record and its variants ----------------------------------------------------------------------------
 
 def candidate(tmp_path, scenario):
@@ -607,7 +690,8 @@ def candidate(tmp_path, scenario):
     repo, digest = OLD.rsplit("@", 1)
     with open(values, "w") as fh:
         yaml.safe_dump({"images": {"statisticalForecaster": {"repository": repo, "tag": "", "digest": digest},
-                                   "operator": {"repository": "x", "digest": "sha256:" + "1" * 64}}}, fh)
+                                   "operator": {"repository": repo, "digest": digest} if scenario == "O" else
+                                   {"repository": "x", "digest": "sha256:" + "1" * 64}}}, fh)
     s.write("demo.json", {"prepare": {"release": {"statistical_image": OLD}}, "cluster_uid": "u"})
     s.run = lambda args, check=True, **kw: argparse.Namespace(returncode=0, stdout="v3.19.0\n", stderr="")
     s.kube_version = lambda: "1.35.9"
@@ -795,6 +879,12 @@ def test_the_bed_refuses_what_is_not_pinned_or_not_named(stubbed):
     same = run("y", ["--images", str(images), "--new-statistical", OLD, "--helm", str(bin_ / "helm-pinned"),
                      "--secretmeta", str(bin_ / "secretmeta-pinned"), "--out", str(tmp / "y"), "--scenario", "B"])
     assert same.returncode != 0 and "is the installed statistical image" in same.stdout
+    operator = [NEW if a == OLD else a for a in base if a not in ("--new-statistical", NEW)][:-1] + [
+        "O", "--helm", str(bin_ / "helm-pinned")]
+    assert "--new-operator" in run("x", operator).stderr                 # scenario O names the operator's image
+    both = run("x", operator + ["--new-operator", NEW, "--new-statistical", NEW])
+    assert both.returncode == 2 and "takes --new-operator only" in both.stderr and not (tmp / "x").exists()
+    assert "PASS: scenario O" in run("x", operator + ["--new-operator", NEW]).stdout
     wrong = run("z", STUB_CHART_VERSION="0.0.0", VM_CHART_SHA256="0" * 64)
     assert wrong.returncode != 0 and "not the pinned file" in wrong.stdout and "PASS" not in wrong.stdout
 

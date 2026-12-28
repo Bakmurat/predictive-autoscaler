@@ -41,8 +41,14 @@ def test_the_kubectl_patch_is_a_typed_json_patch_and_fails_closed():
     args, stdin = run.calls[0]
     assert stdin is None and args[6:11] == ["patch", "deployments.v1.apps", "c28-ingress", "-n", "demo"]
     assert args[11:] == ["--type=json", "-p", json.dumps(body, sort_keys=True), "-o", "json"]
+    api.json_patch(X.path("PredictiveAutoscaler", "demo", "c28-demo-pa-n"), body)
+    assert run.calls[1][0][6:11] == ["patch", "predictiveautoscalers.v1alpha1.autoscaling.devkuban.com",
+                                     "c28-demo-pa-n", "-n", "demo"]
     for bad in ("/apis/apps/v1/namespaces/demo/statefulsets/x", "/api/v1/namespaces/demo/configmaps/x",
-                "/apis/apps/v1/namespaces/demo/deployments/x/scale", "/apis/apps/v1/deployments/x"):
+                "/apis/apps/v1/namespaces/demo/deployments/x/scale", "/apis/apps/v1/deployments/x",
+                X.path("LegacyPredictiveAutoscaler", "demo", "x"), "/apis/apps/v1/namespaces/demo/predictiveautoscalers/x",
+                X.path("PredictiveAutoscaler", "demo", "x") + "/status",
+                "/apis/autoscaling.devkuban.com/v1alpha1/predictiveautoscalers/x"):
         with pytest.raises(C.StagingError, match="only an apps/v1 Deployment"):
             api.json_patch(bad, body)
     # the API server's answer to a failed test, as kubectl prints it for kube-apiserver 1.35: definitive
@@ -203,15 +209,6 @@ def test_the_fence_in_the_shared_mutation_entry(api, make_record):
             with X.mutating(record, k, helper, ctx):
                 raise AssertionError("entered")
         assert not os.path.exists(lock) and k.journal is None       # refused under the lock, which is released
-    for ctx in ({"operation": "grant"}, {"operation": "recover"}, {}, None):       # of that helper only the revocation
-        with pytest.raises(X.StagingError, match="image transition ir-1-aaaaaaaaaaaa is open"):
-            with X.mutating(record, k, "transition", ctx):
-                raise AssertionError("entered")
-    with pytest.raises(X.StagingError, match="is open"), X.mutating(record, k, "bounded", {"operation": "revoke"}):
-        raise AssertionError("entered")
-    with X.mutating(record, k, "transition", {"operation": "revoke"}):          # removing a permission is not fenced
-        assert k.journal is not None
-    assert not os.path.exists(lock) and X.image_fence(record) == "ir-1-aaaaaaaaaaaa"
     with X.mutating(record, k, "imageroll", {"transition": "ir-1-aaaaaaaaaaaa"}):
         assert k.journal is not None
     with X.mutating(record, k, "imageroll", {"transition": "ir-2-bbbbbbbbbbbb", "supersedes": "ir-1-aaaaaaaaaaaa"}):

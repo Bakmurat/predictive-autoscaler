@@ -1,7 +1,8 @@
-"""The in-cluster watchdog of the Active transition (transition_watchdog.py), against an in-memory API.
+"""The in-cluster watchdog of the Active period (transition_watchdog.py), against an in-memory API.
 
-Every rule of TRANSITION-DESIGN draft 6, section 3a, and the three items of Review 6 (a lost arming response, renewals
-under conflicts and overlapping processes, the failed-trigger-write / crash / recreation sequence).
+Every rule of TRANSITION-DESIGN draft 6, section 3a, with draft 7's rule for a Lease that cannot be read, and the three
+items of Review 6 (a lost arming response, renewals under conflicts and overlapping processes, the failed-trigger-write /
+crash / recreation sequence). The program as a process on a real API server: test_active_apiserver.py.
 """
 import copy
 
@@ -257,11 +258,11 @@ def test_the_deadline_records_then_deletes_and_never_ends():
     assert api.holder() == "triggered:deadline" and api.binding is None
     i = names(api)
     assert i.index("update_lease") < i.index("delete_binding")
-    # A delayed grant recreates the binding, repeatedly: deleted every time, counted, and the run never returns.
+    # A delayed grant recreates the binding, repeatedly: deleted every time, and the run never returns.
     for k in range(3):
         api.recreate_binding(f"b-late-{k}")
         assert w.step() == W.REVOCATION and api.binding is None
-    assert w.deletions == 4 and api.leases[TRIGGER]["spec"]["leaseTransitions"] == 4
+    assert w.deletions == 4
     assert w.run(pass_seconds=0, sleep=lambda _s: None, passes=5) == W.REVOCATION
     last = w.logs[-1]
     assert last["binding_observation"] == "absent" and "not a completed revocation" in last["note"]
@@ -286,6 +287,124 @@ def test_a_stale_heartbeat_triggers_and_a_resumed_one_does_not_clear_it():
         api.recreate_binding("b-back")
         assert w.step() == W.REVOCATION and api.binding is None
     assert api.holder() == "triggered:stale-heartbeat"
+
+
+def watching():
+    """A watchdog that has just seen a heartbeat advance and read its Lease: every silence begins now."""
+    api, clock = FakeApi(), Clock()
+    w = dog(api, clock)
+    w.step()
+    w.step()                                                              # the first look at the heartbeat only remembers it
+    clock.advance(5)
+    api.beat()
+    assert w.step() == W.MONITORING and w.heartbeat_changed == w.trigger_read == clock.t
+    return api, clock, w
+
+
+def quiet(api, what):
+    """From now on this process learns nothing new of the one, and all of the other. Returns what `watch` does meanwhile."""
+    if what == "the heartbeat":
+        return lambda: None
+    api.fail["get_lease"] = lambda _api, name: deny(_api) if name == TRIGGER else None
+    return api.beat
+
+
+@pytest.mark.parametrize("what, reason", [("the heartbeat", "stale-heartbeat"),
+                                          ("the trigger Lease", "trigger-state-unreadable")])
+def test_an_interval_that_has_expired_stays_expired_whatever_pass_it_is_noticed_in(what, reason):
+    # Review P8, finding 5: passes five seconds apart, a heartbeat that resumed after 184 s. At 185 s the watchdog took it,
+    # looked at the elapsed time only then, and went on with the binding in place. A readable Lease did the same.
+    api, clock, w = watching()
+    each = quiet(api, what)
+    for _ in range(36):                                                   # 180 s: exactly the limit
+        clock.advance(5)
+        each()
+        assert w.step() == W.MONITORING
+    clock.advance(4)
+    api.beat()                                                            # 184 s: everything can be read again, and is fresh
+    api.fail.clear()
+    clock.advance(1)
+    api.calls.clear()
+    assert w.step() == W.REVOCATION and w.reason == reason and w.recorded
+    assert api.binding is None and api.holder() == f"triggered:{reason}"
+    assert ("update_lease", "armed:n1") not in api.calls                  # `grant` would take that for a sign of life
+
+
+@pytest.mark.parametrize("what, reason", [("the heartbeat", "stale-heartbeat"),
+                                          ("the trigger Lease", "trigger-state-unreadable")])
+def test_an_answer_that_comes_after_the_limit_comes_too_late(what, reason):
+    # One step later: the pass begins in time, and the interval ends while the API server answers.
+    for seconds, mode in ((1, W.MONITORING), (2, W.REVOCATION)):
+        api, clock, w = watching()
+        each = quiet(api, what)
+        for _ in range(35):
+            clock.advance(5)
+            each()
+            assert w.step() == W.MONITORING
+        clock.advance(4)                                                  # 179 s
+        api.beat()
+        api.fail["get_lease"] = lambda _api, name: clock.advance(seconds) if (name == HEARTBEAT) == ("beat" in what) else None
+        assert w.step() == mode, seconds
+        assert (api.binding is None) == (mode == W.REVOCATION) and w.reason in (None, reason)
+
+
+@pytest.mark.parametrize("what, reason", [("the heartbeat", "stale-heartbeat"),
+                                          ("the trigger Lease", "trigger-state-unreadable")])
+def test_a_sign_is_as_old_as_the_pass_that_read_it(what, reason):
+    # The process stands still between the answer and its use: what it read may have ended long before it goes on.
+    api, clock, w = watching()
+    clock.advance(5)
+    api.beat()
+    api.fail["get_lease"] = lambda _api, name: clock.advance(170) if (name == HEARTBEAT) == ("beat" in what) else None
+    assert w.step() == W.MONITORING                                       # 175 s since the one before: in time
+    api.fail.clear()
+    each = quiet(api, what)
+    for seconds, mode in ((10, W.MONITORING), (1, W.REVOCATION)):         # 180 s and 181 s since that pass began
+        clock.advance(seconds)
+        each()
+        assert w.step() == mode
+    assert w.reason == reason and api.binding is None
+
+
+def test_a_process_that_stood_still_for_longer_than_the_limit_never_goes_on():
+    # Its node was frozen, and `watch` beat all the time: for ten minutes nobody would have taken the permission away.
+    api, clock, w = watching()
+    clock.advance(600)
+    api.beat()
+    assert w.step() == W.REVOCATION and w.reason == "stale-heartbeat" and api.binding is None
+
+
+def test_the_first_heartbeat_counts_when_it_comes_after_a_look_that_found_none():
+    # `active.py arm` makes the Lease without a renewTime. Its page gives a person two minutes to start `watch`, whose
+    # first proof can take another one: a first heartbeat that is only remembered ended the period before it began.
+    api, clock = FakeApi(), Clock()
+    del api.leases[HEARTBEAT]["spec"]["renewTime"]
+    w = dog(api, clock)
+    w.step()
+    for _ in range(28):
+        clock.advance(5)
+        assert w.step() == W.MONITORING
+    api.beat()                                                            # 140 s after the arming, and no other for a while
+    for _ in range(37):
+        clock.advance(5)
+        assert w.step() == W.MONITORING                                   # 185 s: seen 5 s after it was written
+    clock.advance(5)
+    assert w.step() == W.REVOCATION and w.reason == "stale-heartbeat"
+
+
+def test_a_heartbeat_that_could_not_be_read_at_first_is_only_remembered_when_it_can():
+    # It may be as old as the arming: nobody saw it advance. Only a look that found none makes the first one a sign.
+    api, clock = FakeApi(), Clock()
+    w = dog(api, clock)
+    w.step()
+    api.fail["get_lease"] = lambda _api, name: deny(_api) if name == HEARTBEAT else None
+    clock.advance(5)
+    assert w.step() == W.MONITORING
+    api.fail.clear()
+    clock.advance(170)
+    assert w.step() == W.MONITORING
+    clock.advance(6)
+    assert w.step() == W.REVOCATION and w.reason == "stale-heartbeat"     # 181 s after the arming
 
 
 def test_a_heartbeat_that_is_present_but_never_changes_is_stale():
@@ -495,7 +614,8 @@ def kube(tmp_path):
     token = tmp_path / "token"
     token.write_text("tok-1\n")
     ca = ssl.get_default_verify_paths().cafile or ssl.get_default_verify_paths().openssl_cafile
-    api = W.KubeApi(f"http://127.0.0.1:{server.server_address[1]}", token_file=str(token), ca_file=ca, timeout=0.3)
+    api = W.KubeApi(f"http://127.0.0.1:{server.server_address[1]}", token_file=str(token), ca_file=ca, timeout=0.3,
+                    patience=(0.3, 0.3))
     yield api, seen, answers, token
     server.shutdown()
     server.server_close()
@@ -583,7 +703,8 @@ def test_a_trickled_answer_cannot_outlast_the_total_deadline(tmp_path):
     token = tmp_path / "token"
     token.write_text("t")
     ca = ssl.get_default_verify_paths().cafile or ssl.get_default_verify_paths().openssl_cafile
-    api = W.KubeApi(f"http://127.0.0.1:{listener.getsockname()[1]}", token_file=str(token), ca_file=ca, timeout=0.2)
+    api = W.KubeApi(f"http://127.0.0.1:{listener.getsockname()[1]}", token_file=str(token), ca_file=ca, timeout=0.2,
+                    patience=(0.2, 0.2))
     began = time.monotonic()
     with pytest.raises(W.ApiError):
         api.get_binding(NS, BINDING)
@@ -593,21 +714,30 @@ def test_a_trickled_answer_cannot_outlast_the_total_deadline(tmp_path):
     assert elapsed < 0.6, elapsed                      # the 400 bytes would take 20 s; the call ended at its deadline
 
 
-def test_an_unreadable_trigger_lease_while_monitoring_is_revocation():
-    # Finding 2: trigger reads denied, heartbeats continuing. It must not keep monitoring: the deletion is attempted.
+def trigger_unreadable(api):
+    api.fail["get_lease"] = lambda _api, name: deny(_api) if name == TRIGGER else None
+
+
+def test_a_trigger_lease_that_cannot_be_read_is_revocation_only_after_the_stale_limit():
+    # Draft 6 revoked after three failed reads within seconds: ten seconds without the API server ended the seven days.
     api, clock = FakeApi(), Clock()
     w = dog(api, clock)
     w.step()
     clock.advance(5)
     api.beat()
     assert w.step() == W.MONITORING
-    api.fail["get_lease"] = lambda _api, name: deny(_api) if name == TRIGGER else None
+    trigger_unreadable(api)
+    api.calls.clear()
+    for _ in range(36):                                                   # 180 s: exactly the limit, the heartbeat fresh
+        clock.advance(5)
+        api.beat()
+        assert w.step() == W.MONITORING and api.binding is not None
+    assert api.calls.count(("get_lease", TRIGGER)) == 36                  # one bounded read a pass
     clock.advance(5)
     api.beat()
     api.calls.clear()
     assert w.step() == W.REVOCATION and w.reason == "trigger-state-unreadable" and not w.recorded
-    assert api.binding is None
-    assert names(api).count("get_lease") == W.READ_ATTEMPTS + 1          # bounded reads, one record attempt
+    assert api.binding is None and "delete_binding" in names(api)         # the deletion does not wait for the Lease
     for _ in range(3):                                                    # fresh heartbeats never bring it back
         clock.advance(60)
         api.beat()
@@ -616,6 +746,42 @@ def test_an_unreadable_trigger_lease_while_monitoring_is_revocation():
     del api.fail["get_lease"]
     assert w.step() == W.REVOCATION and w.recorded
     assert api.holder() == "triggered:trigger-state-unreadable"
+
+
+def test_an_api_server_that_is_away_for_two_minutes_changes_nothing_however_often():
+    api, clock = FakeApi(), Clock()
+    w = dog(api, clock)
+    w.step()
+    for _ in range(3):                                                    # each outage has the whole limit to itself
+        for _ in range(8):
+            clock.advance(30)
+            api.beat()
+            assert w.step() == W.MONITORING
+        api.fail.update(get_lease=deny, update_lease=deny, get_binding=deny)
+        for _ in range(24):
+            clock.advance(5)
+            assert w.step() == W.MONITORING
+        api.fail.clear()
+    clock.advance(30)
+    api.beat()
+    assert w.step() == W.MONITORING and api.holder() == "armed:n1" and api.binding is not None
+
+
+def test_the_binding_need_not_exist_when_the_watchdog_is_armed():
+    # Draft 7 arms before the permission exists. It appears while the watchdog is armed: nothing. After the trigger: gone.
+    api, clock = FakeApi(), Clock()
+    api.binding = None
+    w = dog(api, clock)
+    assert w.step() == W.MONITORING and "get_binding" not in names(api)
+    api.recreate_binding("b-granted")
+    clock.advance(5)
+    api.beat()
+    assert w.step() == W.MONITORING and api.binding is not None
+    api.binding = None
+    clock.advance(300)
+    assert w.step() == W.REVOCATION and w.last_binding == "absent"
+    api.recreate_binding("b-late")                                        # a request that was held on its way
+    assert w.step() == W.REVOCATION and api.binding is None and w.last_binding == "deleted"
 
 
 def test_a_lease_of_another_activation_is_never_written_on_any_path():
@@ -710,7 +876,7 @@ def test_a_wall_clock_stepped_backwards_does_not_extend_the_limit():
 
 def test_only_an_advancing_valid_renew_time_is_a_heartbeat():
     # Finding 5: changing only the resourceVersion kept it monitoring for 600 s with renewTime unchanged.
-    for kind in ("metadata-only", "not-a-timestamp", "missing-field", "naive-timestamp", "backwards", "same"):
+    for kind in ("metadata-only", "not-a-timestamp", "missing-field", "naive-timestamp", "backwards", "same", "back-and-again"):
         api, clock = FakeApi(), Clock()
         w = dog(api, clock)
         w.step()
@@ -722,7 +888,7 @@ def test_only_an_advancing_valid_renew_time_is_a_heartbeat():
         assert w.step() == W.MONITORING                                   # a real heartbeat: the limit counts from here
         good = api.leases[HEARTBEAT]["spec"]["renewTime"]
         outcome = None
-        for _ in range(40):                                               # 200 s of churn, limit 180 s
+        for n in range(40):                                               # 200 s of churn, limit 180 s
             clock.advance(5)
             if kind == "metadata-only":
                 api.beat(touch_only=True)
@@ -733,7 +899,7 @@ def test_only_an_advancing_valid_renew_time_is_a_heartbeat():
                 api.leases[HEARTBEAT]["spec"].pop("renewTime", None)
             elif kind == "naive-timestamp":
                 api.beat(renew_time="2026-11-16T20:00:00.000000")
-            elif kind == "backwards":
+            elif kind == "backwards" or kind == "back-and-again" and n % 2 == 0:
                 api.beat(renew_time=W.micro_time(999_000))
             else:
                 api.beat(renew_time=good)
@@ -742,18 +908,6 @@ def test_only_an_advancing_valid_renew_time_is_a_heartbeat():
                 break
         assert outcome == W.REVOCATION and w.reason == "stale-heartbeat", kind
         assert api.binding is None
-
-
-def test_the_deletion_count_in_the_lease_survives_a_restart():
-    api, clock = FakeApi(holder="triggered:deadline"), Clock()
-    api.leases[TRIGGER]["spec"]["leaseTransitions"] = 5                   # an earlier process deleted five times
-    w = dog(api, clock, nonce="later")
-    assert w.step() == W.REVOCATION and w.deletions == 1                 # the first pass records before it deletes
-    assert api.leases[TRIGGER]["spec"]["leaseTransitions"] == 5
-    api.recreate_binding("b-z")
-    assert w.step() == W.REVOCATION and w.deletions == 2
-    assert api.leases[TRIGGER]["spec"]["leaseTransitions"] == 7           # 5 + this process's two, counted once each
-    assert w.step() == W.REVOCATION and api.leases[TRIGGER]["spec"]["leaseTransitions"] == 7
 
 
 # --- second code review: nothing may outlive a call; a stalled Lease request must not block the deletion --------------
@@ -825,10 +979,10 @@ class RawServer:
         self.listener.close()
 
 
-def real_api(server, tmp_path, timeout=0.2):
+def real_api(server, tmp_path, timeout=0.2, **kw):
     token = tmp_path / "token"
     token.write_text("t")
-    return W.KubeApi(f"http://127.0.0.1:{server.port}", token_file=str(token), ca_file=None, timeout=timeout)
+    return W.KubeApi(f"http://127.0.0.1:{server.port}", token_file=str(token), ca_file=None, timeout=timeout, **kw)
 
 
 def reply(conn, status, obj=None, extra=b""):
@@ -911,6 +1065,82 @@ def test_stalled_lease_requests_do_not_keep_the_binding_from_being_deleted(tmp_p
         server.close()
 
 
+@pytest.mark.parametrize("limits, taken", [({}, True), ({"patience": (0.2, 0.2)}, False)])
+def test_the_deletion_waits_for_the_webhooks_that_the_api_server_asks_first(tmp_path, limits, taken):
+    # Before it deletes, the API server waits for the cluster's admission webhooks: here for 0.6 s, three times what any other
+    # call may take. When the client has hung up by then, nothing is deleted, and with one limit for all calls the binding
+    # stayed for as long as a webhook was slow (the second case).
+    import socket
+    import time
+    there = [True]
+
+    def behave(_server, conn, method, path):
+        if method == "DELETE":
+            time.sleep(0.6)
+            conn.setblocking(False)
+            try:
+                hung_up = conn.recv(1, socket.MSG_PEEK) == b""
+            except BlockingIOError:
+                hung_up = False
+            conn.setblocking(True)
+            there[0] = there[0] and hung_up
+        if "/leases/" in path or method == "DELETE":
+            reply(conn, b"200 OK", {})
+        else:
+            reply(conn, *((b"200 OK", {"metadata": {"name": BINDING, "uid": "b-1"}}) if there[0] else (b"404 Not Found", {})))
+    server = RawServer(behave)
+    try:
+        w = W.Watchdog(real_api(server, tmp_path, **limits), activation="act1", deadline=time.time() + 600, binding_ns=NS,
+                       binding=BINDING, lease_ns=CTL, trigger_lease=TRIGGER, trigger_uid=UID, heartbeat_lease=HEARTBEAT,
+                       nonce="n1", log=lambda _r: None)
+        assert w.step() == W.REVOCATION and w.last_binding == ("deleted" if taken else "present-undeleted")
+        w.step()
+        assert there[0] != taken and w.last_binding == ("absent" if taken else "present-undeleted")
+    finally:
+        server.close()
+
+
+def test_a_slow_api_server_still_loses_the_permission(tmp_path):
+    # Every answer takes 0.4 s, twice what the Leases are given. The operator, whose client is patient, went on writing, and the
+    # watchdog never came to its deletion, because the read of the binding before it was cut off every time.
+    import time
+    there = [True]
+
+    def behave(_server, conn, method, path):
+        time.sleep(0.4)
+        there[0] = there[0] and method != "DELETE"
+        found = "/leases/" not in path and there[0]
+        reply(conn, *((b"200 OK", {"metadata": {"name": BINDING, "uid": "b-1"}}) if found else (b"404 Not Found", {})))
+    server = RawServer(behave)
+    try:
+        w = W.Watchdog(real_api(server, tmp_path, patience=(0.2, 5.0)), activation="act1", deadline=time.time() + 600,
+                       binding_ns=NS, binding=BINDING, lease_ns=CTL, trigger_lease=TRIGGER, trigger_uid=UID,
+                       heartbeat_lease=HEARTBEAT, nonce="n1", log=lambda _r: None)
+        assert w.step() == W.REVOCATION and w.reason == "trigger-state-unreadable" and w.last_binding == "deleted"
+        w.step()
+        assert not there[0] and w.last_binding == "absent" and w.deletions == 1
+    finally:
+        server.close()
+
+
+def test_only_the_deletion_and_the_read_before_it_may_take_longer_and_that_has_an_end_too(tmp_path):
+    import time
+    server = RawServer(lambda s, conn, _m, _p: s.stall(conn))
+    try:
+        api, took = real_api(server, tmp_path, patience=(0.2, 0.6)), []
+        for call, limit in ((lambda: api.get_binding(NS, BINDING), 0.6), (lambda: api.delete_binding(NS, BINDING, "b-1"), 0.6),
+                            (lambda: api.update_lease(CTL, TRIGGER, {}), 0.2), (lambda: api.get_lease(CTL, TRIGGER), 0.2)):
+            began = time.monotonic()
+            with pytest.raises(W.ApiError):
+                call()
+            took.append(time.monotonic() - began)
+            assert limit <= took[-1] < limit + 0.3, took
+        # An API server ends a request after 60 s by itself: until then a deletion may still go through.
+        assert real_api(server, tmp_path).patience == W.PATIENCE_SECONDS == (10.0, 40.0)    # the API server gives up after 34 s
+    finally:
+        server.close()
+
+
 def test_a_complete_answer_does_not_wait_for_the_server_to_close(tmp_path):
     # Keep-alive servers: the call ends when the answer is whole (by length or by the last chunk), not at the deadline.
     import time
@@ -932,10 +1162,31 @@ def test_a_complete_answer_does_not_wait_for_the_server_to_close(tmp_path):
         server.close()
 
 
+def test_an_answer_that_is_read_only_after_the_deadline_is_not_used(tmp_path, monkeypatch):
+    # The process was stopped while it read: what the answer says may have changed since.
+    import time
+    server, read = RawServer(lambda _s, conn, _m, _p: reply(conn, b"200 OK", {"a": 1})), W.http.client.HTTPResponse.read
+    try:
+        assert real_api(server, tmp_path).get_lease(CTL, TRIGGER) == {"a": 1}
+        monkeypatch.setattr(W.http.client.HTTPResponse, "read", lambda self, n: (read(self, n), time.sleep(0.3))[0])
+        with pytest.raises(W.ApiError, match="no answer within 0.2 s"):
+            real_api(server, tmp_path).get_lease(CTL, TRIGGER)
+    finally:
+        server.close()
+
+
 def test_a_cut_malformed_or_oversized_answer_is_a_failed_call(tmp_path, monkeypatch):
+    chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+
     def behave(_server, conn, _method, path):
         if path.endswith("cut"):
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 50\r\n\r\n{\"a\":")       # then closes
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{\"a\": 1}")     # whole JSON, one byte short; closes
+        elif path.endswith("without-its-last-chunk"):
+            conn.sendall(chunked + chunk(b"{\"a\": 1}"))
+        elif path.endswith("in-a-chunk"):
+            conn.sendall(chunked + chunk(b"{\"a\": 1}")[:-3])
+        elif path.endswith("many-chunks"):
+            conn.sendall(chunked + chunk(b" " * 100) * 1000 + chunk(b"{}") + b"0\r\n\r\n")
         elif path.endswith("garbage"):
             conn.sendall(b"not http at all\r\n\r\n")
         elif path.endswith("notjson"):
@@ -943,12 +1194,12 @@ def test_a_cut_malformed_or_oversized_answer_is_a_failed_call(tmp_path, monkeypa
         elif path.endswith("empty"):
             pass                                                           # closes without a byte
         else:
-            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + b"x" * 100000)
+            conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 100000\r\n\r\n" + b"{}".rjust(100000))
     server = RawServer(behave)
     try:
         api = real_api(server, tmp_path, timeout=1.0)
         monkeypatch.setattr(W, "MAX_ANSWER_BYTES", 1000)
-        for name in ("cut", "garbage", "notjson", "empty", "big"):
+        for name in ("cut", "without-its-last-chunk", "in-a-chunk", "garbage", "notjson", "empty", "big", "many-chunks"):
             with pytest.raises(W.ApiError):
                 api.get_lease(CTL, name)
     finally:
@@ -964,6 +1215,9 @@ def test_the_client_refuses_an_address_or_timeout_it_cannot_bound(tmp_path):
     for bad in (0, -1, float("nan"), float("inf")):
         with pytest.raises(ValueError):
             W.KubeApi("http://127.0.0.1:1", token_file=str(token), ca_file=None, timeout=bad)
+        for patience in ((bad, 1.0), (1.0, bad)):
+            with pytest.raises(ValueError):
+                W.KubeApi("http://127.0.0.1:1", token_file=str(token), ca_file=None, patience=patience)
 
 
 # --- third code review: no name resolution, real chunk framing, TLS --------------------------------------------------
@@ -986,34 +1240,6 @@ def test_the_client_accepts_only_a_numeric_address(tmp_path):
 def chunk(data):
     """One chunk, its size computed (hand-counted sizes were wrong twice in the first version of these tests)."""
     return b"%x\r\n" % len(data) + data + b"\r\n"
-
-
-ZERO_INSIDE = b"0\r\n\r\n"            # five bytes of chunk DATA that look like the end of a chunked body
-
-
-@pytest.mark.parametrize("body,whole", [
-    (b"5\r\nhello\r\n0\r\n\r\n", True),
-    (b"5\r\nhello\r\n0\r\n", False),                                  # the zero chunk's trailer section not ended
-    (b"5\r\nhello\r\n", False),
-    (b"5\r\nhel", False),
-    (b"", False),
-    (chunk(ZERO_INSIDE), False),                                      # "0 CR LF CR LF" is DATA of this chunk
-    (chunk(ZERO_INSIDE)[:-2], False),                                 # ...also when the bytes stop right after it
-    (chunk(ZERO_INSIDE) + b"0\r\n\r\n", True),
-    (b"5\r\nhello\r\n0\r\nX-Trailer: v\r\n\r\n", True),               # trailers, then the empty line
-    (b"5\r\nhello\r\n0\r\nX-Trailer: v\r\n", False),
-    (b"5;ext=1\r\nhello\r\n0\r\n\r\n", True),                         # a chunk extension
-    (b"A\r\n0123456789\r\n0\r\n\r\n", True),                          # hexadecimal size
-])
-def test_chunk_framing_is_parsed_not_guessed(body, whole):
-    assert W._chunked_complete(body) is whole
-
-
-@pytest.mark.parametrize("body", [b"zz\r\nhello\r\n0\r\n\r\n", b"-1\r\n\r\n", b"0x5\r\nhello\r\n", b"+5\r\nhello\r\n",
-                                  b"\r\n", b"5\r\nhelloXX0\r\n\r\n"])
-def test_malformed_chunk_framing_is_a_failed_call(body):
-    with pytest.raises(W.ApiError):
-        W._chunked_complete(body)
 
 
 def test_chunked_answers_end_exactly_where_the_framing_says(tmp_path):
@@ -1179,12 +1405,14 @@ def test_tls_a_stalled_handshake_ends_at_the_total_deadline(certs, tmp_path):
     threading.Thread(target=accept, daemon=True).start()
     try:
         api = W.KubeApi(f"https://127.0.0.1:{listener.getsockname()[1]}", token_file=str(token),
-                        ca_file=str(certs / "ca.crt"), timeout=0.2)
+                        ca_file=str(certs / "ca.crt"), timeout=0.2, patience=(0.2, 9.0))
         for _ in range(5):
             began = time.monotonic()
             with pytest.raises(W.ApiError):
                 api.get_lease(CTL, TRIGGER)
-            assert time.monotonic() - began < 0.5
+            with pytest.raises(W.ApiError):                               # the longer time of a deletion begins when it is sent
+                api.delete_binding(NS, BINDING, "b-1")
+            assert time.monotonic() - began < 0.8
     finally:
         listener.close()
         for c in held:

@@ -39,6 +39,10 @@ Stages (each leaves its records, plans, receipts and observations under DIR):
            Helm and exits 1 on `upgrade` without contacting the cluster): a synthetic refusal test, not transport-loss
            evidence. `unresolved`; plan-dispose refuses, again and again; the lock stays; no further submission
   K        as G for a ROLLBACK without its next revision (the shim fails `rollback` after a real upgrade)
+  O        the change set "operator" (--new-operator instead of --new-statistical; --from-commit names the installed
+           chart): the plan is refused while the installed CRD is older than the working tree's; then that CRD,
+           server-side and without force; the upgrade and the rollback as in A, with the OPERATOR's Deployment the only
+           changed object and the forecaster's pod, certificate and TLS Secret the same ones throughout
 
 Mutating Helm commands are counted from the helper's own journal (one helm-launch receipt per released command) and
 compared with the number of revisions in the release's history; the pinned executable is never replaced silently (the
@@ -69,6 +73,9 @@ sys.path.insert(0, RK.STAGING)
 RELEASE, CONTROL_NS, NS = "pa-eval", "pa-eval-system", "demo"
 INSTANCE = f"app.kubernetes.io/instance={RELEASE}"
 FORECASTER = f"{RELEASE}-predictive-autoscaler-forecaster"
+OPERATOR = f"{RELEASE}-predictive-autoscaler-operator"
+SERVICES = {"forecaster": FORECASTER, "operator": f"{OPERATOR}-metrics"}      # whose EndpointSlices follow its pods
+CRD, CRD_REVISION = "predictiveautoscalers.autoscaling.devkuban.com", "autoscaling.devkuban.com/crd-revision"
 ROLES = ("operator", "forecaster", "trainer")
 OP_LABEL = "c28.devkuban.com/release-op"
 # What a release snapshot holds: EVERY object the installed chart renders, whatever its namespace or scope (the
@@ -86,7 +93,7 @@ MISSING = "d" * 64                        # a digest no registry holds: the upgr
 VARIANTS = {"A": {}, "D": {}, "I": {}, "E": {},
             "B": {"missing": True, "timeout": "60s"}, "H": {"missing": True, "timeout": "60s"},
             "F": {"missing": True, "timeout": "60s"}, "C": {"missing": True, "timeout": "5m"},
-            "G": {"shim": "upgrade"}, "K": {"shim": "rollback"}}
+            "G": {"shim": "upgrade"}, "K": {"shim": "rollback"}, "O": {"operator": True}}
 SHIM = """#!/bin/sh
 # SMOKE SHIM, NOT HELM. The declared `helm` of a release-smoke record for the no-revision-evidence scenarios: every
 # command goes to the real Helm unchanged, except that `upgrade` (or `rollback`) exits 1 WITHOUT contacting the
@@ -126,6 +133,10 @@ def _ppid(pid):
             return int(fh.read().rpartition(")")[2].split()[1])
     except (OSError, ValueError, IndexError):
         return 0
+
+
+def deployment(component):
+    return f"Deployment/{CONTROL_NS}/{FORECASTER if component == 'forecaster' else OPERATOR}"
 
 
 class Smoke(RK.Smoke):
@@ -191,11 +202,13 @@ class Smoke(RK.Smoke):
         self.candidate(values)
 
     def candidate(self, values):
-        """The record the upgrade is planned with: the installed record plus the new statistical image and the
-        release_upgrade section. The installed record is kept beside it."""
+        """The record the upgrade is planned with: the installed record plus the new image of the changed component and
+        the release_upgrade section. The installed record is kept beside it."""
         with open(values) as fh:
             doc = yaml.safe_load(fh)
-        repo, digest = self.a.new_statistical.rsplit("@", 1)
+        role, field, change = ("operator", "operator", {"change": "operator"}) if self.variant.get("operator") else \
+            ("statistical", "statisticalForecaster", {})
+        repo, digest = (self.a.new_operator if change else self.a.new_statistical).rsplit("@", 1)
         if self.variant.get("missing"):
             digest = "sha256:" + MISSING
         target = f"{repo}@{digest}"
@@ -210,11 +223,11 @@ class Smoke(RK.Smoke):
                                              "transport-loss evidence", "path": helm, "sha256": self.sha(helm),
                                      "real_helm": self.helm, "real_helm_sha256": self.sha(self.helm),
                                      "fails": self.variant["shim"]})
-        old = doc["images"]["statisticalForecaster"]
-        if (old["repository"], old["digest"]) != tuple(self.images["statistical"].rsplit("@", 1)):
-            raise Failed("the staging values do not name the installed statistical image")
+        old = doc["images"][field]
+        if (old["repository"], old["digest"]) != tuple(self.images[role].rsplit("@", 1)):
+            raise Failed(f"the staging values do not name the installed {role} image")
         new = copy.deepcopy(doc)
-        new["images"]["statisticalForecaster"].update(repository=repo, digest=digest)
+        new["images"][field].update(repository=repo, digest=digest)
         values2 = os.path.join(self.work, "evidence-demo", "release-staging-2.yaml")
         fd = os.open(values2, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o640)       # a NEW immutable file
         with os.fdopen(fd, "w") as fh:
@@ -222,8 +235,9 @@ class Smoke(RK.Smoke):
         version = self.run([self.helm, "version", "--template", "{{.Version}}"]).stdout.strip()
         record = self.load(self.demo)
         self.write("demo.installed.json", record)
-        record["prepare"]["release"]["statistical_image"] = target
+        record["prepare"]["release"][f"{role}_image"] = target
         record["release_upgrade"] = {
+            **change,
             "from": {"revision": 1, "commit": self.a.from_commit, "values": values, "values_sha256": self.sha(values)},
             "to": {"values": values2, "values_sha256": self.sha(values2)},
             "helm": {"binary": helm, "sha256": self.sha(helm), "version": version,
@@ -236,7 +250,7 @@ class Smoke(RK.Smoke):
         rc, st, _err = self.release("status")
         if [h["revision"] for h in st.get("history", [])] != [1] or st["lock_held"] or st["open_intents"]:
             raise Failed(f"the candidate record's status is not a quiet revision 1: {st}")
-        self.ok("the candidate record: new statistical image, release_upgrade, the executables pinned by sha256",
+        self.ok(f"the candidate record: new {role} image, release_upgrade, the executables pinned by sha256",
                 f"helm {version}, history {[h['revision'] for h in st['history']]}, variant {self.variant or 'plain'}")
 
     def kube_version(self):
@@ -424,55 +438,58 @@ class Smoke(RK.Smoke):
 
     # --- what must and must not have changed ----------------------------------------------------------------------------
     @staticmethod
-    def forecaster_family(doc):
-        """The objects that necessarily change with the forecaster's pod template: its ReplicaSets, pods and
+    def forecaster_family(doc, component="forecaster"):
+        """The objects that necessarily change with the component's pod template: its ReplicaSets, pods and
         EndpointSlices (found by ownership and by the Service name)."""
-        dep = doc[DEPLOYMENT]
+        dep = doc[deployment(component)]
         rs = {k for k, o in doc.items() if o.get("kind") == "ReplicaSet" and any(
             r.get("uid") == dep["metadata"]["uid"] for r in o["metadata"].get("ownerReferences") or [])}
         rs_uids = {doc[k]["metadata"]["uid"] for k in rs}
         pods = {k for k, o in doc.items() if o.get("kind") == "Pod" and any(
             r.get("uid") in rs_uids for r in o["metadata"].get("ownerReferences") or [])}
         slices = {k for k, o in doc.items() if o.get("kind") == "EndpointSlice" and
-                  (o["metadata"].get("labels") or {}).get("kubernetes.io/service-name") == FORECASTER}
+                  (o["metadata"].get("labels") or {}).get("kubernetes.io/service-name") == SERVICES[component]}
         return rs | pods | slices
 
     @staticmethod
-    def compare(before, after, old_image, new_image, env_entry, env="added"):
-        """Raises unless `after` is `before` with exactly: the forecaster Deployment's container image old -> new and
-        the one environment entry added (or, for a rollback, removed) on the same object, its ReplicaSets, pods and
-        EndpointSlices changed, and EVERY other object of the release the same object with the same resourceVersion."""
-        fam = Smoke.forecaster_family(before) | Smoke.forecaster_family(after)
-        key = DEPLOYMENT
+    def compare(before, after, old_image, new_image, env_entry, env="added", component="forecaster"):
+        """Raises unless `after` is `before` with exactly: the component Deployment's container image old -> new and
+        the one environment entry added (or, for a rollback, removed; None: no entry changes) on the same object, its
+        ReplicaSets, pods and EndpointSlices changed, and EVERY other object of the release the same object with the
+        same resourceVersion."""
+        fam = Smoke.forecaster_family(before, component) | Smoke.forecaster_family(after, component)
+        key = deployment(component)
         rest_b, rest_a = set(before) - fam - {key}, set(after) - fam - {key}
         if rest_b != rest_a:
             raise Failed(f"objects appeared or vanished: +{sorted(rest_a - rest_b)[:5]} -{sorted(rest_b - rest_a)[:5]}")
         moved = [k for k in sorted(rest_b) if (before[k]["metadata"]["uid"], before[k]["metadata"]["resourceVersion"])
                  != (after[k]["metadata"]["uid"], after[k]["metadata"]["resourceVersion"])]
         if moved:
-            raise Failed(f"objects other than the forecaster's changed (uid or resourceVersion): {moved[:8]}")
+            raise Failed(f"objects other than the {component}'s changed (uid or resourceVersion): {moved[:8]}")
         b, a = before[key], after[key]
         expected = copy.deepcopy(b["spec"])
-        ctr = next(c for c in expected["template"]["spec"]["containers"] if c["name"] == "forecaster")
+        ctr = next(c for c in expected["template"]["spec"]["containers"] if c["name"] == component)
         if ctr["image"] != old_image:
-            raise Failed("the forecaster did not run the expected image before")
+            raise Failed(f"the {component} did not run the expected image before")
         ctr["image"] = new_image
         got = copy.deepcopy(a["spec"])
-        gctr = next(c for c in got["template"]["spec"]["containers"] if c["name"] == "forecaster")
-        has, had = gctr.get("env", []).count(env_entry), ctr.get("env", []).count(env_entry)
-        if (had, has) != ((0, 1) if env == "added" else (1, 0)):
-            raise Failed(f"the one environment entry was not {env} exactly once (before {had}, after {has})")
-        for c in (ctr, gctr):                              # compared without it: everything else must be equal
-            c["env"] = [e for e in c.get("env", []) if e != env_entry]
+        gctr = next(c for c in got["template"]["spec"]["containers"] if c["name"] == component)
+        if env_entry is not None:
+            has, had = gctr.get("env", []).count(env_entry), ctr.get("env", []).count(env_entry)
+            if (had, has) != ((0, 1) if env == "added" else (1, 0)):
+                raise Failed(f"the one environment entry was not {env} exactly once (before {had}, after {has})")
+            for c in (ctr, gctr):                          # compared without it: everything else must be equal
+                c["env"] = [e for e in c.get("env", []) if e != env_entry]
         if a["metadata"]["uid"] != b["metadata"]["uid"] or got != expected:
-            raise Failed("the forecaster Deployment changed in more than its image and the one environment entry")
+            raise Failed(f"the {component} Deployment changed in more than its image and the one environment entry"
+                         if env_entry else f"the {component} Deployment changed in more than its image")
         for k in sorted(rest_b):
             if before[k].get("kind") == "Pod":
                 ids = lambda o: [(s["name"], s.get("containerID"), s.get("restartCount"))  # noqa: E731
                                  for s in o["status"].get("containerStatuses") or []]
                 if ids(before[k]) != ids(after[k]) or not ids(after[k]):
                     raise Failed(f"{k}: a container of an untouched pod restarted or was replaced")
-        return {"unchanged_objects": len(rest_b), "forecaster_family": len(fam),
+        return {"unchanged_objects": len(rest_b), f"{component}_family": len(fam),
                 "generation": [b["metadata"]["generation"], a["metadata"]["generation"]]}
 
     # --- scenario A: upgrade, then rollback -----------------------------------------------------------------------------
@@ -540,7 +557,65 @@ class Smoke(RK.Smoke):
 
 
 class Scenarios(Smoke):
-    """B to K: the paths that need a failure or an interruption."""
+    """B to K: the paths that need a failure or an interruption; O: the operator's change set."""
+
+    # --- O: the operator's image, after its CRD ------------------------------------------------------------------------
+    def crd_revision(self):
+        m = self.kj("get", "customresourcedefinition", CRD)["metadata"]
+        return int(m["labels"][CRD_REVISION]), m["uid"]
+
+    def O(self):  # noqa: E743
+        self.guard()
+        old, new = self.images["operator"], self.a.new_operator
+        chart = os.path.join(RK.ROOT, "charts", "predictive-autoscaler", "crds")
+        with open(os.path.join(chart, os.listdir(chart)[0])) as fh:
+            target = int(yaml.safe_load(fh)["metadata"]["labels"][CRD_REVISION])
+        have, uid = self.crd_revision()
+        if have < target:                                  # the order is enforced, not only documented
+            saved, plan = self.plan("plan-upgrade")
+            if [p for p in plan["problems"] if "apply that CRD first" not in p] or not plan["problems"]:
+                raise Failed(f"on the older CRD the plan's problems are not exactly the CRD's: {plan['problems']}")
+            rc, _out, _err = self.apply("apply-upgrade", saved)
+            if rc == 0 or self.launches() or len(self.history()) != 1:
+                raise Failed("the plan refused on the older CRD was applied")
+            self.ok(f"on CRD revision {have} the plan names the CRD, applying that plan is refused, and no Helm ran")
+        elif not self.a.same_crd:
+            raise Failed(f"the installed CRD is already revision {have}: this run would not show the CRD's order "
+                         "(--same-crd accepts that)")
+        self.k("apply", "--server-side", "-f", chart)      # no --force-conflicts: a conflict fails here
+        if self.crd_revision() != (target, uid):
+            raise Failed(f"the CRD is not revision {target} of the same object: {self.crd_revision()}")
+        self.ok(f"the CRD is revision {target}: the same object, applied server-side without force")
+        self.wait_rolled_out()
+        self.permissions("before")
+        before, tls0 = self.snapshot("O-cluster-before.json"), self.tls_state("O-tls-before.json")
+        _saved, out = self.reviewed("release.py", self.demo, ["plan-upgrade"], ["apply-upgrade"],
+                                    "the operator upgrade: planned without problems and applied")
+        if out["data"]["result"] != "applied" or out["data"]["post"]["revision"] != 2:
+            raise Failed(f"the upgrade's receipt is not `applied` for revision 2: {out['data'].get('post')}")
+        self.wait_rolled_out()
+        after, tls1 = self.snapshot("O-cluster-after-upgrade.json"), self.tls_state("O-tls-after-upgrade.json")
+        self.ok("after the upgrade the cluster differs in the operator's image only",
+                json.dumps(self.compare(before, after, old, new, None, component="operator")))
+        self.permissions("after-upgrade")
+        _saved, out = self.reviewed("release.py", self.demo, ["plan-rollback"], ["apply-rollback"],
+                                    "the rollback: planned without problems and applied")
+        if out["data"]["result"] != "applied" or out["data"]["post"]["revision"] != 3:
+            raise Failed(f"the rollback's receipt is not `applied` for revision 3: {out['data'].get('post')}")
+        self.wait_rolled_out()
+        back, tls2 = self.snapshot("O-cluster-after-rollback.json"), self.tls_state("O-tls-after-rollback.json")
+        self.ok("after the rollback the cluster differs in the operator's image only, back to the installed one",
+                json.dumps(self.compare(after, back, new, old, None, component="operator")))
+        if not tls0 == tls1 == tls2:
+            raise Failed("the forecaster's pod, its certificate or the TLS Secret changed with the operator")
+        self.ok("the forecaster's pod, the certificate it serves and the TLS Secret are the same ones throughout",
+                tls0["pod"]["name"])
+        if self.crd_revision() != (target, uid):
+            raise Failed("the rollback changed the CRD")
+        _rc, st, _err = self.release("status")
+        if self.launches() != 2 or len(st["history"]) != 3 or st["lock_held"] or st["open_intents"]:
+            raise Failed(f"{self.launches()} mutating Helm commands, status {st}: expected 2, three revisions, at rest")
+        self.ok("two mutating Helm commands, three revisions, no lock, no open intent; the CRD kept its revision")
 
     # --- plumbing ----------------------------------------------------------------------------------------------------
     def events(self):
@@ -1038,15 +1113,19 @@ def C_unresolved(record_path):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    for name in ("--work", "--kubeconfig", "--context", "--images", "--new-statistical", "--helm", "--secretmeta",
-                 "--from-commit"):
+    for name in ("--work", "--kubeconfig", "--context", "--images", "--helm", "--secretmeta", "--from-commit"):
         ap.add_argument(name, required=True)
+    ap.add_argument("--new-statistical", default="")
+    ap.add_argument("--new-operator", default="")
+    ap.add_argument("--same-crd", action="store_true")
     ap.add_argument("--replicas", type=int, default=2)
     ap.add_argument("--helm-timeout", default="5m")
     ap.add_argument("--scenario", required=True, choices=sorted(VARIANTS))
     ap.add_argument("stages", nargs="+")
     a = ap.parse_args(argv)
     a.query_api = ""
+    if bool(a.new_operator) != (a.scenario == "O") or bool(a.new_operator) == bool(a.new_statistical):
+        ap.error("scenario O takes --new-operator, every other one --new-statistical, and only that")
     s = Scenarios(a)
     rc = 0
     try:

@@ -6,6 +6,7 @@
 #
 #   deploy/eval-c28/smoke/release-kind.sh --images images.json --new-statistical <repo>@sha256:... \
 #       --helm /abs/helm --secretmeta /abs/c28-secretmeta --out DIR --scenario A|B|C|D|E|F|G|H|I|K [STAGE...]
+#   scenario O (the operator's change set) takes --new-operator <repo>@sha256:... instead of --new-statistical
 #
 # One scenario per cluster (smoke/release_kind.py describes each): the release is installed as revision 1 from the
 # INSTALLED chart tree (release.chart_artifact of --from-commit) with the installed values and statistical image, and
@@ -24,13 +25,15 @@ CLUSTER="${CLUSTER:-pa-c28-release-smoke}"
 NODE_IMAGE="${NODE_IMAGE:-kindest/node:v1.35.8@sha256:07b2536e30b803ed61d1677a79df6115f798ce64c80f9e22f6ed45afd09323c0}"
 VM_CHART_VERSION="${VM_CHART_VERSION:-0.73.0}"
 VM_CHART_SHA256="${VM_CHART_SHA256:-de46d8cfcd32007b43074bafc58a1b0c27d1ff7aab513c212049fe1edffafa16}"
-IMAGES_FILE="" NEW_STATISTICAL="" OUT="" SCENARIO="" HELM_BIN="" META_BIN=""
+IMAGES_FILE="" NEW_STATISTICAL="" NEW_OPERATOR="" SAME_CRD="" OUT="" SCENARIO="" HELM_BIN="" META_BIN=""
 FROM_COMMIT="${FROM_COMMIT:-e3a0d54cdcc208438f59e499d12aa36272148398}"   # the chart tree the lab release was installed from
 STAGES=()
 while [ $# -gt 0 ]; do
   case "$1" in
     --images) IMAGES_FILE="$2"; shift ;;
     --new-statistical) NEW_STATISTICAL="$2"; shift ;;
+    --new-operator) NEW_OPERATOR="$2"; shift ;;
+    --same-crd) SAME_CRD="--same-crd" ;;
     --helm) HELM_BIN="$2"; shift ;;
     --secretmeta) META_BIN="$2"; shift ;;
     --from-commit) FROM_COMMIT="$2"; shift ;;
@@ -41,12 +44,14 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
-[ -n "$IMAGES_FILE" ] && [ -n "$OUT" ] && [ -n "$NEW_STATISTICAL" ] && [ -n "$HELM_BIN" ] && [ -n "$META_BIN" ] || {
-  echo "release-smoke: --images, --new-statistical, --helm, --secretmeta and --out are required" >&2; exit 2; }
 case "$SCENARIO" in
-  A|B|C|D|E|F|G|H|I|K) ;;
-  *) echo "release-smoke: --scenario is one of A B C D E F G H I K" >&2; exit 2 ;;
+  A|B|C|D|E|F|G|H|I|K) ROLE=statistical NEW="$NEW_STATISTICAL" OTHER="$NEW_OPERATOR" ;;
+  O) ROLE=operator NEW="$NEW_OPERATOR" OTHER="$NEW_STATISTICAL" ;;
+  *) echo "release-smoke: --scenario is one of A B C D E F G H I K O" >&2; exit 2 ;;
 esac
+[ -n "$IMAGES_FILE" ] && [ -n "$OUT" ] && [ -n "$NEW" ] && [ -n "$HELM_BIN" ] && [ -n "$META_BIN" ] || {
+  echo "release-smoke: --images, --new-$ROLE, --helm, --secretmeta and --out are required" >&2; exit 2; }
+[ -z "$OTHER" ] || { echo "release-smoke: scenario $SCENARIO takes --new-$ROLE only" >&2; exit 2; }
 REPLICAS="${REPLICAS:-2}"
 [ "${#STAGES[@]}" -gt 0 ] || STAGES=(install "$SCENARIO")
 log() { printf '%s release-smoke: %s\n' "$(date -u +%H:%M:%SZ)" "$*"; }
@@ -101,8 +106,9 @@ for role in ("fixture", "operator", "statistical", "generator"):
 PY
 ) || die "images: $IMAGES_FILE is not a verified c28-images/v1 record pinned by digest"
 FIXTURE_REF="${REFS[0]}" OPERATOR_REF="${REFS[1]}" STATISTICAL_REF="${REFS[2]}" GENERATOR_REF="${REFS[3]}"
-[[ "$NEW_STATISTICAL" =~ ^[a-z0-9][a-z0-9./:-]*@sha256:[0-9a-f]{64}$ ]] || die "--new-statistical is not pinned by digest"
-[ "$NEW_STATISTICAL" != "$STATISTICAL_REF" ] || die "--new-statistical is the installed statistical image"
+[[ "$NEW" =~ ^[a-z0-9][a-z0-9./:-]*@sha256:[0-9a-f]{64}$ ]] || die "--new-$ROLE is not pinned by digest"
+INSTALLED="$STATISTICAL_REF"; [ "$ROLE" = statistical ] || INSTALLED="$OPERATOR_REF"
+[ "$NEW" != "$INSTALLED" ] || die "--new-$ROLE is the installed $ROLE image"
 cp "$IMAGES_FILE" "$OUT/images.json"
 
 cat > "$OUT/kind.yaml" <<YAML
@@ -142,7 +148,7 @@ pull() {   # pull <node> <ref>
   echo "$1 $2" >> "$OUT/pulled-by-digest.txt"
 }
 pull "$W" "$FIXTURE_REF"; pull "$S" "$FIXTURE_REF"
-pull "$S" "$OPERATOR_REF"; pull "$S" "$STATISTICAL_REF"; pull "$S" "$NEW_STATISTICAL"; pull "$S" "$GENERATOR_REF"
+pull "$S" "$OPERATOR_REF"; pull "$S" "$STATISTICAL_REF"; pull "$S" "$NEW"; pull "$S" "$GENERATOR_REF"
 log "images pulled by digest on W and S without a credential"
 
 # No metrics stack: nothing in this smoke reads telemetry. The preparation and the chart still create scrape objects,
@@ -164,6 +170,6 @@ log "scrape CRDs applied from the pinned chart ($(cat "$OUT/scrape-crds.count") 
 
 guard
 "$PY" "$ROOT/deploy/eval-c28/smoke/release_kind.py" --work "$OUT" --kubeconfig "$KCFG" --context "kind-$CLUSTER" \
-  --images "$OUT/images.json" --new-statistical "$NEW_STATISTICAL" --helm "$HELM_BIN" --secretmeta "$META_BIN" \
+  --images "$OUT/images.json" "--new-$ROLE" "$NEW" $SAME_CRD --helm "$HELM_BIN" --secretmeta "$META_BIN" \
   --from-commit "$FROM_COMMIT" --replicas "$REPLICAS" --scenario "$SCENARIO" "${STAGES[@]}" || die "the driver failed"
 RESULT="scenario $SCENARIO: ${STAGES[*]} (functional smoke evidence)"

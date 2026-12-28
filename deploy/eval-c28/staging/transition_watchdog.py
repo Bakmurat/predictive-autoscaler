@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""The in-cluster watchdog of the Active transition (C2.8 demonstration, TRANSITION-DESIGN draft 6, section 3a).
+"""The in-cluster watchdog of the Active period (C2.8 demonstration, TRANSITION-DESIGN draft 6, section 3a, and draft 7).
 
-It bounds an Active period when the executor's host is gone. It can do exactly two things: delete ONE RoleBinding (the
-release's <release>-operator-scale, the chart's grant of the replica write) and move ONE Lease forward. It cannot grant
-anything, write a Scale or change an autoscaler.
+It bounds an Active period when the host that watches it is gone. It can do exactly two things: delete ONE RoleBinding
+(the permission of active.py, which is given only after this program is armed) and move ONE Lease forward. It cannot
+grant anything, write a Scale or change an autoscaler.
 
 Standard library only: it runs from the forecaster image's Python with this file mounted from a ConfigMap.
 
 The trigger Lease is a one-way state machine in spec.holderIdentity:
 
-    unarmed:<activation id>   written by the executor when it creates the Lease
+    unarmed:<activation id>   written by `active.py arm` when it creates the Lease
     armed:<nonce>             claimed by ONE watchdog process (a fresh nonce per process start)
-    triggered:<reason>        final; nothing clears it
+    triggered:<reason>        final; nothing clears it (`active.py stop` writes it too)
 
 Rules this file enforces (each has a test in tests/test_transition_watchdog.py):
 
@@ -26,19 +26,30 @@ Rules this file enforces (each has a test in tests/test_transition_watchdog.py):
 - The trigger is recorded BEFORE the deletion with ONE bounded attempt; a failed record never holds back the deletion
   and is retried on every pass afterwards. "Recorded" is what the Lease shows on the current pass, never a memory of
   an earlier write: a Lease that no longer reads triggered is recorded again, and is never renewed as it stands.
-- A trigger Lease that cannot be read while monitoring is revocation too: a failed Lease read says nothing about
-  whether the RoleBinding can be deleted.
+- A trigger Lease that cannot be READ while monitoring counts like a missing heartbeat: revocation when no read
+  succeeded for the stale limit, on this process's monotonic clock. A Lease that is missing, replaced or says something
+  unexpected is revocation at once.
 - Every API call has a TOTAL deadline (elapsed time for the whole call, not a per-read socket timeout) and runs on one
   socket in the calling thread: an answer that trickles in, headers or body, cannot stretch a call, and nothing is
   left running after one. Calls that time out cannot pile up or take anything the deletion needs. The API is reached
   by a numeric address only (a name would be resolved by a blocking call that no timeout bounds).
+- The deletion, and the read of the binding before it, have more time than any other call. Before the API server deletes
+  something it asks every admission webhook of the cluster that wants to know, for ten seconds each by default and thirty
+  at most, also when it goes on without an answer (failurePolicy Ignore). When its client hangs up meanwhile, it deletes
+  nothing. It gives a write up itself after 34 seconds, and until then the watchdog stays. And an API server that is slow
+  answers the operator, whose client waits ten seconds for a connection and longer for an answer: a guard with less
+  patience than that would never come to its deletion.
 - The duration limit is the absolute deadline AND the same remaining time on this process's monotonic clock, so a wall
   clock stepped backwards cannot extend it. Non-finite or non-positive timing values are refused at start.
-- The heartbeat is a spec.renewTime that is a valid timestamp and ADVANCED since this process last looked, timed on
-  this process's own monotonic clock (no comparison of two hosts' clocks). A changed resourceVersion alone, an
-  unparseable renewTime or one that went backwards is no heartbeat. A heartbeat that resumes after a trigger is ignored.
+- The heartbeat is a spec.renewTime that is a valid timestamp and ADVANCED since this process last looked (the first one,
+  after a look that found none, too), timed on this process's own monotonic clock (no comparison of two hosts' clocks).
+  A changed resourceVersion alone, an unparseable renewTime or one that went backwards is no heartbeat. A heartbeat that
+  resumes after a trigger is ignored.
+- An interval that has expired stays expired, whatever pass it is noticed in: the elapsed time is judged BEFORE anything
+  that a pass has read is accepted, a heartbeat or the trigger Lease, and before the Lease is renewed. One that can be
+  read again a second after the limit comes too late, and so does a process that stood still for so long.
 - Revocation mode has no successful end. The process keeps deleting a binding that reappears and reports "absent" as an
-  observation. Only a reviewed recovery removes the watchdog.
+  observation. Only `active.py back` removes the watchdog.
 """
 import argparse
 import datetime
@@ -48,7 +59,6 @@ import ipaddress
 import json
 import math
 import os
-import re
 import secrets
 import socket
 import ssl
@@ -58,9 +68,11 @@ import urllib.parse
 
 MONITORING, REVOCATION = "monitoring", "revocation"
 RANK = {"unarmed": 0, "armed": 1, "triggered": 2}
-READ_ATTEMPTS = 3              # bounded reads of the trigger Lease before it counts as unreadable
+READ_ATTEMPTS = 3              # bounded reads of the trigger Lease at the start, before it counts as unreadable
 CALL_TIMEOUT_SECONDS = 2.0     # the TOTAL time one API call may take
+PATIENCE_SECONDS = 10.0, 40.0  # ... but for the deletion and the read before it: to send the request, and for the answer
 MAX_ANSWER_BYTES = 4 * 1024 * 1024
+NEVER = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)      # earlier than every renewTime
 SA_DIR = "/var/run/secrets/kubernetes.io/serviceaccount"
 
 
@@ -109,64 +121,21 @@ def micro_time(epoch):
     return time.strftime("%Y-%m-%dT%H:%M:%S", t) + ".%06dZ" % int((epoch - int(epoch)) * 1_000_000)
 
 
-class _Buffered:
-    """A received answer, shaped like a socket for http.client's parser."""
+class _Answer(io.RawIOBase):
+    """The receiving side of a socket, for http.client's parser: every receive gets the time that is LEFT."""
 
-    def __init__(self, raw):
-        self._file = io.BytesIO(raw)
+    def __init__(self, sock, left):
+        self.sock, self.left = sock, left
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        self.sock.settimeout(self.left())
+        return self.sock.recv_into(buffer)
 
     def makefile(self, *_args, **_kwargs):
-        return self._file
-
-
-HEX, DIGITS = re.compile(rb"[0-9A-Fa-f]+\Z"), re.compile(r"[0-9]+\Z")
-
-
-def _chunked_complete(body):
-    """True when a chunked body is whole: every chunk by its size line, the zero chunk, and the trailer section up
-    to its empty line. The framing is parsed; the bytes "0 CR LF CR LF" inside a chunk's data do not end anything, and
-    trailers after the zero chunk do not hide the end."""
-    pos = 0
-    while True:
-        eol = body.find(b"\r\n", pos)
-        if eol < 0:
-            return False
-        size_token = body[pos:eol].split(b";", 1)[0].strip()
-        if not HEX.match(size_token):
-            raise ApiError("malformed chunked answer (chunk size)")
-        size, pos = int(size_token, 16), eol + 2
-        if size == 0:
-            while True:                              # trailer lines, ended by an empty line
-                eol = body.find(b"\r\n", pos)
-                if eol < 0:
-                    return False
-                if eol == pos:
-                    return True
-                pos = eol + 2
-        if len(body) < pos + size + 2:
-            return False
-        if body[pos + size:pos + size + 2] != b"\r\n":
-            raise ApiError("malformed chunked answer (chunk end)")
-        pos += size + 2
-
-
-def _answer_complete(raw):
-    """True when the bytes hold a whole HTTP answer, so the call need not wait for the server to close."""
-    end = raw.find(b"\r\n\r\n")
-    if end < 0:
-        return False
-    headers, body = {}, bytes(raw[end + 4:])
-    for line in bytes(raw[:end]).decode("latin-1").split("\r\n")[1:]:
-        name, _, value = line.partition(":")
-        headers.setdefault(name.strip().lower(), value.strip().lower())
-    if "chunked" in headers.get("transfer-encoding", ""):       # takes precedence over a Content-Length
-        return _chunked_complete(body)
-    length = headers.get("content-length")
-    if length is None:
-        return False                                 # no length: complete only when the server closes
-    if not DIGITS.match(length):
-        raise ApiError("malformed answer (Content-Length)")
-    return len(body) >= int(length)
+        return io.BufferedReader(self)
 
 
 class KubeApi:
@@ -179,7 +148,8 @@ class KubeApi:
     while the answer's HEADERS are still arriving; a call abandoned in a thread stayed alive as long as bytes trickled.)
     """
 
-    def __init__(self, base, token_file=SA_DIR + "/token", ca_file=SA_DIR + "/ca.crt", timeout=CALL_TIMEOUT_SECONDS):
+    def __init__(self, base, token_file=SA_DIR + "/token", ca_file=SA_DIR + "/ca.crt", timeout=CALL_TIMEOUT_SECONDS,
+                 patience=PATIENCE_SECONDS):
         url = urllib.parse.urlsplit(base)
         if url.scheme not in ("http", "https") or not url.hostname:
             raise ValueError("the API address must be http(s)://<IP address>[:port]")
@@ -191,25 +161,26 @@ class KubeApi:
             raise ValueError("the API address must be a numeric IPv4 or IPv6 address, not a name") from None
         if "%" in url.hostname:
             raise ValueError("an IPv6 address with a zone is not accepted")
-        if not (math.isfinite(timeout) and timeout > 0):
+        if not all(math.isfinite(t) and t > 0 for t in (timeout, *patience)):
             raise ValueError("the call timeout must be finite and positive")
         self.tls, self.host, self.netloc = url.scheme == "https", url.hostname, url.netloc
         self.port = url.port or (443 if self.tls else 80)
         self.family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
         self.address = (self.host, self.port, 0, 0) if address.version == 6 else (self.host, self.port)
-        self.token_file, self.timeout = token_file, float(timeout)
+        self.token_file, self.timeout, self.patience = token_file, float(timeout), patience
         self.context = ssl.create_default_context(cafile=ca_file) if self.tls else None
 
-    def _call(self, method, path, body=None):
-        deadline = time.monotonic() + self.timeout
+    def _call(self, method, path, body=None, patient=False):
+        limit, answer = self.patience if patient else (self.timeout, None)
+        deadline = time.monotonic() + limit
 
         def left():
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise ApiError(f"{method} {path}: no answer within {self.timeout} s (outcome unknown)")
+                raise ApiError(f"{method} {path}: no answer within {limit} s (outcome unknown)")
             return remaining
 
-        sock, raw = None, bytearray()
+        sock = None
         try:
             with open(self.token_file) as f:         # read each time: projected tokens rotate
                 token = f.read().strip()
@@ -228,18 +199,18 @@ class KubeApi:
             while view:
                 sock.settimeout(left())
                 view = view[sock.send(view):]
-            while not _answer_complete(raw):
-                sock.settimeout(left())
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                raw += chunk
-                if len(raw) > MAX_ANSWER_BYTES:
-                    raise ApiError(f"{method} {path}: the answer is larger than {MAX_ANSWER_BYTES} bytes")
+            if answer:                               # it is sent: `left` counts anew from here
+                limit = answer
+                deadline = time.monotonic() + limit
+            response = http.client.HTTPResponse(_Answer(sock, left), method=method)
+            response.begin()
+            status, payload = response.status, response.read(MAX_ANSWER_BYTES)
+            if response.length:                      # of a Content-Length; http.client itself refuses a cut chunk
+                raise ApiError(f"{method} {path}: the answer was cut, or is larger than {MAX_ANSWER_BYTES} bytes")
             left()                                   # an answer that completed after the deadline is not used
         except ApiError:
             raise
-        except Exception as e:                       # OSError (timeout, refused, reset), ssl errors, anything else
+        except Exception as e:                       # OSError (timeout, refused, reset), ssl errors, a malformed answer
             raise ApiError(f"{method} {path}: {type(e).__name__}") from None
         finally:
             if sock is not None:
@@ -247,12 +218,6 @@ class KubeApi:
                     sock.close()
                 except OSError:
                     pass
-        try:
-            response = http.client.HTTPResponse(_Buffered(bytes(raw)), method=method)
-            response.begin()
-            status, payload = response.status, response.read()
-        except Exception as e:                       # a cut or malformed answer
-            raise ApiError(f"{method} {path}: unusable answer ({type(e).__name__})") from None
         if status == 404:
             return None
         if status == 409:
@@ -282,11 +247,11 @@ class KubeApi:
         return out
 
     def get_binding(self, ns, name):
-        return self._call("GET", self._binding(ns, name))
+        return self._call("GET", self._binding(ns, name), patient=True)
 
     def delete_binding(self, ns, name, uid):
         self._call("DELETE", self._binding(ns, name), {
-            "kind": "DeleteOptions", "apiVersion": "v1", "preconditions": {"uid": uid}})
+            "kind": "DeleteOptions", "apiVersion": "v1", "preconditions": {"uid": uid}}, patient=True)
 
 
 class Watchdog:
@@ -312,9 +277,9 @@ class Watchdog:
         self.reason = None              # why revocation began
         self.recorded = False           # the Lease SHOWED triggered on the last pass
         self.deletions = 0              # by this process
-        self.reported = 0               # of those, already added to the Lease's leaseTransitions
         self.last_binding = "unknown"   # absent | deleted | present-undeleted | unknown: an observation, never a verdict
-        self.heartbeat_seen = None      # the heartbeat's last valid renewTime seen by this process
+        self.trigger_read = None        # this process's monotonic time of the last successful read of the trigger Lease
+        self.heartbeat_seen = None      # the latest renewTime this process has seen; NEVER when it looked and found none
         self.heartbeat_changed = None   # this process's monotonic time of the last observed ADVANCE of it
 
     def expired(self):
@@ -370,18 +335,11 @@ class Watchdog:
             return False
         holder = lease["spec"]["holderIdentity"]
         triggered = parse_holder(holder)[0] == "triggered"
-        # leaseTransitions counts deletions across processes: the Lease's value plus this process's unreported ones
-        # (a write whose answer was lost can count them twice; the count is evidence of activity, not an exact tally).
-        seen = lease["spec"].get("leaseTransitions")
-        total = (seen if isinstance(seen, int) and not isinstance(seen, bool) and seen > 0 else 0) \
-            + self.deletions - self.reported
         try:
-            if triggered:                            # sign of life + the count, on a CONFIRMED triggered state only
-                self._write_holder(lease, holder, leaseTransitions=total)
+            if triggered:                            # the sign of life, on a CONFIRMED triggered state only
+                self._write_holder(lease, holder)
             else:
-                self._write_holder(lease, f"triggered:{self.reason}", acquireTime=micro_time(self.now()),
-                                   leaseTransitions=total)
-            self.reported = self.deletions
+                self._write_holder(lease, f"triggered:{self.reason}", acquireTime=micro_time(self.now()))
             return True
         except ApiError as e:                        # Conflict included: read again on the next pass
             self.log({"event": "renewal-failed" if triggered else "trigger-not-recorded", "problem": str(e)})
@@ -407,7 +365,7 @@ class Watchdog:
         if problem or confirmed["spec"]["holderIdentity"] != f"armed:{self.nonce}":
             return self._revoke("arming-uncertain")
         self.mode = MONITORING
-        self.heartbeat_changed = self.mono()         # a heartbeat must be seen to advance within the stale limit
+        self.trigger_read = self.heartbeat_changed = self.mono()   # a heartbeat must be seen to advance within the limit
         self.log({"event": "armed", "nonce": self.nonce, "deadline": self.deadline})
         return self.mode
 
@@ -421,30 +379,36 @@ class Watchdog:
     def _monitor(self):
         if self.expired():
             return self._revoke("deadline")
-        lease, problem = self._read_trigger(READ_ATTEMPTS)
-        if problem:
-            # Missing, replaced, unexpected, another activation, or unreadable: all revocation. A Lease that cannot be
-            # read says nothing about whether the RoleBinding can be deleted, so the deletion is attempted.
-            unreadable = problem.startswith("unreadable")
-            return self._revoke("trigger-state-unreadable" if unreadable else "trigger-state-changed")
-        holder = lease["spec"]["holderIdentity"]
-        if holder != f"armed:{self.nonce}":          # triggered by another process, or armed by one: not mine any more
+        began = self.mono()                          # what this pass reads counts from here, wherever the process stands still
+        lease, problem = self._read_trigger()
+        if lease is None and not problem.startswith("unreadable"):
+            return self._revoke("trigger-state-changed")             # missing, replaced, unexpected, another activation
+        holder = lease and lease["spec"]["holderIdentity"]
+        if lease is None:
+            self.log({"event": "trigger-unreadable", "problem": problem})
+        elif holder != f"armed:{self.nonce}":        # triggered by another process, or armed by one: not mine any more
             return self._revoke(holder.split(":", 1)[1] if holder.startswith("triggered:") else "watchdog-overlap")
+        stamp = None
         try:
-            self._write_holder(lease, holder)        # the renewal: same holder, conditional
-        except ApiError as e:
-            self.log({"event": "renewal-failed", "problem": str(e)})   # read again on the next pass
-        try:
-            stamp = renew_stamp(self.api.get_lease(self.lease_ns, self.heartbeat_lease))
-            if stamp is not None:                    # missing or not a timestamp: no heartbeat, nothing remembered
-                if self.heartbeat_seen is not None and stamp > self.heartbeat_seen:
-                    self.heartbeat_changed = self.mono()   # only an ADVANCE of renewTime this process saw counts
-                if self.heartbeat_seen is None or stamp > self.heartbeat_seen:
-                    self.heartbeat_seen = stamp
+            stamp = renew_stamp(self.api.get_lease(self.lease_ns, self.heartbeat_lease)) or NEVER
         except ApiError as e:
             self.log({"event": "heartbeat-unreadable", "problem": str(e)})   # counts as no heartbeat
-        if self.mono() - self.heartbeat_changed > self.stale_intervals * self.interval:
+        # The elapsed time comes first, and only then what was read is accepted: an interval that expired stays expired.
+        limit = self.stale_intervals * self.interval
+        if self.mono() - self.heartbeat_changed > limit:
             return self._revoke("stale-heartbeat")
+        if self.mono() - self.trigger_read > limit:
+            return self._revoke("trigger-state-unreadable")
+        if stamp is not None:
+            if self.heartbeat_seen is not None and stamp > self.heartbeat_seen:
+                self.heartbeat_changed = began       # only an ADVANCE of renewTime this process saw counts
+            self.heartbeat_seen = max(stamp, self.heartbeat_seen or stamp)
+        if lease is not None:
+            self.trigger_read = began
+            try:
+                self._write_holder(lease, holder)    # the renewal: same holder, conditional
+            except ApiError as e:
+                self.log({"event": "renewal-failed", "problem": str(e)})   # read again on the next pass
         return self.mode
 
     def _revoke(self, reason):
@@ -475,7 +439,7 @@ class Watchdog:
         self.recorded = self._settle_record()        # what the Lease shows NOW, never a memory of an earlier write
         self.log({"event": "revocation-pass", "reason": self.reason, "recorded": self.recorded,
                   "binding_observation": self.last_binding, "deletions": self.deletions,
-                  "note": "an observation, not a completed revocation: only a reviewed recovery ends this"})
+                  "note": "an observation, not a completed revocation: only active.py back ends this"})
         return self.mode
 
     def run(self, pass_seconds=5.0, sleep=time.sleep, passes=None):

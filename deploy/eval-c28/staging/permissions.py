@@ -11,7 +11,7 @@ Asked of the API server's authorizer under impersonation of the operator's Servi
     for every explicitly planned target name (the targets are given, never discovered: before the PAs exist the names
     are the planned ones);
   * direct writes: update, patch and delete on deployments.apps, create and delete on pods: all must be no;
-  * the scale write without a name in EVERY namespace of the cluster and cluster-wide (-A): no, never a sample.
+  * the scale write without a name cluster-wide (-A): no. What one other namespace allows shows in its RoleBindings.
 (Aggregated ClusterRoles are read with the rules the aggregation controller filled in, i.e. the rules in effect.)
 --role: the operator's control is get on the scale subresource; the forecaster's and the trainer's (--role
 forecaster|trainer) is get on Deployments (their chart roles read Deployments only). An answer counts only as exit 0
@@ -19,7 +19,10 @@ with "yes" or exit 1 with "no"; the answering cluster's kube-system UID must be 
 And from the RBAC objects of the WHOLE cluster (ClusterRoles, Roles, ClusterRoleBindings, RoleBindings of every
 namespace; no other kind is read): every binding whose subject is the ServiceAccount, its username or one of its groups
 is resolved to its role, and any rule there that reaches the scale subresource, Deployments or pods with a write verb
-is a finding, name-restricted or not.
+is a finding, name-restricted or not. active.py gives the verdict a POSITIVE list instead (rules: the reviewed rules, those
+the chart renders for the operator): any rule that does more than read and is not one of them, nor one of the self-reviews
+of every user, is a finding. So a right to other scales, to bind, to impersonate, to make a token or to read one is one
+too, which the list of forbidden writes does not know.
 
 Verdict: REFUSED (exit 1) on any yes to a write or any such grant; UNPROVEN (exit 3) on an unclear or missing answer,
 an API or impersonation error, a failed control, an RBAC list that could not be read, or no target; PASS (exit 0)
@@ -33,7 +36,7 @@ import argparse
 import json
 import subprocess
 import sys
-from typing import Callable, Dict, List, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 SCALE_VERBS = ("update", "patch", "get")
 # The control question each identity must answer yes (so a no proves the question reached the authorizer): the
@@ -42,6 +45,11 @@ ROLES = ("operator", "forecaster", "trainer")
 DIRECT = [("update", "deployments.apps"), ("patch", "deployments.apps"), ("delete", "deployments.apps"),
           ("create", "pods"), ("delete", "pods")]
 WRITES = {"update", "patch", "create", "delete", "deletecollection", "*"}
+READS = {"get", "list", "watch"}
+# ClusterRole system:basic-user: every user may ask about itself.
+SELF_REVIEWS = [{"apiGroups": ["authorization.k8s.io"], "resources": ["selfsubjectaccessreviews", "selfsubjectrulesreviews"],
+                 "verbs": ["create"]},
+                {"apiGroups": ["authentication.k8s.io"], "resources": ["selfsubjectreviews"], "verbs": ["create"]}]
 RBAC_KINDS = ("clusterroles", "roles", "clusterrolebindings", "rolebindings")
 
 
@@ -80,16 +88,6 @@ def collect(kubectl: Callable[[List[str]], Tuple[int, str]], sa_ns: str, sa: str
     for verb, res in DIRECT:
         ask(f"direct:{res}", verb, res, [])
     ask("control:deployments", "get", "deployments.apps", [])
-    # The scale write without a name in EVERY namespace of the cluster, and cluster-wide (-A): never a sample.
-    rc, out = call(["get", "namespaces", "-o", "json"])
-    try:
-        namespaces = sorted(i["metadata"]["name"] for i in json.loads(out)["items"]) if rc == 0 else None
-    except (ValueError, KeyError, TypeError):
-        namespaces = None
-    for other in namespaces or []:
-        for verb in ("update", "patch"):
-            rc_, out_ = call(["auth", "can-i", verb, "deployments.apps", "--subresource=scale", "-n", other, *imp])
-            answers.setdefault(f"ns:{other}", {})[verb] = _answer(rc_, out_)
     for verb in ("update", "patch"):
         rc_, out_ = call(["auth", "can-i", verb, "deployments.apps", "--subresource=scale", "-A", *imp])
         answers.setdefault("cluster", {})[verb] = _answer(rc_, out_)
@@ -104,23 +102,44 @@ def collect(kubectl: Callable[[List[str]], Tuple[int, str]], sa_ns: str, sa: str
             list_errors.append(kind)
             continue
         rbac.extend(doc["items"])
-    if namespaces is None:
-        list_errors.append("namespaces")
     rc, out = call(["get", "namespace", "kube-system", "-o", "json"])
     try:
         cluster_uid = json.loads(out)["metadata"]["uid"] if rc == 0 else None
     except (ValueError, KeyError, TypeError):
         cluster_uid = None
-    return {"answers": answers, "rbac": rbac, "list_errors": list_errors, "namespaces": namespaces or [],
-            "role": role, "cluster_uid": cluster_uid}
+    return {"answers": answers, "rbac": rbac, "list_errors": list_errors, "role": role, "cluster_uid": cluster_uid}
 
 
 def _role_kind(o: Dict) -> str:
     return o.get("kind") or ""
 
 
-def verdict(collected: Dict, sa_ns: str, sa: str, targets: List[str], cluster_uid: str = "") -> Dict:
+def rule_writes(rule: Dict) -> bool:
+    """Whether an RBAC rule reaches the scale subresource, Deployments or pods with a write verb, by name or not."""
+    g, res = set(rule.get("apiGroups") or []), set(rule.get("resources") or [])
+    apps = bool(g & {"apps", "*"}) and bool(res & {"deployments/scale", "*/scale", "deployments", "*"})
+    core = bool(g & {"", "*"}) and bool(res & {"pods", "*"})
+    return (apps or core) and bool(WRITES & set(rule.get("verbs") or []))
+
+
+def only_reads(rule: Dict) -> bool:
+    """Whether a rule changes nothing. Reading a Secret is as good as a write (it may hold another account's token), and a
+    proxy, exec, attach or port-forward runs commands on a GET."""
+    return set(rule.get("verbs") or []) <= READS and not any(
+        r in ("*", "secrets") or r.partition("/")[2] in ("proxy", "exec", "attach", "portforward")
+        for r in rule.get("resources") or [])
+
+
+def _same_rule(rule: Dict) -> Tuple:
+    """A rule as a value: the order of its words, and an empty list, say nothing."""
+    return tuple(sorted((k, tuple(sorted(v))) for k, v in rule.items() if v))
+
+
+def verdict(collected: Dict, sa_ns: str, sa: str, targets: List[str], cluster_uid: str = "",
+            rules: Optional[List[Dict]] = None) -> Dict:
+    """rules: the positive list of the module text; None: the list of forbidden writes."""
     answers, refused, unproven = collected["answers"], [], []
+    listed = None if rules is None else {_same_rule(r) for r in [*rules, *SELF_REVIEWS]}
     role = collected.get("role", "operator")
     if not targets:
         unproven.append("no target to ask about")
@@ -147,14 +166,12 @@ def verdict(collected: Dict, sa_ns: str, sa: str, targets: List[str], cluster_ui
             unproven.append(f"{verb} {res}: no clear answer ({got})")
         elif got == "yes":
             refused.append(f"the authorizer allows {verb} on {res}")
-    for key in ["cluster"] + [f"ns:{n}" for n in collected.get("namespaces") or []]:
-        for verb in ("update", "patch"):
-            got = answers.get(key, {}).get(verb)
-            where = "cluster-wide" if key == "cluster" else f"in namespace {key[3:]}"
-            if got not in ("yes", "no"):
-                unproven.append(f"{verb} deployments/scale {where}: no clear answer ({got})")
-            elif got == "yes":
-                refused.append(f"the authorizer allows {verb} on deployments/scale {where}")
+    for verb in ("update", "patch"):
+        got = answers.get("cluster", {}).get(verb)
+        if got not in ("yes", "no"):
+            unproven.append(f"{verb} deployments/scale cluster-wide: no clear answer ({got})")
+        elif got == "yes":
+            refused.append(f"the authorizer allows {verb} on deployments/scale cluster-wide")
     for kind in collected.get("list_errors") or []:
         unproven.append(f"the {kind} could not be listed: the binding audit is incomplete")
     user = f"system:serviceaccount:{sa_ns}:{sa}"
@@ -166,11 +183,6 @@ def verdict(collected: Dict, sa_ns: str, sa: str, targets: List[str], cluster_ui
             return name == sa and (subject.get("namespace") or binding_ns) == sa_ns
         return (kind == "User" and name == user) or (kind == "Group" and name in groups)
 
-    def reaches(rule):
-        g, res = set(rule.get("apiGroups") or []), set(rule.get("resources") or [])
-        apps = bool(g & {"apps", "*"}) and bool(res & {"deployments/scale", "*/scale", "deployments", "*"})
-        core = bool(g & {"", "*"}) and bool(res & {"pods", "*"})
-        return apps or core
     objs = collected.get("rbac") or []
     roles = {}
     for o in objs:
@@ -195,9 +207,9 @@ def verdict(collected: Dict, sa_ns: str, sa: str, targets: List[str], cluster_ui
         if bound is None:
             unproven.append(f"{bid} refers to {rid}, which was not found: its rules are unknown")
         for rule in (bound or {}).get("rules") or []:
-            if reaches(rule) and WRITES & set(rule.get("verbs") or []):
+            if rule_writes(rule) if listed is None else not only_reads(rule) and _same_rule(rule) not in listed:
                 gr = {"binding": bid, "role": rid, "where": ns or "(every namespace)", "verbs": rule.get("verbs"),
-                      "apiGroups": rule.get("apiGroups"), "resources": rule.get("resources"),
+                      "apiGroups": rule.get("apiGroups"), "resources": rule.get("resources") or rule.get("nonResourceURLs"),
                       "resourceNames": rule.get("resourceNames") or []}
                 grants.append(gr)
                 refused.append(f'{bid} -> {rid} authorizes {gr["verbs"]} on {gr["resources"]} in {gr["where"]}'
@@ -207,6 +219,46 @@ def verdict(collected: Dict, sa_ns: str, sa: str, targets: List[str], cluster_ui
             "recorded_cluster_uid": cluster_uid, "groups": sorted(groups), "targets": list(targets), "answers": answers,
             "bindings_of_the_identity": sorted(bindings, key=lambda x: x["binding"]), "write_grants": grants,
             "verdict": v, "refused": refused, "unproven": unproven}
+
+
+def exact_grant(collected: Dict, sa_ns: str, sa: str, ns: str, targets: List[str], granted: str, binding: str,
+                binding_uid: str, cluster_uid: str, rules: List[Dict]) -> Dict:
+    """The positive proof after a grant: the operator may update the scale of Deployment `granted` in `ns`, through the
+    one RoleBinding `binding` (that UID) and its Role of the same name, and may write NOTHING else. The one answer and
+    the one binding are checked whole and then taken out of what was collected; everything left must pass verdict()
+    with the positive list, the proof of absence. So another name, namespace, verb, binding or group subject is found
+    exactly as there. verdict: "exact", or verdict()'s own "refused" / "unproven" with the reasons."""
+    rest = json.loads(json.dumps(collected))
+    refused, unproven = [], []
+    answer = (rest["answers"].get(granted) or {}).get("update")
+    if granted not in targets or answer != "yes":
+        (refused if answer == "no" or granted not in targets else unproven).append(
+            f"update deployments/scale of Deployment {granted} answered {answer}: the grant is not in effect")
+    else:
+        rest["answers"][granted]["update"] = "no"
+
+    def one(kind):
+        hits = [o for o in rest["rbac"] if _role_kind(o) == kind and
+                (o["metadata"]["name"], o["metadata"].get("namespace")) == (binding, ns)]
+        return hits[0] if len(hits) == 1 else {}
+    rb, role = one("RoleBinding"), one("Role")
+    if "rolebindings" not in rest["list_errors"] and (
+            not binding_uid or (rb.get("metadata") or {}).get("uid") != binding_uid
+            or rb.get("roleRef") != {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": binding}
+            or rb.get("subjects") != [{"kind": "ServiceAccount", "name": sa, "namespace": sa_ns}]):
+        refused.append(f"RoleBinding/{ns}/{binding} is not exactly the granted one (UID, role, the one subject)")
+    if "roles" not in rest["list_errors"] and role.get("rules") != [{
+            "apiGroups": ["apps"], "resources": ["deployments/scale"], "resourceNames": [granted], "verbs": ["update"]}]:
+        refused.append(f"Role/{ns}/{binding} does not hold exactly the one rule for {granted}")
+    rest["rbac"] = [o for o in rest["rbac"] if o is not rb]
+    refused += [f"RoleBinding/{ns}/{o['metadata']['name']} uses Role/{ns}/{binding} too" for o in rest["rbac"]
+                if (o.get("roleRef") or {}).get("kind") == "Role" and o["roleRef"].get("name") == binding
+                and o["metadata"].get("namespace") == ns]
+    v = verdict(rest, sa_ns, sa, targets, cluster_uid, rules)
+    refused, unproven = refused + v["refused"], unproven + v["unproven"]
+    return dict(v, granted={"namespace": ns, "name": granted, "binding": binding, "binding_uid": binding_uid},
+                answers=collected["answers"], refused=refused, unproven=unproven,
+                verdict="refused" if refused else "unproven" if unproven else "exact")
 
 
 def main(argv=None, kubectl_run=subprocess.run) -> int:

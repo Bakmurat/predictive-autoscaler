@@ -231,8 +231,51 @@ def verified_generator(world):
     return record, kube, world.api, sts["metadata"]["uid"]
 
 
+def test_the_generator_of_this_run_is_no_problem_for_a_caller_that_works_under_its_demand(world):
+    import bounded
+    record, kube, api, uid = verified_generator(world)
+    api.put(gen_pod(f"{GEN}-0", uid))
+
+    def problems(**kw):
+        return bounded.fence_problems(bounded.Ctx(record, kube), **kw)
+    assert any(GEN in p for p in problems()) and problems(serving=True) == []
+    api.put(F.pod("c28-demo-admission-x", "demo", "worker-s", labels={"app.kubernetes.io/name": "c28-demo-admission"}))
+    assert any("c28-demo-admission" in p for p in problems(serving=True))        # a bounded run is one for everybody
+
+
+def test_a_generator_this_run_did_not_create_is_a_problem_for_everybody(world):
+    import bounded
+    record, kube = world()
+    run_until(record, kube, "pas")
+    world.api.put(gen_pod(f"{GEN}-0", "somebody-elses"))
+    assert any(GEN in p for p in bounded.fence_problems(bounded.Ctx(record, kube), serving=True))
+
+
 def generator_findings(record, kube):
     return [x for x in prepare.verify(record, kube)["problems"] if "generator" in x]
+
+
+def test_a_generator_at_rest_is_a_problem_unless_the_caller_allows_it(world):
+    """The observer has stopped the traffic: the release may be changed or taken back then, the start may not be
+    called finished."""
+    record, kube, api, uid = verified_generator(world)
+    spec = api.obj("StatefulSet", GEN, "demo")["spec"]
+
+    def at_rest():
+        return [x for x in prepare.verify(record, kube, at_rest=True)["problems"] if "generator" in x]
+    spec["replicas"] = 0
+    assert any("exactly one replica" in x for x in generator_findings(record, kube)) and at_rest() == []
+    api.put(gen_pod(f"{GEN}-0", uid, terminating=True))                   # not at rest yet: it may still send
+    assert any("exactly one replica" in x for x in at_rest())
+    api.put(gen_pod(f"{GEN}-0", uid, phase="Succeeded", terminating=True))
+    assert at_rest() == []
+    for odd in (2, None, False, "0", -1):                                 # nothing else becomes allowed
+        spec["replicas"] = odd
+        assert any("exactly one replica" in x for x in at_rest()), odd
+    spec["replicas"] = 1
+    assert at_rest() == []
+    api.put(gen_pod("c28-demo-generator-7d9f-abcde", None))
+    assert any("is not the StatefulSet's own pod" in x for x in at_rest())
 
 
 def test_a_terminating_generator_pod_still_counts_as_a_possible_sender(world):

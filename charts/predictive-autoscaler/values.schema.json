@@ -138,7 +138,7 @@
         },
         "writeAllowlist": {
           "type": "array",
-          "description": "Reviewed Deployments the operator may scale, each at one UID (needs rbac.scaleWrite true); empty: no restriction by UID.",
+          "description": "Reviewed Deployments the operator may scale, each at one UID (a restriction, never a grant: with rbac.scaleWrite false nothing is written); empty: no restriction by UID.",
           "maxItems": 64,
           "items": {
             "type": "object",

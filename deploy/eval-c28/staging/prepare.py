@@ -810,7 +810,8 @@ def created_objects(record: X.Record) -> Dict[tuple, Dict]:
     return out
 
 
-def verify(record: X.Record, kube: X.Kube) -> Dict:
+def verify(record: X.Record, kube: X.Kube, at_rest: bool = False) -> Dict:
+    """at_rest: the demonstration's generator may be stopped (0 replicas and no pod of it)."""
     s = _section(record)
     stage = stage_of(s)
     params = load_params(record, stage)
@@ -853,7 +854,7 @@ def verify(record: X.Record, kube: X.Kube) -> Dict:
             problems.append(f"{name} has {live['spec'].get('replicas')} replicas, not the fixed {fixed}, outside a "
                             "session")
     if stage == "demonstration":
-        problems += generator_verify_problems(kube, params, seen)
+        problems += generator_verify_problems(kube, params, seen, at_rest)
     problems += injection_problems(kube, params)
     # While an image transition fences the installation the result is never PASS: the objects are in between two
     # renders by design, and only `imageroll.py status` says which member is where.
@@ -864,7 +865,7 @@ def verify(record: X.Record, kube: X.Kube) -> Dict:
             **({"image_transition": fence} if fence else {})}
 
 
-def generator_verify_problems(kube: X.Kube, params: Dict, seen: List[Dict]) -> List[str]:
+def generator_verify_problems(kube: X.Kube, params: Dict, seen: List[Dict], at_rest: bool = False) -> List[str]:
     """Single-generator ownership, checked live (strict listings): the generator this run created is still a
     StatefulSet with one replica, at most ONE generator pod may be running, that pod is the StatefulSet's own
     (<name>-0, controlled by it), and no other workload carries the generator's name label.
@@ -878,12 +879,12 @@ def generator_verify_problems(kube: X.Kube, params: Dict, seen: List[Dict]) -> L
         return []
     out = []
     live = kube.get("StatefulSet", name, ns)
-    spec = (live or {}).get("spec") or {}
-    if spec.get("replicas") != 1 or isinstance(spec.get("replicas"), bool):
-        out.append(f"{name} must be a StatefulSet with exactly one replica (at most one generator pod)")
+    n = ((live or {}).get("spec") or {}).get("replicas")
     label = {"app.kubernetes.io/name": name}
     pods = [p for p in kube.list("Pod", ns, labels=label, strict=True)
             if (p.get("status") or {}).get("phase") not in ("Succeeded", "Failed")]
+    if type(n) is not int or n != 1 and not (at_rest and n == 0 and not pods):
+        out.append(f"{name} must be a StatefulSet with exactly one replica (at most one generator pod)")
     if len(pods) > 1:
         shown = sorted(p["metadata"]["name"] + (" (terminating)" if p["metadata"].get("deletionTimestamp") else "")
                        for p in pods)

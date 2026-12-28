@@ -532,6 +532,22 @@ def test_a_lost_patch_that_did_not_commit_is_fenced_by_the_void_write(w):
     assert w.dep("c28-forecast-route")["metadata"]["annotations"][I.ROLL_ANNOTATION].endswith("/imageroll/3")
 
 
+def test_the_void_write_holds_the_host_lock(w):
+    """It writes the target's Deployment under a dead helper's lock file, which `active.py back` goes past."""
+    w.open()
+    _sent, real = lose(w, commit=False)
+    PF.crash_owner(w.ctx().record)
+    lock, cluster, events, seen = X.lock_file(w.ctx().record), w.ctx().record.cluster_uid, w.events(), []
+    fd = C.host_lock(cluster)
+    with pytest.raises(X.StagingError, match="nothing was done: another helper is at work"):
+        w.run(I.plan_void, I.void)
+    assert w.events() == events and os.listdir(os.path.dirname(lock)) == [os.path.basename(lock)]
+    os.close(fd)
+    w.api.json_patch = lambda path, ops: (seen.append(C.host_lock(cluster)), real(path, ops))[1]
+    assert len(w.run(I.plan_void, I.void)["voided"]) == 1 and seen == [None]
+    os.close(C.host_lock(cluster))                                      # and it is free again
+
+
 def test_the_original_patch_can_commit_before_the_void_write(w):
     w.open()
     sent, real = lose(w, commit=False)
