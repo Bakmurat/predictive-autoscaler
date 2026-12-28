@@ -32,22 +32,19 @@ def die_with_me():
 
 
 class Client:
-    """One identity's connections, one for each thread: a test and what acts beside it ask at the same time."""
+    """One identity's connection. Two threads may use it: one request at a time."""
 
     def __init__(self, port, ca, token):
-        self.port, self.token, self.tls, self._mine = port, token, ssl.create_default_context(cafile=ca), threading.local()
-
-    @property
-    def connection(self):
-        return getattr(self._mine, "connection", None)
-
-    @connection.setter
-    def connection(self, c):
-        self._mine.connection = c
+        self.port, self.token, self.tls = port, token, ssl.create_default_context(cafile=ca)
+        self.connection, self.turn = None, threading.Lock()
 
     def call(self, method, path, body=None, kind="application/json"):
         """(status, the answer; {} for a page that is not JSON). A GET on a connection that died with an earlier server is
         sent once more."""
+        with self.turn:
+            return self._call(method, path, body, kind)
+
+    def _call(self, method, path, body=None, kind="application/json"):
         old = self.connection
         if old is None:
             self.connection = http.client.HTTPSConnection("127.0.0.1", self.port, context=self.tls, timeout=20)
@@ -62,7 +59,7 @@ class Client:
             self.connection = None
             if old is None or method != "GET":
                 raise
-            return self.call(method, path)
+            return self._call(method, path)
 
 
 class Server:

@@ -372,7 +372,9 @@ def test_crash_mid_trial_is_recorded_interrupted_and_never_resumed(cal, api):
     assert sp["interrupted"] == ["t003"] and sp["actions"][0]["kind"] == "Job"
     assert sp["actions"][1]["op"] == "prove-gone"
     plan, digest = CW.reviewed(ctx, K.plan_stop, K.STOP, "stop-plan")
+    fd = C.host_lock(ctx.record.cluster_uid)               # `active.py back` is at work: this does not wait
     out = K.stop(ctx, plan, digest, "executor crashed")
+    os.close(fd)
     assert out["outcome"] == "STOPPED" and out["verdict"] == "NOT READY"
     inter = [e["data"] for e in ctx.entries() if e["event"] == "trial-interrupted"]
     assert [d["trial"]["id"] for d in inter] == ["t003"]

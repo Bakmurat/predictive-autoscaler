@@ -71,6 +71,25 @@ def test_if_the_identity_cannot_be_recorded_the_command_never_executes(tmp_path,
     assert "disk full" not in json.dumps(res.as_dict())   # a class name only, never a message
 
 
+@pytest.mark.parametrize("goes_on", [True, False])
+def test_what_records_the_identity_may_run_commands_of_its_own_while_the_command_waits(tmp_path, goes_on):
+    """release.py looks at the cluster once more there. A command of that look that lives on holds no end of the gate."""
+    ran, looked = tmp_path / "ran", []
+
+    def record(identity):
+        for script in ("echo looked", f"sleep {LONG} >/dev/null 2>&1 & echo left"):
+            out = []
+            res = P.run(["/bin/sh", "-c", script], env=ENV, cwd="/", deadline_s=10, linger_s=0.1, record=lambda _i: None,
+                        stdout_sink=out.append)
+            looked.append((res.started, b"".join(out), ran.exists(), P.group_state(identity)))
+        if not goes_on:
+            raise RuntimeError("something has changed")
+
+    res, _ = run(["/usr/bin/touch", str(ran)], record=record)
+    assert looked == [(True, b"looked\n", False, "alive"), (True, b"left\n", False, "alive")]
+    assert res.started is goes_on is ran.exists() and res.group_empty is True
+
+
 def test_an_identity_that_cannot_be_read_keeps_the_gate_closed(tmp_path, monkeypatch):
     ran, seen = tmp_path / "ran", []
     monkeypatch.setattr(P, "identity_of", lambda pid: None)
@@ -106,6 +125,20 @@ def test_an_interrupted_gate_write_is_never_reported_as_never_executed(tmp_path,
     assert ran.exists() and len(seen) == 1
     assert res.started is True and res.exit_kind == "exited" and res.exit_status == P.GATE_REFUSED
     assert res.runner_error == "KeyboardInterrupt" and res.group_empty is True
+
+
+def test_a_shell_that_was_killed_at_the_gate_has_executed_nothing(tmp_path):
+    """release.py lets it wait for some seconds. "Started" said that Helm may have run, and nobody could settle that."""
+    ran = tmp_path / "ran"
+
+    def record(identity):
+        os.kill(identity["pid"], signal.SIGKILL)
+        end = time.time() + 20
+        while P.group_state(identity) != "empty" and time.time() < end:
+            time.sleep(0.01)
+    res, _ = run(["/usr/bin/touch", str(ran)], record=record)
+    assert not ran.exists() and res.started is False and res.runner_error == "BrokenPipeError"
+    assert (res.exit_kind, res.exit_status, res.group_empty) == ("signaled", signal.SIGKILL, True)
 
 
 def test_a_gate_write_that_fails_outright_is_still_possibly_started(tmp_path, monkeypatch):
@@ -249,6 +282,22 @@ def test_a_command_stuck_writing_is_still_ended_at_the_deadline():
 
 
 # --- the environment and stdin ------------------------------------------------------------------------------------------------
+
+def test_the_command_keeps_the_descriptors_that_it_is_given_and_no_other(tmp_path):
+    """A lock that lasts for as long as the command lives, whatever becomes of its caller."""
+    fds = [os.open(str(tmp_path), os.O_RDONLY) for _ in range(2)]
+    try:
+        for fd in fds:
+            os.set_inheritable(fd, True)
+        for given in ((), fds[:1], fds):
+            seen = []
+            r = P.run(["/bin/sh", "-c", "ls /proc/$$/fd"], env={"PATH": "/usr/bin:/bin"}, cwd="/", deadline_s=20, record=lambda _i: None,
+                      stdout_sink=seen.append, pass_fds=given)
+            assert r.exit_status == 0 and set(b"".join(seen).split()) & {b"%d" % fd for fd in fds} == {b"%d" % fd for fd in given}
+    finally:
+        for fd in fds:
+            os.close(fd)
+
 
 def test_the_environment_is_exactly_the_one_given(monkeypatch):
     monkeypatch.setenv("HELM_DEBUG", "true")

@@ -19,6 +19,8 @@ Every helper (inventory, archive, sanitize-render, legacy; reserve, prepare, fre
     scope, lock_sha256) (exclusive, owner proven terminated) and writes reconciled-<n> only for outcomes it can
     decide; anything else stays unresolved and keeps the lock. recovery_guard.release_stale() refuses while ANY
     journal of the owning record (unresolved_intents: every tool that wrote under the lock) has an unresolved intent.
+    host_lock() is the one exclusion of this host for a cluster's evaluation scope, and active.py takes it too. The lock file
+    of that scope comes and goes under it, except when a helper stops a load: that one asks only for the file.
   * SANITIZING: sanitize_object() turns any API object into a reviewable record: no Secret data (Secrets are reduced
     to a stub), no ConfigMap contents (per-key sha256 only), no managedFields, no last-applied configuration, no
     literal credential env values or credential flags, no URL user-info. assert_clean() is the last guard on every
@@ -30,16 +32,20 @@ resourceVersion); nothing here selects objects by a label, a name substring or a
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import datetime as _dt
+import errno
 import fcntl
 import hashlib
 import json
 import os
 import re
 import secrets
+import socket
 import stat as _stat
 import subprocess
+import time
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
 RECORD_SCHEMA = "c28-preparation/v1"
@@ -402,7 +408,11 @@ def read_receipts(path: str) -> List[Dict]:
         return out
     with open(path) as fh:
         for n, line in enumerate(fh, 1):
-            r = json.loads(line)
+            try:
+                r = json.loads(line)
+            except ValueError:
+                raise StagingError(f"{path}: line {n} is no whole receipt (a crash or a full disk while it was written): keep "
+                                   "a copy of the file, take that line out, and type the command again") from None
             body = {k: v for k, v in r.items() if k != "sha256"}
             if r.get("prev") != prev or digest(body) != r.get("sha256"):
                 raise StagingError(f"{path}: receipt {n} breaks the hash chain")
@@ -411,22 +421,51 @@ def read_receipts(path: str) -> List[Dict]:
     return out
 
 
+TURN_S = 10                               # so long a receipt waits for that of another process
+
+
+def _turn(folder: int, path: str) -> None:
+    """The folder's lock, until its descriptor is closed. Another process has it for milliseconds, unless it was stopped."""
+    end = time.monotonic() + TURN_S
+    while True:
+        try:
+            return fcntl.flock(folder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                raise StagingError(f"another process has been writing a receipt beside {path} for {TURN_S} s, and nothing was "
+                                   "written here: was it stopped with Ctrl-Z?") from None
+            time.sleep(0.05)
+
+
 def append_receipt(rec: Mapping, helper: str, event: str, data: Mapping, clock=None,
                    secrets: Iterable[str] = ()) -> Dict:
-    """Append one receipt to the helper's hash-chained log (append-only; the chain is verified first)."""
+    """Append one receipt to the helper's hash-chained log (append-only; the chain is verified first). Two processes that
+    write at the same time do it one after the other: two entries after the same one would break the chain for good, and so
+    would a part of one, which is taken back."""
     path = receipts_path(rec, helper)
-    prior = read_receipts(path)
-    body = {"schema": RECEIPT_SCHEMA, "helper": helper, "run_id": rec["run_id"], "event": event,
-            "at": utc_now(clock), "prev": prior[-1]["sha256"] if prior else "0" * 64, "data": data}
-    r = dict(body, sha256=digest(body))
-    line = json.dumps(r, sort_keys=True)
-    assert_clean(line, secrets)
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a") as fh:                  # crash-safe: on disk before the caller acts on it
-        fh.write(line + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
-    return r
+    folder = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        _turn(folder, path)
+        prior = read_receipts(path)
+        body = {"schema": RECEIPT_SCHEMA, "helper": helper, "run_id": rec["run_id"], "event": event,
+                "at": utc_now(clock), "prev": prior[-1]["sha256"] if prior else "0" * 64, "data": data}
+        r = dict(body, sha256=digest(body))
+        line = json.dumps(r, sort_keys=True)
+        assert_clean(line, secrets)
+        size = os.path.getsize(path) if os.path.exists(path) else 0
+        try:
+            with open(path, "a") as fh:          # on disk before the caller acts on it
+                fh.write(line + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+        except BaseException:                    # a full disk, for instance
+            with contextlib.suppress(OSError):
+                os.truncate(path, size)
+            raise
+        return r
+    finally:
+        os.close(folder)
 
 
 def lock_path(rec: Mapping, scope: str) -> str:
@@ -437,6 +476,24 @@ def lock_path(rec: Mapping, scope: str) -> str:
     if not isinstance(root, str) or not os.path.isabs(root):
         raise StagingError("the record needs lock_dir: the absolute, shared mutation-lock directory")
     return os.path.join(root, f"{rec['cluster_uid']}-{scope}.lock")
+
+
+def host_lock(cluster_uid: str) -> Optional[int]:
+    """The one exclusion of this host between the helpers of a cluster's evaluation scope (execlib.alone) and active.py's
+    arm, grant, activate and back, never waited for. It is named after the CLUSTER and after no path: both sides compare the
+    UID with the live cluster before they do anything there, so they exclude each other whatever directories their records
+    name. It is a name that the kernel knows (an abstract UNIX socket that is bound and never used), one for all processes
+    that share this host's network. Returns the descriptor that holds it, or None while another one does, be it this
+    process's own. There is nothing to create and nothing that could be left behind: it is free when the last process with
+    this descriptor is gone, and a child has it only when it is handed over. The legacy scope has nothing to do with it."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:           # closed again on every way out but the last
+        try:
+            s.bind(f"\0c28-evaluation-{cluster_uid}")
+        except OSError as e:
+            if e.errno == errno.EADDRINUSE:
+                return None
+            raise
+        return s.detach()
 
 
 def _boot_id() -> str:
@@ -480,7 +537,6 @@ def owner_state(body: Mapping) -> Tuple[str, str]:
     evidence: a complete record (a positive pid, its start time, host, boot id), this host, and either another boot of
     it (no process outlives a boot), or no such process, or a process with that pid that started at another time. An
     incomplete record, another host, a boot id or a /proc that cannot be read is unknown, never terminated."""
-    import socket
     pid, start, host, boot = body.get("pid"), body.get("pid_start"), body.get("host"), body.get("boot_id")
     if not (isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
             and isinstance(start, str) and start.isdigit()       # /proc's start time: clock ticks, digits only
@@ -610,7 +666,6 @@ class exclusive_lock:
 
     def _record(self) -> str:
         """The owner record of the process that calls this, now."""
-        import socket
         rec = self._rec
         return json.dumps({"scope": self._scope, "holder": self._holder, "run_id": rec["run_id"],
                            "cluster_uid": rec["cluster_uid"], "record_sha256": digest(rec),
@@ -648,8 +703,17 @@ class exclusive_lock:
         self._entered = body
         return self
 
+    def mine(self) -> bool:
+        """Whether the lock file is still the one that this process made: somebody may have deleted it, and then another helper
+        may have made its own."""
+        try:
+            with open(self.path) as fh:
+                return fh.read() == self._entered
+        except FileNotFoundError:
+            return False
+
     def __exit__(self, exc_type, exc, tb):
-        if exc_type is None or self.safe:
+        if (exc_type is None or self.safe) and self.mine():
             os.unlink(self.path)
         return False
 
@@ -668,7 +732,7 @@ class recovery_guard:
     3. looks at <lock>.recovery, the guard record of a recovery in progress. None: fine. One left behind by a
        recoverer that is PROVEN terminated (owner_state on its complete record): it is taken over, and that is
        journalled durably first (`recover` journal, recovery-guard-takeover, with the old guard's sha256 and owner).
-       Anything else (a live owner, another host or boot, an empty or unreadable record) refuses;
+       Anything else (a live owner, another host, a boot that cannot be told, an empty or unreadable record) refuses;
     4. publishes its own complete guard record atomically (a fsynced temporary file, then an exclusive link or, for
        a takeover, a rename; the directory synced): who recovers which lock of which record, with a fresh token.
 
@@ -685,7 +749,9 @@ class recovery_guard:
 
     def __enter__(self):
         if not os.path.exists(self.path):
-            raise StagingError("no mutation lock is held: nothing to recover")
+            raise StagingError("no mutation lock is held: nothing to recover. If an intent is still open, somebody has deleted "
+                               "the lock file: type the command of the helper that failed once more (it is refused, and leaves "
+                               "one), then plan again")
         # The descriptor is this object's from the moment it exists: whatever interrupts the acquisition or anything
         # after it, the one cleanup below closes it (which is what releases the flock).
         self._fd = os.open(self.coordination, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o640)
@@ -771,7 +837,6 @@ class recovery_guard:
     def _body(self) -> Dict:
         """This recovery's guard record. It is only made when this process can describe itself verifiably: the same
         check that will later judge the record must read it back, now, as a live process."""
-        import socket
         body = {"schema": GUARD_SCHEMA, "token": secrets.token_hex(16), "pid": os.getpid(),
                 "pid_start": process_start(os.getpid()), "host": socket.gethostname(), "boot_id": _boot_id(),
                 "at": utc_now(), "scope": self.scope, "run_id": self.rec["run_id"],
@@ -834,7 +899,10 @@ class recovery_guard:
             todo = sorted({RECOVER_COMMANDS.get(j, f"the {j} tool's recover") for j in left})
             raise StagingError(f"unresolved intents remain under this lock {left}: the lock stays; run "
                                f"{' and '.join(todo)} first")
-        os.unlink(self.path)
+        with contextlib.suppress(FileNotFoundError):      # somebody has taken it away already
+            if sha256_file(self.path) != self.sha:
+                raise StagingError("the lock file is another one now: it belongs to a helper that began meanwhile, and stays")
+            os.unlink(self.path)
 
     def __exit__(self, exc_type, exc, tb):
         try:
@@ -1010,7 +1078,7 @@ def api_for(rec: Mapping, run: Callable = subprocess.run) -> KubectlApi:
 
 
 __all__ = ["exclusive_lock", "lock_path", "mutation_step", "unresolved_intents", "owner_terminated", "process_start",
-           "recovery_guard",
+           "host_lock", "recovery_guard",
            "ApiError", "KINDS", "KubectlApi", "NotFound", "StagingError",
            "add_common_args",
            "api_for",

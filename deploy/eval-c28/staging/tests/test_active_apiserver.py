@@ -1,13 +1,16 @@
 """active.py against a REAL kube-apiserver (apiserver.py), every command as its own process with the real kubectl. The
 operator's identity has the rights that this repository's chart renders for it, and a token of its own; the watchdog is the
-program out of its own ConfigMap, as a process with its ServiceAccount's token. `Hands` does what no controller does here.
+program out of its own ConfigMap, if the command of its container takes it, as a process with its ServiceAccount's token.
+`Hands` does what no controller does here.
 
 Times are real. C28_TIME_SCALE (3) shortens the decision interval of a minute and the outages alike; with 1 the API server
 is away for 30 seconds, 2 minutes and 5 minutes. A loaded machine needs the seconds that a higher scale would save."""
+import base64
 import http.client
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -29,18 +32,21 @@ STAGING = os.path.dirname(os.path.abspath(A.__file__))
 CHART = os.path.join(STAGING, "..", "..", "..", "charts", "predictive-autoscaler")
 RBAC, APPS, PAS, LEASES = (f"/apis/{g}/namespaces" for g in ("rbac.authorization.k8s.io/v1", "apps/v1",
                                                              "autoscaling.devkuban.com/v1alpha1", "coordination.k8s.io/v1"))
-BINDING = f"{RBAC}/{NS}/rolebindings/{T.PERMISSION}"
+BINDING, ADMISSION = f"{RBAC}/{NS}/rolebindings/{T.PERMISSION}", "/apis/admissionregistration.k8s.io/v1"
+DELETIONS = {"apiGroups": [AW.RBAC], "apiVersions": ["v1"], "operations": ["DELETE"], "resources": ["rolebindings"]}
 VERBS = ("get", "list", "watch", "create", "update", "patch", "delete", "deletecollection", "bind", "escalate",
          "impersonate", "use", "approve", "sign", "*")
 # The pod's file paths are the defaults of KubeApi; here they are this ServiceAccount's token and this server's certificate.
 IN_POD = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import transition_watchdog as W; "
-          "W.KubeApi.__init__.__defaults__ = (sys.argv.pop(1), sys.argv.pop(1), W.CALL_TIMEOUT_SECONDS); sys.exit(W.main())")
+          "W.KubeApi.__init__.__defaults__ = (sys.argv.pop(1), sys.argv.pop(1), *W.KubeApi.__init__.__defaults__[2:]); "
+          "sys.exit(W.main())")
 
 
 class Cluster:
     def __init__(self, d):
         self.d, self.server, self.over = d, apiserver.Server(d), threading.Event()
         self.kids, self.dogs, self.decided = [], {}, {}
+        self.no_node, self.not_started = False, 0              # no pod of the watchdog starts; how often its command refused
         self.hands = threading.Thread(target=self._hands, daemon=True)
 
     def install(self):
@@ -63,7 +69,7 @@ class Cluster:
         node = self.post("/api/v1/nodes", {"metadata": {"name": "cp-1", "labels": {A.CONTROL_PLANE: "true"}}})
         api = next(o for o in AW.objects() if o["metadata"]["name"] == "kube-apiserver-cp-1")
         api["spec"]["containers"][0]["command"] = ["kube-apiserver", "--request-timeout=3s"]
-        self.pod("kube-system", api["metadata"]["name"], {"component": "kube-apiserver"}, api["spec"], api["status"])
+        self.pod("kube-system", api["metadata"]["name"], {"labels": {"component": "kube-apiserver"}}, api["spec"], api["status"])
         self.operator = self.server.client(self.token(CTL, OP))
         self.hands.start()
         self.path, self.doc = self.record(node)
@@ -80,8 +86,8 @@ class Cluster:
         assert code == 201, out
         return out
 
-    def pod(self, ns, name, labels, spec, status):
-        o = self.post(f"/api/v1/namespaces/{ns}/pods", {"metadata": {"name": name, "labels": labels}, "spec": spec})
+    def pod(self, ns, name, metadata, spec, status):
+        o = self.post(f"/api/v1/namespaces/{ns}/pods", {"metadata": dict(metadata, name=name), "spec": spec})
         assert self.admin.call("PUT", f"/api/v1/namespaces/{ns}/pods/{name}/status", dict(o, status=status))[0] == 200
 
     def token(self, ns, sa):
@@ -131,7 +137,7 @@ class Cluster:
     def start(self, command, *args):
         p = subprocess.Popen(
             [sys.executable, "-B", os.path.join(STAGING, "active.py"), "--record", self.path, command, *args],
-            env=self.server.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env=dict(self.server.env, **{A.LIFTED: "yes"}), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             preexec_fn=apiserver.die_with_me)
         self.kids.append(p)
         return p
@@ -187,7 +193,7 @@ class Cluster:
                     "replicas", "updatedReplicas", "readyReplicas", "availableReplicas")})
                 if not A.serving(dep, n):
                     me.call("PUT", f"{APPS}/{ns}/deployments/{m['name']}/status", dict(dep, status=st))
-                if m["name"].startswith(T.PREFIX) and m["uid"] not in self.dogs:
+                if m["name"].startswith(T.PREFIX) and m["uid"] not in self.dogs and not self.no_node:
                     self.dogs[m["uid"]] = self._dog(dep)
             if ns == CTL:
                 for u in [u for u in self.dogs if u not in {d["metadata"]["uid"] for d in deps}]:
@@ -199,17 +205,22 @@ class Cluster:
             self._decide(name, pa, me.call("GET", f"{APPS}/{NS}/deployments/{name}")[1])
 
     def _dog(self, dep):
-        """The watchdog's one pod: the ConfigMap's script with the Deployment's arguments."""
-        spec = dep["spec"]["template"]["spec"]
+        """The watchdog's one pod: the ConfigMap's script with the Deployment's arguments, once the container's command starts
+        it. Until then the kubelet starts the container again and again."""
+        template = dep["spec"]["template"]
+        spec, command = template["spec"], template["spec"]["containers"][0]["command"]
         home = self.d / dep["metadata"]["uid"]
-        home.mkdir()
+        home.mkdir(exist_ok=True)
         script = self.server.client().call(
             "GET", f"/api/v1/namespaces/{CTL}/configmaps/{spec['volumes'][0]['configMap']['name']}")[1]
         (home / T.SCRIPT_KEY).write_text(script["data"][T.SCRIPT_KEY])
+        if subprocess.run([sys.executable, *command[1:-1], str(home / T.SCRIPT_KEY), "--help"], capture_output=True).returncode:
+            self.not_started += 1
+            raise ValueError("it is tried again")
         (home / "token").write_text(self.token(CTL, spec["serviceAccountName"]))
-        self.pod(CTL, "dog", dep["spec"]["template"]["metadata"]["labels"], dict(nodeName="worker-other", containers=[
-            {"name": "watchdog", "image": "x"}]), {"phase": "Running", "containerStatuses": [
-                {"name": "watchdog", "ready": True, "restartCount": 0, "image": "x", "imageID": "x"}]})
+        self.pod(CTL, "dog", template["metadata"], dict(spec, nodeName="worker-other"), {
+            "phase": "Running", "containerStatuses": [{
+                "name": "watchdog", "ready": True, "restartCount": self.not_started, "image": "x", "imageID": "x"}]})
         log = open(home / "log", "w")
         return subprocess.Popen(
             [sys.executable, "-B", "-c", IN_POD, str(home), str(home / "token"), self.server.ca,
@@ -328,6 +339,114 @@ def test_the_whole_period_gives_exactly_one_right_and_takes_it_back(cluster):
     assert "nothing. A new period begins with" in c.run("status")
 
 
+def test_the_guard_is_whole_with_all_that_the_server_filled_in_and_what_is_wrong_is_seen(cluster):
+    """What `watch` compares twice in every interval, and `grant` before it writes."""
+    c, watchdog = cluster, f"{T.PREFIX}-watchdog-act1"
+    c.run("arm")
+    a = A.Active(c.doc, A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw)), "x")
+    s = a.look()
+    assert (s["unread"], s["others"], a.not_the_guard(s), a.not_the_watchdog(s), len(s)) == ([], [], [], [], 18)
+    made = A.seconds(s["trigger"]["metadata"]["creationTimestamp"])
+    assert abs(made - time.time()) < 300 and 8 * 86400 < A.Active.deadline(s) - made <= 9 * 86400
+    old = c.get(f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1")                       # nobody can change when it was made
+    old["metadata"]["creationTimestamp"] = "2027-01-01T00:00:00Z"
+    c.admin.call("PUT", f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1", old)
+    now = c.get(f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1")["metadata"]
+    assert (now["uid"], now["creationTimestamp"]) == (old["metadata"]["uid"], s["trigger"]["metadata"]["creationTimestamp"])
+    bindings = f"{RBAC}/{NS}/rolebindings"
+    c.post(bindings, {"metadata": {"name": "somebody"}, "subjects": [
+        {"kind": "ServiceAccount", "name": "somebody", "namespace": "other"}], "roleRef": {
+            "apiGroup": AW.RBAC, "kind": "Role", "name": T.PERMISSION}})              # of a Role that is not there yet
+    assert f"RoleBinding/{NS}/somebody names Role/{T.PERMISSION} as well" in c.run("grant", code=1)
+    assert c.admin.call("DELETE", f"{bindings}/somebody")[0] == c.admin.call("DELETE", f"{bindings}/{watchdog}")[0] == 200
+    out = c.run("grant", code=1)
+    assert "REFUSED, nothing was changed" in out and "names Role" not in out, out
+    assert f"RoleBinding/{watchdog} in {NS} is not the reviewed one: it differs at everything: it is not there" in out
+    assert c.get(BINDING) is None and c.get(f"{RBAC}/{NS}/roles/{T.PERMISSION}") is None
+
+
+def test_a_program_that_was_exchanged_and_put_back_is_never_the_watchdog(cluster):
+    """The ConfigMap is immutable: somebody deletes it while no node has room for the pod, and makes another. When the pod has
+    started, the reviewed one is back, and every object is the reviewed one. That watchdog ran a month longer."""
+    c, maps, name = cluster, f"/api/v1/namespaces/{CTL}/configmaps", f"{T.PREFIX}-watchdog-act1"
+
+    def put(text):
+        assert c.admin.call("DELETE", f"{maps}/{name}")[0] == 200
+        c.post(maps, dict(reviewed, data={T.SCRIPT_KEY: text}, metadata={
+            k: reviewed["metadata"][k] for k in ("name", "labels", "annotations")}))
+    c.no_node = True
+    arm = c.start("arm")
+    c.until(120, lambda: c.get(f"{APPS}/{CTL}/deployments/{name}"))
+    reviewed = c.get(f"{maps}/{name}")
+    script = reviewed["data"][T.SCRIPT_KEY]
+    put(script.replace("float(deadline)", "float(deadline) + 30 * 86400", 1))
+    c.no_node = False
+    c.until(60, lambda: c.not_started or c.holder()[0] == "armed")
+    assert c.holder()[0] == "unarmed"
+    put(script)
+    out = arm.communicate(timeout=300)[0]
+    assert arm.returncode == 2 and "never restarted" in out and "ARMED" not in out, out
+
+
+def test_a_deletion_that_would_not_take_the_permission_away_is_found_before_it_is_needed(cluster):
+    """A policy lets no ServiceAccount delete a RoleBinding, and the authorizer says yes all the same: `grant` asks for the
+    deletion itself, as a dry run in the watchdog's name. Then somebody puts a finalizer on the binding: the API server answers
+    every deletion with 200, and the operator could go on writing."""
+    c, name = cluster, "keep-rolebindings"
+    c.post(f"{ADMISSION}/validatingadmissionpolicies", {"metadata": {"name": name}, "spec": {
+        "matchConstraints": {"resourceRules": [DELETIONS]}, "validations": [{
+            "expression": "!request.userInfo.username.startsWith('system:serviceaccount:')", "message": "it was not found"}]}})
+    c.post(f"{ADMISSION}/validatingadmissionpolicybindings", {"metadata": {"name": name}, "spec": {
+        "policyName": name, "validationActions": ["Deny"]}})
+    c.there()
+    out = c.run("grant", code=2)
+    assert f"the watchdog could not delete the permission: refused (ValidatingAdmissionPolicy '{name}')" in out, out
+    assert "it is taken back" in out and "PERMISSION REVOKED, and proven" in out and c.get(BINDING) is None
+    c.run("back")
+    assert c.admin.call("DELETE", f"{ADMISSION}/validatingadmissionpolicybindings/{name}")[0] == 200
+    watch = c.there("grant")
+    assert c.admin.call("DELETE", BINDING + "?dryRun=All")[0] == 200                   # a proxy that drops the body: still dry
+    assert c.get(BINDING) and c.scale(N, 11) == 200
+    assert c.admin.call("PATCH", BINDING, {"metadata": {"finalizers": ["example.com/keep"]}},
+                        "application/merge-patch+json")[0] == 200
+    c.until(2 * INTERVAL, lambda: c.scale(N, 10) == 403)       # `watch` sees it in its next look, and takes the Role away
+    assert c.get(BINDING)["metadata"]["deletionTimestamp"] and watch.poll() is None
+    assert c.admin.call("PATCH", BINDING, {"metadata": {"finalizers": None}}, "application/merge-patch+json")[0] == 200
+    out = watch.communicate(timeout=300)[0]
+    assert watch.returncode == 3 and "it differs at /metadata/finalizers" in out, out
+    assert "stays for as long as it has the finalizers ['example.com/keep']" in out and c.at_rest()
+
+
+def test_a_webhook_that_does_not_answer_holds_up_no_deletion(cluster):
+    """The policy engine of the cluster hangs. It may be ignored, and before that the API server waits ten seconds for it, with
+    every deletion of a RoleBinding and every patch of a Deployment. The watchdog hung up after two, and the API server deleted
+    nothing; `stop` after ten, and the target stayed at the operator's last count."""
+    c, patches = cluster, dict(DELETIONS, apiGroups=["apps"], operations=["UPDATE"], resources=["deployments"])
+    watch = c.there("grant")
+    assert c.scale(N, 4) == 200
+    with socket.socket() as hangs, open(c.server.ca, "rb") as ca:
+        hangs.bind(("127.0.0.1", 0))
+        hangs.listen(64)                                       # the kernel takes every connection, and nobody answers
+        c.post(f"{ADMISSION}/validatingwebhookconfigurations", {"metadata": {"name": "policy-engine"}, "webhooks": [{
+            "name": "validate.policy.example.com", "failurePolicy": "Ignore", "timeoutSeconds": 10, "sideEffects": "None",
+            "admissionReviewVersions": ["v1"], "rules": [DELETIONS, patches], "clientConfig": {
+                "url": f"https://127.0.0.1:{hangs.getsockname()[1]}/", "caBundle": base64.b64encode(ca.read()).decode()}}]})
+        time.sleep(3)
+        watch.kill()
+        c.until(5 * INTERVAL, lambda: c.holder() == ("triggered", "stale-heartbeat"))
+        began = time.time()
+        c.until(30, lambda: c.get(BINDING) is None)
+        assert time.time() - began > 5 and c.scale(N, 7) == 403                       # it did wait for the webhook
+        for p in c.dogs.values():                              # and now this host alone, without the watchdog
+            p.kill()
+        a = A.Active(c.doc, None)
+        for kind, o in zip(("roles", "rolebindings"), a.permission()):
+            c.get(f"{RBAC}/{NS}/{kind}/{T.PERMISSION}") or c.post(f"{RBAC}/{NS}/{kind}", o)
+        assert c.scale(N, 7) == 200
+        out = c.run("stop")
+        assert "PERMISSION REVOKED, and proven" in out and c.scale(N, 7) == 403 and c.at_rest(), out
+
+
 def test_a_right_of_another_session_holds_up_only_the_last_step(cluster):
     """Every ServiceAccount of the cluster may create events: nobody can write a count with that. Then the tool is
     uninstalled, but for its binding: the authorizer's "no" has an explanation behind it from then on."""
@@ -356,24 +475,25 @@ def test_a_right_of_another_session_holds_up_only_the_last_step(cluster):
 
 @pytest.mark.parametrize("reason", ["stale-heartbeat", "deadline", "a-person"])
 def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterwards(cluster, reason):
-    c = cluster
-    c.doc = dict(c.doc, decision_interval_seconds=2)
+    c, tick = cluster, int(12 / SCALE)
+    c.doc = dict(c.doc, decision_interval_seconds=tick)
     a = A.Active(c.doc, A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw)), "x")
-    deadline, trigger = time.time() + (14 if reason == "deadline" else 3600), "-"
+    deadline, trigger = time.time() + (7 * tick if reason == "deadline" else 3600), "-"
     for i in range(len(a.guard())):
-        uid = a.ensure(a.guard(deadline, trigger)[i])
-        trigger = uid if i == 0 else trigger
+        made = a.ensure(a.guard(deadline, trigger)[i])
+        trigger = made["metadata"]["uid"] if i == 0 else trigger
     c.until(20, lambda: c.holder()[0] == "armed")
-    assert a.not_the_watchdog() == []
+    s, itself = a.look(), ["the watchdog's pod differs from its reviewed template at ['/containers/0/args/3']"]       # the test's
+    assert a.not_the_watchdog(s) == itself and len(a.not_the_guard(s)) == 1
     role = f"{RBAC}/{NS}/roles/{T.PREFIX}-watchdog-act1"
     former = c.get(role)
     assert c.admin.call("DELETE", role)[0] == 200
-    assert a.not_the_watchdog() == [f"may the watchdog {verb} the binding: no, not yes" for verb in ("get", "delete")]
+    assert a.not_the_watchdog(s) == itself + [f"may the watchdog {verb} the binding: no, not yes" for verb in ("get", "delete")]
     c.post(role.rsplit("/", 1)[0], {k: former[k] for k in ("metadata", "rules")} | {
         "metadata": {k: former["metadata"][k] for k in ("name", "labels")}})
     for o in a.permission():
         a.ensure(o)
-    beats = time.time() + (100 if reason == "deadline" else 7)
+    beats = time.time() + (300 if reason == "deadline" else 3.5 * tick)
     while c.get(BINDING) and time.time() < beats:
         a.beat(a.get("Lease", a.n["heartbeat"], CTL))
         time.sleep(0.5)
@@ -383,7 +503,7 @@ def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterward
         assert c.get(BINDING)                                                         # it lives as long as it is watched
         if reason == "a-person":                               # the watchdog may renew the Lease in that moment
             c.until(8, lambda: a.until(1, lambda: a.trip(reason) or True, every=0.2))
-        c.until(6 + 8, lambda: c.get(BINDING) is None)
+        c.until(3 * tick + 8, lambda: c.get(BINDING) is None)
     assert c.holder() == ("triggered", reason)
     for _ in range(2):
         a.ensure(a.permission()[1])

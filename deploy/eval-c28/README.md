@@ -193,9 +193,9 @@ study. It is a stage of these tools (`harness/c28/demo.py`, `demo_reduce.py`, `l
 `staging/prepare.py` with `prepare.stage: "demonstration"`), with no experiment-only field and no dummy value.
 
 **Not in this stage:** the Active period of one autoscaler (a tool of its own, whose text is its operator's page:
-[staging/active.py](staging/active.py)), the demonstration qualification and its mount, the chart's
-`operator.rbac.scaleTargets`, the dashboard, and the admission exercise's executor. Every PredictiveAutoscaler is
-rendered in Recommend and the release overlay withholds the scale write.
+[staging/active.py](staging/active.py); this version begins no period, because its review is not finished), the
+demonstration qualification and its mount, the chart's `operator.rbac.scaleTargets`, the dashboard, and the admission
+exercise's executor. Every PredictiveAutoscaler is rendered in Recommend and the release overlay withholds the scale write.
 
 ### Params stage `demonstration`
 
@@ -713,12 +713,12 @@ declared change set, planned with the operator in Recommend and no replica-write
 | `release_upgrade.change` | What may differ between the two renderings |
 |---|---|
 | `forecaster` (default) | the forecaster's image and one added environment entry, `WATCH_NAMESPACES=<the demonstration namespace>` |
-| `operator` | the operator's image; with `"central_forecast": true` also the one added entry `CENTRAL_FORECAST_USE=enabled`; with `write_allowlist` (namespace, name, UID of ONE Deployment) also its `SCALE_WRITE_ALLOWLIST` entry, which permits nothing by itself |
+| `operator` | the operator's image; with `"forecaster_image": true` also the forecaster's (a new version of the product is both); with `"central_forecast": true` also the one added entry `CENTRAL_FORECAST_USE=enabled`; with `write_allowlist` (namespace, name, UID of ONE Deployment) also its `SCALE_WRITE_ALLOWLIST` entry, which permits nothing by itself |
 | `operator-config` | on the same image, that one entry `CENTRAL_FORECAST_USE=enabled`: added (`"central_forecast": true`) or taken out (`false`) |
 
 No rendering may let the operator write replicas: that permission is two objects of their own, which
-[staging/active.py](staging/active.py) alone creates and deletes, so that no revision of the release can bring it back.
-While they or their watchdog exist, this helper plans nothing that Helm may run.
+[staging/active.py](staging/active.py) alone creates. While they or their watchdog exist, this helper plans nothing that
+Helm may run.
 
 For `operator` the live CRD must already BE the new chart's own CRD: the same revision label, the same whole spec (an old
 schema under the new label is refused, and so is a newer revision) and Established; the plan binds both digests and the
@@ -741,11 +741,18 @@ version, timeout, kube_version and, for the offline renderings, api_versions) an
 `c28-secretmeta` binary and its sha256). The new chart is the tree of the record's `source.commit`, which must be the
 clean executing checkout.
 
-- **Nothing is executed unless it is the record's.** Every command of the helper (Helm, the metadata reader; in
-  planning, apply, status and recovery) is checked against the recorded path and sha256 first, and runs through
+**What is installed is a person's word here.** Of the cluster only the Deployments are compared with the rendering of
+`from`. Helm goes by the manifests that it has stored: an upgrade deletes what is in the stored one and not in the new
+rendering, and a rollback puts the stored one back, whatever it holds. They hold the certificate's private key as well, and
+the helper never reads them. So whoever reviews the record compares `from` with the last applied plan of this release:
+commit, values and the sha256 of the rendering.
+
+- **No Helm and no metadata reader is executed unless it is the record's.** Each one (in planning, apply, status and
+  recovery) is checked against the recorded path and sha256 first, and runs through
   `staging/procgroup.py`: a process group of its own that cannot act before its identity is on record, a whitelist
   environment, a deadline for the whole group (TERM, then KILL), and a proof from /proc that the group is empty.
-  Output is counted and hashed, never stored; a read's answer is parsed in memory and dropped.
+  Output is counted and hashed, never stored; a read's answer is parsed in memory and dropped. The `kubectl` and the `git`
+  that the helper asks are the ones of `PATH`, and they only read.
 - **The plan** renders the installed chart tree with the installed values and the new tree with the new values,
   offline, and compares the UNSANITIZED documents in memory, Secrets included (a redacted value equals every other
   redacted value, so the sanitized renderings are only hashed and shown). It refuses any difference but the
@@ -756,16 +763,40 @@ clean executing checkout.
   cluster (`lookup`, `.Capabilities`). The one reviewed `lookup` keeps the forecaster's TLS Secret across
   upgrades (the plan binds that Secret's live UID and resourceVersion for the read-back). It is accepted by CONTENT:
   the template and the helpers it includes must have the reviewed sha256; another template with a lookup, or that
-  file changed, is refused until reviewed. Capabilities must be bound in the record.
+  file changed, is refused until reviewed. Capabilities must be bound in the record. An offline rendering is that of an
+  installation, revision 1. So both charts are rendered once more as in an upgrade (`--is-upgrade`), and an object that comes
+  out differently is refused, in whatever words the template asks. Refused as well: a template that asks for the `Revision`
+  (the notes may), a hook, which Helm would run beside the declared change, and a packed subchart, whose templates nothing
+  searches here.
 - **Also bound:** the release's history (each description as a class and a sha256, never its text), the storage
-  Secret of the installed revision by UID (metadata only), both chart trees (extracted once under the evidence
+  Secret of the installed revision by UID and version (metadata only), both chart trees (extracted once under the evidence
   directory and verified file by file against git's listing), the live forecaster against the installed rendering
-  (every field, minus enumerated server defaults), the release's pods, the other helpers' safety conditions, the
-  permission proof for the operator, the forecaster AND the trainer (the evaluation's release has one; with this commit's
-  chart a statistical release has none, and no plan is made for it), and the argument array, whose options are an
-  exact ordered list.
+  (every field, minus enumerated server defaults), the TLS Secret's metadata and the release's pods with their restarts, the
+  other helpers' safety conditions, the permission proof for the operator, the forecaster AND the trainer (the evaluation's
+  release has one; with this commit's chart a statistical release has none, and no plan is made for it), and the argument
+  array, whose options are an exact ordered list. Not for a rollback: the pods, because those of the version that it takes back
+  may be crashing, and the Secret, because Helm puts the old certificate and key back, whatever is there now (the plan says so).
+  A release that crashes is rolled back first: an upgrade needs pods that stay the same between its plan and its apply.
 - **The call** is journalled with the shared intent protocol (unsafe, the intent, the launch identity, then the
   release of the command), so every other helper's "no open intent" gate sees it.
+- **The last look.** The apply makes the plan again, but the proofs in it take minutes, and Helm acts on what is there when it
+  runs. So while Helm's process waits at its gate, there is a last look. It asks the cluster again: which APIs it serves (there
+  may be another kind of autoscaler now), the other helpers' safety conditions, an open Active period, and all that the plan
+  has bound of the release, the history and the storage Secrets last. Then the files of this host: the charts, the values, the
+  checkout and the Helm binary, and whether the lock file and the kubeconfig are still the ones that this command began with.
+  When anything has changed the gate stays closed: nothing was executed, the journal and `status` say why, and when that is put
+  right the same command may be typed again. (A lock file that somebody deleted during a guarded rollback is put right by typing
+  `apply-upgrade` once more: it is refused, and leaves one.) What does not answer is asked again, for twenty seconds and once at
+  least. A look that is more than a minute old when Helm would go on is none: a helper that was stopped meanwhile (Ctrl-Z)
+  would let Helm act on what it saw before.
+  For a **rollback** the look leaves out the safety conditions, the charts, the values and the checkout. Helm does not read them
+  then, and an edited file or another load that comes while the proofs run is no reason to keep a bad release. The plan of a
+  rollback does ask for them, when it is made and when the apply makes it again: while one of them fails, a node under memory
+  pressure for instance, there is no plan, and what to do is a person's decision.
+  Not asked again are the release's pods and the permission proof, which takes the minutes: whether an identity may write
+  replicas does not depend on Helm, and neither rendering brings such a right. And nobody sees what changes after it was asked,
+  until Helm has ended: the first things are asked some ten seconds before Helm goes on. Afterwards the history and the storage
+  Secrets are compared once more.
 - **The outcome is read, not inferred from the exit status.** `applied` needs revision from+1 as the newest,
   `deployed`, with a storage Secret that carries this operation's identifier (a Helm release label) and the UID
   first seen, and the installed revision's storage Secret still present at its bound UID. A `failed` or
@@ -773,24 +804,34 @@ clean executing checkout.
   is not ours, a missing or replaced storage Secret, a group not proven empty or a failed read all keep the lock.
   Nothing is retried, and the same operation identifier is never submitted twice. A command whose gate was never
   opened certainly did not execute and may be planned again.
-- **Rollback** is `helm rollback` to the installed revision: a NEW revision that restores the installed chart and values.
-  After an applied upgrade it is an ordinary reviewed operation. For a failed or pending upgrade it runs under the
-  recovery guard, with the dead executor's lock retained and only that upgrade's intent open. Helm does not mark a
-  rollback as ours, so it counts only when our own Helm process ended cleanly and the expected revision appeared as
-  a rollback to the destination. If the helper is interrupted after the rollback's `applied` receipt, the next
-  `plan-rollback` is a `finalize` plan: it records the reconciliation and releases the lock without running Helm.
-- **Recovery** decides only what is proven: an intent without a launch receipt never executed; a released upgrade
-  is done only when its own revision is deployed and its process group is gone; everything else stays unresolved.
+- **Rollback** is `helm rollback` to the installed revision: a NEW revision that restores the installed chart and
+  values. After an applied upgrade it is an ordinary reviewed operation. For a failed or pending upgrade it runs under
+  the recovery guard, with the dead executor's lock retained and only that upgrade's intent open. What Helm does
+  depends on two storage Secrets, the installed revision's and the upgrade's, and nothing here reads them. So the plan
+  binds both by name, UID and version, and both are looked at again: in the last look, and when Helm has ended (replaced:
+  `foreign`; gone: `unknown`). The first must be the one that the upgrade recorded before it ran, the second the one that
+  was there when its outcome was first read. Helm prunes old revisions (`--history-max`): nobody returns to one that is gone,
+  and the plan says so. Helm does not mark a rollback as ours, so it counts only when our own Helm process ended cleanly and
+  the expected revision appeared as a rollback to the destination. If the helper is interrupted after the rollback's `applied`
+  receipt, the next `plan-rollback` is a `finalize` plan: it records the reconciliation and releases the lock without
+  running Helm.
+- **Recovery** decides only what is proven, and nothing while a helper is at work: an intent without a launch receipt never
+  executed; a released upgrade is done only when its own revision is deployed and its process group is gone; everything else
+  stays unresolved.
 - **Disposition.** An interrupted rollback whose revision exists is settled by a reviewed disposition, which runs no
   Helm and changes nothing in the cluster. `plan-dispose` gathers the evidence and refuses unless all of it holds:
   only this helper's intents are open and each one's process group is gone; every released command's revision is in
-  the history; the newest revision is the one deployed revision; and the release is in exactly
-  one of two states, shown by the live forecaster equalling the installed or the new rendering in every field
-  together with the matching revision. `dispose` recomputes the plan (the state must not have moved during the
-  review), enters the recovery guard, journals the disposition and releases the lock. A release in neither state is
-  brought into one by hand first. NOT disposable: a released command WITHOUT revision evidence. A request the API
-  server accepted can still commit after the client is gone, and neither two equal observations nor a waiting time
-  shows that it will not; in version 1 that case stays unresolved, with the lock held.
+  the history; the newest revision is the one deployed revision, and its storage Secret the one that the helper saw
+  first, if it saw one; and the release is in exactly one of two states, shown by the live forecaster equalling the
+  installed or the new rendering in every field together with the matching revision (and, when that is a rollback, the
+  storage Secret it returned to being still the one that the upgrade recorded). `dispose` recomputes the plan (the state
+  must not have moved during the review), enters the recovery guard, journals the disposition and releases the lock. A
+  release in neither state is brought into one by hand first. When the storage Secret that a rollback returned to was
+  replaced or is gone, every plan refuses for good, because nothing here can say what Helm has restored: a person compares
+  the live objects with the installed chart's rendering, brings the release into that state, and moves the journals and the
+  lock file into the evidence before a new record begins. NOT disposable: a released command WITHOUT revision
+  evidence. A request the API server accepted can still commit after the client is gone, and neither two equal
+  observations nor a waiting time shows that it will not; in version 1 that case stays unresolved, with the lock held.
 
 `applied` means that Helm recorded our revision as deployed. The application read-back (pods, certificate,
 PredictiveAutoscalers, ledger, permissions) is a separate reviewed step. The helper is run directly: starting it
@@ -868,9 +909,20 @@ problem and not followed; only a path that does not exist at all counts as never
 `clear` means no lock, no recovery guard, nothing unexpected and nothing unreadable. It says nothing about open
 intents or obligations: those are each helper's own `status`.
 
-[staging/active.py](staging/active.py) leaves nothing here. Its `arm`, `grant`, `activate` and `back` hold a flock on the
-directory itself, which ends with them. The first three do not start while a mutation lock exists; the way back (`stop`,
-`back`) never waits for one.
+Beside these entries there is the host lock, which is no file: the kernel keeps it under the UID of the cluster, and it ends
+with the last process that holds it. `clear` does not speak about it. The helpers of the evaluation scope take it before their
+lock file and keep it until that file is dealt with; `arm`, `grant`, `activate` and `back` of
+[staging/active.py](staging/active.py) hold it too, and so does Helm while it runs. So on one host Helm and an `arm` never run
+beside each other, whatever directories their records name, and also when the helper that started that Helm was killed:
+whoever comes second is refused and has done nothing, and `ss -xap | grep <uid>` shows the PID of the first. Nobody waits for
+it, and `stop` and `watch` never ask for it. A helper that stops a load (`session.py`, `bounded.py`, `calibrate.py`) takes
+only its lock file, because `back` can hold the host lock for half an hour and a load must not run on for that. (For its turn
+to write a receipt every helper waits ten seconds at most.)
+`bounded.py restore`, which brings the target back as well, takes it like the others, and so does `boundary.py`. A crashed
+helper leaves its lock file:
+`arm`, `grant` and `activate` refuse while it is there, and `back` goes past it. The record of `active.py` names the helpers'
+own record by path and sha256, and the folder of the lock file is read there. The legacy scope, whose readers work for hours,
+does not take the host lock.
 
 ## Restore to the common starting count
 

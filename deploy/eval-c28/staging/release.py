@@ -26,15 +26,42 @@ An upgrade is ONE declared change set (release_upgrade.change); every other diff
 
 The plan renders the installed chart tree with the installed values and the new chart tree with the new values,
 offline, and refuses any other difference (an added or removed object, a Role, a NetworkPolicy, a ConfigMap, another
-field). No rendering may hold a role that writes replicas: that permission is active.py's alone, so that no revision of
-this release can ever bring it back. While it exists, or its watchdog is there, Helm does not run.
+field), and what Helm would do beside it (a hook; an object that comes out differently in an upgrade than in an
+installation). No rendering may hold a role that writes replicas: that permission is active.py's alone. While it exists, or
+its watchdog is there, Helm does not run. From the first check until the outcome is known this helper holds the host lock of
+active.py's arm, grant, activate and back (execlib.alone), and Helm holds it too, for as long as it lives, also when its
+helper was killed: of the two sides only one is ever at work on this host.
+
+"Installed" is what the record says (release_upgrade.from), and that is a person's word. Of the cluster only the Deployments
+named above are compared with that rendering. Helm goes by the manifests that it has STORED: an upgrade deletes what is in
+the stored one and not in the new rendering, and a rollback puts the stored one back, whatever it holds. They hold the
+certificate's private key as well, and nothing here reads them. So whoever reviews the record compares `from` with the last
+applied plan of this release: commit, values and the sha256 of the rendering.
 
 What the plan binds: the record and its commit, the release's history (revision, status, chart, the CLASS of each
-description and its sha256, never its text), the storage Secret of the current revision by UID (metadata only, through
-c28-secretmeta), both chart trees (tree id, archive sha256) and both values files, the sanitized renderings' hashes,
+description and its sha256, never its text), the storage Secret of the current revision by UID and version (metadata only,
+through c28-secretmeta), both chart trees (tree id, archive sha256) and both values files, the sanitized renderings' hashes,
 the difference, the live forecaster against the installed rendering (every field, minus enumerated server defaults),
-the TLS Secret's metadata, the release's pods, the safety conditions, the operation identifier and the exact argument
-array.
+the TLS Secret's metadata and the release's pods with their restarts, the safety conditions, the operation identifier and the
+exact argument array. The Secret and the pods not for a rollback: the pods of the version that it takes back may be crashing,
+and Helm puts the old certificate back, whatever is there now. An upgrade needs pods that stay the same between its plan and
+its apply: a release that crashes is rolled back first.
+
+The apply makes the plan again and compares. But the proofs in it take minutes, and Helm acts on what is there when it runs.
+So while Helm's process waits at its gate, there is a last look, and Helm goes on only when nothing has changed. It asks the
+cluster again: which APIs it serves (there may be another kind of autoscaler now), the safety conditions, an open Active
+period, and all that the plan has bound of the release, the history and the storage Secrets last. Then the files of this host:
+the charts, the values, the checkout and the Helm binary, and whether the lock file and the kubeconfig are still the ones
+that this command began with. For a rollback it leaves out the safety conditions, the charts, the values and the checkout: the
+plan has asked for them just before its proofs, Helm does not read them then, and an edited file or another load that comes
+while these run is no reason to keep a bad release. What does not answer is asked again, for twenty seconds and once at least.
+A look that is more than a minute old when Helm would go on is none: a helper that was stopped meanwhile would let Helm act on
+what it saw before.
+
+Not asked again are the release's pods and the permission proof, which is what takes the minutes. Whether one of the
+release's identities may write replicas does not depend on Helm, and neither rendering brings such a right. And nobody sees
+what changes after it was asked, until Helm has ended: the first things are asked some ten seconds before Helm goes on.
+Afterwards the history and the storage Secrets are compared once more (below).
 
 Helm runs once, through procgroup.py (its own process group, recorded durably before it can execute; a deadline, TERM,
 KILL; the group proven empty; output only counted and hashed). The call is journalled with the shared intent protocol:
@@ -49,14 +76,20 @@ inferred from the exit status:
     unknown     the group could not be proven empty, or a read failed
 
 Only `applied` resolves the intent. Nothing is retried; the same operation identifier is never submitted twice. A
-command that was never released (the identity could not be recorded) certainly did not execute: step-<n> not-applied.
+command that was never released (the identity could not be recorded, or the last look found a change) certainly did not
+execute: step-<n> not-applied. This program ends with 0 when what was typed is done, and with 1 otherwise, whether nothing
+was executed or Helm ran and the lock stays: its last line says which.
 
 Rollback (`helm rollback <release> <from revision>`, a NEW revision that restores what the change set replaced; the
 write gate stays closed after it) has two forms. After an applied upgrade it is an ordinary reviewed operation. For a
 failed or pending upgrade it runs under the recovery guard, with the stale lock retained and only that upgrade's own
-intent open. Helm copies the destination's labels and writes a generic description, so a rollback is ours only when our
-own Helm process ended cleanly AND the expected revision number appeared as "Rollback to <n>", `deployed`; an
-interrupted rollback stays unresolved.
+intent open. What Helm does depends on two storage Secrets, that of the revision it returns to and that of the revision it
+leaves, and nothing here reads them. So the plan binds both by name, UID and version, and both are looked at again: in the
+last look, and when Helm has ended (replaced: foreign; gone: unknown). The first must be the one that this operation's
+upgrade recorded before it ran, the second the one that was there when the upgrade's outcome was first read (while nobody has
+read it, only its label says whose it is). A destination that Helm has pruned (--history-max) refuses the plan. Helm copies
+the destination's labels and writes a generic description, so a rollback is ours only when our own Helm process ended cleanly
+AND the expected revision number appeared as "Rollback to <n>", `deployed`; an interrupted rollback stays unresolved.
 
 The application read-back (pods, certificate, PredictiveAutoscalers, ledger, permissions) is a separate reviewed step:
 `applied` means "Helm recorded our revision as deployed", nothing about the application."""
@@ -76,6 +109,7 @@ import re
 import subprocess
 import sys
 import tarfile
+import time
 from typing import Callable, Dict, List, Optional, Tuple
 
 import yaml
@@ -133,6 +167,7 @@ REVIEWED_LOOKUP = {"templates/forecaster-tls.yaml": {
 FINDING = {"absent-live": "rendered, absent live", "live-only": "live only",
            "entries": "the number of entries differs", "values": "the values differ"}
 ROLES = ("operator", "forecaster", "trainer")
+LOOK_S, AGAIN_S, LOOKS = 60, 20, 2        # a last look that is older is none; so long, and as often at least, it is made again
 RUNNER: Callable = procgroup.run          # tests replace these three; the reconcilers have no other way in
 CHARTS: Optional[Callable] = None
 PERMISSIONS: Optional[Callable] = None
@@ -178,6 +213,7 @@ class Ctx:
         self.permission_check = permission_check or PERMISSIONS or (lambda: _permissions(self))
         self.checkout = checkout or (lambda: checkout_problems(repo_root(), record.commit))
         self.k = record.doc["kubeconfig"]
+        self.looked = 0.0                                  # when the last look began (_look)
 
     @property
     def helm(self) -> str:
@@ -187,9 +223,9 @@ class Ctx:
         return ["--namespace", self.control_ns, "--kubeconfig", self.k["path"], "--kube-context", self.k["context"]]
 
     def run(self, argv: List[str], **kw):
-        """EVERY command of this helper starts here: the executable is verified first, the environment is the
-        whitelist, and the runner is procgroup's (its own group, on record before it can act, bounded, proven
-        empty)."""
+        """EVERY Helm and every metadata reader of this helper starts here: the executable is verified first, the
+        environment is the whitelist, and the runner is procgroup's (its own group, on record before it can act, bounded,
+        proven empty). The kubectl and the git that it asks are the ones of PATH, and only read."""
         require_tool(self, argv[0])
         return self.runner(argv, env=environment(), cwd="/", **kw)
 
@@ -323,15 +359,18 @@ def chart_artifact(record: X.Record, commit: str, repo: Optional[str] = None) ->
                     fh.write(tar.extractfile(m).read())
         os.rename(tmp, dest)
     found = {}
-    for root, _dirs, files in os.walk(dest):
+    for root, dirs, files in os.walk(dest):
+        links = [x for x in dirs + files if os.path.islink(os.path.join(root, x))]  # Helm follows one to a folder too
+        if links:
+            raise X.StagingError(f"the extracted chart holds a link ({os.path.join(root, links[0])}): delete {dest}, and the "
+                                 "next plan extracts it again")
         for f in files:
             p = os.path.join(root, f)
-            if os.path.islink(p):
-                raise X.StagingError("the extracted chart holds a link")
             with open(p, "rb") as fh:
                 found[os.path.relpath(p, dest)] = _blob_sha(fh.read())
     if found != listing:
-        raise X.StagingError(f"{dest} does not equal the chart tree {tree[:12]} (changed, missing or extra files)")
+        raise X.StagingError(f"{dest} does not equal the chart tree {tree[:12]} (changed, missing or extra files): delete it, "
+                             "and the next plan extracts it again")
     return {"commit": commit, "tree": tree, "archive_sha256": hashlib.sha256(archive).hexdigest(),
             "dir": os.path.join(dest, CHART), "files": len(listing)}
 
@@ -375,11 +414,11 @@ def helm_version(c: Ctx) -> str:
     return _read(c, [c.helm, "version", "--template", "{{.Version}}"], 256, "helm version").decode().strip()
 
 
-def render(c: Ctx, chart_dir: str, values: str) -> Dict:
+def render(c: Ctx, chart_dir: str, values: str, *more: str) -> Dict:
     """helm template, offline. Returns {"raw": the documents (IN MEMORY ONLY: they are compared, never stored or
     printed), "sanitized": what may be hashed and shown, "secrets": the Secret documents as key, type and key names}."""
     argv = [c.helm, "template", c.release, chart_dir, "--namespace", c.control_ns, "-f", values, "--kube-version",
-            str(c.cfg["helm"]["kube_version"])]
+            str(c.cfg["helm"]["kube_version"]), *more]
     for api in c.cfg["helm"].get("api_versions") or []:     # the capabilities the chart may ask the cluster for
         argv += ["--api-versions", str(api)]
     raw = _read(c, argv, RENDER_BYTES, "helm template")
@@ -433,12 +472,13 @@ def storage_name(c: Ctx, revision: int) -> str:
 
 def storage(c: Ctx, revision: int) -> Dict:
     """The storage Secret of a revision: found, UID, whether it is Helm's object for exactly this release and
-    revision, and the operation identifier it carries."""
+    revision, the operation identifier it carries, and what a plan binds of it."""
     m = secret_meta(c, storage_name(c, revision), ("name", "owner", "version", "status", OP_LABEL))
     lab = m["labels"]
     return {"found": m["found"], "name": m["name"], "uid": m["uid"], "operation": lab.get(OP_LABEL, ""),
             "helm_object": m["found"] and (lab.get("name"), lab.get("owner"), lab.get("version")) ==
-            (c.release, "helm", str(revision))}
+            (c.release, "helm", str(revision)),
+            "bound": {"revision": revision, **{k: m[k] for k in ("name", "uid", "resourceVersion")}}}
 
 
 # --- the difference ---------------------------------------------------------------------------------------------------
@@ -499,6 +539,12 @@ def _same(key: str, a: Dict, b: Dict, tls_key: str) -> bool:
     if key == tls_key and a.get("type") == TLS_TYPE:
         return True
     return (a.get("data"), a.get("stringData")) == (b.get("data"), b.get("stringData"))
+
+
+def _unlike(a: Dict, b: Dict, tls_key: str) -> List[str]:
+    """The objects that are not the same in two renderings, or are in one of them only."""
+    x, y = _index(a["raw"]), _index(b["raw"])
+    return sorted(k for k in {*x, *y} if k not in x or k not in y or not _same(k, x[k], y[k], tls_key))
 
 
 def _tls_key(docs: List[Dict]) -> str:
@@ -682,11 +728,12 @@ def live_release(c: Ctx, docs: List[Dict]) -> Tuple[Dict[str, Dict], List[str]]:
 
 
 def live_dependence(c: Ctx, chart_dir: str) -> Tuple[Dict, List[str]]:
-    """Where a chart tree reads the live cluster while rendering, which an offline rendering cannot show: `lookup`
-    and `.Capabilities`, counted per template file (an inventory). A template with a lookup is accepted only when its
-    CONTENT and the helpers it includes are the reviewed ones (REVIEWED_LOOKUP, by sha256); capabilities must be bound
-    by the record."""
-    found: Dict[str, Dict] = {"lookup": {}, "capabilities": {}, "lookup_sha256": {}}
+    """What a chart tree asks for while rendering that an offline rendering cannot show: `lookup` and the capabilities,
+    counted per template file (an inventory). A template with a lookup is accepted only when its CONTENT and the helpers
+    it includes are the reviewed ones (REVIEWED_LOOKUP, by sha256); capabilities must be bound by the record. The number of
+    the revision, which is always 1 offline, is refused (in the notes it is no object). Whether a template asks if it is
+    being upgraded, in whatever words, shows in a rendering of its own (_common). A packed subchart cannot be searched."""
+    found: Dict[str, Dict] = {"lookup": {}, "capabilities": {}, "lookup_sha256": {}, "revision": {}, "packed": {}}
     sha: Dict[str, str] = {}
     for root, dirs, files in os.walk(chart_dir):
         dirs.sort()
@@ -698,9 +745,11 @@ def live_dependence(c: Ctx, chart_dir: str) -> Tuple[Dict, List[str]]:
                 data = fh.read()
             sha[rel] = hashlib.sha256(data).hexdigest()
             text = data.decode("utf-8", errors="replace")
-            for name, rx in (("lookup", r"\blookup\b"), ("capabilities", r"\.Capabilities\b")):
-                if re.findall(rx, text):
+            for name, rx in (("lookup", r"\blookup\b"), ("capabilities", r"\bCapabilities\b"), ("revision", r"\bRevision\b")):
+                if re.findall(rx, text) and not (name == "revision" and f == "NOTES.txt" and "define" not in text):
                     found[name][rel] = len(re.findall(rx, text))
+            if rel.split(os.sep)[0] == "charts" and f.endswith((".tgz", ".tar.gz")):
+                found["packed"][rel] = len(data)
     problems = []
     for rel in sorted(found["lookup"]):
         found["lookup_sha256"][rel] = sha[rel]
@@ -712,6 +761,11 @@ def live_dependence(c: Ctx, chart_dir: str) -> Tuple[Dict, List[str]]:
     if found["capabilities"] and "api_versions" not in c.cfg["helm"]:
         problems.append(f"the chart asks for the cluster's capabilities in {sorted(found['capabilities'])}: the "
                         "record must bind helm.api_versions")
+    if found["revision"]:
+        problems.append(f"the chart asks in {sorted(found['revision'])} for the number of the revision: the offline renderings "
+                        "cannot show what Helm makes of that")
+    if found["packed"]:
+        problems.append(f"the chart holds packed subcharts ({sorted(found['packed'])}): nothing searches their templates here")
     return found, problems
 
 
@@ -740,27 +794,40 @@ def config_problems(c: Ctx) -> List[str]:
     return out + list(c.checkout())
 
 
-def safety_problems(c: Ctx, admit: Optional[Dict[str, List[str]]] = None) -> List[str]:
-    """What must hold whenever Helm is about to change the release. admit: the one open intent a rollback of an
-    unresolved upgrade is allowed to find."""
+def conditions(c: Ctx, why: List[str]) -> None:
+    """What must hold in the cluster whenever Helm is about to change the release: in the run's namespaces, on its two nodes,
+    and among all that could write to the targets. It takes seconds. What does not hold is added to `why`, the caller's own
+    list: it stays there when a later question has no answer."""
     import bounded
     # The operator's change sets are made while this run's own demand serves the targets (history and the Active period
     # need it). The forecaster's was made before any demand and stays as it was reviewed.
-    out = list(bounded.fence_problems(bounded.Ctx(c.record, c.kube), serving=c.subject == OPERATOR))
+    why += bounded.fence_problems(bounded.Ctx(c.record, c.kube), serving=c.subject == OPERATOR)
+    why += prepare.verify(c.record, c.kube, at_rest=True)["problems"]     # a stopped load is no reason to keep a bad release
+    why += prepare.demonstration_gate(c.record, c.kube, c.params, c.s, prepare.split(c.params, "demonstration"))[1]
+
+
+def safety_problems(c: Ctx, admit: Optional[Dict[str, List[str]]] = None) -> List[str]:
+    """The conditions, no open intent and the permission proof. admit: the one open intent a rollback of an unresolved upgrade
+    is allowed to find."""
+    out: List[str] = []
+    conditions(c, out)
     left = C.unresolved_intents(c.record.doc)
     if left != (admit or {}):
         out.append(f"intents with unknown outcomes {left}: recover first")
-    if c.kube.get("RoleBinding", transition_objects.PERMISSION, c.ns) is not None or \
-            c.kube.list("Lease", c.control_ns, {transition_objects.ROLE_LABEL: transition_objects.WATCHDOG}, strict=True):
-        out.append("an Active period is open: its permission or its watchdog is there (active.py status, then back)")
-    out += prepare.verify(c.record, c.kube, at_rest=True)["problems"]      # a stopped load is no reason to keep a bad release
-    out += prepare.demonstration_gate(c.record, c.kube, c.params, c.s, prepare.split(c.params, "demonstration"))[1]
     perms = c.permission_check()
     for role in ROLES:                                     # each of the release's identities, none assumed
         p = perms.get(role) or {}
         if p.get("verdict") != "pass" or p.get("write_grants"):
             out.append(f"the {role}'s replica-write permission is not proven absent (verdict {p.get('verdict')})")
-    return out
+    # Last, because the proofs take minutes: an `arm` of this host is held off meanwhile (X.alone), one of another is not.
+    return out + period_problems(c)
+
+
+def period_problems(c: Ctx) -> List[str]:
+    if c.kube.get("RoleBinding", transition_objects.PERMISSION, c.ns) is None and \
+            not c.kube.list("Lease", c.control_ns, {transition_objects.ROLE_LABEL: transition_objects.WATCHDOG}, strict=True):
+        return []
+    return ["an Active period is open: its permission or its watchdog is there (active.py status, then back)"]
 
 
 def _gap(hist: List[Dict]) -> bool:
@@ -831,8 +898,14 @@ def _common(c: Ctx) -> Tuple[Dict, List[str], Dict, Dict, Dict]:
     frm_r = render(c, frm["dir"], c.record.resolve(cfg["from"]["values"]))
     to_r = render(c, to["dir"], c.record.resolve(cfg["to"]["values"]))
     diff, dp = difference(c, frm_r, to_r)
-    dp += [f"{k} of the {which} rendering allows a replica write: no revision of this release may hold that permission"
-           for which, r in (("installed", frm_r), ("new", to_r)) for k in write_roles(r["raw"])]
+    for which, chart, values, r in (("installed", frm, cfg["from"]["values"], frm_r), ("new", to, cfg["to"]["values"], to_r)):
+        upgrading = render(c, chart["dir"], c.record.resolve(values), "--is-upgrade")
+        dp += [f"{k} of the {which} rendering allows a replica write: no revision of this release may hold that permission"
+               for k in write_roles(r["raw"])]
+        dp += [f"{k} of the {which} rendering comes out differently in an upgrade: the renderings of this plan are those of an "
+               "installation" for k in _unlike(r, upgrading, _tls_key(frm_r["raw"]))]
+        dp += [f"{_key(d)} of the {which} rendering is a hook: Helm would run it, and nothing here looks at that"
+               for d in r["raw"] if "helm.sh/hook" in (d["metadata"].get("annotations") or {})]
     problems += p1 + p2
     bound = {"release": c.release, "namespace": c.control_ns, "cluster_uid": c.record.cluster_uid,
              "source_commit": c.record.commit, "change": c.change,
@@ -848,28 +921,39 @@ def _common(c: Ctx) -> Tuple[Dict, List[str], Dict, Dict, Dict]:
 
 
 def plan_upgrade(c: Ctx) -> Dict:
+    return _upgrade(c)[0]
+
+
+def _upgrade(c: Ctx) -> Tuple[Dict, Callable[[List[str]], Dict]]:
+    """The plan, and the function that reads what it binds of the cluster: the last look before Helm runs calls it again. What
+    is wrong it adds to the list it is given, as conditions() does."""
     bound, problems, charts, frm_r, _to_r = _common(c)
     cfg, frm_rev = c.cfg, int(c.cfg["from"]["revision"])
-    hist = history(c)
-    problems += history_problems(hist)
-    if hist[-1]["revision"] != frm_rev:
-        problems.append(f"the newest revision is {hist[-1]['revision']}, the record's installed revision is {frm_rev}")
-    st = storage(c, frm_rev)
-    if not st["helm_object"]:
-        problems.append(f"the storage Secret of revision {frm_rev} was not found as Helm's object for this release")
     fc = _forecaster(frm_r["raw"])
-    live, lp = live_release(c, frm_r["raw"])
-    crd = {}
-    if c.change == OPERATOR:
-        crd["crd"], cp = crd_state(c, charts["to"]["dir"])
-        problems += cp
-    if c.allowlist:
-        dep = c.kube.get("Deployment", c.allowlist["name"], c.allowlist["namespace"])
-        if dep is None or dep["metadata"]["uid"] != c.allowlist["uid"]:
-            problems.append(f"Deployment {c.allowlist['name']} is gone or is not the object the allowlist names by UID")
-    tls = secret_meta(c, f"{fc['metadata']['name']}-tls")
-    if not tls["found"]:
-        problems.append("the forecaster's TLS Secret was not found")
+
+    def read(why: List[str]) -> Dict:
+        out, found = live_release(c, frm_r["raw"])
+        why += found
+        if c.change == OPERATOR:
+            out["crd"], found = crd_state(c, charts["to"]["dir"])
+            why += found
+        if c.allowlist:
+            dep = c.kube.get("Deployment", c.allowlist["name"], c.allowlist["namespace"])
+            if dep is None or dep["metadata"]["uid"] != c.allowlist["uid"]:
+                why.append(f"Deployment {c.allowlist['name']} is gone or is not the object the allowlist names by UID")
+        tls = secret_meta(c, f"{fc['metadata']['name']}-tls")
+        if not tls["found"]:
+            why.append("the forecaster's TLS Secret was not found")
+        out["tls"] = {k: tls[k] for k in ("name", "uid", "resourceVersion")}
+        hist = out["history"] = history(c)
+        why += history_problems(hist)
+        if hist[-1]["revision"] != frm_rev:
+            why.append(f"the newest revision is {hist[-1]['revision']}, the record's installed revision is {frm_rev}")
+        st = storage(c, frm_rev)
+        if not st["helm_object"]:
+            why.append(f"the storage Secret of revision {frm_rev} was not found as Helm's object for this release")
+        return {**out, "storage": st["bound"]}
+    live = read(problems)
     op = operation_id(c, frm_rev, charts["from"], charts["to"])
     again = _submitted(c, op)
     if again:
@@ -877,12 +961,10 @@ def plan_upgrade(c: Ctx) -> Dict:
     timeout = cfg["helm"]["timeout"]
     argv = [c.helm, "upgrade", c.release, charts["to"]["dir"], *c.conn(), "-f", c.record.resolve(cfg["to"]["values"]),
             "--wait", "--timeout", timeout, "--labels", f"{OP_LABEL}={op}"]
-    problems += lp + safety_problems(c) + argv_problems(c, argv, "upgrade", UPGRADE_OPTIONS)
+    problems += safety_problems(c) + argv_problems(c, argv, "upgrade", UPGRADE_OPTIONS)
     action = {"op": UPGRADE_OP, "argv": argv, "deadline_s": _timeout_s(timeout) + MARGIN_S,
               "from_revision": frm_rev, "expected_revision": frm_rev + 1, "rollback_to": frm_rev}
-    return X.new_plan(HELPER, c.record, [action], kind="upgrade", operation=op, history=hist,
-                      storage={"revision": frm_rev, "name": st["name"], "uid": st["uid"]}, **live, **crd,
-                      tls={k: tls[k] for k in ("name", "uid", "resourceVersion")}, pods=release_pods(c),
+    plan = X.new_plan(HELPER, c.record, [action], kind="upgrade", operation=op, **live, pods=release_pods(c),
                       notes=["applied means Helm recorded this revision as deployed; the application read-back is a "
                              "separate reviewed step",
                              "both renderings are made offline with the record's kube_version and api_versions; "
@@ -891,17 +973,23 @@ def plan_upgrade(c: Ctx) -> Dict:
                              "offline the TLS Secret is generated anew in each rendering: only its shape is "
                              "compared; its live UID and resourceVersion above are what the read-back compares"],
                       problems=sorted(set(problems)), **bound)
+    return plan, read
 
 
 # --- the journalled Helm call -----------------------------------------------------------------------------------------
 
-def _first_seen(c: Ctx, revision: int, uid: str) -> Optional[str]:
-    """The storage UID recorded at the first observation of a revision; None when this is the first."""
+def _seen(c: Ctx, revision: int) -> Optional[str]:
+    """The storage UID recorded at the first observation of a revision, if there was one."""
     e = X.last(X.receipts(c.record, HELPER), "helm-storage", revision=revision)
-    if e is None:
+    return e["data"]["uid"] if e else None
+
+
+def _first_seen(c: Ctx, revision: int, uid: str) -> Optional[str]:
+    """The same, for an observation: None when this is the first, which is recorded."""
+    seen = _seen(c, revision)
+    if seen is None:
         X.receipt(c.record, HELPER, "helm-storage", {"revision": revision, "uid": uid})
-        return None
-    return e["data"]["uid"]
+    return seen
 
 
 def observe_upgrade(c: Ctx, from_revision: int, from_uid: str, op: str) -> Dict:
@@ -940,7 +1028,10 @@ def observe_upgrade(c: Ctx, from_revision: int, from_uid: str, op: str) -> Dict:
         return {"classification": "unknown", "why": str(e)}
 
 
-def observe_rollback(c: Ctx, before: int, destination: int, clean: bool) -> Dict:
+def observe_rollback(c: Ctx, pre: Dict, clean: bool) -> Dict:
+    """The outcome of a released rollback, against what its intent recorded: the two revisions whose storage Secrets Helm
+    read for it, the one it left and the one it returned to."""
+    before, destination = pre["revision"], pre["destination"]
     try:
         hist = history(c)
         newest, want = hist[-1], before + 1
@@ -951,6 +1042,12 @@ def observe_rollback(c: Ctx, before: int, destination: int, clean: bool) -> Dict
             return {**base, "classification": "foreign", "why": "the history is not the previous revision plus one"}
         if newest["description_class"] != f"Rollback to {destination}":
             return {**base, "classification": "foreign", "why": "the new revision is not a rollback to the destination"}
+        for revision, uid in ((before, pre["storage_uid"]), (destination, pre["destination_uid"])):
+            old, what = storage(c, revision), f"the storage Secret of revision {revision}"
+            if not old["helm_object"]:                     # missing evidence is not continuity
+                return {**base, "classification": "unknown", "why": f"{what} is missing or is not Helm's object"}
+            if old["uid"] != uid:
+                return {**base, "classification": "foreign", "why": f"{what} was replaced"}
         st = storage(c, want)
         if not st["helm_object"]:
             return {**base, "classification": "unknown", "why": "the new revision's storage Secret was not found"}
@@ -976,10 +1073,64 @@ class _Retained:
     safe = False
 
 
-def _submit(c: Ctx, lock, plan: Dict, plan_digest: str, pre: Dict, judge: Callable) -> Dict:
-    """unsafe -> intent-<n> -> the command's identity durable -> released -> the outcome read. Only `applied` writes
-    step-<n> applied; a command that was never released writes step-<n> not-applied; everything else leaves the
-    intent open and the lock held."""
+def held_files(c: Ctx) -> Dict[str, str]:
+    """What this command has to find again at its end: the lock file that keeps the other helpers off, and the way to the
+    cluster. The sha256 of each; "" for one that is not there."""
+    way = c.k["path"]
+    return {"the lock file": _lock_sha(c), "the kubeconfig": C.sha256_file(way) if os.path.isfile(way) else ""}
+
+
+def _look(c: Ctx, plan: Dict, read: Callable, held: Dict[str, str]) -> Tuple[List[str], bool]:
+    """(why Helm may not run after all, whether everything has answered). What is asked again, and what is not, says the
+    module's text. What takes seconds comes first, then what Helm finds in the cluster, and at the very end the files."""
+    why: List[str] = []
+    c.looked = time.clock_gettime(time.CLOCK_BOOTTIME)     # it goes on while the host sleeps
+    try:
+        c.kube.forget_served()
+        if plan["kind"] == "upgrade":
+            others = {k: v for k, v in C.unresolved_intents(c.record.doc).items() if k != HELPER}
+            why += [f"intents with unknown outcomes {others}: recover first"] if others else []
+            conditions(c, why)
+        why += period_problems(c)
+        live = read(why)
+        why += [f"{k}: it is not what the plan has bound" for k in sorted(live) if live[k] != plan[k]]
+        if plan["kind"] == "upgrade":
+            for chart in plan["charts"].values():
+                why += [] if c.charts(chart["commit"]) == chart else [f"the chart of {chart['commit'][:12]} is another one"]
+            why += config_problems(c)
+        require_tool(c, plan["actions"][0]["argv"][0])
+        why += [f"{k} is not the one that this command began with" for k, sha in held_files(c).items() if sha != held[k]]
+        return why + _too_old(c), True
+    except ToolError as e:
+        return why + [str(e)], True
+    except X.StagingError as e:
+        return why + [f"the last look has no answer: {e}"], False
+    except Exception as e:                                 # an answer that is no object: its text is not shown
+        return why + [f"the last look has no answer: {type(e).__name__}"], False
+
+
+def _too_old(c: Ctx) -> List[str]:
+    """Whether the last look, counted from its beginning, is none any more."""
+    age = time.clock_gettime(time.CLOCK_BOOTTIME) - c.looked
+    return [f"the last look is {age:.0f} s old, so it is none"] * (age > LOOK_S)
+
+
+def _changes(c: Ctx, plan: Dict, read: Callable, held: Dict[str, str]) -> List[str]:
+    """Why Helm may not run after all: what has changed while the plan was proven (_look). While nothing but an answer is
+    missing, everything is asked again for AGAIN_S, and once at least: one request alone may take longer than that. The gate
+    is closed meanwhile."""
+    end, looks = time.monotonic() + AGAIN_S, 0
+    while True:
+        (why, answered), looks = _look(c, plan, read, held), looks + 1
+        if answered or len(why) > 1 or looks >= LOOKS and time.monotonic() >= end:
+            return why
+        time.sleep(1)
+
+
+def _submit(c: Ctx, lock, plan: Dict, plan_digest: str, pre: Dict, judge: Callable, read: Callable, held: Dict) -> Dict:
+    """unsafe -> intent-<n> -> the last look -> the command's identity durable -> released -> the outcome read. Only
+    `applied` writes step-<n> applied; a command that was never released writes step-<n> not-applied; everything else leaves
+    the intent open and the lock held."""
     action = plan["actions"][0]
     n = str(max([int(k) for k in X._steps(X.receipts(c.record, HELPER))] or [0]) + 1)
     intent = {"op": action["op"], "kind": "HelmRelease", "namespace": c.control_ns, "name": c.release, "uid": "",
@@ -990,18 +1141,30 @@ def _submit(c: Ctx, lock, plan: Dict, plan_digest: str, pre: Dict, judge: Callab
     lock.safe = False
     X.receipt(c.record, HELPER, f"intent-{n}", intent)
 
+    late: List[str] = []
+
     def record_identity(ident: Dict) -> None:
+        late.extend(_changes(c, plan, read, held))
+        if late:
+            raise X.StagingError("Helm may not run")       # its gate stays closed (procgroup.run)
+        # Last: without this receipt a helper that dies has executed nothing, and with it Helm may have run (_reconcile).
         X.receipt(c.record, HELPER, "helm-launch", {"step": n, "identity": ident})
+        late.extend(_too_old(c))                           # that receipt may have waited for another process
+        if late:
+            raise X.StagingError("Helm may not run")
     try:
-        result = c.run(action["argv"], deadline_s=action["deadline_s"], record=record_identity)
-        never = None if result.started else (result.runner_error or "the gate was not opened")
+        result = c.run(action["argv"], deadline_s=action["deadline_s"], record=record_identity, pass_fds=(c.record.host_fd,))
+        killed = {"BrokenPipeError": "the process that waited at the gate was killed"}
+        never = None if result.started else ("; ".join(late) or killed.get(result.runner_error, result.runner_error)
+                                             or "the gate was not opened")
     except ToolError:
         result, never = None, "the executable changed after the plan"
     if never is not None:                                  # procgroup: started is False only when nothing executed
         X.receipt(c.record, HELPER, f"step-{n}", {**intent, "result": "not-applied",
                                                    "post": {"why": "the command was never released", "runner": never}})
         lock.safe = True
-        raise X.StagingError(f"the Helm command was never released ({never}): nothing was executed")
+        raise X.StagingError(f"the Helm command was never released ({never}): nothing was executed. When that is put right, "
+                             "type the same command again; it says so itself when a new plan is needed")
     summary = result.as_dict()
     outcome = judge(result) if result.group_empty is True else {
         "classification": "unknown", "why": "the command's process group could not be proven empty"}
@@ -1015,16 +1178,23 @@ def _submit(c: Ctx, lock, plan: Dict, plan_digest: str, pre: Dict, judge: Callab
                          f"the lock stays; nothing is retried (status, then plan-rollback or a reviewed disposition)")
 
 
+def _require(live: Dict, what: str, reviewed: Dict, reviewed_digest: str, c: Ctx) -> None:
+    """The plan that was made again is without problems, which are said first because they change its digest, and the reviewed
+    one."""
+    if live["problems"]:
+        raise X.StagingError(f"the {what} plan has problems: {live['problems']}")
+    X.require_live(reviewed, reviewed_digest, HELPER, c.record, live)
+
+
 def apply_upgrade(c: Ctx, reviewed: Dict, reviewed_digest: str) -> Dict:
     with X.mutating(c.record, c.kube, HELPER, {"operation": UPGRADE_OP}) as lock:
-        live = plan_upgrade(c)
-        X.require_live(reviewed, reviewed_digest, HELPER, c.record, live)
-        if live.get("kind") != "upgrade" or live["problems"]:
-            raise X.StagingError(f"the upgrade plan has problems: {live['problems']}")
+        held, (live, read) = held_files(c), _upgrade(c)
+        _require(live, "upgrade", reviewed, reviewed_digest, c)
         a = live["actions"][0]
         return _submit(c, lock, live, reviewed_digest, {"revision": a["from_revision"],
                                                         "storage_uid": live["storage"]["uid"]},
-                       lambda _res: observe_upgrade(c, a["from_revision"], live["storage"]["uid"], live["operation"]))
+                       lambda _res: observe_upgrade(c, a["from_revision"], live["storage"]["uid"], live["operation"]),
+                       read, held)
 
 
 # --- rollback ---------------------------------------------------------------------------------------------------------
@@ -1043,24 +1213,61 @@ def _launch(c: Ctx, step: str) -> Optional[Dict]:
     return e["data"]["identity"] if e else None
 
 
+ANOTHER = "the newest revision's storage Secret is not the one that this helper saw first"
+BY_HAND = ("an ordinary rollback begins with the version that the upgrade installed: put back what was changed by hand, a "
+           "count of 0 as well, then plan again")
+PODS = "the release's pods are not in this plan: it has to stay the same while they crash and come anew"
+NO_LOCK = ("an intent is open but no lock is held: somebody has deleted the lock file. Type apply-upgrade once more: it is "
+           "refused and leaves one, and then this plan can be made")
+
+
+def returned_to(c: Ctx, revision: int, op: str) -> Tuple[Dict, List[str]]:
+    """The storage Secret of the revision that a rollback returns to, and why Helm may not return to it. Helm restores what
+    that object HOLDS, and nothing here reads it (both renderings are the charts', not the revision's): it must still be the
+    very object that this operation's upgrade recorded before it ran."""
+    st, ran = storage(c, revision), _submitted(c, op)
+    what, problems = f"the storage Secret of revision {revision}, to which the rollback returns,", []
+    if not st["helm_object"]:
+        problems.append(f"{what} was not found as Helm's object for this release: deleted, or pruned by Helm (--history-max)")
+    elif ran and st["uid"] != X._steps(X.receipts(c.record, HELPER))[ran[-1]]["intent"]["pre"]["storage_uid"]:
+        problems.append(f"{what} was replaced since this operation's upgrade recorded it")
+    return st["bound"], problems
+
+
 def plan_rollback(c: Ctx) -> Dict:
+    return _rollback(c)[0]
+
+
+def _rollback(c: Ctx) -> Tuple[Dict, Optional[Callable[[List[str]], Dict]]]:
+    """As _upgrade. The plan that only finishes an applied rollback runs no Helm: there is nothing to read again."""
     for tool in (c.cfg["helm"]["binary"], c.cfg["metadata_reader"]["binary"]):
         require_tool(c, tool)
     fin = _finalize_plan(c)
     if fin is not None:
-        return fin
+        return fin, None
     bound, problems, charts, _frm_r, to_r = _common(c)
-    to_docs = to_r["raw"]
     cfg, dest = c.cfg, int(c.cfg["from"]["revision"])
-    hist = history(c)
-    cur = hist[-1]
     op = operation_id(c, dest, charts["from"], charts["to"])
-    if cur["revision"] != dest + 1 or _gap(hist):
-        problems.append(f"the newest revision is {cur['revision']}, not the upgrade's revision {dest + 1}")
-    st = storage(c, dest + 1)
-    if not st["helm_object"] or st["operation"] != op:
-        problems.append("the newest revision's storage Secret does not carry this record's operation identifier")
     open_, admit, form, lock_sha = _open(c), None, "applied", ""
+
+    def read(why: List[str]) -> Dict:
+        out, found = live_release(c, to_r["raw"])
+        why += [] if open_ else found                      # partially applied: recorded, not required to match
+        hist = out["history"] = history(c)
+        if hist[-1]["revision"] != dest + 1 or _gap(hist):
+            why.append(f"the newest revision is {hist[-1]['revision']}, not the upgrade's revision {dest + 1}")
+        elif found and not open_:                          # not beside a later revision: there is nothing to put back then
+            why.append(BY_HAND)
+        st = storage(c, dest + 1)
+        if not st["helm_object"] or st["operation"] != op:
+            why.append("the newest revision's storage Secret does not carry this record's operation identifier")
+        if _seen(c, dest + 1) not in (None, st["uid"]):
+            why.append(ANOTHER)
+        to, found = returned_to(c, dest, op)
+        why += found
+        return {**out, "storage": st["bound"], "destination": to}
+    live = read(problems)
+    cur = live["history"][-1]
     if open_:
         form, lock_sha = "unresolved", _lock_sha(c)
         mine = [it for it in open_ if it["data"]["op"] == UPGRADE_OP and it["data"]["context"].get("release_op") == op]
@@ -1077,40 +1284,37 @@ def plan_rollback(c: Ctx) -> Dict:
             problems.append(f"the unresolved upgrade's revision is {cur['status']}: only failed or pending-upgrade is "
                             "rolled back under the recovery guard")
         if not lock_sha:
-            problems.append("an intent is open but no lock is held")
-        live, _lp = live_release(c, to_docs)                    # partially applied: recorded, not required to match
+            problems.append(NO_LOCK)
     else:
         if cur["status"] != "deployed":
             problems.append(f"the newest revision is {cur['status']}, not deployed")
         if not _submitted(c, op):
             problems.append("this record's journal holds no upgrade of this operation")
-        live, lp = live_release(c, to_docs)
-        problems += lp
     timeout = cfg["helm"]["timeout"]
     argv = [c.helm, "rollback", c.release, str(dest), *c.conn(), "--wait", "--timeout", timeout]
     problems += safety_problems(c, admit) + argv_problems(c, argv, "rollback", ROLLBACK_OPTIONS)
     action = {"op": ROLLBACK_OP, "argv": argv, "deadline_s": _timeout_s(timeout) + MARGIN_S,
               "from_revision": cur["revision"], "expected_revision": cur["revision"] + 1, "destination": dest}
-    return X.new_plan(HELPER, c.record, [action], kind="rollback", form=form, operation=op, history=hist,
-                      storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]}, **live,
-                      lock_sha256=lock_sha, pods=release_pods(c),
+    plan = X.new_plan(HELPER, c.record, [action], kind="rollback", form=form, operation=op, **live,
+                      lock_sha256=lock_sha,
                       notes=["a rollback is a NEW revision that restores " + RESTORES[c.change],
+                             "Helm puts every object of the release back as the installed revision has it: what was changed by "
+                             "hand since then is gone, and so is a certificate that was renewed, with its key",
+                             PODS,
                              "the Active / write-grant gate stays closed after a rollback",
                              "a rollback is ours only when our own Helm process ended cleanly and the expected "
                              "revision appeared as a rollback to the destination; an interrupted one stays unresolved"],
                       problems=sorted(set(problems)), **bound)
+    return plan, read
 
 
 def apply_rollback(c: Ctx, reviewed: Dict, reviewed_digest: str) -> Dict:
     def go(lock) -> Tuple[Dict, Dict]:
-        live = plan_rollback(c)
-        X.require_live(reviewed, reviewed_digest, HELPER, c.record, live)
-        if live.get("kind") != "rollback" or live["problems"]:
-            raise X.StagingError(f"the rollback plan has problems: {live['problems']}")
-        a = live["actions"][0]
-        return live, _submit(c, lock, live, reviewed_digest,
-                             {"revision": a["from_revision"], "destination": a["destination"]},
-                             lambda res: observe_rollback(c, a["from_revision"], a["destination"], clean(res)))
+        held, (live, read) = held_files(c), _rollback(c)
+        _require(live, "rollback", reviewed, reviewed_digest, c)
+        pre = {"revision": live["storage"]["revision"], "storage_uid": live["storage"]["uid"],
+               "destination": live["destination"]["revision"], "destination_uid": live["destination"]["uid"]}
+        return live, _submit(c, lock, live, reviewed_digest, pre, lambda res: observe_rollback(c, pre, clean(res)), read, held)
     if reviewed.get("form") == "applied":
         with X.mutating(c.record, c.kube, HELPER, {"operation": ROLLBACK_OP}) as lock:
             return go(lock)[1]
@@ -1119,23 +1323,30 @@ def apply_rollback(c: Ctx, reviewed: Dict, reviewed_digest: str) -> Dict:
     with _guard(c, reviewed) as guard:
         if reviewed.get("form") == "finalize":             # the rollback is already applied and receipted: no Helm
             live = plan_rollback(c)
-            X.require_live(reviewed, reviewed_digest, HELPER, c.record, live)
-            if live.get("form") != "finalize" or live["problems"]:
-                raise X.StagingError(f"the finalize plan has problems: {live['problems']}")
+            _require(live, "finalize", reviewed, reviewed_digest, c)
             a = live["actions"][0]
-            return _settle(c, guard, [a["upgrade_step"]], "rolled-back", f"step-{a['rollback_step']}",
-                           live["operation"], reviewed_digest, reviewed)
+            return _rolled_back(c, guard, [a["upgrade_step"]], f"step-{a['rollback_step']}", live, reviewed_digest, reviewed,
+                                a["revision"])
         upgrade = [it["step"] for it in _open(c)]
         live, done = go(_Retained())
-        _settle(c, guard, upgrade, "rolled-back", done["event"], live["operation"], reviewed_digest, reviewed)
+        _rolled_back(c, guard, upgrade, done["event"], live, reviewed_digest, reviewed, done["data"]["post"]["revision"])
         return done
+
+
+def _rolled_back(c: Ctx, guard, steps: List[str], by: str, live: Dict, digest: str, reviewed: Dict, revision: int) -> Dict:
+    """_settle for an upgrade that an applied rollback has taken back. Whatever still holds the lock file, that is through."""
+    try:
+        return _settle(c, guard, steps, "rolled-back", by, live["operation"], digest, reviewed)
+    except X.StagingError as e:
+        raise X.StagingError(f"the rollback is applied (revision {revision}), and Helm is not run again. But {e}. A lock file "
+                             "of this run that is still there after that goes with recover-plan and recover") from None
 
 
 @contextlib.contextmanager
 def _guard(c: Ctx, reviewed: Dict):
-    """The recovery guard on the lock the reviewed plan bound (its executor proven gone, one recoverer), with the
-    cluster and the image fence checked inside."""
-    with C.recovery_guard(c.record.doc, X.LOCK_SCOPE, reviewed.get("lock_sha256", "")) as guard:
+    """The host lock, and the recovery guard on the lock the reviewed plan bound (its executor proven gone, one
+    recoverer), with the cluster and the image fence checked inside."""
+    with X.alone(c.record), C.recovery_guard(c.record.doc, X.LOCK_SCOPE, reviewed.get("lock_sha256", "")) as guard:
         C.require_cluster(c.kube.api, c.record.cluster_uid)
         fence = X.image_fence(c.record)
         if fence:
@@ -1174,7 +1385,8 @@ def _applied_rollback(c: Ctx, op: str, after: str) -> Optional[Tuple[str, Dict]]
 def _finalize_plan(c: Ctx) -> Optional[Dict]:
     """The state an interruption leaves between a rollback's durable `applied` receipt and the reconciliation of the
     upgrade it rolled back: the upgrade's intent is the one open intent and the lock is still held. Finishing it
-    needs no Helm: the plan binds the evidence that the applied rollback is still the release's state."""
+    needs no Helm: the plan binds the evidence that the applied rollback is still the release's state. The revision that it
+    returned to is not looked at again: that was done before the receipt, and what becomes of it now changes nothing."""
     open_ = _open(c)
     if len(open_) != 1 or open_[0]["data"]["op"] != UPGRADE_OP:
         return None
@@ -1194,14 +1406,13 @@ def _finalize_plan(c: Ctx) -> Optional[Dict]:
         problems.append("the rollback revision's storage Secret is not the one its receipt recorded")
     lock_sha = _lock_sha(c)
     if not lock_sha:
-        problems.append("an intent is open but no lock is held")
+        problems.append(NO_LOCK)
     left = C.unresolved_intents(c.record.doc)
     if left != {HELPER: [n]}:
         problems.append(f"intents with unknown outcomes {left}: only the rolled-back upgrade's may be open")
     action = {"op": "finalize-rollback", "upgrade_step": n, "rollback_step": m, "revision": post["revision"]}
     return X.new_plan(HELPER, c.record, [action], kind="rollback", form="finalize", operation=op, history=hist,
-                      storage={"revision": post["revision"], "name": st["name"], "uid": st["uid"]},
-                      lock_sha256=lock_sha, release=c.release, namespace=c.control_ns,
+                      storage=st["bound"], lock_sha256=lock_sha, release=c.release, namespace=c.control_ns,
                       notes=["the rollback was applied and receipted; this only records that for the upgrade's "
                              "intent and releases the dead executor's lock: Helm is not run"],
                       problems=sorted(set(problems)))
@@ -1217,14 +1428,21 @@ def plan_dispose(c: Ctx) -> Dict:
       - every intent whose command was released has its revision in the history. An intent WITHOUT revision evidence
         is not disposable: a request the API server accepted can still commit after the client is gone, and neither
         two equal observations nor a waiting time shows that it will not. That case stays unresolved in version 1;
-      - the newest revision is the one `deployed` revision, without a gap;
+      - the newest revision is the one `deployed` revision, without a gap, and its storage Secret is the one that this
+        helper saw first, if it has seen one;
       - installed: the live forecaster equals the installed rendering in every field, and the newest revision is
-        the record's installed revision (its bound storage UID) or a "Rollback to <it>";
+        the record's installed revision (its bound storage UID) or a "Rollback to <it>", which is then still the storage
+        object that the upgrade recorded (returned_to);
         upgraded:  the live forecaster equals the new rendering in every field, and the newest revision is installed+1
         with this operation's identifier on its storage Secret;
       - the plan is recomputed at `dispose` and must be identical: the state did not move during the review.
     Anything else is refused: bring the release into one of the two states by hand, then plan again."""
     bound, problems, charts, frm_r, to_r = _common(c)
+    perms = c.permission_check()                           # first, because it takes minutes: what follows is read after it
+    for role in ROLES:
+        p = perms.get(role) or {}
+        if p.get("verdict") != "pass" or p.get("write_grants"):
+            problems.append(f"the {role}'s replica-write permission is not proven absent (verdict {p.get('verdict')})")
     frm_rev = int(c.cfg["from"]["revision"])
     op = operation_id(c, frm_rev, charts["from"], charts["to"])
     open_, lock_sha = _open(c), _lock_sha(c)
@@ -1249,35 +1467,34 @@ def plan_dispose(c: Ctx) -> Dict:
         if it["data"]["context"].get("release_op") != op:
             problems.append(f"step {it['step']} belongs to another operation than this record's")
     if open_ and not lock_sha:
-        problems.append("an intent is open but no lock is held")
+        problems.append(NO_LOCK)
     cur = hist[-1]
     problems += history_problems(hist)
     st = storage(c, cur["revision"])
     if not st["helm_object"]:
         problems.append("the newest revision's storage Secret was not found as Helm's object")
+    if _seen(c, cur["revision"]) not in (None, st["uid"]):
+        problems.append(ANOTHER)
     bound_uid = next((it["data"]["pre"].get("storage_uid") for it in open_ if it["data"]["op"] == UPGRADE_OP), None)
     live_from, d_from = live_release(c, frm_r["raw"])
-    _live_to, d_to = live_release(c, to_r["raw"])
-    installed_rev = (cur["revision"] == frm_rev and (bound_uid is None or st["uid"] == bound_uid)) or \
-        cur["description_class"] == f"Rollback to {frm_rev}"
+    live_to, d_to = live_release(c, to_r["raw"])
+    problems += [] if live_to == live_from else ["the live release changed while it was read: plan again"]
+    back = cur["description_class"] == f"Rollback to {frm_rev}"
+    to, tp = returned_to(c, frm_rev, op) if back else (None, [])
+    problems += tp
+    installed_rev = (cur["revision"] == frm_rev and (bound_uid is None or st["uid"] == bound_uid)) or back
     upgraded_rev = cur["revision"] == frm_rev + 1 and st["operation"] == op
     state = "installed" if not d_from and installed_rev else "upgraded" if not d_to and upgraded_rev else None
     if state is None:
         problems.append(f"the release is in neither reviewed state (the live {c.subject} differs from the installed "
                         f"rendering in {len(d_from)} fields and from the new one in {len(d_to)}; newest revision "
                         f"{cur['revision']}, {cur['description_class']}): bring it into one by hand, then plan again")
-    perms = c.permission_check()
-    for role in ROLES:
-        p = perms.get(role) or {}
-        if p.get("verdict") != "pass" or p.get("write_grants"):
-            problems.append(f"the {role}'s replica-write permission is not proven absent (verdict {p.get('verdict')})")
     actions = [{"op": "dispose", "step": it["step"], "intent_op": it["data"]["op"], "state": state} for it in open_]
     return X.new_plan(HELPER, c.record, actions, kind="dispose", operation=op, state=state, history=hist,
-                      storage={"revision": cur["revision"], "name": st["name"], "uid": st["uid"]},
-                      **live_from, groups=groups, lock_sha256=lock_sha, pods=release_pods(c),
+                      storage=st["bound"], destination=to, **live_from, groups=groups, lock_sha256=lock_sha,
                       evidence={"differs_from_installed": len(d_from), "differs_from_new": len(d_to)},
                       notes=["a disposition is a reviewed statement that the release is in the named state; it runs "
-                             "no Helm and changes nothing in the cluster",
+                             "no Helm and changes nothing in the cluster", PODS,
                              "after it, a further upgrade needs a record whose installed revision is the newest one"],
                       problems=sorted(set(problems)), **bound)
 
@@ -1306,10 +1523,16 @@ def _owner_gone(record: X.Record) -> Tuple[bool, str]:
 
 
 def _reconcile(kube: X.Kube, d: Dict, record: X.Record) -> Dict:
-    """An open Helm intent, for the generic recovery: decided only when it is PROVEN. First the lock's executor must
-    be gone (then no launch receipt can still appear); an intent without a launch receipt never executed; a released
-    upgrade is done only when its own revision is deployed; everything else, and every released rollback, stays
-    unresolved."""
+    """An open Helm intent, for the generic recovery: decided only when it is PROVEN. First, nobody may be at work on this
+    host, and the lock's executor must be gone: then no launch receipt can still appear. (The executor alone says too little:
+    a rollback under the recovery guard works beside the lock file of the dead upgrade.) An intent without a launch receipt
+    never executed; a released upgrade is done only when its own revision is deployed; everything else, and every released
+    rollback, stays unresolved."""
+    if record.host_fd is None:                             # not this very command (execlib.recover holds it)
+        fd = C.host_lock(record.cluster_uid)
+        if fd is None:
+            return {"observed": "unresolved", "why": "a helper is at work on this host, or what outlived one: ask again then"}
+        os.close(fd)
     gone, why = _owner_gone(record)
     if not gone:
         return {"observed": "unresolved", "why": f"the executor is not proven gone: {why}"}
@@ -1318,7 +1541,7 @@ def _reconcile(kube: X.Kube, d: Dict, record: X.Record) -> Dict:
     if ident is None:
         return {"observed": "not-done", "state": "not-applied", "why": "the command was never released"}
     state = procgroup.group_state(ident["data"]["identity"])
-    if state != "empty":                                   # "alive", or "unknown" (another host or boot, no /proc)
+    if state != "empty":                                   # "alive", or "unknown" (another host, no /proc)
         return {"observed": "unresolved", "why": f"the Helm process group is not proven gone: it is {state}"}
     if d["op"] != UPGRADE_OP:
         return {"observed": "unresolved", "why": "an interrupted rollback has ambiguous provenance: reviewed "
@@ -1340,8 +1563,12 @@ def status(c: Ctx) -> Dict:
     out = {"release": c.release, "namespace": c.control_ns, "lock_held": os.path.exists(X.lock_file(c.record)),
            "open_intents": [{"step": it["step"], "op": it["data"]["op"]} for it in _open(c)]}
     last = X.last(X.receipts(c.record, HELPER), "helm-outcome")
-    if last:
+    if last and out["open_intents"]:                       # else it is settled
         out["last_outcome"] = {k: last["data"].get(k) for k in ("step", "op", "classification", "why")}
+    steps = X._steps(X.receipts(c.record, HELPER))
+    newest = max(steps, key=int) if steps else None
+    if newest and (steps[newest]["outcome"] or {}).get("result") == "not-applied":
+        out["last_command_never_released"] = {"step": newest, "why": steps[newest]["outcome"]["post"]["runner"]}
     try:
         out["history"] = history(c)
     except ReadError as e:
@@ -1360,6 +1587,14 @@ def main(argv: Optional[List[str]] = None, api=None) -> int:
         p.add_argument("--plan", required=True)
         p.add_argument("--plan-digest", required=True)
     a = ap.parse_args(argv)
+    try:
+        return _command(a, api)
+    except (X.StagingError, OSError, ValueError) as e:     # a mistyped file, a full disk
+        print(f"release: {e if isinstance(e, X.StagingError) else f'{type(e).__name__}: {e}'}", file=sys.stderr)
+        return 1
+
+
+def _command(a: argparse.Namespace, api) -> int:
     record = X.load_record(a.record, () if a.cmd.startswith("recover") else ("prepare",))
     kube = record.kube(api)
     if a.cmd == "recover-plan":

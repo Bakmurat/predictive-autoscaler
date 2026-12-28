@@ -23,12 +23,27 @@ import re
 PERMISSION = "pa-demo-active"
 PREFIX = "c28-transition"
 ROLE_LABEL, WATCHDOG = "c28.devkuban.com/role", "transition-watchdog"      # the traffic observer knows its pod by this
-SCRIPT_KEY = "transition_watchdog.py"
+ACTIVATION_LABEL = "c28.devkuban.com/activation"
+SCRIPT_KEY, TOKEN_DIR = "transition_watchdog.py", "/var/run/secrets/kubernetes.io/serviceaccount"
 WATCHDOG_UID = 10001                    # the forecaster image's non-root user
 NO_SIDECAR = {"sidecar.istio.io/inject": "false"}      # like every pod of the evaluation; a second container is refused
 ACTIVATION = re.compile(r"[a-z0-9]([-a-z0-9]{0,30}[a-z0-9])?\Z")
 DNS_NAME = re.compile(r"[a-z0-9]([-a-z0-9.]{0,200}[a-z0-9])?\Z")
 DIGEST_IMAGE = re.compile(r"[a-z0-9][a-z0-9._/:-]*@sha256:[0-9a-f]{64}\Z")
+# What the watchdog's container starts: the program with this sha256, or nothing. The program lies in a ConfigMap, and no
+# field of a pod says what that held when the pod started: one that was exchanged and put back would look reviewed beside a
+# pod that runs another program. The command is a part of the pod, and nobody can change it there. (No "$": Kubernetes
+# would expand it.)
+LOADER = """\
+import hashlib, sys
+want, path = sys.argv[1:3]
+with open(path, "rb") as fh:
+    program = fh.read()
+if hashlib.sha256(program).hexdigest() != want:
+    sys.exit("this is not the reviewed program")
+del sys.argv[1:3]
+exec(compile(program, path, "exec"), {"__name__": "__main__"})
+"""
 
 
 def _require(ok, message):
@@ -42,7 +57,7 @@ def names(activation):
 
 
 def labels(run, activation, role=WATCHDOG):
-    return {"c28.devkuban.com/run": run, ROLE_LABEL: role, "c28.devkuban.com/activation": activation}
+    return {"c28.devkuban.com/run": run, ROLE_LABEL: role, ACTIVATION_LABEL: activation}
 
 
 def permission(run, target_ns, deployment, control_ns, service_account, activation):
@@ -98,7 +113,7 @@ def rbac(run, binding_name, control_ns, target_ns, activation):
     lease = {"apiGroups": ["coordination.k8s.io"], "resources": ["leases"]}
     return [
         {"apiVersion": "v1", "kind": "ServiceAccount", "metadata": _meta(n["watchdog"], control_ns, run, activation),
-         "automountServiceAccountToken": False},        # only the watchdog's own pod asks for the token
+         "automountServiceAccountToken": False},        # only the watchdog's own pod mounts the token
         role(target_ns, [{"apiGroups": ["rbac.authorization.k8s.io"], "resources": ["rolebindings"],
                           "resourceNames": [binding_name], "verbs": ["get", "delete"]}]),
         binding(target_ns),
@@ -124,7 +139,9 @@ def deployment(run, binding_name, control_ns, target_ns, activation, *, image, s
                excluded_nodes, interval_seconds=60, stale_intervals=3, pass_seconds=5):
     """One replica, Recreate, no expiry: after a trigger the watchdog must keep running until `active.py back`
     removes it. The absolute deadline and the trigger Lease's UID are arguments in the pod template, so they survive a
-    restart of the pod (a restart is itself a trigger: the watchdog's own rule)."""
+    restart of the pod (a restart is itself a trigger: the watchdog's own rule). The template names the token's volume as
+    well, which a cluster would add under a name of its own. What is left of a cluster's own additions is in calibrate.py's
+    short tables (the server's defaults, two tolerations, the node and its priority)."""
     n = names(activation)
     _require(isinstance(image, str) and DIGEST_IMAGE.match(image), "the image must be pinned by digest (@sha256:...)")
     _require(isinstance(deadline_epoch, (int, float)) and not isinstance(deadline_epoch, bool)
@@ -148,7 +165,7 @@ def deployment(run, binding_name, control_ns, target_ns, activation, *, image, s
             "--interval-seconds", repr(float(interval_seconds)), "--stale-intervals", str(stale_intervals),
             "--pass-seconds", repr(float(pass_seconds))]
     pod = {
-        "serviceAccountName": n["watchdog"], "automountServiceAccountToken": True, "enableServiceLinks": False,
+        "serviceAccountName": n["watchdog"], "automountServiceAccountToken": False, "enableServiceLinks": False,
         "restartPolicy": "Always", "terminationGracePeriodSeconds": 5,
         "securityContext": {"runAsNonRoot": True, "runAsUser": WATCHDOG_UID, "runAsGroup": WATCHDOG_UID,
                             "seccompProfile": {"type": "RuntimeDefault"}},
@@ -160,14 +177,20 @@ def deployment(run, binding_name, control_ns, target_ns, activation, *, image, s
                              for node in sorted(excluded_nodes)]}]}}},
         "containers": [{
             "name": "watchdog", "image": image, "imagePullPolicy": "IfNotPresent",
-            "command": ["python", f"/watchdog/{SCRIPT_KEY}"], "args": args,
-            "env": [{"name": "PYTHONUNBUFFERED", "value": "1"}],
+            # -I: no variable of the environment and no folder of a user decides what Python loads; -u: its lines show at once
+            "command": ["python", "-I", "-u", "-c", LOADER, script_sha256(script), f"/watchdog/{SCRIPT_KEY}"], "args": args,
             "securityContext": {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
                                 "capabilities": {"drop": ["ALL"]}},
             "resources": {"requests": {"cpu": "10m", "memory": "32Mi"}, "limits": {"memory": "96Mi"}},
-            "volumeMounts": [{"name": "script", "mountPath": "/watchdog", "readOnly": True}],
+            "volumeMounts": [{"name": "script", "mountPath": "/watchdog", "readOnly": True},
+                             {"name": "token", "mountPath": TOKEN_DIR, "readOnly": True}],
         }],
-        "volumes": [{"name": "script", "configMap": {"name": n["watchdog"], "defaultMode": 0o444}}],
+        "volumes": [{"name": "script", "configMap": {"name": n["watchdog"], "defaultMode": 0o444}},
+                    # what Kubernetes would mount for a pod by itself, and for the same time, 3607 seconds; but for the file
+                    # `namespace`, which the program does not read
+                    {"name": "token", "projected": {"defaultMode": 0o644, "sources": [
+                        {"serviceAccountToken": {"path": "token", "expirationSeconds": 3607}},
+                        {"configMap": {"name": "kube-root-ca.crt", "items": [{"key": "ca.crt", "path": "ca.crt"}]}}]}}],
     }
     return {"apiVersion": "apps/v1", "kind": "Deployment",
             "metadata": _meta(n["watchdog"], control_ns, run, activation, script_sha256=script_sha256(script)),

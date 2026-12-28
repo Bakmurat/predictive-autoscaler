@@ -6,10 +6,14 @@ killed, put to sleep or cut off between two requests.
 
 Every request of a command passes World.request, which is where a fault is injected (World.fault). The invariants are
 checked here, at every request and every write, whatever the test is about: `first_invariant` (no write of the mode or
-of the permission unless the last thing this process read was the trigger Lease, armed and freshly renewed), `changed`
-and `unguarded` (a permission that this program made has a watchdog, until somebody else takes that away), `heard` and
-`_must_be_gone` (at "PERMISSION REVOKED" the operator may write nothing; afterwards nothing older brings the permission
-back for longer than the watchdog needs, and no write of the operator lands). A binding without its Role is no permission."""
+of the permission, its Role included, unless the last thing this process read was the trigger Lease, armed and freshly
+renewed, and unless it has read all of the guard since its proof and since its last write, and found it whole; and never
+beside a watchdog that would end the period later than nine days after its first object was made), `changed`
+and `unguarded` (a permission that this program made has a watchdog, until somebody else takes that away), `_pod` (the
+watchdog never goes on after an interval without a sign), `heard` and `_must_be_gone` (at "PERMISSION REVOKED" the
+operator may write nothing, and no write that was let in can still be on its way; afterwards nothing older brings the
+permission back for longer than the watchdog needs, and no write of the operator lands). A binding without its Role is no
+permission."""
 import datetime
 import hashlib
 import functools
@@ -27,8 +31,9 @@ import common_records as C
 import execlib as X
 import transition_objects as T
 import transition_watchdog as W
+from fakes import CLUSTER
 
-CTL, NS, CLUSTER = "pa-eval-system", "demo", "19b8af73-0000-4000-8000-000000000001"
+CTL, NS = "pa-eval-system", "demo"
 FULL = "pa-eval-predictive-autoscaler"
 OP, N, R = f"{FULL}-operator", "c28-demo-pa-n", "c28-demo-pa-r"
 T0 = datetime.datetime(2027, 1, 1, 1, 40, tzinfo=datetime.timezone.utc).timestamp()     # a quiet hour of SCHEDULE
@@ -40,6 +45,7 @@ OPERATOR_RULES = [
     {"apiGroups": ["apps"], "resources": ["deployments/scale"], "verbs": ["get"]},
     {"apiGroups": ["", "events.k8s.io"], "resources": ["events"], "verbs": ["create", "patch"]}]
 SETTINGS = {"minReplicas": 1, "maxReplicas": 12, "targetDeployment": {"namespace": NS}}
+PROGRAMS = ("active.py", T.SCRIPT_KEY)                     # the record names at least these
 
 
 def uid(n):
@@ -47,12 +53,14 @@ def uid(n):
 
 
 def record(home, **change):
-    """A complete record, its two pinned files and its evidence directory below `home`. Returns (path, document)."""
+    """A complete record, its three pinned files and its evidence directory below `home`. Returns (path, document)."""
     os.makedirs(os.path.join(home, "evidence"), exist_ok=True)
     os.makedirs(os.path.join(home, "locks"), exist_ok=True)
     quiet, busy = [100] * 360, [900] * 360                 # 00:00-06:00 and 12:00-18:00 are quiet
+    cluster = change.get("cluster_uid", CLUSTER)
     files = {"rules.json": OPERATOR_RULES, "schedule.json": {
-        "origin_ms": int(T0 // 86400 * 86400 * 1000), "per_minute_days": [quiet + busy + quiet + busy] * 28}}
+        "origin_ms": int(T0 // 86400 * 86400 * 1000), "per_minute_days": [quiet + busy + quiet + busy] * 28},
+        "evaluation.json": {"run_id": "c28-demo-1", "cluster_uid": cluster, "lock_dir": os.path.join(home, "locks")}}
     pins = {}
     for name, content in files.items():
         data = json.dumps(content).encode()
@@ -60,14 +68,16 @@ def record(home, **change):
             fh.write(data)
         pins[name] = {"path": os.path.join(home, name), "sha256": hashlib.sha256(data).hexdigest()}
     doc = {"run_id": "c28-demo-1", "activation": "act1", "evidence_dir": os.path.join(home, "evidence"),
-           "evaluation_lock": os.path.join(home, "locks", f"{CLUSTER}-evaluation.lock"), "cluster_uid": CLUSTER,
+           "evaluation_record": pins["evaluation.json"], "cluster_uid": cluster,
            "kubeconfig": {"path": "/nowhere/eval.kubeconfig", "context": "prodcluster"}, "control_namespace": CTL,
            "target_namespace": NS, "operator": {"deployment": OP, "service_account": OP}, "count": 12,
            "bounds": {"min": 1, "max": 12}, "decision_interval_seconds": 60, "reserved_nodes": ["worker-w", "worker-s"],
            "target": {"name": N, "uid": uid(1), "autoscaler_uid": uid(3), "settings_sha256": A.settings_sha256(spec(N))},
            "copy": {"name": R, "uid": uid(2), "autoscaler_uid": uid(4), "settings_sha256": A.settings_sha256(spec(R))},
            "watchdog_image": f"harbor.example/statistical@{DIGEST}", "operator_rules": pins["rules.json"],
-           "schedule": pins["schedule.json"], "apiserver": {
+           "schedule": pins["schedule.json"], "programs": {
+               name: C.sha256_file(os.path.join(os.path.dirname(os.path.abspath(A.__file__)), name)) for name in PROGRAMS},
+           "apiserver": {
                "control_plane_nodes": [{"name": "cp-1", "uid": uid(9)}],
                "defaults": {DIGEST: {"seconds": 60, "version": "v1.35.9", "reference": "kube-apiserver --help"}}}}
     doc.update(change)
@@ -75,6 +85,12 @@ def record(home, **change):
     with open(path, "w") as fh:
         json.dump(doc, fh)
     return path, doc
+
+
+def lock_of(doc):
+    """The helpers' lock file, from their own record."""
+    with open(doc["evaluation_record"]["path"]) as fh:
+        return C.lock_path(json.load(fh), X.LOCK_SCOPE)
 
 
 def spec(name, mode="Recommend"):
@@ -114,6 +130,12 @@ def objects():
     return out
 
 
+# What a cluster adds to a pod that has nothing of its own to say about it (read from pods of prod).
+ADMITTED = {"nodeName": "worker-other", "priority": 0, "preemptionPolicy": "PreemptLowerPriority", "tolerations": [
+    {"key": f"node.kubernetes.io/{k}", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 300}
+    for k in ("not-ready", "unreachable")]}
+
+
 class Died(BaseException):
     """The process was killed. Nothing it does afterwards reaches anything."""
 
@@ -128,6 +150,7 @@ class Process:
     def __init__(self, world, command, args, unit=False):
         self.world, self.command, self.args, self.unit = world, command, args, unit
         self.baton, self.dead, self.code, self.said, self.read = threading.Semaphore(0), False, None, [], None
+        self.fresh = {}                                    # what it has read since its last proof and its last write
         self.began, self.holds, self.child_until, self.waiter = world.t, False, 0.0, None
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -136,7 +159,7 @@ class Process:
         w = self.world
         a = A.Active(w.doc, Client(self), self.command, now=lambda: T0 + w.t + w.clock, mono=lambda: w.t,
                      sleep=lambda s: w.wait(self, s), out=self._say)
-        a.flock, a.release = self._flock, self._release
+        a.host_lock, a.release = self._host_lock, self._release
         a.keep = w.keep if w.keep else a.keep
         self.active = a
         try:
@@ -154,8 +177,8 @@ class Process:
             self.said.append(text)
             self.world.heard(self, text)
 
-    # the flock: free when the process and its last kubectl are gone
-    def _flock(self):
+    # the lock of the host: free when the process and its last kubectl are gone
+    def _host_lock(self):
         w = self.world
         if any(p.holds and (not p.gone or w.t < p.child_until) and p is not self for p in w.processes):
             return None
@@ -187,6 +210,14 @@ class Client:
     def delete(self, path, uid_):
         return self.p.world.request(self.p, "delete", path, uid_)
 
+    def refusal(self, path, uid_, who):
+        try:
+            return self.p.world.request(self.p, "refusal", path + DRY_RUN, uid_, who)
+        except C.ApiError as e:                            # as active.Api takes it
+            if e.status in (400, 403, 422):
+                return C._STATUS[e.status]
+            raise
+
     def json_patch(self, path, ops):
         return self.p.world.request(self.p, "json_patch", path, ops)
 
@@ -212,6 +243,8 @@ class PodApi:
             raise W.ApiError("HTTP 401")
         if not w.allowed(*self.sa, {"replace": "update"}.get(verb, verb), group, plural, name, ns):
             raise W.ApiError("HTTP 403")
+        if verb == "delete" and (w.policy or w.t < w.hook_down_until):
+            raise W.ApiError("HTTP 422" if w.policy else "HTTP 500")
         try:
             return w.apply("watchdog", verb, X.path(kind, ns, name), *args)
         except C.ApiError as e:
@@ -246,6 +279,11 @@ def where(path):
     return KINDS[prefix, rest[0]], ns, rest[1] if len(rest) > 1 else None
 
 
+DELETE = " ".join(["auth can-i delete", f"rolebindings.{RBAC}/{T.PERMISSION} -n {NS}",        # may the watchdog do that?
+                   f"--as=system:serviceaccount:{CTL}:{T.PREFIX}-watchdog-act1",
+                   *(f"--as-group={g}" for g in A.P.groups_of(CTL))])
+READS, DRY_RUN = ("get", "kubectl", "refusal"), "?dryRun=All"
+TAKE = X.path("RoleBinding", NS, T.PERMISSION) + DRY_RUN    # and would its deletion go through?
 CRASHES = []                                               # what active.py did not expect, in any run of this process
 A.traceback = types.SimpleNamespace(print_exc=lambda: CRASHES.append(sys.exc_info()[1]))
 
@@ -259,18 +297,35 @@ class World:
         self.t, self.numbers, self.events, self.objects = 0.0, itertools.count(100), [], {}
         self.processes, self.broken, self.requests = [], None, []
         self.away_until, self.pod_faults, self.fault, self.quick, self.late = 0.0, 0.0, lambda *_a: None, False, 0.1
+        self.ahead, self.ready_after = 0, 0                # seconds: the API server's clock; the kubelet's word on a new pod
         self.revoked_at, self.restarts, self.keep, self.demand = None, True, None, lambda: 4
         self.pods, self.operator_down, self.confirming, self.no_pods, self.landed = {}, False, True, False, []
         self.ready_limit, self.claims, self.foreign_at, self.robbed = None, 0, -100.0, False
-        self.clock, self.ask, self.telemetry = 0.0, None, "True"      # this host's clock is ahead by; seconds of a question
+        self.starts = {}                                   # how often a pod's program was refused by the command that starts it
+        self.server, self.keeps, self.lands_until = 0, 60, 0.0     # so long it keeps a request; and the last of them lands
+        self.frozen_until, self.made = 0.0, {}             # the watchdog's process stands still; its objects as `arm` made them
+        self.clock, self.ask = 0.0, None                   # this host's clock is ahead by; seconds of a question
+        self.telemetry, self.conflict = "True", "False"    # what the operator finds: TelemetryAvailable, ConflictDetected
+        self.policy = ""                                   # who refuses a deletion by a ServiceAccount, whatever its rights are
+        self.hook_down_until = 0.0                         # a webhook that every deletion and every patch has to pass is down
         self.permission = T.permission(doc["run_id"], NS, N, CTL, OP, doc["activation"])
         for o in objects():
             self.put(o)
         self.driver = Process.__new__(Process)             # the test itself: it types, and waits
-        self.driver.__dict__.update(world=self, baton=threading.Semaphore(0), dead=False, waiter=None, code=None)
+        self.driver.__dict__.update(world=self, baton=threading.Semaphore(0), dead=False, waiter=None, code=None, fresh={})
         self.at(0.0, self._operate)
 
     # --- the objects ---
+
+    def let_go(self, kind, ns, name):
+        """Somebody takes the finalizers of an object away: a deletion that waited for that is done."""
+        o = self.objects.get((kind, ns, name))
+        if o:
+            o["metadata"].pop("finalizers", None)
+            if o["metadata"].get("deletionTimestamp"):
+                del self.objects[kind, ns, name]
+                self.made.pop(X.path(kind, ns, name), None)
+                self.unguarded(o)
 
     def put(self, o):
         m = o["metadata"]
@@ -288,6 +343,7 @@ class World:
     target = property(lambda self: self.obj("Deployment", N))
     pa = property(lambda self: self.obj("PredictiveAutoscaler", N))
     armed = property(lambda self: bool(self.trigger) and self.trigger["spec"]["holderIdentity"].startswith("armed:"))
+    lock_file = property(lambda self: lock_of(self.doc))
 
     def touch(self, o, spec_changed=True):
         o["metadata"]["resourceVersion"] = str(next(self.numbers))
@@ -326,8 +382,10 @@ class World:
             if live is not None:
                 raise C.ApiError("already exists", None)
             o = clone(args[0])
-            o["metadata"].update(creator=who.began, generation=1)
+            o["metadata"].update(creator=who.began, generation=1, creationTimestamp=C.utc_now(lambda: T0 + self.t + self.ahead))
             self.put(o)
+            if key[2].startswith(T.PREFIX):
+                self.made[X.path(*key)] = clone(o)
             self.changed(kind, o)
             return clone(o)
         if live is None:
@@ -339,13 +397,20 @@ class World:
         if verb == "delete":
             if live["metadata"]["uid"] != args[0]:
                 raise C.ApiError("conflict", 409)
+            if live["metadata"].get("finalizers"):         # it stays, and what it permits stays permitted
+                live["metadata"].setdefault("deletionTimestamp", C.utc_now(lambda: T0 + self.t))
+                self.touch(live, False)
+                return clone(live)
             del self.objects[key]
+            self.made.pop(path, None)
             self.unguarded(live)
             return {}
         if verb == "replace":
             if args[0]["metadata"]["resourceVersion"] != live["metadata"]["resourceVersion"]:
                 raise C.ApiError("conflict", 409)
             new = clone(args[0])
+            if new["metadata"].get("creationTimestamp") != live["metadata"].get("creationTimestamp"):
+                raise C.ApiError("invalid", 422)
             self.objects[key] = new
             self.touch(new, False)
             return clone(new)
@@ -359,6 +424,11 @@ class World:
                 raise C.ApiError("invalid", 422)
             if op["op"] == "replace":
                 at[last] = op["value"]
+        if key == ("PredictiveAutoscaler", NS, N) and new["spec"]["mode"] == "Active" != live["spec"]["mode"]:
+            if A.settings_sha256(new["spec"]) != self.doc["target"]["settings_sha256"]:
+                self.fail("settings that nobody has reviewed were made Active")
+            if [A.condition(live, k)[0] for k in ("TelemetryAvailable", "ConflictDetected")] != ["True", "False"]:
+                self.fail("the mode was made Active while the autoscaler itself says that the operator does not decide")
         self.objects[key] = new
         self.touch(new)
         self.changed(kind, new)
@@ -387,8 +457,9 @@ class World:
             self.fail(f"the permission is there and its watchdog is not ({o['kind']}/{o['metadata']['name']})")
 
     def _must_be_gone(self, u):
-        if self.t < self.away_until + 20:
-            self.at(self.away_until + 20 - self.t, lambda: self._must_be_gone(u))
+        until = max(self.away_until, self.hook_down_until) + 20
+        if self.t < until or self.policy:
+            self.at(max(20, until - self.t), lambda: self._must_be_gone(u))
         elif self.permitted and self.binding["metadata"]["uid"] == u:
             self.fail('the permission is there again, unguarded, after "PERMISSION REVOKED", or after "BACK"')
 
@@ -421,20 +492,21 @@ class World:
             m, active = dep["metadata"], pa["spec"]["mode"] == "Active"
             may = entry == [f"{NS}/{name}={m['uid']}"]
             gen, reason = pa["metadata"]["generation"], "RecommendMode" if not active else \
-                "TargetNotAllowed" if not may else "Active" if self.telemetry == "True" else "TelemetryUnavailable"
+                "TargetNotAllowed" if not may else "TelemetryUnavailable" if self.telemetry != "True" else \
+                "Active" if self.conflict == "False" else "ConflictDetected"
             if reason == "Active":
                 want, sa = self.demand(), op["spec"]["template"]["spec"]["serviceAccountName"]
                 if want != dep["spec"]["replicas"] and \
                         not self.allowed(CTL, sa, "update", "apps", "deployments/scale", name, NS):
                     reason = "ScalingError"
                 elif want != dep["spec"]["replicas"]:
-                    late = self.random.uniform(0, 55) if self.chance(self.late) else 0.1
-                    self.at(late, lambda name=name, want=want, v=m["resourceVersion"], ours=self.binding is not None:
-                            self._scale(name, want, v, ours))
+                    late = self.random.uniform(0, self.keeps - 5) if self.chance(self.late) else 0.1
+                    self.held(late, lambda name=name, want=want, v=m["resourceVersion"], ours=self.binding is not None:
+                              self._scale(name, want, v, ours))
             if not self.confirming:
                 continue
             told = {"Ready": "True", "CapacityConfigured": "True", "TelemetryAvailable": self.telemetry,
-                    "ConflictDetected": "False",
+                    "ConflictDetected": self.conflict,
                     "ScalingActive": "True" if reason == "Active" else "False"}
             pa["status"] = {"observedGeneration": gen, "mode": pa["spec"]["mode"], "targetUID": m["uid"],
                             "prediction": {"decisionOrigin": C.utc_now(lambda: (T0 + self.t) // 60 * 60)}, "conditions": [
@@ -457,17 +529,27 @@ class World:
         self.landed.append((self.t, want))
 
     def _pod(self, name, dep_uid):
-        """The watchdog's pod: one process of the real program, until its Deployment is gone or it is killed."""
+        """The watchdog's pod: one process of the real program, until its Deployment is gone or it is killed. What the
+        ConfigMap holds at this moment is started, if the command takes it: T.LOADER does not take another program (it runs
+        in test_transition_objects.py). Another program ends a month later, and nobody sees that."""
         dep = self.obj("Deployment", name, CTL)
         if dep is None or dep["metadata"]["uid"] != dep_uid or self.pods.get(name) or self.no_pods:
             if self.no_pods and dep is not None:
                 self.at(10, lambda: self._pod(name, dep_uid))
             return
         template = dep["spec"]["template"]
-        args = template["spec"]["containers"][0]["args"]
-        a = dict(zip(args[::2], args[1::2]))
+        c = template["spec"]["containers"][0]
+        held = self.obj("ConfigMap", template["spec"]["volumes"][0]["configMap"]["name"], CTL)
+        sha = T.script_sha256(((held or {}).get("data") or {}).get(T.SCRIPT_KEY, ""))
+        if held is None or T.LOADER in c["command"] and sha not in c["command"]:
+            self.starts[dep_uid] = self.starts.get(dep_uid, 0) + (held is not None)
+            self.at(10, lambda: self._pod(name, dep_uid))
+            return
+        another = sha != template["metadata"]["annotations"]["c28.devkuban.com/script-sha256"]
+        a = dict(zip(c["args"][::2], c["args"][1::2]))
         dog = W.Watchdog(PodApi(self, (CTL, template["spec"]["serviceAccountName"])), activation=a["--activation"],
-                         deadline=float(a["--deadline-epoch"]), binding_ns=a["--binding-namespace"], binding=a["--binding"],
+                         deadline=float(a["--deadline-epoch"]) + 30 * 86400 * another,
+                         binding_ns=a["--binding-namespace"], binding=a["--binding"],
                          lease_ns=a["--lease-namespace"], trigger_lease=a["--trigger-lease"],
                          trigger_uid=a["--trigger-lease-uid"], heartbeat_lease=a["--heartbeat-lease"],
                          interval=float(a["--interval-seconds"]),
@@ -475,9 +557,14 @@ class World:
                          now=lambda: T0 + self.t, mono=lambda: self.t, log=lambda _r: None)
         self.pods[name] = dog
         self.put({"kind": "Pod", "metadata": {
-            "name": f"{name}-0", "namespace": CTL, "labels": dict(template["metadata"]["labels"])},
-                  "spec": {"nodeName": "worker-other"}, "status": {"containerStatuses": [
-                      {"name": "watchdog", "ready": True, "restartCount": 0}]}})
+            "name": f"{name}-0", "namespace": CTL, "labels": {**template["metadata"]["labels"], "pod-template-hash": "x"},
+            "annotations": dict(template["metadata"]["annotations"])},
+                  "spec": {**clone(template["spec"]), **ADMITTED, "serviceAccount": template["spec"]["serviceAccountName"]},
+                  "status": {"containerStatuses": [
+                      {"name": "watchdog", "ready": not self.ready_after, "restartCount": self.starts.get(dep_uid, 0)}]}})
+        if self.ready_after:
+            said = self.obj("Pod", f"{name}-0", CTL)["status"]["containerStatuses"][0]
+            self.at(self.ready_after, lambda: said.update(ready=True))
         every = float(a["--pass-seconds"])
 
         def step():
@@ -487,7 +574,13 @@ class World:
             if live is None or live["metadata"]["uid"] != dep_uid:
                 self.kill_pod(name, 0)                     # its Deployment is gone: this was its last pass
                 return
+            if self.t < self.frozen_until:                 # the process stands still, and goes on where it was
+                self.at(self.frozen_until - self.t, step)
+                return
+            signs = dog.heartbeat_changed, dog.trigger_read
             dog.step()
+            if dog.mode == W.MONITORING and None not in signs and self.t - min(signs) > dog.stale_intervals * dog.interval:
+                self.fail("the watchdog went on after an interval without a sign")
             self.at(every, step)
         step()
 
@@ -509,6 +602,16 @@ class World:
     def at(self, seconds, what):
         heapq.heappush(self.events, (self.t + seconds, next(self.numbers), what))
 
+    def held(self, seconds, what):
+        """A request that the API server has let in lands later, unless that server is gone by then."""
+        self.at(seconds, lambda server=self.server: what() if server == self.server else None)
+
+    def new_server(self, keeps):
+        """The API server starts again with another limit. What the old one had let in went with it."""
+        self.server, self.keeps, self.lands_until = self.server + 1, keeps, self.t
+        self.obj("Pod", "kube-apiserver-cp-1", "kube-system")["spec"]["containers"][0]["command"] = [
+            "kube-apiserver", f"--request-timeout={keeps}s"]
+
     def wait(self, process, seconds):
         """This process waits; whatever is due first happens first, in this thread, or in the thread it belongs to."""
         if process.dead:
@@ -523,6 +626,8 @@ class World:
         while True:
             when, _, what = heapq.heappop(self.events)
             self.t = max(self.t, when)
+            if self.permitted and "by_hand" not in self.binding["metadata"]:
+                self.lands_until = max(self.lands_until, self.t + self.keeps)
             if not isinstance(what, Process):
                 what()
             elif not what.gone:
@@ -602,12 +707,17 @@ class World:
     def request(self, p, verb, path, *args):
         if p.dead:
             raise Died
+        fresh, limit = p.fresh, 10 if verb in ("get", "kubectl") else A.WRITE_S      # so long kubectl waits for an answer
+        if verb not in READS or path.startswith("get namespace "):       # a write; the end of a proof
+            p.fresh = {}
         self.wait(p, self.ask if self.ask and path.startswith("auth") else 0.05 if self.quick else self.random.uniform(0.02, 0.4))
         if self.t < self.away_until:
-            self.wait(p, self.random.choice((0.1, 10)))    # refused at once, or no answer
+            self.wait(p, self.random.choice((0.1, limit)))     # refused at once, or no answer
             raise C.ApiError("timeout", None)
         kind = self.fault(p, verb, path)
-        if verb not in ("get", "kubectl"):
+        if self.t < self.hook_down_until and verb in ("delete", "json_patch", "refusal"):
+            kind = 500
+        if verb not in READS:
             self.requests.append((self.t, p.command, verb, path))
         elif kind == "late":
             kind = "lost"
@@ -619,16 +729,17 @@ class World:
         if isinstance(kind, int):
             raise C.ApiError(f"refused {kind}", kind)
         if kind == "lost":
-            self.wait(p, 10)
+            self.wait(p, limit)
             raise C.ApiError("timeout", None)
-        self.first_invariant(p, verb, args)
+        self.first_invariant(p, verb, args, fresh)
         if kind == "late":                                 # held on its way; the client gives up after its own limit
-            p.child_until = self.t + 10
-            self.at(self.random.uniform(5, 58), lambda: self._late(p, verb, path, args))
-            self.wait(p, 10)
+            p.child_until = self.t + limit
+            self.held(self.random.uniform(5, self.keeps - 2), lambda: self._late(p, verb, path, args))
+            self.wait(p, limit)
             raise C.ApiError("timeout", None)
         try:
-            out = self.kubectl(args[0]) if verb == "kubectl" else self.apply(p, verb, path, *args)
+            out = self.kubectl(args[0]) if verb == "kubectl" else self.dry_run(path, *args) if verb == "refusal" else \
+                self.apply(p, verb, path, *args)
         except C.ApiError:
             p.read = None
             raise
@@ -636,12 +747,21 @@ class World:
             if kind == "applied, died":
                 self.kill(p)
                 self.wait(p, 0)
-        p.read = (path, out, self.t)
+        p.read = p.fresh[path] = (path, out, self.t)
         if kind == "applied, lost":
             p.read = None
-            self.wait(p, 10)
+            self.wait(p, limit)
             raise C.ApiError("timeout", None)
         return out
+
+    def dry_run(self, path, uid_, who):
+        """What the API server says to a deletion that is not carried out."""
+        kind, ns, name = where(path.removesuffix(DRY_RUN))
+        live, sa = self.objects.get((kind, ns, name)), who[0].removeprefix("--as=").split(":")[2:]
+        assert who == [f"--as=system:serviceaccount:{':'.join(sa)}", *(f"--as-group={g}" for g in A.P.groups_of(sa[0]))]
+        if live is None or live["metadata"]["uid"] != uid_:
+            raise C.ApiError("gone, or another one", 404 if live is None else 409)
+        return self.policy or "" if self.allowed(*sa, "delete", RBAC, "rolebindings", name, ns) else "forbidden"
 
     def _late(self, p, verb, path, args):
         try:
@@ -649,16 +769,41 @@ class World:
         except C.ApiError:
             pass
 
-    def first_invariant(self, p, verb, args):
-        """A write that gives something away was preceded, in its process, by a read of a fresh, armed watchdog."""
-        if not (verb == "create" and args[0]["kind"] == "RoleBinding" and args[0]["metadata"]["name"] == T.PERMISSION or
-                verb == "json_patch" and any(o["op"] == "replace" and o["value"] == "Active" for o in args[0])):
+    def first_invariant(self, p, verb, args, fresh):
+        """A write that gives something away was preceded, in its process, by a read of a fresh, armed watchdog; and by one
+        of the whole guard since its proof and since its last write (`fresh`)."""
+        if not (verb == "create" and args[0]["kind"] in ("Role", "RoleBinding") and args[0]["metadata"]["name"] == T.PERMISSION
+                or verb == "json_patch" and any(o["op"] == "replace" and o["value"] == "Active" for o in args[0])):
             return
+        if verb == "json_patch" and fresh.get(TAKE, (0, "it was not asked"))[1]:
+            self.fail(f"{p.command} wrote {verb}, and the watchdog's deletion would not go through: {fresh.get(TAKE)}")
         path, lease, at = p.read or (None, None, 0)
         stamp = W.renew_stamp(lease) if isinstance(lease, dict) else None
         if path != X.path("Lease", CTL, f"{T.PREFIX}-trigger-act1") or A.holder(lease)[0] != "armed" or not stamp \
                 or T0 + at - stamp.timestamp() > 45:
             self.fail(f"{p.command} wrote {verb} and had not just read a fresh, armed watchdog")
+        for path in [*self.made, X.path("RoleBinding", NS), X.path("Pod", CTL), DELETE]:
+            if path not in fresh:
+                self.fail(f"{p.command} wrote {verb} and had not looked at {path} again")
+        if len(self.made) != 9 or any(bare(fresh[path][1]) != bare(o) for path, o in self.made.items() if path in fresh):
+            self.fail(f"{p.command} wrote {verb} beside a guard that is not whole")
+        trigger, dep = (self.made.get(X.path(kind, CTL, f"{T.PREFIX}-{what}-act1"))
+                        for kind, what in (("Lease", "trigger"), ("Deployment", "watchdog")))
+        if trigger:
+            latest = A.seconds(trigger["metadata"]["creationTimestamp"]) - self.ahead + 9 * 86400 + A.SIGN_S
+            if any(d.mode == W.MONITORING and d.deadline > latest for d in self.pods.values()):
+                self.fail(f"{p.command} wrote {verb} beside a watchdog that runs for more than nine days")
+        pods = [o["spec"] for o in fresh.get(X.path("Pod", CTL), (0, {"items": []}))[1]["items"]]
+        if dep and [{k: v for k, v in s.items() if k not in (*ADMITTED, "serviceAccount")} for s in pods] != [
+                dep["spec"]["template"]["spec"]]:
+            self.fail(f"{p.command} wrote {verb} beside a pod that is not the reviewed watchdog's")
+        if any(o[1]["metadata"].get(k) for path, o in fresh.items() if path in self.made and o[1] for k in KEPT):
+            self.fail(f"{p.command} wrote {verb} beside an object of the guard that something keeps, or takes away")
+        if any(b["roleRef"]["kind"] == "Role" and b["roleRef"]["name"] == T.PERMISSION != b["metadata"]["name"]
+               for b in fresh.get(X.path("RoleBinding", NS), (0, {"items": []}))[1]["items"]):
+            self.fail(f"{p.command} wrote {verb} beside another binding of the permission's Role")
+        if DELETE in fresh and fresh[DELETE][1] != (0, "yes\n"):
+            self.fail(f"{p.command} wrote {verb}, and the watchdog could not take it away")
 
     def heard(self, _p, text):
         """The two claims. Only the first speaks about what others gave. Neither speaks about what somebody else did while
@@ -667,6 +812,8 @@ class World:
         if not revoked and "BACK:" not in text:
             return
         self.revoked_at, self.claims = self.t, self.claims + 1
+        if revoked and self.t < self.lands_until:
+            self.fail(f"{text[-60:]!r} was said {self.lands_until - self.t:.0f} s before the last write that was let in must land")
         if any("by_hand" in o["metadata"] and self.t - o["metadata"]["creator"] <= A.PROOF_S + A.CALL_S
                for o in (self.binding, self.obj("Role", T.PERMISSION)) if o):
             return
@@ -722,6 +869,15 @@ class World:
                 self.target["spec"]["replicas"] != 12:
             out.append(f"{self.target['spec']['replicas']} replicas")
         return out
+
+
+KEPT = ("finalizers", "ownerReferences", "deletionTimestamp")
+
+
+def bare(o):
+    """What a person reviews of an object: its labels, and all but its status; a Lease is in use."""
+    return {k: v for k, v in (o or {}).items() if k not in ("metadata", "status") and (o["kind"] != "Lease" or k != "spec")} | {
+        "labels": o["metadata"].get("labels")} if o else None
 
 
 def clone(o):

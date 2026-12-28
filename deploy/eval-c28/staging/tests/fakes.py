@@ -8,7 +8,8 @@ import uuid
 
 import common_records as C
 
-CLUSTER = "11111111-2222-4333-8444-555555555555"
+# The host lock is named after the cluster, and test processes run beside each other: each has a cluster of its own.
+CLUSTER = str(uuid.uuid4())
 SECRET_VALUE = "hunter2-SECRET-LITERAL"            # literal env value under a credential name
 SECRET_DATA = "c2VjcmV0LWRhdGEtTUFSS0VS"           # a Secret's base64 data
 LAST_APPLIED_MARKER = "LASTAPPLIED-MARKER-42"      # inside a last-applied annotation
