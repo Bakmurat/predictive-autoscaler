@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import hashlib
+import itertools
 import json
 import logging
 import math
@@ -121,6 +122,7 @@ class RpsGrid:
     read_completed_ms: int
     response_sha256: str                        # over the chunk bodies, in order
     chunks: int                                 # queries of this read
+    beginning: int = 0                          # RollingHistory: of which one this is. With another one every point was received anew
 
     @property
     def timestamps(self) -> range:
@@ -306,6 +308,8 @@ class RollingHistory:
     """One signal's history on one grid, kept between requests (module docstring). One request at a time asks the
     store; the others for the same history wait for it and find what it got."""
 
+    _beginnings = itertools.count(1)                    # each one that begins with nothing gets the next number
+
     def __init__(self, base_url: str, signal: ResolvedSignal, *, interval_s: int, history_seconds: int,
                  settlement_s: int, fetch: Fetch):
         _check(signal, interval_s, history_seconds, settlement_s)
@@ -315,6 +319,7 @@ class RollingHistory:
         self._days: Dict[int, _Day] = {}                # the day's first grid time -> what is kept of it
         self._newest: Optional[int] = None              # the newest grid time asked for; None: nothing is kept
         self._latest_s = 0.0                            # the latest wall time of a request
+        self._beginning = next(self._beginnings)
         self._load_from_s = 0.0                         # no first read before this wall time (the last one got no day)
         self._again: Optional[Tuple[int, int]] = None   # what repeat() asks for: the first and last time of a day
         self._digest = hashlib.sha256()
@@ -374,7 +379,8 @@ class RollingHistory:
             for i in missing:
                 values[i] = received[i] = None
             return RpsGrid(query_sha256=self.signal.sha256, interval_seconds=dt, start=start, end=end,
-                           values=tuple(values), received_at_ms=tuple(received), read_completed_ms=receipt_ms(), response_sha256=self._digest.hexdigest(), chunks=queries)
+                           values=tuple(values), received_at_ms=tuple(received), read_completed_ms=receipt_ms(), response_sha256=self._digest.hexdigest(), chunks=queries,
+                           beginning=self._beginning)
         finally:
             self._lock.release()
 
@@ -411,7 +417,7 @@ class RollingHistory:
         first, self._again = start // DAY * DAY, None
         if self._starts_again(now_s, end):
             self._days.clear()
-            self._newest, self._latest_s, self._load_from_s = None, now_s, 0.0
+            self._newest, self._latest_s, self._load_from_s, self._beginning = None, now_s, 0.0, next(self._beginnings)
         self._latest_s = max(self._latest_s, now_s)
         for day in [d for d in self._days if d < first]:
             del self._days[day]

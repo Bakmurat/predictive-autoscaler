@@ -120,7 +120,7 @@ from forecasting.metrics import ForecastMetrics, RegistryFull, ServiceMetrics, S
 from forecasting.qualification_metrics import QualificationMetrics
 from forecasting.statistical import RECIPE_E1, RECIPE_NAIVE, KernelSettings, KernelUnavailable, Series, fit_e1, \
     forecast_e1, seasonal_naive, seasonal_naive_peaks
-from forecasting.store import DEFAULT_QUOTA_BYTES, ForecastStore, IssuanceKey, StoreError, StoreUnavailable
+from forecasting.store import CORRECTIONS_KEPT, DEFAULT_QUOTA_BYTES, ForecastStore, IssuanceKey, StoreError, StoreUnavailable
 
 STATE_SCHEMA = "statistical-service-state/v3"       # v3: the coverage monitor (ledger v3) and its alarm accounting
 HISTORY_SCHEMA = "central-history/v1"               # the /v2/history answer
@@ -239,7 +239,7 @@ class ForecastService:
         self._cluster_uid: Optional[str] = None         # read once it succeeds (a pod never changes cluster)
         self._uppers: Dict = {}                         # (namespace, autoscaler) -> issued bounds of its epoch
         self._costs: Dict = {}                          # (namespace, autoscaler) -> (cache key, costs)
-        self._recorded: Dict[Tuple[str, str], Tuple[str, Series]] = {}  # (namespace, autoscaler) -> what _record compared last
+        self._recorded: Dict[Tuple[str, str], tuple] = {}               # (namespace, autoscaler) -> what _record compared last
         self._histories: Dict[Tuple[str, str], RollingHistory] = {}     # (namespace, autoscaler) -> its kept history
         self._histories_lock = threading.Lock()         # guards the dict only: never held while a store is asked
         self._first_reads = FirstReads()
@@ -568,26 +568,31 @@ class ForecastService:
         return self._response(bound, iss.payload())
 
     def _record(self, bound: BoundRequest, grid: RpsGrid, series_key: str, series: Series) -> None:
-        """The journal gets what it does not have: new points, and values that changed. The first request compares its whole
-        history with the journal, and there only a value counts as changed that came after the journal's newest point. Every
-        later request looks for what is not as in the request before: that is the last minute, as a rule."""
+        """The journal gets what it does not have: new points, and values that are not the journal's and were received after
+        them. (Another autoscaler with the same query may have read the store later than this one, and journaled that first.)
+        The first request looks at its whole history for them, and so does the first one after that was read anew. Every other
+        one looks at what is not as in the request before: that is the last minute, as a rule. What the journal has of a point
+        never changes, and an unchanged value keeps its receipt time. So only a value is missed that was away between two
+        requests and came back: it was received anew."""
         name = (bound.signal.namespace, bound.autoscaler_name)
-        key, before = self._recorded.get(name, (None, None))
-        first = key != series_key
+        source = series_key, grid.beginning
+        compared, before = self._recorded.get(name, (None, None))
         there = np.isfinite(series.values)
-        if not first:
+        if compared == source:
             there &= series.values != before.on(series.start, series.end)
         look = np.flatnonzero(there).tolist()
         if look:
-            dt = grid.interval_seconds
-            lo, hi = (grid.start, grid.end) if first else (grid.start + look[0] * dt, grid.start + look[-1] * dt)
-            have = {ts: (v, at) for ts, v, at in self.store.observations(series_key, lo, hi)}
-            newest = max((at for _, at in have.values()), default=0) if first else -1
-            new = [(ts, v, at) for ts, v, at in ((grid.start + i * dt, grid.values[i], grid.received_at_ms[i]) for i in look)
-                   if ts not in have or (at > newest and v != have[ts][0])]
+            points = [(grid.start + i * grid.interval_seconds, grid.values[i], grid.received_at_ms[i]) for i in look]
+            have = {ts: (v, at) for ts, v, at in self.store.observations(series_key, points[0][0], points[-1][0])}
+            now = self.clock.now_ms()                                     # a receipt after it: the clock was set back since
+            new = [(ts, v, at) for ts, v, at in points
+                   if ts not in have or (v != have[ts][0] and (at > have[ts][1] or have[ts][1] > now))]
+            if new and compared != source:                                # it may have been noted before: the journal was opened again
+                noted = set(self.store.corrections(series_key, CORRECTIONS_KEPT))
+                new = [point for point in new if point not in noted]
             if new:
                 self.store.record_observations(series_key, new, grid.response_sha256)
-        self._recorded[name] = series_key, series                         # only now: what the journal did not take comes again
+        self._recorded[name] = source, series                             # only now: what the journal did not take comes again
 
     @staticmethod
     def _refuse_late(bound: BoundRequest, now_ms: int) -> None:

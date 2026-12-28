@@ -1185,9 +1185,15 @@ func TestOneAsksForAllWhetherTheStoreAnswersAgain(t *testing.T) {
 		r.forget(q.String()) // as after a start of the operator
 	}
 	round("a first decision has no second one so late", 2082, n, n, 19*time.Second)
+	r.metricsWait.workers = 8 // so many can fill the allowance of all again in a few seconds
+	round("away", 2101, n, n, look)
+	up = true
+	round("the look comes late, when the usual decision is near", 2398, 0, 0, 3*time.Second)
+	round("the usual decision", 2401, n, n, 300*time.Second)
 }
 
 // The autoscaler cannot be read past the cache at the moment at which the second decision is due: it is made as soon as it can, and is still the second one.
+// When the read takes so long that the next interval is near, or has begun, there is no second decision: the next one is that interval's first.
 func TestTheSecondDecisionIsNotLostWithAFailedRead(t *testing.T) {
 	r, reqs, path, _ := fleetHarness(t, autoscalerv1alpha1.EngineStatistical, 1)
 	pa := getPA(t, r, reqs[0])
@@ -1195,17 +1201,19 @@ func TestTheSecondDecisionIsNotLostWithAFailedRead(t *testing.T) {
 	if err := r.Client.Update(context.Background(), pa); err != nil {
 		t.Fatal(err)
 	}
-	now, up, refuses := v2Origin, false, false
+	now, refuses, takes := v2Origin, false, time.Duration(0)
+	var answers atomic.Int64 // so many more questions of the rate
 	r.Clock = func() time.Time { return now }
 	r.metricsWait.now = r.Clock
 	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 		if _, is := obj.(*autoscalerv1alpha1.PredictiveAutoscaler); is && refuses {
 			return errors.New("it does not answer")
 		}
+		now, takes = now.Add(takes), 0
 		return c.Get(ctx, key, obj, opts...)
 	}})
 	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if !up {
+		if answers.Add(-1) < 0 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -1214,17 +1222,25 @@ func TestTheSecondDecisionIsNotLostWithAFailedRead(t *testing.T) {
 	defer store.Close()
 	t.Setenv("PROMETHEUS_URL", store.URL)
 	for _, step := range []struct {
-		second      int
-		up, refuses bool
-		decisions   int
-		next        time.Duration
+		second    int
+		answers   int64
+		refuses   bool
+		takes     time.Duration
+		decisions int
+		next      time.Duration
 	}{
-		{1, false, false, 1, missingRateLook},
-		{6, true, true, 1, staleDecisionRetry},
-		{11, true, false, 2, 290 * time.Second},
-		{16, true, false, 2, 285 * time.Second},
+		{1, 0, false, 0, 1, missingRateLook},
+		{6, 9, true, 0, 1, staleDecisionRetry},
+		{11, 9, false, 0, 2, 290 * time.Second},
+		{16, 9, false, 0, 2, 285 * time.Second},
+		{301, 0, false, 0, 3, missingRateLook},
+		{584, 9, false, 4 * time.Second, 3, 13 * time.Second},
+		{601, 9, false, 0, 4, 300 * time.Second},
+		{901, 0, false, 0, 5, missingRateLook},
+		{1184, 1, false, 20 * time.Second, 6, missingRateLook}, // the store has gone again: a second decision would not be repeated
 	} {
-		now, up, refuses = v2Origin.Add(time.Duration(step.second)*time.Second), step.up, step.refuses
+		now, refuses, takes = v2Origin.Add(time.Duration(step.second)*time.Second), step.refuses, step.takes
+		answers.Store(step.answers)
 		res, err := r.Reconcile(context.Background(), reqs[0])
 		if err != nil || res.RequeueAfter != step.next || decisions(t, path) != step.decisions {
 			t.Errorf("second %d: %d decisions, the next after %s, %v; want %d, %s", step.second, decisions(t, path), res.RequeueAfter, err, step.decisions, step.next)

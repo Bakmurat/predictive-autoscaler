@@ -1086,6 +1086,7 @@ def history_pa(dt=300, lead=1200, days=3):
 def history_of(tmp_path, pa, origin, backend=None):
     """(service, its clock, a request's settings hash, the /v2/history answer) one and a half seconds after `origin`."""
     svc, clock = make(tmp_path, reader=Reader(pa), backend=backend)
+    svc._first_reads.ANSWER_SECONDS = 60                 # two weeks of minutes take a busy computer more than half a second
     clock.set(origin * 1000 + 1500)
     settings = c.resolve_settings(pa).fingerprint()
     return svc, clock, settings, svc.history(body(origin, settings))

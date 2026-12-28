@@ -469,6 +469,38 @@ func TestStartupCountsAPodThatIsReadyBeforeItIsSeen(t *testing.T) {
 	if got := seconds(look(failed, 0, quick)); len(got) != 0 {
 		t.Fatalf("nobody has looked before: %v", got)
 	}
+	// A pod that nobody saw at the last look is a new one only when it was created since. Somebody may have changed its labels for a while.
+	ago := func(created, tookTo time.Duration) *corev1.Pod {
+		return startupPod(podSpec{name: "back", hash: "h2", createdAgo: created, readyAfter: tookTo})
+	}
+	for _, tc := range []struct {
+		what              string
+		first, last, back *corev1.Pod // at three looks, a minute apart; nil: it is not listed
+		want              []int64
+	}{
+		{"it was Ready for long, and recovered while nobody saw it", ago(time.Hour, 50*time.Minute), nil, ago(time.Hour, 59*time.Minute+30*time.Second), nil},
+		{"it was not there at the first look either", nil, nil, ago(time.Hour, 59*time.Minute+30*time.Second), nil},
+		{"its last transition was soon after its creation, long ago", nil, nil, ago(time.Hour, 5*time.Second), nil},
+		{"it is young, and recovered since the last look", nil, nil, ago(100*time.Second, 95*time.Second), nil},
+		{"it was there, and nobody can say whether it had been Ready", nil,
+			startupPod(podSpec{name: "back", hash: "h2", createdAgo: 70 * time.Second, bareNotReady: true}), ago(70*time.Second, 50*time.Second), nil},
+		{"a new one that needed almost all of the time", nil, nil, ago(59*time.Second, 59*time.Second), []int64{59}},
+		{"a new one, and the reads of this look took some seconds", nil, nil, ago(60*time.Second, 64*time.Second), []int64{64}},
+		{"a new one, and the API server's clock is behind", nil, nil, ago(110*time.Second, 3*time.Second), []int64{3}},
+	} {
+		var r *PredictiveAutoscalerReconciler
+		for i, p := range []*corev1.Pod{tc.first, tc.last, tc.back} {
+			at := time.Duration(i-2) * time.Minute
+			if p == nil {
+				r = look(r, at)
+			} else {
+				r = look(r, at, p)
+			}
+		}
+		if got := seconds(r); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: %v, want %v", tc.what, got, tc.want)
+		}
+	}
 	// While a release may go either way nobody watches: what was there at its end had perhaps started long before.
 	r = look(nil, -2*time.Minute, there)
 	rolling := deploymentWorkload(dep)

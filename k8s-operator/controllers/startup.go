@@ -23,7 +23,7 @@ import (
 // target. The operator resolves the target's current ReplicaSet (controlled by the target and the one of its present pod
 // template, workload.IsCurrent) and reads, uncached, only the pods that ReplicaSet controls. Once per pod it
 // records pod creation to Ready for pods it watched start: pods that it sees Ready, without a restart, and that at its look
-// before had not been Ready yet, or were not there. A pod that was there already when this process first looked gives no
+// before had not been Ready yet, or were not created yet. A pod that was there already when this process first looked gives no
 // sample (after an operator restart), because its Ready condition keeps only its latest transition, which may be a recovery;
 // neither does a pod known to have lost readiness. Fewer samples only mean that the
 // configured budget applies for longer. Only Ready pods count as serving. This is
@@ -53,6 +53,8 @@ const (
 	startupMaxSamples    = 40 // of status.prediction.startup.starts (its MaxItems)
 	startupPercentile    = 90
 	startupMarginPercent = 25
+	// startupClocks is how far the clock of the API server, which dates a pod's creation, may be behind this process's (createdSince).
+	startupClocks = time.Minute
 )
 
 // startupListTimeout bounds each read: a stalled API server must not stall the decision.
@@ -80,9 +82,9 @@ type startupTracker struct {
 	// starting holds the listed pods this process has seen while they had, by classifyNotReady's inference, never been
 	// Ready. Only such a pod's next Ready transition is sampled as a completed start.
 	starting map[types.UID]struct{}
-	// listed holds all pods of the current ReplicaSet at the last look (nil: this process has not looked at them yet). One that
-	// is not in it was created since then.
-	listed map[types.UID]struct{}
+	// listed holds all pods of the current ReplicaSet at the last look, which was at listedAt (nil: this process has not looked at them yet).
+	listed   map[types.UID]struct{}
+	listedAt time.Time
 	// served holds the listed pods of all the target's ReplicaSets this process has seen Ready, for lostReadiness: a rollout
 	// forgets seenReady, but a pod that it is about to replace is still lost. After an operator restart it begins like seenReady.
 	served map[types.UID]struct{}
@@ -369,7 +371,7 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 // terminal pods (Failed, Succeeded): they are no longer starting, whatever their Ready condition says.
 //
 // A completed start is sampled only for a pod this process watched: at the last look it had never been Ready (tr.starting) or
-// was not there (tr.listed: a pod that starts in a few seconds is never seen starting), it was never seen Ready before
+// did not exist (createdSince: a pod that starts in a few seconds is never seen starting), it was never seen Ready before
 // (tr.seenReady, or served: that one also knows the pods of a time in which nothing was measured, a release or another current ReplicaSet), and
 // it has no restart. Ready's lastTransitionTime is then its first readiness, or at worst a recovery since that look, so the sample is never too short, and
 // too long by less than the time between two looks. Only a pod that is Ready for a second or two between two looks, and then no more, looks as if it had
@@ -396,14 +398,11 @@ func (r *PredictiveAutoscalerReconciler) recordStartups(tr *startupTracker, rsUI
 		}
 		if ready != nil && ready.Status == corev1.ConditionTrue {
 			seenReady[p.UID] = struct{}{}
+			d := ready.LastTransitionTime.Sub(created)
 			_, watched := tr.starting[p.UID]
-			if _, there := tr.listed[p.UID]; !there && tr.listed != nil {
-				watched = true
-			}
-			if _, sampled := tr.samples[p.UID]; watched && !wasSeenReady && !sampled && podRestarts(p) == 0 && !ready.LastTransitionTime.IsZero() {
-				if d := ready.LastTransitionTime.Sub(created); d >= 0 {
-					tr.samples[p.UID] = startupSample{created: created, seconds: int64(math.Ceil(d.Seconds()))}
-				}
+			watched = watched || tr.createdSince(p, d, now)
+			if _, sampled := tr.samples[p.UID]; watched && !wasSeenReady && !sampled && podRestarts(p) == 0 && !ready.LastTransitionTime.IsZero() && d >= 0 {
+				tr.samples[p.UID] = startupSample{created: created, seconds: int64(math.Ceil(d.Seconds()))}
 			}
 			continue
 		}
@@ -427,7 +426,17 @@ func (r *PredictiveAutoscalerReconciler) recordStartups(tr *startupTracker, rsUI
 		}
 		obs.unschedulable(p)
 	}
-	tr.seenReady, tr.starting, tr.listed = seenReady, starting, listed
+	tr.seenReady, tr.starting, tr.listed, tr.listedAt = seenReady, starting, listed, now
+}
+
+// createdSince reports whether the pod, which took d to become Ready, was created after the last look at the ReplicaSet's pods. That it was not listed then
+// is no proof: a pod whose labels somebody changed for a while comes back with the same UID, and perhaps after another recovery. So it must not be older
+// than that look, where the two clocks may differ by startupClocks. And it must not have taken longer than the time since then, whatever this process's
+// clock says: the API server and the node date the two ends of d. (now is the time before this look's two reads.)
+func (tr *startupTracker) createdSince(p *corev1.Pod, d time.Duration, now time.Time) bool {
+	_, there := tr.listed[p.UID]
+	return tr.listed != nil && !there && !p.CreationTimestamp.Time.Before(tr.listedAt.Add(-startupClocks)) &&
+		d <= now.Sub(tr.listedAt)+2*startupListTimeout+readyFirstReportSlack // times in the API are whole seconds
 }
 
 // unschedulable notes a pod that the scheduler cannot place: the scale-out that it belongs to is blocked.

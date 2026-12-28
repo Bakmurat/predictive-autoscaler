@@ -1497,6 +1497,138 @@ def test_the_journal_is_that_of_a_service_that_compares_everything_every_time(tm
         svc.close()
 
 
+class Varied(Cluster):
+    """The fake cluster, where an autoscaler can have settings of its own: {name: what is not as in t.PREDICTION}."""
+
+    def __init__(self, live):
+        super().__init__(live)
+        self.prediction = {}
+
+    def get(self, path):
+        name = path.rsplit("/", 1)[1]
+        if name not in self.prediction:
+            return super().get(path)
+        return t.pa_object(prediction=dict(t.PREDICTION, **self.prediction[name]), uid=self.live[name])
+
+    def ask(self, svc, clock, name, i):
+        """Its request at the i-th decision."""
+        clock.set((t.T0 + i * t.DT) * 1000 + 10_000)
+        settings = c.resolve_settings(self.get(f"/predictiveautoscalers/{name}")).fingerprint()
+        return svc.predict(dict(t.body(t.T0 + i * t.DT, settings), autoscaler_name=name, autoscaler_uid=self.live[name]))
+
+
+def test_a_correction_is_what_was_received_after_the_journals_value(tmp_path):
+    """Two autoscalers with one query. The load of the second one stops before its last day, and meanwhile the first one reads the same
+    points and a newer one. What the second had by then counts for each point by when it was received, and once more when its history is
+    read anew for another length."""
+    prom, changed, cluster = Prom(), {}, Varied({"pa-0": "uid-0", "pa-1": "uid-1", "pa-2": "uid-2"})
+    prom.value = lambda ts: changed.get(ts, t.rps(ts))
+    svc, clock = t.make(tmp_path, reader=cluster, backend=prom)
+    point = t.T0 - 3 * 3600
+
+    def stops_before_the_last_day(name, i):
+        prom.queries.clear()
+        prom.on_fetch = lambda: len(prom.queries) == 3 and throw(TransportFailure("refused"))
+        assert "2 of 3 days so far" in refused(lambda: cluster.ask(svc, clock, name, i)).message
+        prom.on_fetch = None
+        return clock.now_ms()
+
+    changed[point - t.DT] = 77.0
+    stops_before_the_last_day("pa-2", 1)
+    changed.clear()
+    cluster.ask(svc, clock, "pa-0", 2)                                   # the journal has the value of now
+    series = t.observed(svc)
+    changed[point] = 88.0
+    received = stops_before_the_last_day("pa-1", 3)
+    cluster.ask(svc, clock, "pa-0", 4)
+    cluster.ask(svc, clock, "pa-2", 4)
+    assert svc.store.corrections(series) == []                           # what pa-2 has is older; pa-0 has not read that day again yet
+    cluster.ask(svc, clock, "pa-1", 5)
+    cluster.ask(svc, clock, "pa-1", 6)
+    assert svc.store.corrections(series) == [(point, 88.0, received)]
+    cluster.prediction["pa-1"] = {"historyDays": 3}
+    cluster.ask(svc, clock, "pa-1", 7)
+    assert svc.store.corrections(series)[1:] == [(point, 88.0, clock.now_ms())]
+    held = {ts: v for ts, v, _ in svc.store.observations(series, 0, 10 ** 11)}
+    assert held == {ts: t.rps(ts) for ts in range(t.T0 + 7 * t.DT - 3 * DAY, t.T0 + 7 * t.DT, t.DT)}        # first receipts, all of them
+    changed[point - t.DT] = 77.0                                         # what pa-2 has had for long is what the store says now
+    cluster.ask(svc, clock, "pa-2", 8 + DAY // t.DT)                     # after a pause of more than a day it reads everything anew
+    assert svc.store.corrections(series)[2:] == [(ts, v, clock.now_ms()) for ts, v in ((point - t.DT, 77.0), (point, 88.0))]
+    svc.close()
+
+
+def test_what_was_received_before_the_clock_was_set_back_was_received_before(tmp_path):
+    """The clock was two hours ahead, is set right, and the service starts again. The points of these two hours are measured a second time.
+    The journal has them already, received at a time that is still to come."""
+    prom = Prom()
+    svc, clock = t.make(tmp_path, backend=prom)
+    for i in range(25):
+        t.ask(svc, clock, t.T0 + i * t.DT)
+    svc.close()
+    prom.value = lambda ts: t.rps(ts) + 5 * (ts >= t.T0)
+    svc, clock = t.make(tmp_path, backend=prom)
+    for i in range(25):                                                  # a second earlier in each interval than the first time
+        clock.set((t.T0 + i * t.DT) * 1000 + 9_000)
+        svc.predict(t.body(t.T0 + i * t.DT))
+    series = t.observed(svc)
+    held = {ts: v for ts, v, _ in svc.store.observations(series, t.T0, 10 ** 11)}
+    assert held == {t.T0 + i * t.DT: t.rps(t.T0 + i * t.DT) for i in range(24)}
+    assert svc.store.corrections(series) == [(ts, v + 5, (ts + t.DT) * 1000 + 9_000) for ts, v in held.items()]
+    svc.close()
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_autoscalers_with_one_query_journal_what_a_comparison_of_everything_finds(tmp_path, seed, monkeypatch):
+    """Two autoscalers read the same series at different times: loads that stop at any query, values that change and change back, other
+    lengths, days that are read again and restarts. The journal is that of a service that compares its whole history at every request."""
+    monkeypatch.setattr(h.FirstReads, "ANSWER_SECONDS", 30)              # a busy computer is no difference between the two
+    rng, prom, changed, happened = random.Random(900 + seed), Prom(), {}, collections.Counter()
+    cluster = Varied({"pa-0": "uid-0", "pa-1": "uid-1"})
+    prom.value = lambda ts: changed.get(ts, t.rps(ts))
+
+    def start(name, clock=None):
+        return t.make(tmp_path / name, reader=cluster, backend=prom, clock=clock, store_id="the same")
+
+    services = [start("one"), start("all")]
+    for svc, clock in services:
+        cluster.ask(svc, clock, "pa-0", 0)
+    for i in range(1, 120):
+        x, stops, due = rng.random(), rng.choice((0, 0, 1, 2, 3)), rng.random() < 0.2
+        if x < 0.4:
+            changed[t.T0 + (i - rng.choice((1, 2, 3, 100, 300, 600))) * t.DT] = float(rng.randrange(50, 99))
+        elif x < 0.5:
+            changed.pop(rng.choice([*changed, None]), None)
+        elif x < 0.65:
+            cluster.prediction[rng.choice(("pa-0", "pa-1"))] = {"historyDays": rng.choice((2, 3))}
+        elif x < 0.7:
+            services = [(svc.close(), start(name, clock))[1] for name, (svc, clock) in zip(("one", "all"), services)]
+        asking, said = rng.choice((("pa-0",), ("pa-1",), ("pa-0", "pa-1"))), []
+        for svc, clock in services:
+            if svc is services[1][0]:
+                svc._recorded.clear()
+            prom.queries.clear()
+            prom.on_fetch = lambda: len(prom.queries) == stops and throw(TransportFailure("refused"))
+            for name in asking:
+                try:
+                    said.append(cluster.ask(svc, clock, name, i)["point_rps"])
+                except ServiceError as e:
+                    said.append(e.message)
+                if svc is services[1][0]:
+                    svc._recorded.clear()
+            if due:
+                all_due(svc)
+            clock.advance(5000)
+            svc.maintain()
+        assert said[:len(said) // 2] == said[len(said) // 2:]
+        one, everything = (journal(svc) for svc, _ in services)
+        for a, b, what in zip(one, everything, ("observations", "corrections", "issuances", "outcomes")):
+            assert a == b, (i, what)
+        happened.update(stopped=any("days so far" in str(x) for x in said), answered=not any(isinstance(x, str) for x in said))
+    assert happened["stopped"] > 4 and happened["answered"] > 40 and len(one[1]) > 10, (happened, len(one[1]))
+    for svc, _ in services:
+        svc.close()
+
+
 def test_a_forecast_reads_the_last_minutes_of_the_journal_only(tmp_path, monkeypatch):
     svc, clock = t.make(tmp_path, backend=Prom())
     read, real = [], svc.store.observations

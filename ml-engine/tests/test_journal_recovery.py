@@ -14,7 +14,7 @@ import pytest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
 from forecasting.clock import ManualClock  # noqa: E402
-from forecasting.store import ForecastStore, StoreCorrupt, StoreFull, StoreUnavailable  # noqa: E402
+from forecasting.store import CORRECTIONS_KEPT, ForecastStore, StoreCorrupt, StoreFull, StoreUnavailable  # noqa: E402
 from tests.test_forecast_store import DT, EK, MODELS, SRC, T0, bundle, key  # noqa: E402
 
 DAY = 86400
@@ -520,9 +520,11 @@ def test_after_a_recovery_the_whole_history_is_compared_with_the_journal(tmp_pat
         (tmp_path / name).unlink(missing_ok=True)
     assert tick(svc, clock, 5) == 1 and svc.ready()
     assert len(svc.store.observations(series, 0, 10 ** 11)) == len(taken) - 3
+    asked, corrections = [], svc.store.corrections                       # a table that can be long, and has no index for this
+    svc.store.corrections = lambda series, newest: (asked.append(newest), corrections(series, newest))[1]
     S.ask(svc, clock, S.T0 + 16 * S.DT)
     assert svc.store.observations(series, 0, 10 ** 11)[:len(taken)] == taken       # with the receipts that they had
-    assert svc.store.corrections(series) == noted
+    assert corrections(series) == noted and asked == [CORRECTIONS_KEPT]
 
 
 def test_a_volume_that_stays_broken_is_a_visible_permanent_failure_without_a_hot_loop(tmp_path):

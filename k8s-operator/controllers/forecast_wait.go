@@ -338,7 +338,8 @@ func (a *waitAllowance) room(key string, rest time.Duration) bool {
 	return ok && a.fleet.left+a.returns-secondQuestion+refill >= a.full()
 }
 
-// settledError is a whole answer that is no measurement, or a refusal of the question itself: some seconds later it would be the same.
+// settledError is a whole answer that is no measurement, or a refusal of the question itself. The question is not repeated before the next interval then. That
+// is a rule and no knowledge: no series, or several, can be another answer after the next scrape, but the store is not what the decision waits for.
 type settledError struct{ error }
 
 func (e settledError) Unwrap() error { return e.error }

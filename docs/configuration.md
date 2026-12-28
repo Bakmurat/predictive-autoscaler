@@ -193,11 +193,12 @@ the safeguard `telemetry_unavailable_hold`, and the measurement gauges (current 
 removed instead of showing stale or invented values.
 
 **As soon as the store answers again, the operator decides again**, and does not wait for the next `updateIntervalSeconds`. So a
-store that stands still for a moment, or starts again, costs these seconds and no more. While nobody hears from the store, the
+store that stands still for a moment costs these seconds and no more. While nobody hears from the store, the
 operator asks every five seconds, one autoscaler for all of them, and waits half a second for the answer. A second decision takes
 nothing from the next interval: there is none in its last 15 seconds, and none that would use up
-[time](#waiting-for-the-forecasting-service-and-the-metrics-backend) which the first questions need then. An answer that will be
-the same a moment later is not asked for again: no series, several series, or a status such as 400, 401 or 422.
+[time](#waiting-for-the-forecasting-service-and-the-metrics-backend) which the first questions need then. After a whole answer
+that is no measurement (no series, several series, or a status such as 400, 401 or 422) the next decision is that of the next
+interval. So a store that was away for longer than the query looks back, and has no series at first, costs the rest of the interval.
 
 **The bounds are enforced also when nothing can be measured.** A hold keeps a count that lies inside
 `[minReplicas, maxReplicas]`. A positive count outside them is not held: below `minReplicas` it is raised to `minReplicas`
@@ -533,11 +534,14 @@ has the evidence, a calibrated **upper bound** `U` of that peak, in requests per
    start still pending for longer than the budget becomes the budget. A measured start is **pod creation to Ready** of a
    pod of the target's current ReplicaSet (controlled by the Deployment, at its revision, with its pod template) that
    never restarted **and that the operator watched start**: at its look before, usually a minute ago, the pod had not been
-   Ready yet, or was not there. So a pod that is Ready within seconds counts too. A pod that was there already when this
-   process first looked (after an operator restart or a leadership change) gives no sample, and neither does a pod that
-   lost readiness and recovered: a pod's `Ready` condition keeps only its latest transition, which says nothing reliable
-   about the first. A sample is never too short, and too long by less than the time between two looks. (One rare pod is
-   measured wrongly: it is Ready for a second or two between two looks, and then not for long. Its recovery counts.) Until 20
+   Ready yet, or had not been created yet. So a pod that is Ready within seconds counts too. A pod that was there already
+   when this process first looked (after an operator restart or a leadership change) gives no sample, and neither does a pod
+   that lost readiness and recovered: a pod's `Ready` condition keeps only its latest transition, which says nothing reliable
+   about the first. Nor does a pod that dropped out of the selector for a while, because somebody had changed its labels, and
+   is back, when it was created more than a minute before that look (clocks differ) or took longer than the time since then.
+   A sample is never too short, and too long by no more than about the time between two looks. (Two rare pods are measured
+   wrongly, by their recovery. One is Ready for a second or two between two looks, and then not for long. The other one was
+   younger than a minute at the look that missed it, and has recovered since.) Until 20
    watched starts exist the configured fallback applies. The newest 40 of them are the measure; of pods created in the
    same second the higher UID counts as the newer one. `status.prediction.startup.starts` lists them with the UIDs of their
    pods, so another operator process goes on from them, and no pod counts twice. Only Ready pods count as serving, and pods
@@ -985,7 +989,7 @@ you.
 | `ML_API_TOKEN_FILE` | unset | A projected service account token for the forecasting service's audience, read on every request and sent as `Authorization: Bearer`. With it set, `ML_API_URL` must be https, and a missing or empty file sends nothing (forecast status `auth_misconfigured`, reactive rule). |
 | `ML_API_CA_FILE` | unset | The forecasting service's CA bundle. It is reloaded when it changes (checked at most every 60 s); a configured file that is missing or invalid sends nothing. Redirects are never followed. |
 | `PROMETHEUS_AUTH_DIR` | unset | A mounted Secret with the key `token` (sent as `Authorization: Bearer`), or the keys `username` and `password` (basic authentication). Read for every query. Anything but one usable credential sends nothing: the rate is unavailable and the count is held. |
-| `PROMETHEUS_CA_FILE` | unset | The private CA of an https metrics store, read for every query; the system roots are then not trusted. A missing or invalid file, or an http `PROMETHEUS_URL`, sends nothing. |
+| `PROMETHEUS_CA_FILE` | unset | The private CA of an https metrics store, read for every query; the system roots are then not trusted. Without it they are, as they were when the process started. A missing or invalid file, or an http `PROMETHEUS_URL`, sends nothing. |
 | `PROMETHEUS_HEADERS` | unset | A JSON object of plain request headers for the metrics store, such as `{"X-Scope-OrgID": "team-a"}`. |
 
 The chart sets the `PROMETHEUS_*` variables alike for the operator, the forecasting service and the trainer

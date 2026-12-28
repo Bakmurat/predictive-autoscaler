@@ -345,6 +345,18 @@ def test_the_first_receipt_is_kept_and_corrections_are_audit_only(store):
             store.record_observations("s", bad, SRC)
 
 
+def test_the_newest_corrections_are_read_without_all_the_others(store):
+    for k in range(3000):                                               # the first value of each is no correction
+        store.record_observations(("a", "b")[k % 2], [(T0, float(k), k)], SRC)
+    assert store.corrections("a", 6) == [(T0, float(k), k) for k in (2994, 2996, 2998)]
+    assert len(store.corrections("a")) == len(store.corrections("b")) == 1499 and store.corrections("c") == []
+    steps = []
+    store._db.set_progress_handler(lambda: steps.append(1) or 0, 1)
+    store.corrections("a", 6)
+    store._db.set_progress_handler(None, 1)
+    assert len(steps) < 200, len(steps)
+
+
 def test_a_batch_is_recorded_like_one_sample_after_the_other(store):
     """In any order, with an event time twice in one batch, with several series, and an empty one."""
     rng, first, corrections = random.Random(9), {}, {"a": [], "b": []}
@@ -588,7 +600,7 @@ def test_damaged_pages_are_detected(tmp_path):
 
 @pytest.mark.parametrize("end, looks", [("closed", False), ("crashed", True), ("closed, opened and crashed", True),
                                         ("closed after a failure", True), ("closed, and changed by somebody", True),
-                                        ("closed, and half a note", True)])
+                                        ("closed, and half a note", True), ("closed, and a WAL beside it", True)])
 def test_a_start_reads_the_whole_journal_unless_it_was_closed_well(tmp_path, end, looks):
     (tmp_path / "state").mkdir()
     p = tmp_path / "state" / "j.sqlite"
@@ -605,6 +617,8 @@ def test_a_start_reads_the_whole_journal_unless_it_was_closed_well(tmp_path, end
     if end == "closed, and half a note":
         note = p.with_name("j.sqlite.closed")
         note.write_text(note.read_text()[:-20])
+    if end == "closed, and a WAL beside it":                           # somebody has put files of two days together
+        p.with_name("j.sqlite-wal").touch()
     if end.endswith("crashed"):
         shutil.copytree(tmp_path / "state", tmp_path / "left")         # what a process leaves that ends here
         s.close()
@@ -626,6 +640,83 @@ def test_a_start_reads_the_whole_journal_unless_it_was_closed_well(tmp_path, end
     s.close()
     with pytest.raises(StoreCorrupt, match="quick_check"):             # and it was not closed well this time
         open_store(p)
+
+
+@pytest.fixture
+def opened(monkeypatch):
+    """Open a journal: the store, and whether that read the whole file."""
+    def look(path):
+        said, connect = [], sqlite3.connect
+
+        def traced(*a, **kw):
+            db = connect(*a, **kw)
+            db.set_trace_callback(said.append)
+            return db
+
+        with monkeypatch.context() as m:
+            m.setattr(sqlite3, "connect", traced)
+            s = open_store(path)
+        s._db.set_trace_callback(None)
+        return s, "PRAGMA quick_check" in said
+    return look
+
+
+def test_a_note_fits_one_state_of_one_journal(tmp_path, opened):
+    """One journal went on in two ways from the same file: in one the epoch got its outcome and its next issuance, in the other another
+    epoch has the issuance with that number. Both were closed well, and both files have the same size and time of change. The note of the one
+    says nothing about the other, and none counts with another digit in it, or after the journal was written to again."""
+    p, note, other = tmp_path / "j.sqlite", tmp_path / "j.sqlite.closed", "f" * 64
+    s = open_store(p)
+    first, _ = s.commit_issuance(key(), bundle(), models=MODELS)
+    s.close()
+    both, states = (p.read_bytes(), note.read_bytes()), {}
+    for way in ("on", "aside"):
+        p.write_bytes(both[0])
+        s = open_store(p, clock=ManualClock((T0 + 3000) * 1000))
+        s.commit_issuance(key(T0 + DT, ek=EK if way == "on" else other), bundle(T0 + DT), models=MODELS)
+        if way == "on":
+            for i in s.issuances():
+                s.commit_outcome(i.issuance_id, "m", "scored", {"y": 1.0})
+        want = s.open_issuances(EK, "m", T0 + 3000), s.latest_issuance(EK)
+        assert [i.seq for i in want[0]] == ([] if way == "on" else [1]) and want[1].seq == (2 if way == "on" else 1)
+        s.close()
+        os.utime(p, ns=(0, 0))
+        stamp, *rest = json.loads(note.read_text())
+        states[way] = p.read_bytes(), json.dumps([[stamp[0], 0], *rest]), want
+    assert len(states["on"][0]) == len(states["aside"][0]) != 0
+
+    def found(journal, text, write=False):
+        for f in tmp_path.iterdir():
+            f.unlink()
+        p.write_bytes(journal)
+        note.write_text(text)
+        os.utime(p, ns=(0, 0))
+        s, looked = opened(p)
+        assert not note.exists()
+        answers = s.open_issuances(EK, "m", T0 + 3000), s.latest_issuance(EK)
+        if write:
+            s.record_observations("s", [(T0, 1.0, 1)], SRC)
+        s._db.close()                                                    # the process ends here, and leaves no note
+        return answers, looked
+
+    for way, its_own in (("on", "on"), ("aside", "aside"), ("on", "aside"), ("aside", "on")):
+        journal, _, want = states[way]
+        assert found(journal, states[its_own][1]) == (want, way != its_own), (way, its_own)
+    text, tried = states["on"][1], 0
+    for i, c in enumerate(text):
+        if c.isdigit():
+            tried += 1
+            assert found(states["on"][0], text[:i] + str((int(c) + 1) % 10) + text[i + 1:]) == (states["on"][2], True), text[:i]
+    assert tried > 40
+    surrogate = json.dumps([[len(states["on"][0]), 0], json.loads(text)[1].replace(EK, "\ud9ee" + EK[1:], 1)])
+    assert found(states["on"][0], surrogate) == (states["on"][2], True)
+    assert found(states["on"][0], text) == found(p.read_bytes(), text, write=True) == (states["on"][2], False)     # a start writes nothing
+    assert found(p.read_bytes(), text) == (states["on"][2], True)
+    s = open_store(p)
+    s._newest[EK] = (T0 + DT, first.seq)                                 # a position is a number of the epoch's own, or none
+    s._newest[other] = (T0 + DT, 2)
+    assert s.latest_issuance(EK) == first and s.latest_issuance(other) is None
+    s.close()
 
 
 def test_a_tampered_bundle_is_corrupt_and_disables_the_store(store, tmp_path):

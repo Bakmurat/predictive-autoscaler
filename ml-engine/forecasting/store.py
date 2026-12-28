@@ -52,10 +52,14 @@ crash every epoch needs that look, and a whole epoch is 40 MiB of a journal that
 that is still open a day after a newer one ended counts for nothing any more: the evidence forgets it too (trust._prune).
 
 A start reads the whole file only when it has to: SQLite's quick_check, and those looks, take minutes for some gigabytes on
-a slow volume. A store that is closed while it is healthy leaves a note with the size and the time of change of its file and
-with what it remembers. The next start takes the note away. When it is about this very file, the start leaves the check out
-and goes on from there. After a crash, a failure or a change by somebody else there is no such note. What the check would
-have found is found at the first read of it, by SQLite or by the record's checksum, and fails the store then.
+a slow volume. A store that is closed while it is healthy leaves a note beside its file with what it remembers, and its last
+transaction marks the journal with a checksum of that note. The next start takes the note away, and its first transaction the
+mark. When they fit together, no WAL is beside the file, and it has the size and the time of change that the note names, the
+start leaves the check out and goes on from there. After a crash, a failure or a later change by somebody else, with only the
+journal or only the note from a backup, or with a note that was changed, they do not fit. Both from one backup do: copy them,
+and put them back, while the service is stopped, for nothing looks for damage in such a copy. Most of what the check would
+have found is found at the first read of it, by SQLite or by the record's checksum, and fails the store then. A damaged index
+can also leave records out without an error, until a start after a crash, or a recovery, reads the whole file.
 """
 
 from __future__ import annotations
@@ -301,12 +305,10 @@ class ForecastStore:
         note = self._take_note()                                    # before anything touches the file
         self._connect()
         try:
-            self._open(store_id, check=note is None)
+            self._open(store_id, note=note)
         except StoreError:
             self._db.close()
             raise
-        if note is not None:
-            self._settled, self._newest = note
         self._requested_id = self.store_id      # recovery must find THIS journal, whether an identity was configured
 
     # --- lifecycle --------------------------------------------------------------------------------------------------
@@ -317,7 +319,7 @@ class ForecastStore:
         except sqlite3.Error as e:
             raise StoreUnavailable(f"cannot open the journal: {e}") from e
 
-    def _open(self, store_id: Optional[str], create: bool = True, check: bool = True) -> None:
+    def _open(self, store_id: Optional[str], create: bool = True, check: bool = True, note: Optional[str] = None) -> None:
         self._settled: Dict[Tuple[str, str], int] = {}       # (epoch, model): no issuance whose window ended by then is looked at again
         self._newest: Dict[str, Tuple[int, int]] = {}        # epoch: (decision origin, seq) of the issuance with the newest origin
         with self._guard("open"):
@@ -335,9 +337,16 @@ class ForecastStore:
             db.execute(f"PRAGMA journal_size_limit = {WAL_LIMIT_BYTES}")
             page = db.execute("PRAGMA page_size").fetchone()[0]
             db.execute(f"PRAGMA max_page_count = {max(1, self.quota_bytes // page)}")
-            found = db.execute("PRAGMA quick_check").fetchall() if check else [("ok",)]
-            if found != [("ok",)]:
-                raise StoreCorrupt(f"quick_check: {found[:3]}")
+            mark = db.execute("PRAGMA user_version").fetchone()[0]              # 0: not closed since it was opened last
+            if note is not None and mark == self._mark(note):
+                _, settled, newest = json.loads(note)
+                self._settled = {(ek, model): end for ek, model, end in settled}
+                self._newest = {ek: (origin, seq) for ek, origin, seq in newest}
+            elif check:
+                found = db.execute("PRAGMA quick_check").fetchall()
+                if found != [("ok",)]:
+                    raise StoreCorrupt(f"quick_check: {found[:3]}")
+            self._marked = mark != 0                                # until the first transaction: no note fits what comes then
             if fresh:
                 now = self.clock.now_ms()
                 sid = store_id or os.urandom(16).hex()
@@ -375,27 +384,38 @@ class ForecastStore:
         st = os.stat(self.path)
         return [st.st_size, st.st_mtime_ns]
 
-    def _take_note(self) -> Optional[Tuple[Dict, Dict]]:
-        """What the store before remembered, when it closed this very file while it was healthy. Its note counts once."""
+    @staticmethod
+    def _mark(note: str) -> int:
+        """What the journal itself holds of the note: 31 bits of its checksum, in the number that SQLite keeps for the application."""
+        return int(sha256_hex(note.encode(errors="replace"))[:8], 16) & 0x7FFFFFFF or 1
+
+    def _take_note(self) -> Optional[str]:
+        """The note of the store before, if the file is still as that one left it. It counts once."""
         try:
             with open(f"{self.path}.closed") as fh:
-                note = fh.read()
+                text = fh.read()
             os.unlink(f"{self.path}.closed")
-            stamp, settled, newest = json.loads(note)
-            if stamp != self._stamp() or os.path.exists(f"{self.path}-wal"):
-                return None
-            return {(ek, model): end for ek, model, end in settled}, {ek: (origin, seq) for ek, origin, seq in newest}
+            stamp, note = json.loads(text)
+            return note if isinstance(note, str) and stamp == self._stamp() and not os.path.exists(f"{self.path}-wal") else None
         except (OSError, ValueError, TypeError):                    # no note, or not a whole one
             return None
 
     def close(self) -> None:
         with self._lock:
+            note = None
+            try:
+                if self.healthy:
+                    note = json.dumps([os.urandom(16).hex(), [[*k, end] for k, end in self._settled.items()],
+                                       [[ek, *newest] for ek, newest in self._newest.items()]])     # no two notes are the same
+                    with self._tx():
+                        self._db.execute(f"PRAGMA user_version = {self._mark(note)}")
+            except sqlite3.Error:                                   # it takes nothing any more, or was closed before
+                note = None
             try:
                 self._db.close()
-                if self.healthy and not os.path.exists(f"{self.path}-wal"):       # closing the last connection removes the WAL
-                    note = [self._stamp(), [[*k, end] for k, end in self._settled.items()], [[ek, *n] for ek, n in self._newest.items()]]
+                if note is not None and not os.path.exists(f"{self.path}-wal"):   # closing the last connection removes the WAL
                     with open(f"{self.path}.closed", "w") as fh:
-                        json.dump(note, fh)
+                        json.dump([self._stamp(), note], fh)
             except (sqlite3.Error, OSError):
                 pass
 
@@ -487,9 +507,12 @@ class ForecastStore:
         db = self._db
         db.execute("BEGIN IMMEDIATE")
         try:
+            if self._marked:
+                db.execute("PRAGMA user_version = 0")
             yield
             self._fault("before_commit")
             db.execute("COMMIT")
+            self._marked = False
         except BaseException:
             try:
                 db.execute("ROLLBACK")
@@ -667,7 +690,8 @@ class ForecastStore:
         committed it and in whatever order requests finish."""
         with self._lock, self._guard("read issuance"):
             _, seq = self._newest.get(evidence_key, (0, 0))
-            row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE seq = ?", (seq,)).fetchone()
+            row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE seq = ? AND evidence_key = ?",
+                                   (seq, evidence_key)).fetchone()
             if row is None:                                # not looked for yet, or retired
                 row = self._db.execute(f"SELECT {self._ISSUANCE_COLS} FROM issuances WHERE evidence_key = ? AND window_end >= ? "
                                        "ORDER BY decision_origin DESC, seq DESC LIMIT 1",       # a window is an hour long at most
@@ -797,11 +821,12 @@ class ForecastStore:
                 "SELECT event_time, value, first_received_ms FROM observations WHERE series = ? AND event_time "
                 "BETWEEN ? AND ? ORDER BY event_time", (series, lo, hi)).fetchall()]
 
-    def corrections(self, series: str) -> List[Tuple[int, float, int]]:
+    def corrections(self, series: str, newest: int = 1 << 62) -> List[Tuple[int, float, int]]:
+        """[(event_time, value, received_ms)], of the `newest` corrections of all series: the table has no index for one series."""
         with self._lock, self._guard("read corrections"):
             return [tuple(r) for r in self._db.execute(
-                "SELECT event_time, value, received_ms FROM observation_corrections WHERE series = ? ORDER BY seq",
-                (series,)).fetchall()]
+                "SELECT event_time, value, received_ms FROM observation_corrections WHERE series = ? AND seq > "
+                "(SELECT max(seq) FROM observation_corrections) - ? ORDER BY seq", (series, newest)).fetchall()]
 
     # --- checkpoints ------------------------------------------------------------------------------------------------
 

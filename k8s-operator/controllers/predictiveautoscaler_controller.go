@@ -420,7 +420,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if wait := mine.retryAt.Sub(r.now()); wait > 0 {
 			return ctrl.Result{RequeueAfter: wait}, nil
 		}
-		if rest := mine.usualAt.Sub(r.now()); mine.askAgain != "" && rest > 0 {
+		if rest := mine.usualAt.Sub(r.now()); mine.askAgain != "" && rest >= missingRateRest { // also a look that comes late
 			if again = r.answersAgain(ctx, key, mine.askAgain, rest); !again && rest-missingRateLook >= missingRateRest {
 				mine.retryAt = r.now().Add(missingRateLook)
 				return ctrl.Result{RequeueAfter: missingRateLook}, nil
@@ -439,7 +439,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	if retry {
-		if again || mine.askAgain == "" { // otherwise the next one is at its usual time
+		again = again && mine.usualAt.Sub(r.now()) >= missingRateRest // the look and the read take time, too
+		if again || mine.askAgain == "" {                             // otherwise the next one is at its usual time
 			mine.lastReconcile = time.Time{}
 		}
 		mine.retryAt, mine.askAgain = time.Time{}, ""
@@ -1940,9 +1941,9 @@ const staleDecisionRetry = 5 * time.Second
 const failedWriteRetry = 15 * time.Second
 
 // A decision that holds the count because the store did not say the rate is followed by a complete new one as soon as the store answers again
-// and the wait allowance bears it (answersAgain, looked at every missingRateLook). So a store that stands still, or starts again, costs these
-// seconds and not the whole interval. Once for an interval, and not in the last missingRateRest of it: the usual next decision shall not have
-// to wait. A store in trouble gets one query more in missingRateLook, however many autoscalers wait for it.
+// and the wait allowance bears it (answersAgain, looked at every missingRateLook). So a store that stands still costs these seconds and not the
+// whole interval. The second one is not repeated itself, and none begins in the last missingRateRest of the interval: the usual next decision
+// shall not have to wait. A store in trouble gets one query more in missingRateLook, however many autoscalers wait for it.
 const (
 	missingRateLook = 5 * time.Second
 	missingRateRest = 15 * time.Second
