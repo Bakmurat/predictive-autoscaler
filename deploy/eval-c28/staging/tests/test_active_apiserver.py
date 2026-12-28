@@ -137,7 +137,7 @@ class Cluster:
     def start(self, command, *args):
         p = subprocess.Popen(
             [sys.executable, "-B", os.path.join(STAGING, "active.py"), "--record", self.path, command, *args],
-            env=dict(self.server.env, **{A.LIFTED: "yes"}), stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            env=self.server.env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
             preexec_fn=apiserver.die_with_me)
         self.kids.append(p)
         return p
@@ -301,8 +301,12 @@ def test_the_whole_period_gives_exactly_one_right_and_takes_it_back(cluster):
     before = c.rights()
     assert "nothing. A new period begins with" in c.run("status")
     c.there()
-    out = c.run("arm")
-    assert "ARMED" in out and "create" not in out                                     # with all that the server filled in
+    out = c.run("arm", code=1)
+    assert "a watchdog is there already (armed:" in out and "create" not in out, out
+    api = A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw))
+    with pytest.raises(A.C.ApiError) as e:                                            # what `arm` would hear of another one's
+        api.create(f"{LEASES}/{CTL}/leases", {"metadata": {"name": f"{T.PREFIX}-trigger-act1"}})
+    assert e.value.status == 409
     assert c.rights() == before                                                       # the allowlist entry gives nothing
     assert c.scale(N, 11) == 403
     c.run("grant")
@@ -347,7 +351,7 @@ def test_the_guard_is_whole_with_all_that_the_server_filled_in_and_what_is_wrong
     s = a.look()
     assert (s["unread"], s["others"], a.not_the_guard(s), a.not_the_watchdog(s), len(s)) == ([], [], [], [], 18)
     made = A.seconds(s["trigger"]["metadata"]["creationTimestamp"])
-    assert abs(made - time.time()) < 300 and 8 * 86400 < A.Active.deadline(s) - made <= 9 * 86400
+    assert abs(made - time.time()) < 300 and 8 * 86400 - 120 < A.Active.deadline(s) - made <= 9 * 86400 - 120
     old = c.get(f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1")                       # nobody can change when it was made
     old["metadata"]["creationTimestamp"] = "2027-01-01T00:00:00Z"
     c.admin.call("PUT", f"{LEASES}/{CTL}/leases/{T.PREFIX}-trigger-act1", old)
@@ -480,7 +484,7 @@ def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterward
     a = A.Active(c.doc, A.Api(c.server.kubeconfig, run=lambda args, **kw: subprocess.run(args, env=c.server.env, **kw)), "x")
     deadline, trigger = time.time() + (7 * tick if reason == "deadline" else 3600), "-"
     for i in range(len(a.guard())):
-        made = a.ensure(a.guard(deadline, trigger)[i])
+        made = a.make(a.guard(deadline, trigger)[i])
         trigger = made["metadata"]["uid"] if i == 0 else trigger
     c.until(20, lambda: c.holder()[0] == "armed")
     s, itself = a.look(), ["the watchdog's pod differs from its reviewed template at ['/containers/0/args/3']"]       # the test's
@@ -492,7 +496,7 @@ def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterward
     c.post(role.rsplit("/", 1)[0], {k: former[k] for k in ("metadata", "rules")} | {
         "metadata": {k: former["metadata"][k] for k in ("name", "labels")}})
     for o in a.permission():
-        a.ensure(o)
+        a.make(o)
     beats = time.time() + (300 if reason == "deadline" else 3.5 * tick)
     while c.get(BINDING) and time.time() < beats:
         a.beat(a.get("Lease", a.n["heartbeat"], CTL))
@@ -506,7 +510,7 @@ def test_the_watchdog_process_deletes_the_binding_and_one_that_appears_afterward
         c.until(3 * tick + 8, lambda: c.get(BINDING) is None)
     assert c.holder() == ("triggered", reason)
     for _ in range(2):
-        a.ensure(a.permission()[1])
+        a.make(a.permission()[1])
         c.until(8, lambda: c.get(BINDING) is None)
     assert [p.poll() for p in c.dogs.values()] == [None]                              # it never ends by itself
 

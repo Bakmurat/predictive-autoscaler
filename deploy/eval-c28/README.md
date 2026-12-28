@@ -192,9 +192,9 @@ study. It is a stage of these tools (`harness/c28/demo.py`, `demo_reduce.py`, `l
 `staging/prepare.py` with `prepare.stage: "demonstration"`), with no experiment-only field and no dummy value.
 
 **Not in this stage:** the Active period of one autoscaler (a tool of its own, whose text is its operator's page:
-[staging/active.py](staging/active.py); this version of it does nothing, because its review is not finished), the
-demonstration qualification and its mount, the chart's `operator.rbac.scaleTargets`, the dashboard, and the admission
-exercise's executor. Every PredictiveAutoscaler is rendered in Recommend and the release overlay withholds the scale write.
+[staging/active.py](staging/active.py)), the demonstration qualification and its mount, the chart's
+`operator.rbac.scaleTargets`, the dashboard, and the admission exercise's executor. Every PredictiveAutoscaler is
+rendered in Recommend and the release overlay withholds the scale write.
 
 ### Params stage `demonstration`
 

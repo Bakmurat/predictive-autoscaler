@@ -8,7 +8,8 @@ Every request of a command passes World.request, which is where a fault is injec
 checked here, at every request and every write, whatever the test is about: `first_invariant` (no write of the mode or
 of the permission, its Role included, unless the last thing this process read was the trigger Lease, armed and freshly
 renewed, and unless it has read all of the guard since its proof and since its last write, and found it whole; and never
-beside a watchdog that would end the period later than nine days after its first object was made), `changed`
+beside a watchdog that would end the period nine days after the first of its objects was made, or later), `apply` (no
+command changes or deletes anything in another cluster, and a `watch` nothing in another period than its own), `changed`
 and `unguarded` (a permission that this program made has a watchdog, until somebody else takes that away), `_pod` (the
 watchdog never goes on after an interval without a sign), `heard` and `_must_be_gone` (at "PERMISSION REVOKED" the
 operator may write nothing, and no write that was let in can still be on its way; afterwards nothing older brings the
@@ -150,7 +151,7 @@ class Process:
     def __init__(self, world, command, args, unit=False):
         self.world, self.command, self.args, self.unit = world, command, args, unit
         self.baton, self.dead, self.code, self.said, self.read = threading.Semaphore(0), False, None, [], None
-        self.fresh = {}                                    # what it has read since its last proof and its last write
+        self.fresh, self.period = {}, None                 # what it has read since its last proof and its last write; see apply
         self.began, self.holds, self.child_until, self.waiter = world.t, False, 0.0, None
         self.thread = threading.Thread(target=self._run, daemon=True)
 
@@ -282,7 +283,7 @@ def where(path):
 DELETE = " ".join(["auth can-i delete", f"rolebindings.{RBAC}/{T.PERMISSION} -n {NS}",        # may the watchdog do that?
                    f"--as=system:serviceaccount:{CTL}:{T.PREFIX}-watchdog-act1",
                    *(f"--as-group={g}" for g in A.P.groups_of(CTL))])
-READS, DRY_RUN = ("get", "kubectl", "refusal"), "?dryRun=All"
+READS, DRY_RUN, WHICH = ("get", "kubectl", "refusal"), "?dryRun=All", X.path("Namespace", None, "kube-system")
 TAKE = X.path("RoleBinding", NS, T.PERMISSION) + DRY_RUN    # and would its deletion go through?
 CRASHES = []                                               # what active.py did not expect, in any run of this process
 A.traceback = types.SimpleNamespace(print_exc=lambda: CRASHES.append(sys.exc_info()[1]))
@@ -304,6 +305,7 @@ class World:
         self.starts = {}                                   # how often a pod's program was refused by the command that starts it
         self.server, self.keeps, self.lands_until = 0, 60, 0.0     # so long it keeps a request; and the last of them lands
         self.frozen_until, self.made = 0.0, {}             # the watchdog's process stands still; its objects as `arm` made them
+        self.first = 0.0                                   # and when the first of them was made: before it there was none
         self.clock, self.ask = 0.0, None                   # this host's clock is ahead by; seconds of a question
         self.telemetry, self.conflict = "True", "False"    # what the operator finds: TelemetryAvailable, ConflictDetected
         self.policy = ""                                   # who refuses a deletion by a ServiceAccount, whatever its rights are
@@ -372,7 +374,20 @@ class World:
                    for role in self.roles(sa_ns, sa, ns) for r in (role or {}).get("rules") or [])
 
     def apply(self, who, verb, path, *args):
-        """What the API server does with a request that arrived."""
+        """What the API server does with a request that arrived. A `watch` guards the period whose trigger Lease it saw first."""
+        lease, cluster = self.trigger, self.obj("Namespace", "kube-system", None)["metadata"]["uid"]
+        out = self._apply(who, verb, path, *args)
+        if getattr(who, "command", "") == "watch":
+            if verb == "get" and path == X.path("Lease", CTL, f"{T.PREFIX}-trigger-act1") and out:
+                who.period = who.period or out["metadata"]["uid"]
+            theirs = [k for k in self.objects if k[0] == "Lease" and k[2].startswith(f"{T.PREFIX}-trigger-") and k[2][-5:] != "-act1"]
+            if verb not in READS and (theirs and not lease or lease and who.period not in (None, lease["metadata"]["uid"])):
+                self.fail(f"a `watch` wrote {verb} {path} into another period than its own")
+        if verb not in (*READS, "create") and isinstance(who, Process) and cluster != self.doc["cluster_uid"]:
+            self.fail(f"{who.command} wrote {verb} {path} into another cluster")
+        return out
+
+    def _apply(self, who, verb, path, *args):
         kind, ns, name = where(path)
         if name is None and verb == "get":
             return {"items": [clone(o) for (k, n, _), o in self.objects.items() if k == kind and ns in (None, n)]}
@@ -380,8 +395,10 @@ class World:
         live = self.objects.get(key)
         if verb == "create":
             if live is not None:
-                raise C.ApiError("already exists", None)
+                raise C.ApiError("already exists", 409)
             o = clone(args[0])
+            if key[2].startswith(T.PREFIX) and not any(k[2].startswith(T.PREFIX) and k[0] != "Pod" for k in self.objects):
+                self.first = self.t
             o["metadata"].update(creator=who.began, generation=1, creationTimestamp=C.utc_now(lambda: T0 + self.t + self.ahead))
             self.put(o)
             if key[2].startswith(T.PREFIX):
@@ -406,7 +423,7 @@ class World:
             self.unguarded(live)
             return {}
         if verb == "replace":
-            if args[0]["metadata"]["resourceVersion"] != live["metadata"]["resourceVersion"]:
+            if any(args[0]["metadata"][k] != live["metadata"][k] for k in ("resourceVersion", "uid")):
                 raise C.ApiError("conflict", 409)
             new = clone(args[0])
             if new["metadata"].get("creationTimestamp") != live["metadata"].get("creationTimestamp"):
@@ -747,7 +764,9 @@ class World:
             if kind == "applied, died":
                 self.kill(p)
                 self.wait(p, 0)
-        p.read = p.fresh[path] = (path, out, self.t)
+        p.fresh[path] = (path, out, self.t)
+        if path != WHICH:                                  # which cluster answers is asked last of all, right before the write
+            p.read = p.fresh[path]
         if kind == "applied, lost":
             p.read = None
             self.wait(p, limit)
@@ -787,12 +806,9 @@ class World:
                 self.fail(f"{p.command} wrote {verb} and had not looked at {path} again")
         if len(self.made) != 9 or any(bare(fresh[path][1]) != bare(o) for path, o in self.made.items() if path in fresh):
             self.fail(f"{p.command} wrote {verb} beside a guard that is not whole")
-        trigger, dep = (self.made.get(X.path(kind, CTL, f"{T.PREFIX}-{what}-act1"))
-                        for kind, what in (("Lease", "trigger"), ("Deployment", "watchdog")))
-        if trigger:
-            latest = A.seconds(trigger["metadata"]["creationTimestamp"]) - self.ahead + 9 * 86400 + A.SIGN_S
-            if any(d.mode == W.MONITORING and d.deadline > latest for d in self.pods.values()):
-                self.fail(f"{p.command} wrote {verb} beside a watchdog that runs for more than nine days")
+        dep = self.made.get(X.path("Deployment", CTL, f"{T.PREFIX}-watchdog-act1"))
+        if any(d.mode == W.MONITORING and d.deadline >= T0 + self.first + 9 * 86400 for d in self.pods.values()):
+            self.fail(f"{p.command} wrote {verb} beside a watchdog that runs for nine days or more")
         pods = [o["spec"] for o in fresh.get(X.path("Pod", CTL), (0, {"items": []}))[1]["items"]]
         if dep and [{k: v for k, v in s.items() if k not in (*ADMITTED, "serviceAccount")} for s in pods] != [
                 dep["spec"]["template"]["spec"]]:
