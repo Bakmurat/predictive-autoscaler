@@ -365,6 +365,19 @@ def test_two_places_with_one_name_are_refused(new_chart):
     refused(w, "two places that differ have the same path")
 
 
+@pytest.mark.parametrize("new", [(2, 3), (3, 2)])
+def test_two_places_with_one_name_are_refused_also_when_their_values_differ(new_chart, new):
+    """Declared as 2 and 3, they could be exchanged and nobody would see it."""
+    w = new_chart
+    w.from_docs[2]["spec"].update({"a/b": 1, "a": {"b": 1}})
+    w.to_docs[0]["spec"].update({"a/b": 2, "a": {"b": 3}})
+    found = declare(w)["difference"]["found"]
+    assert len([x for x in found if x["path"] == "/spec/a/b"]) == 2 and len({(x["object"], x["path"]) for x in found}) == len(found) - 1
+    w.to_docs[0]["spec"].update({"a/b": new[0], "a": {"b": new[1]}})
+    refused(w, "two places that differ have the same path")
+    refused(w, "release_upgrade.declared names a place twice")
+
+
 def test_the_trainers_identity_is_proven_for_as_long_as_it_exists(new_chart, monkeypatch):
     """The new version has no trainer. The proof of the operator and of the forecaster is asked for whatever is there."""
     w, asked = new_chart, []

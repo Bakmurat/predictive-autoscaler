@@ -663,9 +663,9 @@ def version_difference(c: Ctx, frm: Dict, to: Dict) -> Tuple[Dict, List[str]]:
                  for x, sha in zip(found, there) if sha not in declared]
     problems += [f"declared, but not so in the renderings: {x['object']} at {x['path'] or 'the object itself'}"
                  for x, sha in zip(c.declared, declared) if sha not in there]
-    if len(set(declared)) != len(declared):
+    if len({(x["object"], x["path"]) for x in c.declared}) != len(c.declared):         # whatever values they name
         problems.append("release_upgrade.declared names a place twice")
-    if len(set(there)) != len(there):
+    if len({(x["object"], x["path"]) for x in found}) != len(found):
         problems.append("two places that differ have the same path: they cannot be told apart")
     return {**diff, "found": found}, problems
 
