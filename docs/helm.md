@@ -245,17 +245,32 @@ operator:
 
 For a trial, such as one evening of scaling in a cluster that others use too, the chart can leave the permission out
 (`operator.rbac.scaleWrite: false`), and you give it for a limited time. Nobody has to remember to take it away: a Job
-without a pod owns it, and when the Job's deadline has passed, Kubernetes deletes the Job and what belongs to it. For two
-hours:
+without a pod owns it, and when the Job's deadline has passed, Kubernetes deletes the Job and what belongs to it. This
+command prints the name of the operator's ServiceAccount:
 
 ```sh
-kubectl --kubeconfig <file> --context <context> -n shop create -f - <<'EOF'
+kubectl --kubeconfig <file> --context <context> -n <release namespace> get deployment -l app.kubernetes.io/component=operator -o jsonpath='{.items[*].spec.template.spec.serviceAccountName}'
+```
+
+Save the following as `trial.sh`, fill in the lines at the top, and run `bash trial.sh`. It allows the operator to scale
+the Deployment `web` in the namespace `shop` for two hours:
+
+```sh
+#!/usr/bin/env bash
+set -euo pipefail
+k() { kubectl --kubeconfig <file> --context <context> -n shop "$@"; }
+deployment=web
+seconds=7200
+account=<ServiceAccount of the operator>
+account_namespace=<release namespace>
+
+made=$(k create -o jsonpath='{.metadata.name} {.metadata.uid}' -f - <<EOF
 apiVersion: batch/v1
 kind: Job
-metadata: {name: pa-trial}
+metadata: {generateName: pa-trial-}
 spec:
   parallelism: 0
-  activeDeadlineSeconds: 7200
+  activeDeadlineSeconds: $seconds
   ttlSecondsAfterFinished: 0
   template:
     spec:
@@ -266,33 +281,46 @@ spec:
           image: registry.k8s.io/pause:3.10
           securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}}
 EOF
-uid=$(kubectl --kubeconfig <file> --context <context> -n shop get job pa-trial -o jsonpath='{.metadata.uid}')
-kubectl --kubeconfig <file> --context <context> -n shop create -f - <<EOF
+)
+name=${made% *}
+owner="[{apiVersion: batch/v1, kind: Job, name: $name, uid: ${made#* }}]"
+
+started=
+until [ -n "$started" ]; do sleep 1; started=$(k get job "$name" -o jsonpath='{.status.startTime}'); done
+[ "$(k get job "$name" -o jsonpath='{.spec.activeDeadlineSeconds}')" = "$seconds" ]
+
+k create -f - <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
-metadata:
-  name: pa-trial
-  ownerReferences: [{apiVersion: batch/v1, kind: Job, name: pa-trial, uid: $uid}]
+metadata: {name: $name, ownerReferences: $owner}
 rules:
-  - {apiGroups: [apps], resources: [deployments/scale], resourceNames: [web], verbs: [update]}
----
+  - {apiGroups: [apps], resources: [deployments/scale], resourceNames: [$deployment], verbs: [update]}
+EOF
+k create -f - <<EOF
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
-metadata:
-  name: pa-trial
-  ownerReferences: [{apiVersion: batch/v1, kind: Job, name: pa-trial, uid: $uid}]
-roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: pa-trial}
+metadata: {name: $name, ownerReferences: $owner}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: $name}
 subjects:
-  - {kind: ServiceAccount, name: <release>-operator, namespace: <release namespace>}
+  - {kind: ServiceAccount, name: $account, namespace: $account_namespace}
 EOF
+echo "$name: the operator may scale $deployment for $seconds seconds, from $started on"
 ```
 
-With `parallelism: 0` no pod is started; the API wants a template all the same. `activeDeadlineSeconds` is the two hours, and
-`ttlSecondsAfterFinished: 0` deletes the Job right after them. For a Rollout the rule has `apiGroups: [argoproj.io]` and
+With `parallelism: 0` no pod is started; the API wants a template all the same. `ttlSecondsAfterFinished: 0` deletes the
+Job right after its deadline. The permission is made only when the clock of this very Job runs, and the script stops at the
+first command that fails. What it has made until then permits nothing, and the Job ends by itself. The name is a new one
+every time, so no older binding can refer to the Role. For a Rollout the rule has `apiGroups: [argoproj.io]` and
 `resources: [rollouts/scale]`. Then write `mode: Active` into the autoscaler.
 
-- **To end it earlier:** `kubectl -n shop delete rolebinding,job pa-trial`. The RoleBinding is the permission. Name it, and
-  not the Job alone: a tool that deletes a Job without saying what becomes of the rest leaves the permission there.
+- **To end it earlier,** with the name that the script has printed:
+
+  ```sh
+  kubectl --kubeconfig <file> --context <context> -n shop delete rolebinding,job <name>
+  ```
+
+  The RoleBinding is the permission. Name it, and not the Job alone: a tool that deletes a Job without saying what becomes
+  of the rest leaves the permission there.
 - **Afterwards** the count stays where the last write left it. While the autoscaler is still `Active`, each change that it
   wants to make fails with Forbidden, and `Ready` is `False` for that reason. So set `mode: Recommend` again, and the count
   that you want.
