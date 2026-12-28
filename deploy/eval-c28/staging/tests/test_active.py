@@ -2919,10 +2919,11 @@ def test_a_lock_file_holds_up_no_stop_inside_a_command(w):
 
 # --- the program -----------------------------------------------------------------------------------------------------
 
-def test_this_version_begins_no_period(tmp_path, capsys, monkeypatch):
-    """Two findings of its review are open. Whoever types one of these commands is refused before the record is read and
-    before the cluster is asked, and what ends a period works."""
+def test_this_version_does_nothing(tmp_path, capsys, monkeypatch):
+    """Findings of its review are open. Whoever types a command is refused before the record is read and before the cluster is
+    asked, in the program as a process as well."""
     path = AW.record(str(tmp_path))[0]
+    before = sorted(os.listdir(tmp_path)), open(path).read()
 
     def asked(_kubeconfig):
         raise AssertionError("the cluster was asked")
@@ -2930,14 +2931,13 @@ def test_this_version_begins_no_period(tmp_path, capsys, monkeypatch):
         monkeypatch.delenv(A.LIFTED, raising=False)
         if lifted is not None:
             monkeypatch.setenv(A.LIFTED, lifted)
-        for command in ("arm", "watch", "grant", "activate"):
-            assert A.main(["--record", path, command], api=asked) == 1
-            assert capsys.readouterr().out == f"REFUSED, nothing was changed: `{command}` is held back, for the review of this " \
-                                              "program is not finished (--help)\n"
-        for command in ("status", "stop", "back"):
-            with pytest.raises(AssertionError, match="the cluster was asked"):
-                A.main(["--record", path, command], api=asked)
-    assert os.listdir(json.load(open(path))["evidence_dir"]) == []
+        for command in ("status", "arm", "watch", "grant", "activate", "stop", "back"):
+            refusal = f"REFUSED, nothing was changed: `{command}` is held back, for the review of this program is not finished (--help)\n"
+            assert A.main(["--record", path, command], api=asked) == 1 and capsys.readouterr().out == refusal
+            if lifted is None:
+                p = subprocess.run([sys.executable, "-B", A.__file__, "--record", path, command], capture_output=True, text=True)
+                assert (p.returncode, p.stdout, p.stderr) == (1, refusal, "")
+    assert os.listdir(json.load(open(path))["evidence_dir"]) == [] and (sorted(os.listdir(tmp_path)), open(path).read()) == before
     monkeypatch.setenv(A.LIFTED, "yes")
     with pytest.raises(AssertionError, match="the cluster was asked"):
         A.main(["--record", path, "arm"], api=asked)

@@ -2,9 +2,9 @@
 """The Active period of ONE demo Deployment: for some days the operator may write its replica count, then no more
 (TRANSITION-DESIGN draft 7). This text is the operator's page.
 
-HELD BACK: this version begins no period. arm, watch, grant and activate refuse, because two findings of its review are
-open: an `arm` that is typed again after an interruption can take over what was made while the API server's clock was
-wrong, and a `watch` that outlives its period can write into the next one. status, stop and back work.
+HELD BACK: this version does nothing. Every command refuses, because three findings of its review are open: an `arm` that is
+typed again after an interruption can take over what was made while the API server's clock was wrong, a `watch` that outlives
+its period can write into the next one, and `back` does not ask again which cluster answers before it deletes the watchdog.
 
   active.py --record R status             what is there, and the next command
   active.py --record R arm                the in-cluster watchdog, created and armed
@@ -155,7 +155,7 @@ QUIET_MINUTES, QUIET_SHARE = 60, 0.4    # the first Active hour asks for at most
 ALLOWLIST, CONTROL_PLANE = "SCALE_WRITE_ALLOWLIST", "node-role.kubernetes.io/control-plane"
 BY_HAND = f"kubectl --context prodcluster -n demo delete rolebinding {T.PERMISSION}"
 NEXT = "`status` names the next command"
-HELD, LIFTED = ("arm", "watch", "grant", "activate"), "C28_ACTIVE_UNDER_TEST"      # only the tests lift it, for themselves
+LIFTED = "C28_ACTIVE_UNDER_TEST"         # every command is held back: only the tests lift that, for themselves
 # how the API server says that the cluster's admission refuses a request, and which part of it did
 DENIED = re.compile(r"""(admission webhook "[^"]+"|ValidatingAdmissionPolicy '[^']+') .*denied (the )?request""", re.S)
 
@@ -1266,7 +1266,7 @@ def main(argv=None, api=Api, **clocks):
     sub.add_parser("stop").add_argument("--reason", default="stop")
     args = vars(ap.parse_args(argv))
     path, command = os.path.abspath(args.pop("record")), args.pop("command")
-    if command in HELD and os.environ.get(LIFTED) != "yes":
+    if os.environ.get(LIFTED) != "yes":
         tell(f"REFUSED, nothing was changed: `{command}` is held back, for the review of this program is not finished (--help)")
         return 1
     try:
