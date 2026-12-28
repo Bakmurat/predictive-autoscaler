@@ -661,6 +661,55 @@ def opened(monkeypatch):
     return look
 
 
+class Older(ForecastStore):
+    """A version that knows neither the note nor the mark: it leaves both where they are."""
+
+    def _take_note(self):
+        return None
+
+    def _tx(self):
+        self._marked = False
+        return super()._tx()
+
+    def close(self):
+        self._db.close()
+
+
+@pytest.mark.parametrize("adds", ["the next issuance", "an issuance from before the clock was set back", "an outcome"])
+def test_a_note_does_not_outlive_an_older_version(tmp_path, opened, adds):
+    """The service was set back to an older version for a while. The note and the mark of before are still there, and they fit each
+    other, but they say nothing about what that version has added; also when the file has its former size and time of change."""
+    p, note = tmp_path / "j.sqlite", tmp_path / "j.sqlite.closed"
+    s = open_store(p, clock=ManualClock((T0 + 9000) * 1000))
+    for i, ek in enumerate((EK, "f" * 64)):                              # the older version adds no table and no page of its own
+        done, _ = s.commit_issuance(key(T0 + DT, ek=ek), bundle(T0 + DT), models=MODELS)
+        if i or adds != "an outcome":
+            for m in MODELS:
+                s.commit_outcome(done.issuance_id, m, "scored", {"y": 1.0})
+    assert [i.seq for i in s.open_issuances(EK, "m", T0 + 9000)] == ([1] if adds == "an outcome" else []) and s.latest_issuance(EK).seq == 1
+    s.close()
+    then, kept = p.stat(), note.read_bytes()
+
+    s = Older(str(p), clock=ManualClock((T0 + 9000) * 1000), store_id="test-store")
+    if adds == "an outcome":
+        s.commit_outcome(s.issuances(EK)[0].issuance_id, "m", "scored", {"y": 1.0})
+    else:
+        origin = T0 + 2 * DT if adds == "the next issuance" else T0
+        s.commit_issuance(key(origin), bundle(origin), models=MODELS)
+    s.close()
+    assert note.read_bytes() == kept and p.stat().st_size == then.st_size
+    os.utime(p, ns=(then.st_atime_ns, then.st_mtime_ns))
+
+    s, looked = opened(p)
+    assert looked and not note.exists()
+    assert [i.seq for i in s.open_issuances(EK, "m", T0 + 9000)] == ([] if adds == "an outcome" else [3])
+    assert s.latest_issuance(EK).seq == (3 if adds == "the next issuance" else 1)
+    s.close()
+    s, looked = opened(p)                                                # and this one is closed by who knows the note
+    assert not looked
+    s.close()
+
+
 def test_a_note_fits_one_state_of_one_journal(tmp_path, opened):
     """One journal went on in two ways from the same file: in one the epoch got its outcome and its next issuance, in the other another
     epoch has the issuance with that number. Both were closed well, and both files have the same size and time of change. The note of the one

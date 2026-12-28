@@ -51,15 +51,16 @@ retention is full. Both are only in memory, and found again by one look at the e
 crash every epoch needs that look, and a whole epoch is 40 MiB of a journal that no page of is in memory then. An issuance
 that is still open a day after a newer one ended counts for nothing any more: the evidence forgets it too (trust._prune).
 
-A start reads the whole file only when it has to: SQLite's quick_check, and those looks, take minutes for some gigabytes on
-a slow volume. A store that is closed while it is healthy leaves a note beside its file with what it remembers, and its last
-transaction marks the journal with a checksum of that note. The next start takes the note away, and its first transaction the
-mark. When they fit together, no WAL is beside the file, and it has the size and the time of change that the note names, the
-start leaves the check out and goes on from there. After a crash, a failure or a later change by somebody else, with only the
-journal or only the note from a backup, or with a note that was changed, they do not fit. Both from one backup do: copy them,
-and put them back, while the service is stopped, for nothing looks for damage in such a copy. Most of what the check would
-have found is found at the first read of it, by SQLite or by the record's checksum, and fails the store then. A damaged index
-can also leave records out without an error, until a start after a crash, or a recovery, reads the whole file.
+A start reads the whole file only when it has to: SQLite's quick_check, and those looks, take minutes for some gigabytes on a
+slow volume. A store that is closed while it is healthy leaves a note beside its file with what it remembers, and its last
+transaction marks the journal with a checksum of that note and of the journal's own counters. The next start takes the note
+away, and its first transaction the mark. When they fit together, no WAL is beside the file, and it has the size and the time
+of change that the note names, the start leaves the check out and goes on from there. After a crash, a failure or a later
+change by somebody else (an older version of this service among them), with only the journal or only the note from a backup,
+or with a note that was changed, they do not fit. Both from one backup do: copy them, and put them back, while the service is
+stopped, for nothing looks for damage in such a copy. Most of what the check would have found is found at the first read of
+it, by SQLite or by the record's checksum, and fails the store then. A damaged index can also leave records out without an
+error, until a start after a crash, or a recovery, reads the whole file.
 """
 
 from __future__ import annotations
@@ -338,7 +339,7 @@ class ForecastStore:
             page = db.execute("PRAGMA page_size").fetchone()[0]
             db.execute(f"PRAGMA max_page_count = {max(1, self.quota_bytes // page)}")
             mark = db.execute("PRAGMA user_version").fetchone()[0]              # 0: not closed since it was opened last
-            if note is not None and mark == self._mark(note):
+            if note is not None and mark and mark == self._mark(note):
                 _, settled, newest = json.loads(note)
                 self._settled = {(ek, model): end for ek, model, end in settled}
                 self._newest = {ek: (origin, seq) for ek, origin, seq in newest}
@@ -384,10 +385,12 @@ class ForecastStore:
         st = os.stat(self.path)
         return [st.st_size, st.st_mtime_ns]
 
-    @staticmethod
-    def _mark(note: str) -> int:
-        """What the journal itself holds of the note: 31 bits of its checksum, in the number that SQLite keeps for the application."""
-        return int(sha256_hex(note.encode(errors="replace"))[:8], 16) & 0x7FFFFFFF or 1
+    def _mark(self, note: str) -> int:
+        """What the journal itself holds of the note: 31 bits of a checksum, in the number that SQLite keeps for the application.
+        The journal's own counters are in it. A version of this code that knows no notes leaves note and mark as they are, but it
+        counts them up with every issuance and outcome that it adds."""
+        counters = self._db.execute("SELECT name, seq FROM sqlite_sequence ORDER BY name").fetchall()
+        return int(sha256_hex(f"{counters} {note}".encode(errors="replace"))[:8], 16) & 0x7FFFFFFF or 1
 
     def _take_note(self) -> Optional[str]:
         """The note of the store before, if the file is still as that one left it. It counts once."""
