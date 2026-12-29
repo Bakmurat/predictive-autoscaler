@@ -367,8 +367,7 @@ type VMInstantQueryResponse struct {
 	Data      struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
-			Metric json.RawMessage `json:"metric"` // its labels
-			Value  [2]interface{}  `json:"value"`  // [timestamp, "value_string"]
+			Value [2]interface{} `json:"value"` // [timestamp, "value_string"]
 		} `json:"result"`
 	} `json:"data"`
 }
@@ -1315,8 +1314,8 @@ func perMinute(rps float64) (float64, error) {
 	return rpm, nil
 }
 
-// instant is the one finite, non-negative number that a query gives now. The check alone has more parameters for the store, and looks at the labels of the answer.
-func (c *metricsStoreClient) instant(ctx context.Context, query string, more url.Values, labels *json.RawMessage) (float64, error) {
+// instant is the one finite, non-negative number that a query gives now. The check alone has more parameters for the store, and wants the labels of the answer.
+func (c *metricsStoreClient) instant(ctx context.Context, query string, more url.Values, labels *map[string]string) (float64, error) {
 	endpoint := strings.TrimRight(prometheusURL(), "/") + "/api/v1/query" // Prometheus redirects a path with a doubled slash
 	params := url.Values{}
 	maps.Copy(params, more)
@@ -1341,7 +1340,12 @@ func (c *metricsStoreClient) instant(ctx context.Context, query string, more url
 	// request's credentials (metrics_store.go).
 	var vmResp VMInstantQueryResponse
 	var otherShape *json.UnmarshalTypeError
-	err = json.NewDecoder(resp.Body).Decode(&vmResp)
+	var body io.Reader = resp.Body
+	var answer bytes.Buffer // only for the check, which reads no more than a limit
+	if labels != nil {
+		body = io.TeeReader(body, &answer)
+	}
+	err = json.NewDecoder(body).Decode(&vmResp)
 	switch data := vmResp.Data; {
 	case err == nil:
 	case timeoutError(err):
@@ -1367,7 +1371,17 @@ func (c *metricsStoreClient) instant(ctx context.Context, query string, more url
 		return 0, settledError{err}
 	}
 	if labels != nil {
-		*labels = vmResp.Data.Result[0].Metric
+		var same struct {
+			Data struct {
+				Result []struct {
+					Metric map[string]string `json:"metric"`
+				} `json:"result"`
+			} `json:"data"`
+		}
+		if err := json.NewDecoder(&answer).Decode(&same); err != nil {
+			return 0, settledError{fmt.Errorf("%w: the labels of the answer cannot be read", errMetricsUnavailable)}
+		}
+		*labels = same.Data.Result[0].Metric
 	}
 	return value, nil
 }

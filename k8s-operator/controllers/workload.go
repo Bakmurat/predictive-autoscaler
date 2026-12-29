@@ -429,10 +429,9 @@ type countRecord struct {
 	mayBeDefault     bool     // what was written may be the default of a manifest without a count
 	scaled           bool     // somebody has taken the field over by scaling
 	whole            []string // who has written a whole manifest, with the count or without it
-	manifest         bool     // there is a manifest that was applied on the client's side, by this one,
-	manifestBy       string
-	manifestCount    *int32 // and with this count (nil: it has none)
-	unknown          bool   // the object has no such notes at all
+	manifest         bool     // there is a manifest that was applied on the client's side,
+	manifestCount    *int32   // and with this count (nil: it has none)
+	unknown          bool     // the object has no such notes at all
 }
 
 func (w *workload) countRecord() (r countRecord, err error) {
@@ -473,7 +472,7 @@ func (w *workload) countRecord() (r countRecord, err error) {
 		}
 		who += ")"
 		if _, keeps := owns.Metadata.Annotations["f:"+annotation]; keeps {
-			keeper, r.manifestBy = m.Manager, who
+			keeper = m.Manager
 		}
 		if owns.Spec.Selector != nil || owns.Spec.WorkloadRef != nil {
 			r.whole = append(r.whole, who)

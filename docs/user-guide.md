@@ -483,8 +483,8 @@ Whether the cluster has room for `maxReplicas` pods is not looked at.
 
 The exit code is 0 when all eight are ok, and 1 when there is something to look at or something that could not be found out. It is 2
 when there is no list, and then one line says why. A 1 without a list comes from `kubectl` itself, which did not reach the operator.
-One check runs at a time: for several autoscalers, run them one after the other. Has the operator more than one pod? Only one of them
-decides, and the check says which, when you have asked another one.
+One check runs at a time: for several autoscalers, run them one after the other. When the operator has more than one pod, only one of
+them decides. If you have asked another one and it cannot answer for that reason, it says which pod to ask, as far as it can see that.
 
 ### Pausing a target
 
@@ -614,9 +614,9 @@ discovery, a timeout) it writes nothing either (`CheckFailed`).
   no HPA targets the Deployment any more, then switching to Active. A `paused-replicas` annotation is not a pause.
 - **VPA:** allowed, but a VPA that changes requests (any mode except `Off`) changes the per-replica capacity
   `capacityPerReplica` assumes; the operator warns with `VPAInterference=True`. Tune the two together, or use `Off`.
-- **GitOps (Argo CD, Flux):** exclude `spec.replicas` from the Deployment's comparison (Argo CD `ignoreDifferences` on
-  `/spec/replicas`) or remove `replicas` from the managed manifest. The operator cannot detect a GitOps tool, a CI job
-  or `kubectl scale` writing the count.
+- **GitOps (Argo CD, Flux):** remove `replicas` from the managed manifest ([in the right order](coexistence.md)), or let the tool
+  ignore the field (Argo CD: `ignoreDifferences` on `/spec/replicas` together with the sync option
+  `RespectIgnoreDifferences=true`). The operator cannot detect a GitOps tool, a CI job or `kubectl scale` writing the count.
 - **Recommend mode** next to an existing HPA or KEDA is safe: it reports the conflict and writes nothing anyway.
 
 Details, limits and the hand-over checklist: [coexistence.md](coexistence.md).

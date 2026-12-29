@@ -4,11 +4,9 @@ import (
 	"bufio"
 	"cmp"
 	"context"
-	"encoding/json"
 	stderrors "errors"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -34,6 +32,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -55,6 +54,9 @@ const (
 
 	checkMemory      = 64 << 20 // where its garbage collector begins to work hard: the limit of the container holds for the operator and for this process together
 	checkAnswerBytes = 1 << 20  // of the metrics store: one number, or a proxy's page
+	checkListBytes   = 8 << 20  // of the API server: all HorizontalPodAutoscalers of a namespace, for example. To decode an answer takes three to four times as much
+
+	keepsCount = "the operator keeps the count, within minReplicas and maxReplicas" // without a request rate
 
 	lastDecisionOf = `predictive_autoscaler_last_decision_timestamp_seconds{autoscaler=%q,namespace=%q} `
 )
@@ -63,6 +65,7 @@ const (
 // ends within a minute whatever does not answer.
 var (
 	ownMetrics = "http://localhost:8080/metrics"
+	lockedFile = os.Executable
 
 	checkTimeout        = 55 * time.Second // all of it
 	checkAPITimeout     = 5 * time.Second  // one question to the API server; the one for the other scalers has the operator's own limit (coexistenceTimeout)
@@ -130,6 +133,7 @@ type checker struct {
 func newChecker(cfg *rest.Config, scheme *runtime.Scheme, lease string) (*checker, error) {
 	cfg = rest.CopyConfig(cfg)
 	cfg.Timeout = checkAPITimeout
+	cfg.Wrap(func(rt http.RoundTripper) http.RoundTripper { return upTo{rt, checkListBytes} })
 	hc, err := rest.HTTPClientFor(cfg)
 	if err != nil {
 		return nil, err
@@ -154,10 +158,25 @@ func newChecker(cfg *rest.Config, scheme *runtime.Scheme, lease string) (*checke
 		lease: types.NamespacedName{Namespace: strings.TrimSpace(string(namespace)), Name: lease}, pod: pod}, nil
 }
 
+// upTo reads no more bytes of an answer.
+type upTo struct {
+	http.RoundTripper
+	bytes int64
+}
+
+func (t upTo) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(r)
+	if err == nil {
+		resp.Body = http.MaxBytesReader(nil, resp.Body, t.bytes)
+	}
+	return resp, err
+}
+
 // Check runs the command with what follows its name on the command line, and returns its exit code: 0 there is nothing to look at, 1 there is something, or something
 // that could not be checked, 2 the check could not be made. Then one line on problems says why, and what to type.
 func Check(args []string, scheme *runtime.Scheme, lease string, out, problems io.Writer) int {
 	ctrl.SetLogger(logr.Discard()) // what the libraries log is no part of the answer
+	klog.SetLogger(logr.Discard())
 	debug.SetMemoryLimit(checkMemory)
 	key, err := autoscalerIn(args)
 	if err == nil {
@@ -189,22 +208,25 @@ func Check(args []string, scheme *runtime.Scheme, lease string, out, problems io
 
 // alone holds the one place that there is for a check, until done. Checks share the memory of the container with the operator, and thirty at a time ended it. Those that
 // come meanwhile do not wait, because they would need memory for that. The lock is on the program's own file: it is there without a file system to write to, each
-// container has its own, and it ends with the process. Where there is no such lock, there is no reason to refuse the check.
+// container has its own, and it ends with the process.
 func alone() (done func(), err error) {
-	exe, err := os.Executable()
+	const one = "there is memory for one at a time"
+	path, err := lockedFile()
 	if err != nil {
-		return func() {}, nil
+		return nil, fmt.Errorf("whether another check is running here cannot be seen (%w), and "+one, err)
 	}
-	f, err := os.Open(exe)
+	f, err := os.Open(path)
 	if err != nil {
-		return func() {}, nil
+		return nil, fmt.Errorf("whether another check is running here cannot be seen (%w), and "+one, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); stderrors.Is(err, syscall.EWOULDBLOCK) {
-		f.Close()
-		return nil, stderrors.New("another check is running here, and there is memory for one at a time. Type the command again when it has ended, " +
-			"in a minute at the latest")
+	if err = syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		return func() { f.Close() }, nil
 	}
-	return func() { f.Close() }, nil
+	f.Close()
+	if stderrors.Is(err, syscall.EWOULDBLOCK) {
+		return nil, stderrors.New("another check is running here, and " + one + ". Type the command again when it has ended, in a minute at the latest")
+	}
+	return nil, fmt.Errorf("whether another check is running here cannot be seen (%w), and "+one, err)
 }
 
 func autoscalerIn(args []string) (key types.NamespacedName, err error) {
@@ -255,7 +277,7 @@ func (c *checker) run(ctx context.Context, key types.NamespacedName, out io.Writ
 		return a, c.api.Get(ctx, key, a)
 	})
 	if err != nil {
-		return 2, c.noAutoscaler(ctx, key, err)
+		return 2, noAutoscaler(key, err)
 	}
 	target := strings.TrimPrefix(targetRef(a).String(), "/") // as the autoscaler names it: its namespace may be another one, or empty
 	fmt.Fprintf(out, "%s scales %s %s, mode %s, %s\n\n", key, targetKind(a), target, a.Spec.EffectiveMode(), c.now().UTC().Format("2006-01-02 15:04:05 UTC"))
@@ -292,7 +314,7 @@ func (c *checker) run(ctx context.Context, key types.NamespacedName, out io.Writ
 		{"Pods that come", ofTarget(func() finding { return missingPods(a, w).and(ofPods(podsThatCome)()) })},
 		{"Pods that go", ofPods(podsThatGo)},
 		{"Requests", ofPods(podRequests)},
-		{"Bounds", func() finding { return c.bounds(ctx, a) }},
+		{"Bounds", func() finding { return c.bounds(ctx, a, w) }},
 		{"Permission", ofTarget(func() finding { return c.permission(ctx, w) })},
 	}
 	number := map[string]int{}
@@ -314,49 +336,14 @@ func (c *checker) run(ctx context.Context, key types.NamespacedName, out io.Writ
 	return code, nil
 }
 
-// noAutoscaler is why there is nothing to check, and what to type. A frequent mistake is the name of the Deployment, so it names the autoscalers that are there.
-func (c *checker) noAutoscaler(ctx context.Context, key types.NamespacedName, err error) error {
-	if !errors.IsNotFound(err) {
-		return fmt.Errorf("the autoscaler %s could not be read: %s. Type the command again; if the address of the API server has changed, compare "+
-			"networkPolicy.kubeAPI.cidrs with it: %s", key, apiWords(err), inDocs("user-guide", "Troubleshooting"))
+// noAutoscaler is why there is nothing to check, and what to type. The usual mistake is the name of the Deployment.
+func noAutoscaler(key types.NamespacedName, err error) error {
+	if errors.IsNotFound(err) {
+		return fmt.Errorf("there is no autoscaler %s. Type the name of an autoscaler, not of a Deployment. This shows those of the cluster: "+
+			"kubectl --kubeconfig <file> --context <context> get pa -A", key)
 	}
-	there, err := inTime(ctx, checkAPITimeout, func(ctx context.Context) (l autoscalerv1alpha1.PredictiveAutoscalerList, err error) {
-		return l, c.api.List(ctx, &l, client.InNamespace(key.Namespace))
-	})
-	if err != nil || len(there.Items) == 0 {
-		return fmt.Errorf("there is no autoscaler %s. This shows those of the cluster: kubectl --kubeconfig <file> --context <context> get pa -A", key)
-	}
-	const again = ". Type the same command with "
-	var scaling, names []string
-	for i := range there.Items {
-		name := key.Namespace + "/" + there.Items[i].Name
-		if names = append(names, name); targetRef(&there.Items[i]).Name == key.Name {
-			scaling = append(scaling, name)
-		}
-	}
-	if len(scaling) == 1 {
-		return fmt.Errorf("there is no autoscaler %s. The one that scales %s is %s"+again+"%[3]s at its end", key, key.Name, scaling[0])
-	}
-	slices.SortFunc(names, func(a, b string) int {
-		return cmp.Or(alike(b, key.String())-alike(a, key.String()), strings.Compare(a, b))
-	})
-	near, which := names[:min(3, len(names))], "the right one"
-	if len(near) == 1 {
-		which = near[0]
-	}
-	return fmt.Errorf("there is no autoscaler %s. Near to that is %s"+again+"%s at its end", key, strings.Replace(allOf(near), " and ", " or ", 1), which)
-}
-
-// alike is how many characters two names have in common at their beginnings and at their ends: most mistakes are in one place.
-func alike(a, b string) (n int) {
-	short := min(len(a), len(b))
-	for n < short && a[n] == b[n] {
-		n++
-	}
-	for end := 1; n < short && a[len(a)-end] == b[len(b)-end]; end++ {
-		n++
-	}
-	return n
+	return fmt.Errorf("the autoscaler %s could not be read: %s. Type the command again; if the address of the API server has changed, compare "+
+		"networkPolicy.kubeAPI.cidrs with it: %s", key, apiWords(err), inDocs("user-guide", "Troubleshooting"))
 }
 
 // target reads the workload, or says why nothing can be said of it.
@@ -381,11 +368,16 @@ func (c *checker) target(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 	return nil, notChecked(do, "the target could not be read: %s.", message)
 }
 
+// former says that the status is about another target of the same name, which was deleted since.
+func former(a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload) bool {
+	return w != nil && a.Status.TargetUID != "" && a.Status.TargetUID != string(w.UID)
+}
+
 // foundTrue is a condition of this type that was True when the operator last looked (nil: it was not). It is no answer when the status is about the autoscaler before
-// its last change, and while Ready is not True: the others are then from an earlier look.
-func foundTrue(a *autoscalerv1alpha1.PredictiveAutoscaler, typ string) *metav1.Condition {
+// its last change or about a former target, and while Ready is not True: the others are then from an earlier look.
+func foundTrue(a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload, typ string) *metav1.Condition {
 	if is := meta.FindStatusCondition(a.Status.Conditions, typ); is != nil && is.Status == metav1.ConditionTrue && a.Status.ObservedGeneration == a.Generation &&
-		meta.IsStatusConditionTrue(a.Status.Conditions, "Ready") {
+		!former(a, w) && meta.IsStatusConditionTrue(a.Status.Conditions, "Ready") {
 		return is
 	}
 	return nil
@@ -423,6 +415,8 @@ func (c *checker) decisions(ctx context.Context, a *autoscalerv1alpha1.Predictiv
 	case a.Status.ObservedGeneration != a.Generation:
 		return lookAt(again, "the operator has not decided since the last change of the autoscaler: its generation is %d, and the last decision was for %d.",
 			a.Generation, a.Status.ObservedGeneration)
+	case former(a, w):
+		return lookAt(again, "the operator has not decided for this %s yet: its last decision was for another one of the same name.", w.Kind)
 	}
 
 	what := "What to do: " + inDocs("user-guide", "Troubleshooting")
@@ -447,7 +441,7 @@ func (c *checker) decisions(ctx context.Context, a *autoscalerv1alpha1.Predictiv
 		default:
 			do, why := what, bare(is.Message)
 			if typ == "TelemetryAvailable" {
-				do = "Until the rate is measured, the operator keeps the count as it is. What the metrics store answers now: see Bounds. " + what
+				do = "Until the rate is measured, " + keepsCount + ". What the metrics store answers now: see Bounds. " + what
 			}
 			if strings.Contains(why, errNotAsked.Error()) { // in words for somebody who does not know the operator's allowances
 				why = "the operator did not ask the metrics store, because earlier questions to it have waited too long for an answer"
@@ -507,7 +501,7 @@ func (c *checker) decisions(ctx context.Context, a *autoscalerv1alpha1.Predictiv
 		asked = fmt.Sprintf("%d %s asked for now", w.Replicas, verb(int(w.Replicas), "is", "are"))
 	}
 	cut := ""
-	if foundTrue(a, "ScalingLimited") != nil {
+	if foundTrue(a, w, "ScalingLimited") != nil {
 		cut = " (maxReplicas: see Bounds)"
 	}
 	return fine("%s. The last decision was at %s; %s %s calculated%s, and %s.", works, last.UTC().Format("15:04:05 UTC"), pods(a.Status.CalculatedReplicas),
@@ -624,12 +618,8 @@ func manifestCount(w *workload) finding {
 			"stops at a conflict%s", allOf(r.applied), verb(n, "has", "have"), unless))
 	}
 	if r.manifestCount != nil {
-		by := r.manifestBy
-		if by == "" {
-			by = "the last client-side apply"
-		}
-		says = append(says, fmt.Sprintf("%s applied a manifest with replicas: %d. When that is applied again, the count goes back to %[2]d%s",
-			by, *r.manifestCount, unless))
+		says = append(says, fmt.Sprintf("the manifest of the last client-side apply has replicas: %d (annotation last-applied-configuration). When it is applied again, "+
+			"the count goes back to %[1]d%s", *r.manifestCount, unless))
 	}
 	if n := len(r.written); n > 0 {
 		says = append(says, fmt.Sprintf("%s wrote it. If the chart or the manifest behind that has `replicas`, %s next run sets the count back to that number",
@@ -643,9 +633,9 @@ func manifestCount(w *workload) finding {
 		const inOrder = "Take `replicas` out of that manifest in this order, or the count goes to 1: "
 		do := "If it has, take `replicas` out of it at a quiet hour: the run that does that sets the count to 1, once, and ends pods. Set the count again right after it"
 		if r.applied != nil {
-			do = inOrder + "scale this " + w.Kind + " to another number, then apply the manifest without it"
+			do = inOrder + "scale this " + w.Kind + " up by one pod, which takes the field over from the manifest, then apply the manifest without it"
 		} else if r.manifestCount != nil {
-			do = inOrder + "kubectl apply set-last-applied -f <the file without it>, then kubectl apply -f <the same file>"
+			do = inOrder + "kubectl apply set-last-applied -f <the same file, only without it>, then kubectl apply -f <that file>"
 		}
 		return lookAt(do+". Or let the tool ignore the field, as Argo CD can: docs/coexistence.md", "%s", sentences(says))
 	case r.manifest:
@@ -701,7 +691,7 @@ func missingPods(a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload) (f fin
 			"%s %s asked for now, and %d %s Ready.", pods(w.Replicas), verb(int(w.Replicas), "is", "are"), w.Ready, verb(int(w.Ready), "is", "are"))
 	}
 	do := "What to do (ScaleOutBlocked): " + inDocs("user-guide", "Alerts")
-	if is := foundTrue(a, "ScaleOutBlocked"); w.Blocked != "" {
+	if is := foundTrue(a, w, "ScaleOutBlocked"); w.Blocked != "" {
 		f = f.and(lookAt(do, "a pod that is asked for cannot come (%s): %s.", w.Blocked, bare(w.BlockedMsg)))
 	} else if is != nil {
 		f = f.and(lookAt(do, "when the operator last looked, a pod that was asked for could not come (%s): %s.", is.Reason, bare(is.Message)))
@@ -710,7 +700,7 @@ func missingPods(a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload) (f fin
 }
 
 const (
-	killAfter   = 2 // seconds that the kubelet leaves a container between the stop signal and its end, however long the pause before that was
+	hardlyAny   = 2 // seconds between the stop signal and the end of a container: too few to end in order
 	enoughPause = 3 // seconds: with one, requests get lost even in a cluster of one node that has nothing else to do
 )
 
@@ -733,10 +723,10 @@ func podsThatGo(t *corev1.PodTemplateSpec) (f finding) {
 				"container %s has a lifecycle.preStop, but whether it waits is not known here.", c.Name))
 		case s == 0: // a sleep of 0 is no pause
 			none = append(none, c.Name)
-		case s+killAfter >= float64(grace):
+		case s+hardlyAny >= float64(grace):
 			others = others.and(lookAt("Make terminationGracePeriodSeconds longer than the pause, by what the application needs to end: "+docs,
-				"container %s is told to wait %s, and a pod has %d for all of its end (terminationGracePeriodSeconds). So it is killed about %d seconds after it "+
-					"gets the stop signal.", c.Name, wait, grace, killAfter))
+				"container %s is told to wait %s, and a pod has %d for all of its end (terminationGracePeriodSeconds). That leaves it hardly any time to end in "+
+					"order after the stop signal.", c.Name, wait, grace))
 		case s < enoughPause:
 			others = others.and(lookAt("Let the container wait some seconds longer: "+docs, "container %s is told to wait only %s. What sends it requests can need longer "+
 				"to learn that this pod goes, so some can still reach a pod that is gone.", c.Name, wait))
@@ -752,10 +742,16 @@ func podsThatGo(t *corev1.PodTemplateSpec) (f finding) {
 	return f.and(others)
 }
 
-// sleepCommand finds the sleep that a command begins with, in a shell or without one.
-var sleepCommand = regexp.MustCompile(`^(?:\S*/)?(?:[a-z]*sh\s+-[a-z]*c\s+)?\s*(?:\S*/)?sleep\s+([0-9]+(?:\.[0-9]+)?)([smhd]?)\s*(?:$|;|&&|\|\|)`)
+var (
+	aShell   = regexp.MustCompile(`^(\S*/)?[a-z]*sh$`)
+	aScript  = regexp.MustCompile(`^-[a-z]*c$`)                                                            // the next argument is what the shell runs
+	aSleep   = regexp.MustCompile(`^(\S*/)?sleep$`)                                                        //
+	aTime    = regexp.MustCompile(`^([0-9]+(?:\.[0-9]+)?)([smhd]?)$`)                                      // its argument
+	inScript = regexp.MustCompile(`^\s*(?:\S*/)?sleep\s+([0-9]+(?:\.[0-9]+)?)([smhd]?)\s*(?:$|;|&&|\|\|)`) // the sleep that a script begins with
+)
 
-// pause is how long a preStop hook waits first, in seconds, as far as that is written in it.
+// pause is how long a preStop hook waits first, in seconds, as far as that is written in it. Kubernetes runs a command as a list of arguments, and with sh -c only
+// one of them is the script.
 func pause(h *corev1.LifecycleHandler) (seconds float64, known bool) {
 	if h.Sleep != nil {
 		return float64(h.Sleep.Seconds), true
@@ -763,7 +759,12 @@ func pause(h *corev1.LifecycleHandler) (seconds float64, known bool) {
 	if h.Exec == nil {
 		return 0, false
 	}
-	m := sleepCommand.FindStringSubmatch(strings.Join(h.Exec.Command, " "))
+	var m []string
+	if c := h.Exec.Command; len(c) == 2 && aSleep.MatchString(c[0]) {
+		m = aTime.FindStringSubmatch(c[1])
+	} else if len(c) > 2 && aShell.MatchString(c[0]) && aScript.MatchString(c[1]) {
+		m = inScript.FindStringSubmatch(c[2])
+	}
 	if m == nil {
 		return 0, false
 	}
@@ -783,9 +784,11 @@ func podRequests(t *corev1.PodTemplateSpec) finding {
 		return !q.IsZero()
 	}
 	var names, missing []string
-	whole := true // the pod itself asks for both
+	whole := 0 // how many of the two the pod itself asks for
 	for _, what := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
-		whole = whole && asks(t.Spec.Resources, what)
+		if asks(t.Spec.Resources, what) {
+			whole++
+		}
 	}
 	for _, c := range t.Spec.Containers {
 		var lacks []string
@@ -803,8 +806,10 @@ func podRequests(t *corev1.PodTemplateSpec) finding {
 	case missing != nil:
 		return lookAt("Write resources.requests into the pod template: "+inDocs("user-guide", "Switch to Active, and how to stop"),
 			"%s. Unless a LimitRange of the namespace fills that in, the scheduler puts such pods on nodes without knowing what they need.", allOf(missing))
-	case whole:
+	case whole == 2:
 		return fine("the pod as a whole asks for CPU and memory.")
+	case whole == 1:
+		return fine("CPU and memory are asked for, by the pod as a whole or by its containers.")
 	}
 	return fine("%s %s for CPU and memory.", containers(names), verb(len(names), "asks", "ask"))
 }
@@ -819,27 +824,28 @@ const (
 )
 
 // bounds is what the operator found when it last looked, and then the week in the store. A decision counts a forecast too, and sees a burst that is shorter than a look.
-func (c *checker) bounds(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler) (f finding) {
-	if is := foundTrue(a, "ScalingLimited"); is != nil {
+func (c *checker) bounds(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload) (f finding) {
+	if is := foundTrue(a, w, "ScalingLimited"); is != nil {
 		f = lookAt(raiseMax, "ScalingLimited was True when the operator last looked: %s.", bare(is.Message))
 	}
-	return f.and(c.week(ctx, a))
+	return f.and(c.week(ctx, a, w != nil && w.Replicas == 0))
 }
 
 var (
 	raiseMax = "Raise maxReplicas if the cluster and what the application depends on can take it, or measure capacityPerReplica again: " +
 		inDocs("user-guide", "Troubleshooting")
-	putSum = "Put sum(...) around the query: " + inDocs("predictive-scaling", "The query")
-	// Labels that have another value for another pod or scrape target (app_kubernetes_io_instance is one of the whole application), and a number that a query has
+	addUp = "Look whether the query adds up all pods, as sum(...) does: " + inDocs("predictive-scaling", "The query")
+	parts = "Run the query yourself, part by part: " + inDocs("predictive-scaling", "The query")
+	// Labels that can have another value for another pod or scrape target (app_kubernetes_io_instance is one of the whole application), and a number that a query has
 	// without any counter.
 	aPod    = regexp.MustCompile(`(?i)(^|_)pod(_?(name|ip|uid|id))?$|^(exported_)?(service_)?instance(_id)?$`)
 	aVector = regexp.MustCompile(`(?i)\bvector\s*\(`)
 )
 
-func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler) (f finding) {
+func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, paused bool) (f finding) {
 	const (
 		yourself = "look up your highest rate yourself and divide it by capacityPerReplica: "
-		one      = "and the operator needs exactly one: with more at a time it knows no rate, and keeps the count as it is."
+		more     = " While there are more, it knows no rate: " + keepsCount + "."
 		some     = "what the store has of the last 7 days"
 	)
 	afterADay := "Run the check again after a whole day with its peak: " + inDocs("predictive-scaling", "Switch to Active")
@@ -858,20 +864,26 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	defer cancel()
 
 	// First the operator's own question, for which it waits as long. While that has no answer, the others have none either.
-	_, labels, err := c.ask(ctx, metricsWaitPolicy.Request, query, nil)
+	now, labels, err := c.ask(ctx, metricsWaitPolicy.Request, query, nil)
+	if err == nil {
+		now, err = perMinute(now)
+	}
 	noRate := stderrors.Is(err, errNoSeries)
 	if stderrors.As(err, &several) {
-		return lookAt(putSum, "the autoscaler's query gives %d series now, "+one, several)
+		return lookAt(addUp, "the autoscaler's query gives %d series now, and the operator needs exactly one."+more, several)
 	} else if err != nil && !noRate {
 		return notChecked("Look whether the store runs, then at prometheus.url, at networkPolicy.prometheus and at the query: "+inDocs("user-guide", "Troubleshooting"),
-			"the metrics store does not answer the autoscaler's query: %s. While that is so, the operator keeps the count as it is.", requestWords(err))
+			"the metrics store does not answer the autoscaler's query: %s. While that is so, "+keepsCount+".", requestWords(err))
 	}
 	if pod := ofOnePod(query, labels); pod.word != "" {
 		return pod
 	}
+	if noRate && !paused { // the pods of a paused target may be those that count the requests
+		f = lookAt(parts, "the autoscaler's query has no answer now. While that is so, "+keepsCount+".")
+	}
 	if word := notReplayable(query); word != "" {
-		return notChecked("Compare it yourself: "+yourself+inDocs("configuration", "Evidence from the recorded demand"),
-			"the autoscaler's query uses %q, which is not known to give for a past time what it gave then. So the store was not asked for the last 7 days.", word)
+		return f.and(notChecked("Compare it yourself: "+yourself+inDocs("configuration", "Evidence from the recorded demand"),
+			"the autoscaler's query uses %q, which is not known to give for a past time what it gave then. So the store was not asked for the last 7 days.", word))
 	}
 
 	// A query that answers without the counter has an answer for each look, so nobody can count what the store has. Some stores refuse to look so far back.
@@ -885,17 +897,18 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 
 	// max_lookback is VictoriaMetrics' own. Without it increase() gives all that was counted while no scrape worked to the first looks after that, which the
 	// operator's own question does not (ml-engine/forecasting/history.py).
-	lookback := url.Values{"max_lookback": {"5m"}}
-	peak, labels, err := c.ask(ctx, checkStoreTimeout, "max_over_time(("+query+")"+peakRange+")", lookback)
+	inWeek := url.Values{"max_lookback": {"5m"}, "timeout": {checkStoreTimeout.String()}} // after that time nobody waits for the store's answer any more
+	peak, labels, err := c.ask(ctx, checkStoreTimeout, "max_over_time(("+query+")"+peakRange+")", inWeek)
 	if err == nil {
 		peak, err = perMinute(peak)
 	}
 	switch none := stderrors.Is(err, errNoSeries); {
 	case stderrors.As(err, &several):
-		return lookAt(putSum, "the autoscaler's query gave %d series in the last 7 days, "+one, several)
+		return lookAt(addUp, "the autoscaler's query gave %d different series in the last 7 days, perhaps one after the other. The operator needs exactly one at any time."+more, several)
+	case none && noRate && paused:
+		return notChecked(parts, "the store has nothing for the autoscaler's query, neither now nor in the last 7 days.")
 	case none && noRate:
-		return notChecked("Run the query yourself, part by part: "+inDocs("predictive-scaling", "The query"),
-			"the store has nothing for the autoscaler's query in the last 7 days.")
+		return f.and(notChecked(parts, "the store has nothing for it in the last 7 days either."))
 	case none:
 		return f.and(notChecked(afterADay, "the autoscaler's query has an answer now, but it had none at any full minute of the last 7 days. So the counter is new, "+
 			"and its highest rate is not known yet."))
@@ -906,7 +919,7 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	if pod := ofOnePod(query, labels); pod.word != "" {
 		return pod
 	}
-	steps, _, err := c.ask(ctx, checkStoreTimeout, "count_over_time(("+query+")"+coveredRange+")", lookback)
+	steps, _, err := c.ask(ctx, checkStoreTimeout, "count_over_time(("+query+")"+coveredRange+")", inWeek)
 	of, less, do := "the last 7 days", "", "" // less: why the usual peak can be missing
 	switch covered := time.Duration(steps) * coveredStep; {
 	case always:
@@ -918,17 +931,23 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	case covered < coveredStep:
 		of, less, do = "the few minutes that the store has of the last 7 days", "That is less than a day, so", afterADay
 	case covered < 167*time.Hour: // an hour is less than the first decimal shows
-		if of = "the " + lasting(covered) + " that the store has of the last 7 days"; covered < 24*time.Hour {
+		if of = "roughly " + lasting(covered) + " that the store has of the last 7 days"; covered < 24*time.Hour { // a quarter counts when it has one sample
 			less, do = "That is less than a day, so", afterADay
 		}
 	}
-	if peak == 0 {
+	if peak == 0 && now == 0 {
 		return f.and(lookAt("If the application did get requests, the query is wrong: "+inDocs("predictive-scaling", "The query"),
 			"the autoscaler's query was 0 for %s, one look a minute. While that is so, the count goes down to minReplicas, %d, in mode Active.", of, a.Spec.MinReplicas))
 	}
-	perSecond := strconv.FormatFloat(peak/60, 'f', 1, 64)
-	if peak < 60 {
-		perSecond = strconv.FormatFloat(peak/60, 'g', 2, 64)
+	perSecond := func(rpm float64) string {
+		if rpm < 60 {
+			return strconv.FormatFloat(rpm/60, 'g', 2, 64)
+		}
+		return strconv.FormatFloat(rpm/60, 'f', 1, 64)
+	}
+	says := fmt.Sprintf("the highest rate of %s, one look a minute, is %s requests per second", of, perSecond(peak))
+	if now > peak {
+		peak, says = now, says+", and now it is "+perSecond(now)
 	}
 	headroom := a.Spec.ScaleDownHeadroomPercent()
 	plain := replicasFor(peak, perPod)
@@ -936,8 +955,7 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	if headroom > 0 {
 		with = fmt.Sprintf(" with %d %% headroom", headroom)
 	}
-	says := fmt.Sprintf("the highest rate of %s, one look a minute, is %s requests per second. It needs %s%s, and maxReplicas is %d.",
-		of, perSecond, pods(needed), with, a.Spec.MaxReplicas)
+	says += fmt.Sprintf(". That needs %s%s, and maxReplicas is %d.", pods(needed), with, a.Spec.MaxReplicas)
 	switch {
 	case plain > a.Spec.MaxReplicas:
 		return f.and(lookAt(raiseMax, "%s At such a time the application has too few pods.", says))
@@ -953,29 +971,25 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 func (c *checker) ask(ctx context.Context, limit time.Duration, query string, more url.Values) (value float64, labels map[string]string, err error) {
 	type answer struct {
 		value  float64
-		labels json.RawMessage
+		labels map[string]string
 	}
 	got, err := inTime(ctx, limit, func(ctx context.Context) (a answer, err error) {
 		a.value, err = c.store.instant(ctx, query, more, &a.labels)
 		return a, err
 	})
-	_ = json.Unmarshal(got.labels, &labels) // an answer without a list of labels has none
-	return got.value, labels, err
+	return got.value, got.labels, err
 }
 
-// ofOnePod is what to say of an answer with such a label, and nothing when the query itself names its value. Such a query looks right for as long as there is one pod.
+// ofOnePod is what to say of an answer with such a label, and nothing when the query itself sets it to one value. Such a query looks right for as long as there is one
+// pod. The label is not printed: a store may write into an answer what it was sent.
 func ofOnePod(query string, labels map[string]string) (f finding) {
-	var of []string
-	for _, name := range slices.Sorted(maps.Keys(labels)) {
-		if aPod.MatchString(name) && !strings.Contains(query, labels[name]) {
-			of = append(of, fmt.Sprintf("%s=%q", name, labels[name]))
+	for name := range labels {
+		if aPod.MatchString(name) && !regexp.MustCompile(`\b`+name+"\\s*=\\s*[\"'`]").MatchString(query) {
+			return lookAt(addUp, "the answer to the autoscaler's query has a label like pod or instance, which can be another one for each pod or scrape target. While there are "+
+				"two series, the operator knows no rate, and keeps the count, within minReplicas and maxReplicas.")
 		}
 	}
-	if of == nil {
-		return f
-	}
-	return lookAt(putSum, "the answer to the autoscaler's query is the series of one pod or scrape target: %s. The operator needs exactly one for all of them together: "+
-		"as soon as there is another beside it, it knows no rate, and keeps the count as it is.", strings.Join(of, ", "))
+	return f
 }
 
 // --- 8: may the operator write? ---------------------------------------------------------------------------------------
@@ -995,25 +1009,30 @@ func (c *checker) permission(ctx context.Context, w *workload) finding {
 			inDocs("helm", "Limiting the replica write to reviewed Deployments, by UID"))
 	}
 	// A write begins with a read of the count.
-	may, err := inTime(ctx, checkAPITimeout, func(ctx context.Context) (answer authorizationv1.SubjectAccessReviewStatus, err error) {
+	type answer struct {
+		no           []string // the verbs that are refused
+		reason, fail string
+	}
+	may, err := inTime(ctx, checkAPITimeout, func(ctx context.Context) (is answer, err error) {
 		for _, does := range []string{"get", "update"} {
 			ask := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorizationv1.ResourceAttributes{
 				Namespace: w.Namespace, Verb: does, Group: plural.Group, Resource: plural.Resource, Subresource: "scale", Name: w.Name}}}
-			if err = c.api.Create(ctx, ask); err != nil || !ask.Status.Allowed {
-				return ask.Status, err
+			if err = c.api.Create(ctx, ask); err != nil {
+				return is, err
+			} else if !ask.Status.Allowed {
+				is = answer{append(is.no, does), ask.Status.Reason, ask.Status.EvaluationError}
 			}
-			answer = ask.Status
 		}
-		return answer, nil
+		return is, nil
 	})
 	switch {
 	case err != nil:
 		says = append(says, "Whether the operator has the permission is not known: "+apiWords(err))
 		do = append(do, "Run the check again.")
-	case !may.Allowed:
+	case may.no != nil:
 		refused = true
-		says = append(says, strings.TrimSpace(fmt.Sprintf("the operator's service account may not update %s/scale of %s/%s. %s %s",
-			plural.Resource, w.Namespace, w.Name, may.Reason, may.EvaluationError)))
+		says = append(says, strings.TrimSpace(fmt.Sprintf("the operator's service account may not %s %s/scale of %s/%s. %s %s",
+			allOf(may.no), plural.Resource, w.Namespace, w.Name, may.reason, may.fail)))
 		grant := "operator.rbac.scaleWrite: true"
 		if w.Kind != deploymentKind {
 			grant += " and operator.rbac.argoRollouts: true"
@@ -1036,6 +1055,10 @@ func (c *checker) permission(ctx context.Context, w *workload) finding {
 
 // apiWords is a failed question to the API server.
 func apiWords(err error) string {
+	if tooLarge := (*http.MaxBytesError)(nil); stderrors.As(err, &tooLarge) {
+		what, _, _ := strings.Cut(err.Error(), ": ")
+		return fmt.Sprintf("%s: the API server's answer is larger than what this command reads of one (%d MiB)", what, tooLarge.Limit>>20)
+	}
 	if at := (*url.Error)(nil); timeoutError(err) {
 		return "the API server did not answer (timeout)"
 	} else if stderrors.As(err, &at) {

@@ -26,14 +26,14 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 		nobody    = "no manifest claims it, as far as the cluster can tell."
 		scaled    = ` has written this Deployment. Whether its chart or manifest has ` + "`replicas` cannot be seen any more, because the Deployment has been scaled since."
 		without   = "the manifest of the last client-side apply has no `replicas`"
-		with3     = "applied a manifest with replicas: 3. When that is applied again, the count goes back to 3, unless"
+		with3     = "the manifest of the last client-side apply has replicas: 3 (annotation last-applied-configuration). When it is applied again, the count goes back to 3, unless"
 		held      = `"kubectl" (Apply, its last change 20`
 		wroteIt   = " wrote it. If the chart or the manifest behind that has `replicas`, its next run sets the count back to that number."
 		orDefault = " If it has none, Kubernetes has filled in the 1, and nothing sets it back."
 
 		inOrder  = "Take `replicas` out of that manifest in this order, or the count goes to 1: "
-		atClient = inOrder + "kubectl apply set-last-applied -f <the file without it>, then kubectl apply -f <the same file>. "
-		atServer = inOrder + "scale this Deployment to another number, then apply the manifest without it. "
+		atClient = inOrder + "kubectl apply set-last-applied -f <the same file, only without it>, then kubectl apply -f <that file>. "
+		atServer = inOrder + "scale this Deployment up by one pod, which takes the field over from the manifest, then apply the manifest without it. "
 		quiet    = "If it has, take `replicas` out of it at a quiet hour: the run that does that sets the count to 1, once, and ends pods. "
 	)
 	type step struct {
@@ -67,7 +67,7 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 	t.Run("who set the count", func(t *testing.T) {
 		for name, steps := range map[string][]step{
 			"client-side": {
-				{"apply -f NAME-3.yaml", 3, checkLook, `"kubectl-client-side-apply" (Update, its last change 20`},
+				{"apply -f NAME-3.yaml", 3, checkLook, with3},
 				{"scale deployment NAME --replicas=3", 3, checkLook, with3}, // the same count
 				{"scale deployment NAME --replicas=5", 5, checkLook, with3}, // the API server has forgotten the manifest, its annotation has not
 				{"apply -f NAME-3.yaml", 3, checkLook, with3},
@@ -91,8 +91,8 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 				{"apply --server-side --force-conflicts -f NAME-3.yaml", 3, checkLook, held}, // as a pipeline does
 				{"apply --server-side -f NAME.yaml", 1, checkOK, nobody},                     // it was this manifest's alone
 				{"apply --server-side -f NAME-3.yaml", 3, checkLook, atServer},               // the order that keeps the count:
-				{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
-				{"apply --server-side -f NAME.yaml", 5, checkUnknown, scaled}, // it is no longer the manifest's, and that does not show either
+				{"scale deployment NAME --replicas=4", 4, checkUnknown, scaled},
+				{"apply --server-side -f NAME.yaml", 4, checkUnknown, scaled}, // it is no longer the manifest's, and that does not show either
 			},
 			"client-side-out": { // the same for a client-side apply, once after somebody has scaled and once before that
 				{"apply -f NAME-3.yaml", 3, checkLook, atClient},
@@ -183,7 +183,7 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 		type items map[string]string
 		usual := items{"Decisions": "ok", "Other scalers": "ok", "spec.replicas": "LOOK", "Pods that come": "LOOK", "Pods that go": "LOOK", "Requests": "LOOK", "Bounds": "ok",
 			"Permission": "ok"}
-		const allowed, not = "the operator may set the count of this ", "in mode Active nothing could be written: the operator's service account may not update "
+		const allowed, not = "the operator may set the count of this ", "in mode Active nothing could be written: the operator's service account may not "
 		for i, c := range []struct {
 			values  string
 			rollout bool
@@ -192,10 +192,10 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 		}{
 			{"", false, nil, allowed + "Deployment."},
 			{"operator: {rbac: {scaleTargets: [web]}}", false, nil, allowed + "Deployment."},
-			{"operator: {rbac: {scaleTargets: [api]}}", false, items{"Permission": "LOOK"}, not + "deployments/scale of NS/web."},
-			{"operator: {rbac: {scaleWrite: false}}", false, items{"Permission": "LOOK"}, not + "deployments/scale of NS/web."},
+			{"operator: {rbac: {scaleTargets: [api]}}", false, items{"Permission": "LOOK"}, not + "update deployments/scale of NS/web."},
+			{"operator: {rbac: {scaleWrite: false}}", false, items{"Permission": "LOOK"}, not + "update deployments/scale of NS/web."},
 			{"operator: {rbac: {argoRollouts: true}}", true, nil, allowed + "Rollout."},
-			{"operator: {rbac: {argoRollouts: true, scaleWrite: false}}", true, items{"Permission": "LOOK"}, not + "rollouts/scale of NS/web."},
+			{"operator: {rbac: {argoRollouts: true, scaleWrite: false}}", true, items{"Permission": "LOOK"}, not + "get and update rollouts/scale of NS/web."},
 			{"operator: {rbac: {argoRollouts: false}}", true,
 				items{"Other scalers": "?", "spec.replicas": "?", "Pods that come": "?", "Pods that go": "?", "Requests": "?", "Permission": "?"},
 				"the operator is not allowed to read Rollouts here; the chart grants it with operator.rbac.argoRollouts: true"},
@@ -253,7 +253,8 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 			t.Errorf("%d replicas: the operator has not scaled", n)
 		}
 		out, problems, code := check(t, user.kubeconfig, f.req.Namespace+"/webb")
-		want := fmt.Sprintf("check: there is no autoscaler %s/webb. Near to that is %s. Type the same command with %[2]s at its end\n", f.req.Namespace, f.req)
+		want := fmt.Sprintf("check: there is no autoscaler %s/webb. Type the name of an autoscaler, not of a Deployment. This shows those of the cluster: kubectl --kubeconfig <file> "+
+			"--context <context> get pa -A\n", f.req.Namespace)
 		if code != 2 || out != "" || problems != want {
 			t.Errorf("exit code %d, %q, %q, want %q", code, out, problems, want)
 		}
