@@ -479,7 +479,8 @@ out. Below the last two stands what to do.
 
 `LOOK` does not mean wrong. A container that answers no requests needs no probe and no pause, and a manifest with `replicas` does
 no harm when your GitOps tool ignores the field. That is for you to judge: the operator decides the same whatever the list says.
-Whether the cluster has room for `maxReplicas` pods is not looked at.
+Three things are not looked at: whether the cluster has room for `maxReplicas` pods, whether what they depend on can take them (a
+database, for example), and whether the application finishes its requests when it is told to end.
 
 The exit code is 0 when all eight are ok, and 1 when there is something to look at or something that could not be found out. It is 2
 when there is no list, and then one line says why. A 1 without a list comes from `kubectl` itself, which did not reach the operator.

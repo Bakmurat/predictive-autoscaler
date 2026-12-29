@@ -84,17 +84,18 @@ its next sync and the workload flaps between their answers.
 
 ## A manifest with replicas
 
-Whatever applies a manifest with `replicas` sets the count back to that number each time, and a tool that owns the manifest
-(Argo CD, Flux) sees a drift on `spec.replicas`. [The check](user-guide.md#ask-before-the-switch-the-check) says who has set the
-count, for as long as the cluster knows it. There are two ways out.
+Whatever applies a manifest with `replicas` sets the count back to that number, as a rule each time, and a tool that owns the
+manifest (Argo CD, Flux) sees a drift on `spec.replicas`. [The check](user-guide.md#ask-before-the-switch-the-check) says who has
+set the count, for as long as the cluster knows it. There are two ways out.
 
 **Let the tool ignore the field.** The manifest stays as it is. Argo CD can do that, and needs two settings: `ignoreDifferences` on
 `/spec/replicas`, and the sync option `RespectIgnoreDifferences=true`. Without the second one the next sync writes the number all
 the same.
 
-**Take `replicas` out of the manifest, in the right order.** Kubernetes gives a Deployment without `replicas` its default, 1. So the
-first apply of a manifest that no longer has the field leaves one pod, in mode `Active` until the next decision. An empty field
-(`replicas:` or `replicas: null`) does that at each `kubectl apply`. These orders keep the count:
+**Take `replicas` out of the manifest, in the right order.** Kubernetes gives a Deployment without `replicas` its default, 1, and
+Argo's controller does the same for a Rollout. So the first apply of a manifest that no longer has the field leaves one pod, in mode
+`Active` until the next decision. For a Deployment, an empty field (`replicas:` or `replicas: null`) does that at each
+`kubectl apply`. These orders keep the count:
 
 | The manifest is applied with | Do this |
 |---|---|
@@ -102,7 +103,8 @@ first apply of a manifest that no longer has the field leaves one pod, in mode `
 | `kubectl apply --server-side` | First scale the target up by one pod with `kubectl scale`. The new number takes the field over from the manifest. Then take `replicas` out of the file and apply it. If you apply it with `replicas` once more in between, the field goes back to the manifest, or the apply stops at a conflict |
 | Flux, a Kustomization | It applies by itself, also between your steps, so stop that first: `flux suspend kustomization <name>`. Then as in the row above: one pod more, and the manifest without `replicas` into the repository. `flux resume kustomization <name>` only when its source has that commit |
 | Argo CD | Let it ignore the field, as above |
-| Helm 3, also through Flux | There is no such order, because Helm compares with its last manifest. Do it at a quiet hour, and set the count again right after the upgrade |
+| Helm 3, also through Flux: a Deployment | There is no such order, because Helm compares with its last manifest. Do it at a quiet hour, and set the count again right after the upgrade |
+| Helm 3, also through Flux: a Rollout | Leave `replicas` in the chart. For a Rollout, Helm compares only its two manifests, and not what is there. So it writes the number only in a release in which the number changes, and one that takes it out leaves one pod |
 | `kubectl replace` | It writes the whole object at each run, and without `replicas` that is one pod each time. Use `kubectl apply` for a target that is scaled |
 
 ## Planned

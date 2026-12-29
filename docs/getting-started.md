@@ -175,7 +175,7 @@ day with its peak. Then remove every other owner of the replica count: an HPA, K
 GitOps tool applies ([in the right order](coexistence.md#a-manifest-with-replicas)). And make sure that a pod can come and go without losing requests
 ([how](user-guide.md#pods-that-come-and-go-lose-no-request)).
 
-This looks at all of it, and changes nothing. What it calls `LOOK` is worth a thought before the switch
+This looks at most of it, and changes nothing. What it calls `LOOK` or `?` is worth a thought before the switch
 ([more](user-guide.md#ask-before-the-switch-the-check)):
 
 ```sh

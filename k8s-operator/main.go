@@ -49,9 +49,13 @@ var (
 )
 
 func main() {
-	// Not the operator but a second, short process in its pod, which only reads: /manager check <namespace>/<autoscaler>.
-	if len(os.Args) > 1 && os.Args[1] == "check" {
-		os.Exit(controllers.Check(os.Args[2:], scheme, leaderElectionID, os.Stdout, os.Stderr))
+	if len(os.Args) > 1 && os.Args[1] != "" && os.Args[1][0] != '-' {
+		// Not the operator but a second, short process in its pod, which only reads: /manager check <namespace>/<autoscaler>.
+		if os.Args[1] == "check" {
+			os.Exit(controllers.Check(os.Args[2:], scheme, leaderElectionID, os.Stdout, os.Stderr))
+		}
+		fmt.Fprintf(os.Stderr, "manager: %q is no command. There is one: /manager check <namespace>/<name>\n", os.Args[1]) // a slip, which would start a second operator
+		os.Exit(2)
 	}
 
 	var metricsAddr string
@@ -73,10 +77,6 @@ func main() {
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
-	if flag.NArg() > 0 { // a slip in "check" would start a second operator here, and no flag behind such a word is read
-		fmt.Fprintf(os.Stderr, "manager: %q is no command. There is one: /manager check <namespace>/<name>\n", flag.Arg(0))
-		os.Exit(2)
-	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 

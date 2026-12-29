@@ -25,7 +25,7 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 		pod = "  selector: {matchLabels: {app: web}}\n  template: {metadata: {labels: {app: web}}, spec: {containers: [{name: web, image: nginx}]}}\n"
 
 		nobody   = "no manifest claims it, as far as the cluster can tell."
-		scaled   = ` has written this Deployment. Whether its chart or manifest has ` + "`replicas` cannot be seen any more, because the Deployment has been scaled since."
+		scaled   = " has written to this Deployment. Whether a chart or manifest behind that has `replicas` does not show here."
 		without  = "the manifest of the last client-side apply has no `replicas`"
 		with3    = "the manifest of the last client-side apply has replicas: 3 (annotation last-applied-configuration). When it is applied again, the count goes back to 3, unless"
 		held     = `"kubectl" (Apply, its last change 20`
@@ -104,7 +104,7 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 				{"apply -f NAME-3.yaml", 3, checkLook, with3},
 				{"apply --server-side -f NAME-3.yaml", 3, checkLook, held},
 				{"scale deployment NAME --replicas=5", 5, checkLook, with3},
-				{"apply --server-side -f NAME.yaml", 5, checkOK, without},
+				{"apply --server-side -f NAME.yaml", 5, checkUnknown, held}, // the annotation has this manifest, but not every server-side apply keeps it
 			},
 			"server-side-without": {
 				{"apply --server-side -f NAME.yaml", 1, checkOK, nobody},
@@ -136,11 +136,17 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 	t.Run("a Rollout has no default count", func(t *testing.T) {
 		serveRollouts(t, envCfg, true)
 		follow(t, "argoproj.io/v1alpha1", "Rollout", "canary", []step{
-			{"create -f NAME.yaml", 1, checkOK, nobody},
+			{"create -f NAME.yaml", 1, checkUnknown, `"kubectl-create" (Update, its last change 20`},
 			{"replace -f NAME-3.yaml", 3, checkLook, `"kubectl-replace" (Update, its last change 20`},
 			{"scale rollout NAME --replicas=5", 5, checkUnknown, strings.ReplaceAll(scaled, "Deployment", "Rollout")},
 			{"replace -f NAME-3.yaml", 3, checkLook, `"kubectl-replace" (Update, its last change 20`},
 			{"apply --server-side --force-conflicts -f NAME-3.yaml", 3, checkLook, `"kubectl" (Apply) has it in a manifest.`}, // it changes nothing: no time is noted
+		})
+		follow(t, "argoproj.io/v1alpha1", "Rollout", "empty", []step{ // kubectl compares two manifests for this kind, and in both the field is empty
+			{"apply -f NAME-null.yaml", 1, checkOK, without},
+			{"scale rollout NAME --replicas=5", 5, checkOK, without},
+			{"apply -f NAME-null.yaml", 5, checkOK, without},
+			{"apply -f NAME-3.yaml", 3, checkLook, with3},
 		})
 	})
 	t.Run("a chart", func(t *testing.T) {
@@ -150,6 +156,32 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 		user.write(t, "mine/templates/web.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: chart}\nspec:\n"+pod+
 			"  {{- with .Values.count }}\n  replicas: {{ . }}\n  {{- end }}\n")
 		upgrade := "helm --kubeconfig <file> --kube-context <context> -n " + f.req.Namespace + " upgrade --install mine ./mine --reset-values"
+		// A Rollout: Helm compares its two manifests and not what is there. So a number that has not changed sets nothing back, and one that is taken out leaves one pod.
+		user.run(t, "mkdir -p other/templates")
+		user.write(t, "other/Chart.yaml", "apiVersion: v2\nname: other\nversion: 0.1.0\n")
+		user.write(t, "other/templates/web.yaml", "apiVersion: argoproj.io/v1alpha1\nkind: Rollout\nmetadata: {name: charted}\nspec:\n"+strings.Replace(pod, "image: nginx", "image: '{{ .Values.image }}'", 1)+
+			"  {{- with .Values.count }}\n  replicas: {{ . }}\n  {{- end }}\n")
+		other := strings.ReplaceAll(upgrade, "mine", "other") + " --set image=web:"
+		const itCan = "`, its next run can set the count back to that number"
+		follow(t, "argoproj.io/v1alpha1", "Rollout", "charted", []step{
+			{other + "1,count=3", 3, checkLook, itCan},
+			{"scale rollout NAME --replicas=5", 5, checkUnknown, strings.ReplaceAll(scaled, "Deployment", "Rollout")},
+			{other + "2,count=3", 5, checkUnknown, itCan[2:]},
+			{other + "2,count=4", 4, checkLook, itCan},
+			{"scale rollout NAME --replicas=5", 5, checkUnknown, itCan[2:]},
+			{other + "2", 1, checkUnknown, "does not show here"},
+		})
+		// A chart that takes over what kubectl once applied: the manifest of that time says nothing about the chart.
+		user.run(t, "mkdir -p later/templates")
+		user.write(t, "later/Chart.yaml", "apiVersion: v2\nname: later\nversion: 0.1.0\n")
+		user.write(t, "later/templates/web.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: adopted}\nspec:\n"+strings.Replace(pod, "image: nginx", "image: '{{ .Values.image }}'", 1)+"  replicas: 3\n")
+		later := strings.ReplaceAll(upgrade, "mine", "later") + " --take-ownership --set image=web:"
+		follow(t, "apps/v1", "Deployment", "adopted", []step{
+			{"apply -f NAME.yaml", 1, checkOK, without},
+			{later + "1", 3, checkLook, `"helm" (`},
+			{"scale deployment NAME --replicas=5", 5, checkUnknown, `"helm" (Update, its last change 20`},
+			{later + "2", 3, checkLook, `"helm" (`},
+		})
 		follow(t, "apps/v1", "Deployment", "chart", []step{
 			{upgrade, 1, checkLook, wroteIt},
 			{upgrade + " --set count=3", 3, checkLook, `"helm" (`},

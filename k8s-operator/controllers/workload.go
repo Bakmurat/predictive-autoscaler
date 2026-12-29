@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -47,7 +48,7 @@ type workload struct {
 	UID                          types.UID
 	Replicas                     int32 // the desired count; 0 is a pause
 	Ready                        int32 // the pods that serve, as the object's status counts them
-	Mixed                        bool  // pods run that do not have the present pod template: a release is under way, stuck or paused. For the check alone
+	Mixed                        bool  // pods run that do not have the present pod template: a release is under way, stuck, paused or given up. For the check alone
 	// Neither of these is part of a decision: a target that is being deleted is scaled like any other.
 	Generation        int64
 	DeletionTimestamp *metav1.Time
@@ -421,19 +422,22 @@ func (w *workload) podTemplate(ctx context.Context, rd client.Reader) (*corev1.P
 // countRecord is what the object shows of who sets its replica count, beside those who scale it.
 //
 // The API server notes who set which field (metadata.managedFields). For a server-side apply these are the fields of its manifest. For any other request they are
-// all that it changed, and for the one that created a Deployment without a count also the default, 1. (A Rollout has no such default: Argo's controller writes the 1.)
-// Whoever scales the workload to another number takes the field over from who had it (when nobody had it, that is not noted), and nothing shows any more whether a
-// manifest has it, unless it was applied on the client's side: kubectl, and Argo CD by default, keep that manifest in an annotation. What stays is who has written a
-// whole manifest. (TestEnvtestTheCheckOnARealAPIServer asks a real API server for all of this.)
+// only what it changed (and for the one that created a Deployment without a count also the default, 1; a Rollout has no such default, Argo's controller writes the 1).
+// So a chart whose number was the present one when it was applied has left no trace. Whoever scales the workload to another number takes the field over from who had it
+// (when nobody had it, that is not noted), and from then on nothing shows whether a manifest has it, unless it was applied on the client's side: kubectl, and Argo CD by
+// default, keep that manifest in an annotation. (TestEnvtestTheCheckOnARealAPIServer asks a real API server for all of this.)
 type countRecord struct {
 	applied, written []string // who has it in a manifest applied on the server's side, and who wrote it in another way
+	unseen           []string // who has written to the object, and may have it in a chart or a manifest that does not show
 	scaled           bool     // somebody has taken the field over by scaling
-	whole            []string // who has written a whole manifest, with the count or without it
 	manifest         bool     // there is a manifest that was applied on the client's side,
 	manifestCount    *int32   // and with this count (nil: it has none),
 	noNumber         bool     // or with the field and nothing in it: kubectl then takes the count away, and the default 1 comes back
 	unknown          bool     // the object has no such notes at all
 }
+
+// byHand is a change of single fields with kubectl, for which there is no manifest that somebody applies again.
+var byHand = regexp.MustCompile(`^kubectl-(annotate|autoscale|edit|label|patch|rollout|scale|set)$`)
 
 func (w *workload) countRecord() (r countRecord, err error) {
 	const annotation = "kubectl.kubernetes.io/last-applied-configuration"
@@ -450,22 +454,22 @@ func (w *workload) countRecord() (r countRecord, err error) {
 		if err != nil {
 			return r, fmt.Errorf("the annotation %s cannot be read", annotation) // the text of err quotes the manifest
 		}
-		r.manifest, r.noNumber = true, m.Spec.Replicas != nil && r.manifestCount == nil
+		// For another kind than those of Kubernetes an empty field that was there before is no difference, and kubectl sends nothing.
+		r.manifest, r.noNumber = true, m.Spec.Replicas != nil && r.manifestCount == nil && w.Kind == deploymentKind
 	}
-	noted, keeper, written := w.object.GetManagedFields(), "", [][2]string{}
-	r.unknown = len(noted) == 0
-	for _, m := range noted {
+	type entry struct{ manager, who string }
+	var applied, updated, wrote []entry // on the server's side without the count, otherwise without it, and otherwise with it
+	keeper, helm := "", false
+	for _, m := range w.object.GetManagedFields() {
 		var owns struct {
 			Metadata struct {
 				Annotations map[string]json.RawMessage `json:"f:annotations"`
 			} `json:"f:metadata"`
 			Spec struct {
-				Replicas    json.RawMessage `json:"f:replicas"`
-				Selector    json.RawMessage `json:"f:selector"` // each whole manifest has it, or the name of the workload that has one, and who changes a part has neither
-				WorkloadRef json.RawMessage `json:"f:workloadRef"`
+				Replicas json.RawMessage `json:"f:replicas"`
 			} `json:"f:spec"`
 		}
-		if m.FieldsV1 == nil || w.Kind == rolloutGVK.Kind && m.Manager == "rollouts-controller" {
+		if m.FieldsV1 == nil || m.Subresource == "status" || m.Manager == "kube-controller-manager" && m.Subresource == "" || w.Kind == rolloutGVK.Kind && m.Manager == "rollouts-controller" {
 			continue
 		}
 		if err := json.Unmarshal(m.FieldsV1.Raw, &owns); err != nil {
@@ -475,27 +479,40 @@ func (w *workload) countRecord() (r countRecord, err error) {
 		if m.Time != nil { // of its last change to the object, whatever that was of
 			who += ", its last change " + m.Time.UTC().Format("2006-01-02 15:04 UTC")
 		}
-		who += ")"
+		by := entry{m.Manager, who + ")"}
 		if _, keeps := owns.Metadata.Annotations["f:"+annotation]; keeps {
 			keeper = m.Manager
 		}
-		if owns.Spec.Selector != nil || owns.Spec.WorkloadRef != nil {
-			r.whole = append(r.whole, who)
-		}
-		switch {
-		case owns.Spec.Replicas == nil:
+		helm = helm || m.Manager == "helm"
+		switch has := owns.Spec.Replicas != nil; {
 		case m.Subresource == "scale":
 			r.scaled = true
+		case m.Operation == metav1.ManagedFieldsOperationApply && has:
+			r.applied = append(r.applied, by.who)
 		case m.Operation == metav1.ManagedFieldsOperationApply:
-			r.applied = append(r.applied, who)
-		default:
-			written = append(written, [2]string{m.Manager, who})
+			applied = append(applied, by)
+		case has:
+			wrote = append(wrote, by)
+		case !byHand.MatchString(m.Manager):
+			updated = append(updated, by)
 		}
 	}
-	for _, by := range written {
-		if by[0] != keeper || !r.manifest { // the manifest says of its keeper whether the count is in it or a default
-			r.written = append(r.written, by[1])
+	if r.scaled { // it may have been theirs before that
+		updated = append(applied, updated...)
+	}
+	for _, by := range wrote {
+		if by.manager != keeper || !r.manifest { // the manifest says of its keeper whether the count is in it or a default
+			r.written = append(r.written, by.who)
 		}
 	}
+	for _, by := range updated { // `kubectl apply set-last-applied` takes the annotation over from `kubectl apply`, whose next run goes by it
+		if by.manager != keeper && by.manager != "kubectl-client-side-apply" || !r.manifest {
+			r.unseen = append(r.unseen, by.who)
+		}
+	}
+	if name := w.object.GetAnnotations()["meta.helm.sh/release-name"]; name != "" && !helm {
+		r.unseen = append(r.unseen, "a Helm release")
+	}
+	r.unknown = len(w.object.GetManagedFields()) == 0
 	return r, nil
 }
