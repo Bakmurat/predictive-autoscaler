@@ -463,7 +463,7 @@ You need not wait for `NetBenefit`: until then the reactive rule scales. But fir
 
 - watch `Calculated` for at least one whole day, with its peak;
 - remove every other owner of the replica count: an HPA or KEDA (section 8), and `replicas` in a manifest that a GitOps
-  tool applies ([coexistence.md](coexistence.md));
+  tool applies ([in the right order](coexistence.md#a-manifest-with-replicas));
 - check that the cluster has room for `maxReplicas` pods;
 - make sure that a pod can go without losing requests ([how](user-guide.md#pods-that-come-and-go-lose-no-request)).
 

@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"os"
 	"time"
 
@@ -72,6 +73,10 @@ func main() {
 	}
 	opts.BindFlags(flag.CommandLine)
 	flag.Parse()
+	if flag.NArg() > 0 { // a slip in "check" would start a second operator here, and no flag behind such a word is read
+		fmt.Fprintf(os.Stderr, "manager: %q is no command. There is one: /manager check <namespace>/<name>\n", flag.Arg(0))
+		os.Exit(2)
+	}
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
 

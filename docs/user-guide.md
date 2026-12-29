@@ -471,8 +471,8 @@ out. Below the last two stands what to do.
 | Decisions | Does the operator decide for this autoscaler now, with a measured rate and a capacity? |
 | Other scalers | Does an HPA, a KEDA ScaledObject or another autoscaler set the count? Does a VPA change what the pods ask for? |
 | spec.replicas | Does a manifest or a chart set the count back? Once something has scaled the target, the cluster often no longer shows that (`?`): then look there yourself. |
-| Pods that come | Is every pod Ready that is asked for? Has each container a readiness probe? |
-| Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? |
+| Pods that come | Is every pod Ready that is asked for, and no release under way? Has each container a readiness probe? |
+| Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? Only a plain sleep is understood. With another hook the answer is `?`, and you look yourself. |
 | Requests | Does each container ask for CPU and memory? |
 | Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series? |
 | Permission | May the operator set the count of this target? |
@@ -614,7 +614,7 @@ discovery, a timeout) it writes nothing either (`CheckFailed`).
   no HPA targets the Deployment any more, then switching to Active. A `paused-replicas` annotation is not a pause.
 - **VPA:** allowed, but a VPA that changes requests (any mode except `Off`) changes the per-replica capacity
   `capacityPerReplica` assumes; the operator warns with `VPAInterference=True`. Tune the two together, or use `Off`.
-- **GitOps (Argo CD, Flux):** remove `replicas` from the managed manifest ([in the right order](coexistence.md)), or let the tool
+- **GitOps (Argo CD, Flux):** remove `replicas` from the managed manifest ([in the right order](coexistence.md#a-manifest-with-replicas)), or let the tool
   ignore the field (Argo CD: `ignoreDifferences` on `/spec/replicas` together with the sync option
   `RespectIgnoreDifferences=true`). The operator cannot detect a GitOps tool, a CI job or `kubectl scale` writing the count.
 - **Recommend mode** next to an existing HPA or KEDA is safe: it reports the conflict and writes nothing anyway.

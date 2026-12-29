@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"log"
 	"net/http/httptest"
 	"runtime/debug"
 	"strings"
@@ -23,21 +24,16 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 	const (
 		pod = "  selector: {matchLabels: {app: web}}\n  template: {metadata: {labels: {app: web}}, spec: {containers: [{name: web, image: nginx}]}}\n"
 
-		nobody    = "no manifest claims it, as far as the cluster can tell."
-		scaled    = ` has written this Deployment. Whether its chart or manifest has ` + "`replicas` cannot be seen any more, because the Deployment has been scaled since."
-		without   = "the manifest of the last client-side apply has no `replicas`"
-		with3     = "the manifest of the last client-side apply has replicas: 3 (annotation last-applied-configuration). When it is applied again, the count goes back to 3, unless"
-		held      = `"kubectl" (Apply, its last change 20`
-		wroteIt   = " wrote it. If the chart or the manifest behind that has `replicas`, its next run sets the count back to that number."
-		orDefault = " If it has none, Kubernetes has filled in the 1, and nothing sets it back."
-
-		inOrder  = "Take `replicas` out of that manifest in this order, or the count goes to 1: "
-		atClient = inOrder + "kubectl apply set-last-applied -f <the same file, only without it>, then kubectl apply -f <that file>. "
-		atServer = inOrder + "scale this Deployment up by one pod, which takes the field over from the manifest, then apply the manifest without it. "
-		quiet    = "If it has, take `replicas` out of it at a quiet hour: the run that does that sets the count to 1, once, and ends pods. "
+		nobody   = "no manifest claims it, as far as the cluster can tell."
+		scaled   = ` has written this Deployment. Whether its chart or manifest has ` + "`replicas` cannot be seen any more, because the Deployment has been scaled since."
+		without  = "the manifest of the last client-side apply has no `replicas`"
+		with3    = "the manifest of the last client-side apply has replicas: 3 (annotation last-applied-configuration). When it is applied again, the count goes back to 3, unless"
+		held     = `"kubectl" (Apply, its last change 20`
+		wroteIt  = " wrote it. If the chart or the manifest behind that has `replicas`, its next run sets the count back to that number."
+		noNumber = "the manifest of the last client-side apply has `replicas` without a number (annotation last-applied-configuration). Each time that it is applied, the count goes to 1"
 	)
 	type step struct {
-		command    string // of kubectl; NAME.yaml has no count, NAME-3.yaml has 3
+		command    string // of kubectl; NAME.yaml has no count, NAME-3.yaml has 3, NAME-null.yaml has the field and no number
 		count      int32
 		word, says string // or what to do about it
 	}
@@ -46,6 +42,7 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 		file := "apiVersion: " + apiVersion + "\nkind: " + kind + "\nmetadata: {name: " + name + "}\nspec:\n" + pod
 		user.write(t, name+".yaml", file)
 		user.write(t, name+"-3.yaml", file+"  replicas: 3\n")
+		user.write(t, name+"-null.yaml", file+"  replicas:\n")
 		for i, s := range steps {
 			command, refused := strings.CutPrefix(s.command, "refused: ")
 			if !strings.HasPrefix(command, "helm ") {
@@ -90,22 +87,22 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 				{"refused: apply --server-side -f NAME-3.yaml", 5, checkUnknown, scaled},
 				{"apply --server-side --force-conflicts -f NAME-3.yaml", 3, checkLook, held}, // as a pipeline does
 				{"apply --server-side -f NAME.yaml", 1, checkOK, nobody},                     // it was this manifest's alone
-				{"apply --server-side -f NAME-3.yaml", 3, checkLook, atServer},               // the order that keeps the count:
+				{"apply --server-side -f NAME-3.yaml", 3, checkLook, held},                   // the order that keeps the count (coexistence.md):
 				{"scale deployment NAME --replicas=4", 4, checkUnknown, scaled},
 				{"apply --server-side -f NAME.yaml", 4, checkUnknown, scaled}, // it is no longer the manifest's, and that does not show either
 			},
-			"client-side-out": { // the same for a client-side apply, once after somebody has scaled and once before that
-				{"apply -f NAME-3.yaml", 3, checkLook, atClient},
-				{"scale deployment NAME --replicas=5", 5, checkLook, atClient},
+			"client-side-out": { // the order for a client-side apply (coexistence.md), once after somebody has scaled and once before that
+				{"apply -f NAME-3.yaml", 3, checkLook, with3},
+				{"scale deployment NAME --replicas=5", 5, checkLook, with3},
 				{"apply set-last-applied -f NAME.yaml", 5, checkOK, without},
 				{"apply -f NAME.yaml", 5, checkOK, without},
-				{"apply -f NAME-3.yaml", 3, checkLook, atClient},
+				{"apply -f NAME-3.yaml", 3, checkLook, with3},
 				{"apply set-last-applied -f NAME.yaml", 3, checkLook, wroteIt},
 				{"apply -f NAME.yaml", 3, checkOK, without},
 			},
 			"both-sides": { // kubectl keeps the annotation of an object that was applied on the client's side before
-				{"apply -f NAME-3.yaml", 3, checkLook, atClient},
-				{"apply --server-side -f NAME-3.yaml", 3, checkLook, atServer},
+				{"apply -f NAME-3.yaml", 3, checkLook, with3},
+				{"apply --server-side -f NAME-3.yaml", 3, checkLook, held},
 				{"scale deployment NAME --replicas=5", 5, checkLook, with3},
 				{"apply --server-side -f NAME.yaml", 5, checkOK, without},
 			},
@@ -121,8 +118,16 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 				{"replace -f NAME-3.yaml", 3, checkLook, `"kubectl-replace" (Update, its last change 20`},
 			},
 			"create-without": {
-				{"create -f NAME.yaml", 1, checkLook, wroteIt + orDefault},
+				{"create -f NAME.yaml", 1, checkLook, wroteIt},
 				{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
+				{"replace -f NAME.yaml", 1, checkLook, `"kubectl-replace" (Update, its last change 20`}, // one pod, at each run
+				{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
+				{"replace -f NAME.yaml", 1, checkLook, wroteIt},
+			},
+			"client-side-no-number": { // a chart whose value is empty: the count is gone at each apply, and the default comes back
+				{"apply -f NAME-null.yaml", 1, checkLook, noNumber},
+				{"scale deployment NAME --replicas=5", 5, checkLook, noNumber},
+				{"apply -f NAME-null.yaml", 1, checkLook, noNumber},
 			},
 		} {
 			follow(t, "apps/v1", "Deployment", name, steps)
@@ -146,15 +151,15 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 			"  {{- with .Values.count }}\n  replicas: {{ . }}\n  {{- end }}\n")
 		upgrade := "helm --kubeconfig <file> --kube-context <context> -n " + f.req.Namespace + " upgrade --install mine ./mine --reset-values"
 		follow(t, "apps/v1", "Deployment", "chart", []step{
-			{upgrade, 1, checkLook, wroteIt + orDefault},
+			{upgrade, 1, checkLook, wroteIt},
 			{upgrade + " --set count=3", 3, checkLook, `"helm" (`},
 			{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
 			{upgrade + " --set count=3", 3, checkLook, wroteIt},
 			{"scale deployment NAME --replicas=5", 5, checkUnknown, `"helm" (Update, its last change 20`},
-			{upgrade, 1, checkLook, orDefault}, // taken out of the chart: Helm compares with its last manifest, so nothing keeps the count
+			{upgrade, 1, checkLook, wroteIt}, // taken out of the chart: Helm compares with its last manifest, so nothing keeps the count
 			{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
 			{upgrade, 5, checkUnknown, scaled},
-			{upgrade + " --set count=3", 3, checkLook, quiet},
+			{upgrade + " --set count=3", 3, checkLook, wroteIt},
 		})
 	})
 
@@ -169,7 +174,8 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 	t.Setenv("PROMETHEUS_URL", store.URL)
 	check := func(t *testing.T, kubeconfig, key string) (out, problems string, code int) {
 		t.Helper()
-		defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1)) // Check sets one for its process
+		defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1)) // Check sets these for its process
+		defer log.SetOutput(log.Writer())
 		t.Setenv("KUBECONFIG", kubeconfig)
 		var o, p strings.Builder
 		code = Check([]string{key}, envScheme(), "a-lease", &o, &p)

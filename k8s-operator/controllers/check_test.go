@@ -2,9 +2,11 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -95,9 +97,7 @@ func newCheckShop(t *testing.T) *checkShop {
 		Spec: appsv1.DeploymentSpec{Replicas: ptrTo(int32(4)), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
 			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{"app": "web"}}, Spec: corev1.PodSpec{
 				Containers: []corev1.Container{{Name: "web", Image: "nginx", ReadinessProbe: &corev1.Probe{}, Resources: asking("100m", "64Mi"), Lifecycle: waiting(10)}},
-				// It says nothing about the application, neither with what it has nor with what it lacks.
-				InitContainers: []corev1.Container{{Name: "sidecar", RestartPolicy: ptrTo(corev1.ContainerRestartPolicyAlways), ReadinessProbe: &corev1.Probe{},
-					Lifecycle: waiting(60)}}}}},
+			}}},
 		Status: appsv1.DeploymentStatus{ReadyReplicas: 4}}
 	s.web.ManagedFields = []metav1.ManagedFieldsEntry{wrote("kustomize-controller", "Apply", "", `{"f:spec":{"f:selector":{},"f:template":{}}}`),
 		wrote("kube-controller-manager", "Update", "status", `{"f:status":{"f:replicas":{}}}`)}
@@ -352,7 +352,7 @@ ok    spec.replicas: no manifest claims it, as far as the cluster can tell. If a
 ok    Pods that come: container web has a readiness probe.
 ok    Pods that go: container web is told to wait 10 seconds before its end (lifecycle.preStop), of the 30 that a pod has for it (terminationGracePeriodSeconds).
 ok    Requests: container web asks for CPU and memory.
-ok    Bounds: the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 7 pods with 10 % headroom, and maxReplicas is 12.
+ok    Bounds: the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 6 pods, and maxReplicas is 12.
 ok    Permission: the operator may set the count of this Deployment.
 
 0 to look at, 0 not checked, 8 ok. Nothing was changed: this command only reads.
@@ -400,7 +400,7 @@ LOOK  Other scalers: HorizontalPodAutoscaler/web also sets the count of this Dep
       Before the switch, remove HorizontalPodAutoscaler/web: docs/coexistence.md
 ?     spec.replicas: "helm" (Update, its last change 2026-12-27 09:12 UTC) has written this Deployment. ` +
 		`Whether its chart or manifest has ` + "`replicas`" + ` cannot be seen any more, because the Deployment has been scaled since.
-      Look there: with ` + "`replicas`" + ` in it, its next run sets the count back to that number: docs/coexistence.md
+      Look there: with ` + "`replicas`" + ` in it, its next run sets the count back to that number: docs/coexistence.md, "A manifest with replicas"
 LOOK  Pods that come: 4 pods are asked for now, and 3 are Ready. ` +
 		`When the operator last looked, a pod that was asked for could not come (Unschedulable): pod web-7c9-x4kqz: 0/3 nodes are available: 3 Insufficient cpu. ` +
 		`Container web has no readiness probe, so Kubernetes takes it for ready as soon as it runs. ` +
@@ -413,9 +413,10 @@ LOOK  Pods that go: container web has no pause before its end (lifecycle.preStop
       Let each container that answers requests wait there for some seconds: docs/user-guide.md, "Pods that come and go"
 ok    Requests: containers web and log-shipper ask for CPU and memory.
 LOOK  Bounds: ScalingLimited was True when the operator last looked: the decision needs 14 replicas and maxReplicas is 12. ` +
-		`The highest rate of the last 7 days, one look a minute, is 520.0 requests per second. That needs 15 pods with 10 % headroom, and maxReplicas is 12. ` +
+		`The highest rate of the last 7 days, one look a minute, is 520.0 requests per second. That needs 13 pods, and maxReplicas is 12. ` +
 		`At such a time the application has too few pods.
-      Raise maxReplicas if the cluster and what the application depends on can take it, or measure capacityPerReplica again: docs/user-guide.md, "Troubleshooting"
+      Look first whether the query gives requests per second. If it does, raise maxReplicas as far as the cluster and what the application depends on can take it, ` +
+		`or measure capacityPerReplica again: docs/user-guide.md, "Troubleshooting"
 ok    Permission: the operator may set the count of this Deployment.
 
 4 to look at, 1 not checked, 3 ok. That is what the exit code 1 means, not a failure of the command. Nothing was changed: this command only reads.
@@ -440,10 +441,11 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 
 		without = "it knows no rate: the operator keeps the count, within minReplicas and maxReplicas.\nLook whether the query adds up all pods, as sum(...) does: " + theQuery
 
-		inOrder = "Take `replicas` out of that manifest in this order, or the count goes to 1: "
-		ignore  = "Or let the tool ignore the field, as Argo CD can: docs/coexistence.md"
-		count   = `{"f:spec":{"f:replicas":{}}}`
-		kept    = `{"f:metadata":{"f:annotations":{".":{},"f:kubectl.kubernetes.io/last-applied-configuration":{}}},"f:spec":{"f:replicas":{},"f:template":{}}}`
+		// How it is done depends on the tool, and the wrong way leaves one pod. So the check gives no commands.
+		byTheGuide = "\nLet the tool that applies it ignore the field, or take `replicas` out as the guide says for that tool. Done in another way, one pod is left: " +
+			`docs/coexistence.md, "A manifest with replicas"`
+		count = `{"f:spec":{"f:replicas":{}}}`
+		kept  = `{"f:metadata":{"f:annotations":{".":{},"f:kubectl.kubernetes.io/last-applied-configuration":{}}},"f:spec":{"f:replicas":{},"f:template":{}}}`
 	)
 	unmeasured := func(s *checkShop) {
 		s.condition("TelemetryAvailable", false, "MetricsUnavailable", "the store is away.")
@@ -475,6 +477,14 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 		s.pa.Spec.MaxReplicas = 5
 		s.store = looksAt(s, func(at time.Time) float64 { return map[bool]float64{true: 400, false: 40}[at.Unix()%3600 < 180] })
 	}
+	sidecar := func(edit func(*corev1.Container)) func(*checkShop) { // an init container that runs as long as the pod
+		return func(s *checkShop) {
+			c := s.pod().Containers[0].DeepCopy()
+			c.Name, c.Lifecycle, c.RestartPolicy = "proxy", nil, ptrTo(corev1.ContainerRestartPolicyAlways)
+			edit(c)
+			s.pod().InitContainers = append(s.pod().InitContainers, *c)
+		}
+	}
 	perPod := func(labels string) func(*checkShop) {
 		return func(s *checkShop) {
 			s.labels, s.pa.Spec.Metrics.Requests.Source.Query = labels, `rate(requests_total{service="{{ .Name }}"}[2m])`
@@ -492,12 +502,8 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 		says []string
 	}{
 		"Decisions": {
-			"a condition is False": {unmeasured, []string{"TelemetryAvailable is False (MetricsUnavailable): the store is away. " + looked + ", at 22:50:01 UTC; " + looksAgain,
+			"a condition is False": {unmeasured, []string{"TelemetryAvailable is False (MetricsUnavailable). " + looked + ", at 22:50:01 UTC; " + looksAgain,
 				"\nUntil the rate is measured, the operator keeps the count, within minReplicas and maxReplicas. What the metrics store answers now: see Bounds. ", trouble, no + "are calculated"}},
-			"... which the operator says in its own words": {func(s *checkShop) {
-				s.condition("TelemetryAvailable", false, "MetricsUnavailable", "the metrics backend was "+errNotAsked.Error()+" (-1.877s left, at least 250ms needed)")
-			}, []string{"(MetricsUnavailable): the operator did not ask the metrics store, because earlier questions to it have waited too long for an answer. " + looked,
-				no + "allowance"}},
 			"the last decision was for a Deployment that is gone": {func(s *checkShop) {
 				s.pa.Status.TargetUID = "uid-former"
 				s.condition("ScalingLimited", true, "TooManyReplicas", "the decision needs 13 replicas and maxReplicas is 12")
@@ -506,17 +512,17 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 			"two of them are False": {func(s *checkShop) {
 				unmeasured(s)
 				s.condition("CapacityConfigured", false, "CapacityInvalid", "b")
-			}, []string{"CapacityConfigured is False (CapacityInvalid): b. TelemetryAvailable is False (MetricsUnavailable): the store is away. The operator found"}},
+			}, []string{"CapacityConfigured is False (CapacityInvalid). TelemetryAvailable is False (MetricsUnavailable). The operator found"}},
 			"not ready, and what is said beside that is from before": {func(s *checkShop) {
 				unmeasured(s)
 				s.condition("Ready", false, "ScalingError", "a")
 				s.condition("ScaleOutBlocked", true, "Unschedulable", "b")
 				s.condition("ScalingLimited", true, "TooManyReplicas", "c")
-			}, []string{"Ready is False (ScalingError): a. " + looked + "; " + looksAgain, no + "TelemetryAvailable"}},
+			}, []string{"Ready is False (ScalingError). " + looked + "; " + looksAgain, no + "TelemetryAvailable"}},
 			"not ready for a day, which is no reason to look for the operator": {func(s *checkShop) {
 				s.condition("Ready", false, "RolloutUnreadable", "a")
 				s.decided(26 * time.Hour)
-			}, []string{"Ready is False (RolloutUnreadable): a. The operator found", "\nWhat to do: docs", no + "the last decision"}},
+			}, []string{"Ready is False (RolloutUnreadable). The operator found", "\nWhat to do: docs", no + "the last decision"}},
 			"a condition is missing": {func(s *checkShop) { meta.RemoveStatusCondition(&s.pa.Status.Conditions, "TelemetryAvailable") },
 				[]string{"the status has no condition TelemetryAvailable. The operator found"}},
 			"an old status": {func(s *checkShop) { s.decided(181 * time.Second) },
@@ -526,7 +532,7 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 			"an old status that also has a problem": {func(s *checkShop) {
 				unmeasured(s)
 				s.decided(26 * time.Hour)
-			}, []string{"is of 2026-12-27 20:50:07 UTC", "every 60 seconds. TelemetryAvailable is False (MetricsUnavailable): the store is away.\n", no + "it last looked"}},
+			}, []string{"is of 2026-12-27 20:50:07 UTC", "every 60 seconds. TelemetryAvailable is False (MetricsUnavailable).\n", no + "it last looked"}},
 			"no status yet": {func(s *checkShop) {
 				s.pa.Status, s.pa.CreationTimestamp = autoscalerv1alpha1.PredictiveAutoscalerStatus{}, metav1.NewTime(checkNow.Add(-20*time.Second))
 			}, []string{"the operator has not decided yet. The autoscaler was created 20 seconds ago, and a decision is due every 60 seconds.\n",
@@ -538,8 +544,6 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 				s.condition("ScalingLimited", true, "TooManyReplicas", "b")
 			},
 				[]string{"the operator has not decided since the last change of the autoscaler: its generation is 4, and the last decision was for 3.\n", "in 3 minutes."}},
-			"a namespace that nobody watches": {func(s *checkShop) { s.env["WATCH_NAMESPACES"] = "kitchen, office" },
-				[]string{"the operator does not look at the namespace shop, only at kitchen and office. So it never decides", "Add it to operator.watchNamespaces"}},
 			"a target at 0": {func(s *checkShop) { *s.web.Spec.Replicas = 0 },
 				[]string{"this Deployment is at 0 replicas. The operator takes that for a pause and writes nothing, in any mode, until somebody sets another count.\n",
 					`docs/user-guide.md, "Pausing a target"`}},
@@ -552,7 +556,7 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 			"a target at 0 without a capacity": {func(s *checkShop) {
 				*s.web.Spec.Replicas = 0
 				s.condition("CapacityConfigured", false, "CapacityMissing", "none")
-			}, []string{"this Deployment is at 0 replicas. ", "CapacityConfigured is False (CapacityMissing): none.", "Pausing a target", trouble}},
+			}, []string{"this Deployment is at 0 replicas. ", "CapacityConfigured is False (CapacityMissing).", "Pausing a target", trouble}},
 			"a target that was at 0 a moment ago": {func(s *checkShop) { s.pa.Status.CalculatedReplicas = 0 },
 				[]string{"the last decision found the target at 0 replicas, a pause, and calculated nothing.", no + "calculated 0"}},
 		},
@@ -583,26 +587,25 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 		"spec.replicas": {
 			"a manifest with the count": {fields(wrote("argocd-controller", "Apply", "", count)),
 				[]string{`"argocd-controller" (Apply, its last change 2026-12-27 09:12 UTC) has it in a manifest. When that is applied again, the count goes back to the ` +
-					"manifest's number, or the apply stops at a conflict, unless", inOrder + "scale this Deployment up by one pod, which takes the field over from the manifest, then apply " +
-					"the manifest without it. " + ignore}},
+					"manifest's number, or the apply stops at a conflict, unless the tool ignores the field." + byTheGuide}},
 			"two of them": {fields(wrote("a", "Apply", "", count), wrote("b", "Apply", "", count)),
 				[]string{`"a" (Apply, its last change 2026-12-27 09:12 UTC) and "b" (Apply, its last change 2026-12-27 09:12 UTC) have it in a manifest.`}},
 			"a chart, or whoever else wrote it": {fields(wrote("helm", "Update", "", count)),
 				[]string{`"helm" (Update, its last change 2026-12-27 09:12 UTC) wrote it. If the chart or the manifest behind that has ` +
-					"`replicas`, its next run sets the count back to that number.\n", "If it has, take `replicas` out of it at a quiet hour: the run that does that sets the " +
-					"count to 1, once, and ends pods. Set the count again right after it. " + ignore, no + "filled in", no + "in this order"}},
-			"it may be the default": {func(s *checkShop) {
-				*s.web.Spec.Replicas = 1
-				fields(wrote("helm", "Update", "", count))(s)
-			}, []string{"If it has none, Kubernetes has filled in the 1, and nothing sets it back.\n"}},
+					"`replicas`, its next run sets the count back to that number." + byTheGuide}},
 			"a writer without a time": {fields(noTime), []string{`"terraform" (Update) wrote it.`}},
 			"a client-side apply with the count": {manifest(`{"replicas":3}`, wrote("kubectl-client-side-apply", "Update", "", kept)),
 				[]string{"the manifest of the last client-side apply has replicas: 3 (annotation last-applied-configuration). When it is applied again, " +
-					"the count goes back to 3, unless the tool ignores the field.\n", no + "wrote it", inOrder + "kubectl apply set-last-applied -f <the same file, only without it>, " +
-					"then kubectl apply -f <that file>. " + ignore}},
+					"the count goes back to 3, unless the tool ignores the field." + byTheGuide, no + "wrote it"}},
+			"... with the field and no number": {manifest(`{"replicas":null}`, wrote("kubectl-client-side-apply", "Update", "", kept)),
+				[]string{"the manifest of the last client-side apply has `replicas` without a number (annotation last-applied-configuration). Each time that it is applied, the count " +
+					"goes to 1, unless the tool ignores the field." + byTheGuide, no + "wrote it"}},
+			"... that Helm has taken over since": {manifest(`{"replicas":3}`, wrote("kubectl-client-side-apply", "Update", "", strings.Replace(kept, `"f:replicas":{},`, "", 1)),
+				wrote("helm", "Update", "", count)), []string{"has replicas: 3 (annotation last-applied-configuration). When it is applied again, the count goes back to 3, unless the " +
+				`tool ignores the field. "helm" (Update, its last change 2026-12-27 09:12 UTC) wrote it. If the chart`, byTheGuide}},
 			"... and kubectl applies it on the server's side now": {manifest(`{"replicas":3}`, wrote("kubectl", "Apply", "", count),
 				wrote("kubectl-last-applied", "Apply", "", strings.Replace(kept, `"f:replicas":{},`, "", 1))),
-				[]string{`"kubectl" (Apply, `, inOrder + "scale this Deployment up by one pod, ", no + "set-last-applied"}},
+				[]string{`"kubectl" (Apply, `, "unless the tool ignores the field. The manifest of the last client-side apply has replicas: 3 (", byTheGuide}},
 			"... and nobody has noted who": {manifest(`{"replicas":3}`), []string{"the manifest of the last client-side apply has replicas: 3 ("}},
 			"... and somebody scaled": {manifest(`{"replicas":3}`, wrote("kubectl", "Update", "scale", count),
 				wrote("kubectl-client-side-apply", "Update", "", strings.Replace(kept, `"f:replicas":{},`, "", 1))),
@@ -636,6 +639,13 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 				s.web.Status.ReadyReplicas = 3
 			}, []string{"4 pods are asked for now, and 3 are Ready. When the operator last looked, a pod that was asked for could not come (Unschedulable): " +
 				"pod web-1: 0/1 nodes are available: 1 Insufficient cpu. Container"}},
+			"a native sidecar without a probe": {sidecar(func(c *corev1.Container) { c.ReadinessProbe = nil }),
+				[]string{"container proxy has no readiness probe, so Kubernetes takes it for ready as soon as it runs.", "Container web has a readiness probe.\n"}},
+			"a release that does not get on": {func(s *checkShop) { // its new pod is not Ready, and the three that serve have the former template
+				*s.web.Spec.Replicas = 3
+				s.web.Status = appsv1.DeploymentStatus{Replicas: 4, UpdatedReplicas: 1, ReadyReplicas: 3, UnavailableReplicas: 1}
+			}, []string{"a release of this Deployment is not over: pods of another version run, too. What stands here about probes, pauses and requests is about the present pod " +
+				"template, and may not hold for them. Container web has a readiness probe.\nSee how the release goes, and run the check again after it: docs/user-guide.md, "}},
 			"none is Ready": {func(s *checkShop) { s.web.Status.ReadyReplicas = 0 }, []string{"4 pods are asked for now, and 0 are Ready. Container web has",
 				`If they are not just starting, look at them (kubectl describe): docs/user-guide.md, "Conditions and reasons"`}},
 		},
@@ -651,7 +661,7 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 				s.pod().Containers[0].Lifecycle = nil
 			}, []string{"container web has no pause before its end (lifecycle.preStop). If it", "Container log-shipper is told to wait 10 seconds"}},
 			"a pause that is too short to help": {container(func(c *corev1.Container) { c.Lifecycle.PreStop = hook("sleep", "1") }),
-				[]string{"container web is told to wait only 1 second before its end (lifecycle.preStop). What sends it requests can need longer to learn that this pod " +
+				[]string{"container web is told to wait only 1 second before its end (lifecycle.preStop, by the sleep of its image). What sends it requests can need longer to learn that this pod " +
 					"goes, so some can still reach a pod that is gone.\nLet the container wait some seconds longer: ", pods}},
 			"a hook only after the start": {container(func(c *corev1.Container) { c.Lifecycle = &corev1.Lifecycle{PostStart: hook("true")} }),
 				[]string{"container web has no pause before its end"}},
@@ -661,11 +671,13 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 					"That leaves it hardly any time to end in order after the stop signal.\n", "Make terminationGracePeriodSeconds longer", pods}},
 			"a pause that leaves two seconds": {container(func(c *corev1.Container) { c.Lifecycle = waiting(28) }),
 				[]string{"is told to wait 28 seconds before its end (lifecycle.preStop), and a pod has 30 for", "hardly any time to end in order"}},
-			"a command that waits longer": {container(func(c *corev1.Container) { c.Lifecycle.PreStop = hook("/bin/sh", "-c", "sleep 40 && nginx -s quit") }),
-				[]string{"is told to wait 40 seconds", "has 30 for"}},
+			"a command that waits longer": {container(func(c *corev1.Container) { c.Lifecycle.PreStop = hook("/bin/sh", "-c", "sleep 40") }),
+				[]string{"container web is told to wait 40 seconds before its end (lifecycle.preStop, by the sleep of its image), and a pod has 30 for"}},
 			"a shorter end": {func(s *checkShop) { s.pod().TerminationGracePeriodSeconds = ptrTo(int64(10)) }, []string{"is told to wait 10 seconds", "has 10 for"}},
 		},
 		"Requests": {
+			"a native sidecar that asks for nothing": {sidecar(func(c *corev1.Container) { c.Resources = corev1.ResourceRequirements{} }),
+				[]string{"container proxy asks for no CPU and no memory. Unless a LimitRange", no + "container web"}},
 			"no memory": {container(func(c *corev1.Container) { c.Resources = asking("1", "") }),
 				[]string{"container web asks for no memory. Unless a LimitRange", "resources.requests", no + "no CPU"}},
 			"no CPU": {container(func(c *corev1.Container) { c.Resources = asking("", "1Gi") }),
@@ -678,47 +690,70 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 		},
 		"Bounds": {
 			"a rate for more pods": {bound(2, 6, 0, "250"),
-				[]string{"is 250.0 requests per second. That needs 7 pods, and maxReplicas is 6. At such a time the application has too few pods.\nRaise maxReplicas", trouble}},
-			"a rate that leaves no headroom": {bound(2, 6, 10, "239.5"),
-				[]string{"That needs 7 pods with 10 % headroom, and maxReplicas is 6. At such a time less than 10 % is spare.\n"}},
+				[]string{"is 250.0 requests per second. That needs 7 pods, and maxReplicas is 6. At such a time the application has too few pods.\nLook first whether the query gives " +
+					"requests per second. If it does, raise maxReplicas", trouble}},
 			"nobody has asked for a whole week": {func(s *checkShop) {
 				bound(2, 6, 10, "0")(s)
 				s.rate = "0"
-			}, []string{"the autoscaler's query was 0 for the last 7 days, one look a minute. " +
-				"While that is so, the count goes down to minReplicas, 2, in mode Active.\n", "the query is wrong"}},
-			"three minutes of cron jobs in each hour": {hourly, []string{"the highest rate of the last 7 days, one look a minute, is 400.0 requests per second. That needs 12 pods",
+			}, []string{"the highest rate of the last 7 days, one look a minute, is 0. While it is 0, the count goes down to minReplicas, 2, in mode Active.\n", "the query is wrong"}},
+			"three minutes of cron jobs in each hour": {hourly, []string{"the highest rate of the last 7 days, one look a minute, is 400.0 requests per second. That needs 11 pods",
 				"maxReplicas is 5. At such a time the application has too few pods.\n"}},
 			"two and a half minutes of a sale, three days ago": {func(s *checkShop) {
 				sale := checkNow.AddDate(0, 0, -3).Truncate(5 * time.Minute).Add(15 * time.Second)
 				s.store = looksAt(s, func(at time.Time) float64 {
 					return map[bool]float64{true: 1200, false: 60}[!at.Before(sale) && at.Before(sale.Add(150*time.Second))]
 				})
-			}, []string{"is 1200.0 requests per second. That needs 34 pods with 10 % headroom, and maxReplicas is 12. At such"}},
+			}, []string{"is 1200.0 requests per second. That needs 30 pods, and maxReplicas is 12. At such"}},
 			"a decision that needed more pods": {func(s *checkShop) { // a forecast counts too, and a burst can be shorter than a look
 				s.condition("ScalingLimited", true, "TooManyReplicas", "the decision needs 13 replicas and maxReplicas is 12")
 			}, []string{"ScalingLimited was True when the operator last looked: the decision needs 13 replicas and maxReplicas is 12. The highest rate of the last 7 days",
-				"That needs 7 pods", "\nRaise maxReplicas"}},
+				"That needs 6 pods, and maxReplicas is 12.\nLook first whether the query gives requests per second."}},
 			"... and a store that is away since then": {func(s *checkShop) {
 				s.condition("ScalingLimited", true, "TooManyReplicas", "the decision needs 13 replicas and maxReplicas is 12")
 				s.store = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }
 			}, []string{"ScalingLimited was True when the operator last looked: the decision needs 13 replicas and maxReplicas is 12. The metrics store does not answer"}},
-			"too few pods in the few hours that are there": {func(s *checkShop) { s.steps, s.pa.Spec.MaxReplicas = "20", 6 },
-				[]string{"the highest rate of roughly 5 hours that the store has of the last 7 days, one look a minute, is 239.5 requests per second. That needs 7 pods",
-					"maxReplicas is 6."}},
+			"too few pods in the few hours that are there": {func(s *checkShop) { s.steps, s.pa.Spec.MaxReplicas = "20", 5 },
+				[]string{"the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 6 pods, and maxReplicas is 5. The query has an answer for roughly " +
+					"5 hours of them, so the usual peak can be missing. At such a time the application has too few pods."}},
 			"a query that finds nothing now": {func(s *checkShop) { s.rate = "" }, []string{"the autoscaler's query has no answer now. While that is so, the operator keeps the count, " +
 				"within minReplicas and maxReplicas. The highest rate of the last 7 days, one look a minute, is 239.5", "\nRun the query yourself, part by part: " + theQuery}},
 			"... nor in the last seven days": {func(s *checkShop) { s.rate, s.peak, s.steps = "", "", "" },
 				[]string{"the autoscaler's query has no answer now. ", "The store has nothing for it in the last 7 days either.\n", "Run the query yourself, part by part: " + theQuery}},
-			"more requests now than at any look of the week": {func(s *checkShop) { s.rate = "600" }, []string{"the highest rate of the last 7 days, one look a minute, is 239.5 requests " +
-				"per second, and now it is 600.0. That needs 17 pods with 10 % headroom, and maxReplicas is 12. At such a time the application has too few pods.\nRaise"}},
+			"more requests now than at any look of the week": {func(s *checkShop) { s.rate = "600" }, []string{"the highest rate of the last 7 days, one look a minute, is 600.0 requests " +
+				"per second. That needs 15 pods, and maxReplicas is 12. At such a time the application has too few pods.\nLook first", no + "now there are"}},
+			"... and a query that cannot be asked about the past": {func(s *checkShop) {
+				s.rate, s.pa.Spec.Metrics.Requests.Source.Query = "600", "sum(rate(requests_total[2m] @ end()))"
+			}, []string{"now there are 600.0 requests per second. That needs 15 pods, and maxReplicas is 12: the application has too few pods. The autoscaler's query uses"}},
+			"... and a store that has no answer for so much": {func(s *checkShop) {
+				s.rate = "600"
+				all := s.store
+				s.store = func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasPrefix(r.URL.Query().Get("query"), "max_over_time(") {
+						w.WriteHeader(http.StatusUnprocessableEntity)
+						return
+					}
+					all(w, r)
+				}
+			}, []string{"now there are 600.0 requests per second. That needs 15 pods, and maxReplicas is 12: the application has too few pods. The store gave no number for the last 7 days"}},
+			"... and nothing for the week": {func(s *checkShop) { s.rate, s.peak, s.steps = "600", "", "" }, []string{"now there are 600.0 requests per second. That needs 15 pods, and " +
+				"maxReplicas is 12: the application has too few pods. The autoscaler's query has an answer now, but it had none at any full minute of the last 7 days. Either its counter " +
+				"is new, or a time in the query is too short for the scrape interval, and then the operator often finds no rate.\nLook first whether", theQuery}},
 			"a query without sum(), with one pod": {perPod(`{"instance":"10.244.0.73:8080","pod":"web-5d7-x2x","service":"web"}`),
 				[]string{"the answer to the autoscaler's query has a label like pod or instance, which can be another one for each pod or scrape target. While there are two " +
-					"series, the operator knows no rate, and keeps the count, within minReplicas and maxReplicas.\nLook whether the query adds up all pods, as sum(...) does: " + theQuery,
+					"series, the operator knows no rate, and keeps the count, within minReplicas and maxReplicas. The highest rate of", "maxReplicas is 12.\nLook whether the query " +
+					"adds up all pods, as sum(...) does: " + theQuery,
 					no + "x2x", no + "10.244"}},
-			"... whose name the query has in another place": {perPod(`{"instance":"web"}`), []string{"has a label like pod or instance"}},
-			"... and that takes any instance of a kind": {func(s *checkShop) {
-				s.labels, s.pa.Spec.Metrics.Requests.Source.Query = `{"instance":"gate:9090"}`, `rate(requests_total{instance=~"gate:9090|"}[2m])`
-			}, []string{"has a label like pod or instance"}},
+			"... that the query names": {func(s *checkShop) { // for the reader to judge: a gateway counts for all pods, a pod for itself
+				s.labels, s.pa.Spec.Metrics.Requests.Source.Query = `{"instance":"gate:9090"}`, `rate(requests_total{instance="gate:9090"}[2m])`
+			}, []string{"has a label like pod or instance, ", "within minReplicas and maxReplicas. The highest rate of the last 7 days, one look a minute, is 239.5", "maxReplicas is 12.\nLook whether"}},
+			"... in a query that answers when the store has nothing, too": {func(s *checkShop) {
+				perPod(`{"pod":"web-5d7-x2x"}`)(s)
+				s.before = "0"
+			}, []string{"the answer to the autoscaler's query has a label like pod or instance, ", "The autoscaler's query answers when the store has nothing, too"}},
+			"... and that has no answer now": {func(s *checkShop) {
+				perPod(`{"pod":"web-5d7-x2x"}`)(s)
+				s.rate = ""
+			}, []string{"the autoscaler's query has no answer now. ", "The answer to the autoscaler's query has a label like pod or instance, ", no + "x2x"}},
 			"a query without sum(), with two pods": {func(s *checkShop) {
 				s.store = func(w http.ResponseWriter, _ *http.Request) {
 					fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"a":"1"},"value":[1,"1"]},{"metric":{"a":"2"},"value":[1,"2"]}]}}`)
@@ -737,13 +772,13 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 				"While there are more, " + without, no + "Run the check again"}},
 			"a query that answers 0 when the store has nothing": {func(s *checkShop) { s.before = "0" },
 				[]string{"the autoscaler's query answers when the store has nothing, too: of the year 2000 it says 0. So a failure of the monitoring looks like that " +
-					"rate, and in mode Active only the pods for it stay. The highest rate of what the store has of the last 7 days, one look a minute, is 239.5", "maxReplicas is 12.",
+					"rate, and in mode Active only the pods for it stay. The highest rate of the last 7 days, one look a minute, is 239.5", "maxReplicas is 12.",
 					"\n" + `Take "or vector(0)", or what else answers there, out of the query: ` + theQuery, no + "Run the check again"}},
 		},
 		"Permission": {
 			"no permission": {may("", "no role"),
 				[]string{"in mode Active nothing could be written: the operator's service account may not get and update deployments/scale of shop/web. no role.\n",
-					"Set operator.rbac.scaleWrite: true, add web to operator.rbac.scaleTargets and shop to operator.watchNamespaces if these name any",
+					"Set operator.rbac.scaleWrite: true, add web to operator.rbac.scaleTargets if that names any, and upgrade the release: ", no + "watchNamespaces",
 					`docs/helm.md, "Limiting the replica write to named Deployments"`, no + "argoRollouts"}},
 			"it may only read the count":                           {may("get", ""), []string{"may not update deployments/scale of shop/web.\n"}},
 			"it may not read the count, which a write begins with": {may("update", ""), []string{"nothing could be written", "may not get deployments/scale of shop/web.\n", no + "may not update"}},
@@ -846,6 +881,9 @@ func TestTheCheckFindsNothingWrong(t *testing.T) {
 				"container web is told to wait 45 seconds before its end (lifecycle.preStop), of the 90"},
 		},
 		"Requests": {
+			"an init container that ends before the others begin": {func(s *checkShop) {
+				s.pod().InitContainers = []corev1.Container{{Name: "migrate", Image: "web"}}
+			}, "container web asks for CPU and memory."},
 			"a limit in place of a request": {pod(func(p *corev1.PodSpec) {
 				p.Containers[0].Resources.Limits, p.Containers[0].Resources.Requests = p.Containers[0].Resources.Requests, nil
 			}), "container web asks for CPU and memory."},
@@ -857,21 +895,18 @@ func TestTheCheckFindsNothingWrong(t *testing.T) {
 			}), "CPU and memory are asked for, by the pod as a whole or by its containers."},
 		},
 		"Bounds": {
-			"more requests now, and pods enough for them": {func(s *checkShop) { s.rate = "300" }, "is 239.5 requests per second, and now it is 300.0. That needs 9 pods with 10 % headroom"},
-			"exactly maxReplicas":                         {func(s *checkShop) { s.pa.Spec.MaxReplicas = 7 }, "That needs 7 pods with 10 % headroom, and maxReplicas is 7."},
-			"a store of two days":                         {steps("192"), "the highest rate of roughly 2 days that the store has of the last 7 days, one look a minute, is 239.5"},
-			"a store of 47 hours":                         {steps("188"), "the highest rate of roughly 47 hours that the store has of the last 7 days, "},
-			"a store of one day":                          {steps("96"), "the highest rate of roughly 24 hours that the store has of the last 7 days, "},
-			"a store that was away for a day":             {steps("576"), "the highest rate of roughly 6 days that the store has of the last 7 days, "},
-			"a store that was away for some hours":        {steps("660"), "the highest rate of roughly 6.8 days that the store has of the last 7 days, "},
+			"more requests now, and pods enough for them": {func(s *checkShop) { s.rate = "300" }, "is 300.0 requests per second. That needs 8 pods, and"},
+			"exactly maxReplicas":                         {func(s *checkShop) { s.pa.Spec.MaxReplicas = 6 }, "That needs 6 pods, and maxReplicas is 6."}, // the headroom adds no pod
+			"a store of two days":                         {steps("192"), "is 239.5 requests per second. That needs 6 pods, and maxReplicas is 12. The query has an answer for roughly 2 days of them."},
+			"a store of 47 hours":                         {steps("188"), "The query has an answer for roughly 47 hours of them."},
+			"a store of one day":                          {steps("96"), "The query has an answer for roughly 24 hours of them."},
+			"a store that was away for a day":             {steps("576"), "The query has an answer for roughly 6 days of them."},
+			"a store that was away for some hours":        {steps("660"), "The query has an answer for roughly 6.8 days of them."},
 			"vector() where it answers nothing by itself": {func(s *checkShop) {
 				s.pa.Spec.Metrics.Requests.Source.Query += " + vector(0)"
 			}, "the highest rate of the last 7 days, "},
 			"a recording rule, with its labels": {func(s *checkShop) {
 				s.labels, s.pa.Spec.Metrics.Requests.Source.Query = `{"service":"web","job":"rules"}`, `service:requests:rate2m{service="web"}`
-			}, "is 239.5"},
-			"one instance that the query names itself": {func(s *checkShop) {
-				s.labels, s.pa.Spec.Metrics.Requests.Source.Query = `{"instance":"gate:9090"}`, `rate(requests_total{instance="gate:9090"}[2m])`
 			}, "is 239.5"},
 			"a label of the whole application that is called instance, too": {func(s *checkShop) {
 				s.labels = `{"app_kubernetes_io_instance":"shop-web"}`
@@ -886,7 +921,7 @@ func TestTheCheckFindsNothingWrong(t *testing.T) {
 					}
 					all(w, r)
 				}
-			}, "is 40.0 requests per second. That needs 2 pods"},
+			}, "is 40.0 requests per second. That needs 1 pod, and"},
 			"a store that refuses to look back to the year 2000": {func(s *checkShop) {
 				all := s.store
 				s.store = func(w http.ResponseWriter, r *http.Request) {
@@ -897,7 +932,7 @@ func TestTheCheckFindsNothingWrong(t *testing.T) {
 					all(w, r)
 				}
 			}, "the highest rate of the last 7 days, one look a minute, is 239.5"},
-			"a small rate": {func(s *checkShop) { s.peak, s.rate = "0.0213", "0" }, "is 0.021 requests per second. That needs 1 pod with 10 % headroom"},
+			"a small rate": {func(s *checkShop) { s.peak, s.rate = "0.0213", "0" }, "is 0.021 requests per second. That needs 1 pod, and"},
 		},
 		"Permission": {
 			"a target on the allowlist": {func(s *checkShop) { s.env[WriteAllowlistEnv] = "shop/web=uid-web" },
@@ -986,7 +1021,7 @@ func TestWhatTheCheckCannotRead(t *testing.T) {
 		"Decisions": {
 			"when the last one was": {func(s *checkShop) { s.pa.Status.CentralForecast = nil },
 				[]string{"but nothing shows when that was: the status has the time only with behavior.centralForecast, and the operator's metrics in this pod " +
-					"could not be read (HTTP 404).\n", "Run the check in the one that leads"}, false},
+					"could not be read.\n", "Run the check in the one that leads"}, false},
 			"when the last one was, of an operator that has made none": {func(s *checkShop) {
 				s.pa.Status.CentralForecast = nil
 				s.metrics = func(w http.ResponseWriter, _ *http.Request) { _, _ = io.WriteString(w, "# HELP x\nx 1\n") }
@@ -1038,35 +1073,37 @@ func TestWhatTheCheckCannotRead(t *testing.T) {
 		"Pods that go": {
 			"whether a hook waits": {func(s *checkShop) { // this one ends the server at once
 				s.pod().Containers[0].Lifecycle.PreStop = &corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: []string{"/usr/sbin/nginx", "-s", "quit"}}}
-			}, []string{"container web has a lifecycle.preStop, but whether it waits is not known here.\nLook yourself: it has to wait some seconds before the application " +
+			}, []string{"container web has a lifecycle.preStop, but whether it waits is not known here: only a plain sleep is understood.\nLook yourself: it has to wait some seconds before the application " +
 				"is told to end: ", `docs/user-guide.md, "Pods that come and go"`}, false},
 			"whether a request waits": {func(s *checkShop) {
 				s.another("proxy")
 				s.pod().Containers[0].Lifecycle.PreStop = &corev1.LifecycleHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/shutdown"}}
-			}, []string{"container web has a lifecycle.preStop, but whether it waits is not known here. Container proxy is told to wait 10 seconds"}, false},
+			}, []string{"container web has a lifecycle.preStop, but whether it waits is not known here: only a plain sleep is understood. Container proxy is told to wait 10 seconds"}, false},
 		},
 		"Bounds": {
 			"a store that refuses so much": {onlyTheWeek(answers(422, `{"status":"error","error":"query processing would load too many samples"}`)),
-				[]string{`the store gave no number for the last 7 days: VM returned status 422: {"status":"error","error":"query processing would load too many samples"}.`,
+				[]string{`the store gave no number for the last 7 days: HTTP 422 (its text is not shown here).`,
 					"\nRun the check again. If it says the same then: look up your highest rate yourself"}, false},
 			"a page in place of an answer": {answers(200, "<html>\n<body>\x1b[2J sign in"),
 				[]string{away + "failed to decode VM response: it was cut off or is not the JSON of a query answer (check prometheus.url). While", lookThere}, false},
 			"a page with an error": {answers(502, "<html>\n<body>\x1b[2J bad gateway"),
-				[]string{away + "VM returned status 502: <html> <body> [2J bad gateway. While"}, false},
+				[]string{away + "HTTP 502 (its text is not shown here). While"}, false},
 			"an answer without an end": {answers(200, `{"status":"`+strings.Repeat("x", checkAnswerBytes+1)+`"}`), []string{"it was cut off"}, false},
 			"a partial answer": {answers(200, `{"status":"success","isPartial":true,"data":{"resultType":"vector","result":[{"value":[1,"1"]}]}}`),
 				[]string{away + "partial response. While"}, false},
 			"a store that is away": {func(s *checkShop) { s.store = func(http.ResponseWriter, *http.Request) { panic(http.ErrAbortHandler) } },
-				[]string{away + "EOF. While that is so, the operator keeps the count, within minReplicas and maxReplicas.\n", lookThere}, false},
+				[]string{away + "the connection was cut or refused by a proxy, or the answer is not valid HTTP (check http or https, and the port, in prometheus.url). While that is so, " +
+					"the operator keeps the count, within minReplicas and maxReplicas.\n", lookThere}, false},
 			"a counter from a moment ago": {func(s *checkShop) { s.peak, s.steps = "", "" },
-				[]string{"the autoscaler's query has an answer now, but it had none at any full minute of the last 7 days. So the counter is new, and its highest rate is " +
-					"not known yet.\n", afterADay}, false},
+				[]string{"the autoscaler's query has an answer now, but it had none at any full minute of the last 7 days. Either its counter is new, or a time in the query is too short " +
+					"for the scrape interval, and then the operator often finds no rate.\nIf the counter is new, run the check again after a whole day with its peak. If it is not, compare the " +
+					"times in the query with the scrape interval: " + `docs/predictive-scaling.md, "The query"`}, false},
 			"a counter from some minutes ago": {func(s *checkShop) { s.steps = "" },
-				[]string{"the highest rate of the few minutes that the store has of the last 7 days, one look a minute, is 239.5 requests per second. That needs 7 pods with " +
-					"10 % headroom, and maxReplicas is 12. That is less than a day, so the usual peak can be missing.\n", afterADay}, false},
+				[]string{"the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 6 pods, and maxReplicas is 12. The query has an answer for only " +
+					"a few minutes of them, so the usual peak can be missing.\n", afterADay}, false},
 			"a store of five hours": {func(s *checkShop) { s.steps = "20" },
-				[]string{"the highest rate of roughly 5 hours that the store has of the last 7 days, ", "less than a day", afterADay}, false},
-			"a store of less than a day": {func(s *checkShop) { s.steps = "95" }, []string{"of roughly 23 hours that the store has of the last 7 days, ", "less than a day"}, false},
+				[]string{"The query has an answer for roughly 5 hours of them, so the usual peak can be missing.\n", afterADay}, false},
+			"a store of less than a day": {func(s *checkShop) { s.steps = "95" }, []string{"The query has an answer for roughly 23 hours of them, so the usual peak can be missing.\n"}, false},
 			"how much of the week the store has, with an answer for each look": {func(s *checkShop) { // and a store that refuses to look back to the year 2000
 				s.pa.Spec.Metrics.Requests.Source.Query += " or Vector (0)"
 				all := s.store
@@ -1077,8 +1114,7 @@ func TestWhatTheCheckCannotRead(t *testing.T) {
 					}
 					all(w, r)
 				}
-			}, []string{"the highest rate of what the store has of the last 7 days, ", "With vector() in the query nobody can see how much that is, so the usual peak can be " +
-				"missing.\n", afterADay}, false},
+			}, []string{"With vector() in the query nobody can see for how much of them the store has anything, so the usual peak can be missing.\n", afterADay}, false},
 			"how much of the week the store has": {func(s *checkShop) {
 				all := s.store
 				s.store = func(w http.ResponseWriter, r *http.Request) {
@@ -1088,8 +1124,7 @@ func TestWhatTheCheckCannotRead(t *testing.T) {
 					}
 					all(w, r)
 				}
-			}, []string{"the highest rate of what the store has of the last 7 days, one look", "It did not say how much that is, so the usual peak can be missing.\n" +
-				"Run the check again."}, false},
+			}, []string{"The store did not say for how much of them the query has an answer, so the usual peak can be missing.\nRun the check again."}, false},
 			"a query that says nothing about the past": {query("sum(rate(requests_total[2m] @ end()))"),
 				[]string{`the autoscaler's query uses "@", which is not known to give for a past time what it gave then`, "Evidence from the recorded demand"}, false},
 			"a query that is invalid": {query(`sum({{ .Secret }})`), []string{"the store cannot be asked: invalid metric query: "}, false},
@@ -1261,7 +1296,7 @@ func TestTheCheckEndsWhateverHangs(t *testing.T) {
 		out, code := s.run(t)
 		inTime(name, begun)
 		words, texts := itemsOf(t, out, code)
-		for title, says := range map[string]string{"Decisions": "could not be read (no answer in time)", "Other scalers": "the API server did not answer (timeout).\n",
+		for title, says := range map[string]string{"Decisions": "the operator's metrics in this pod could not be read", "Other scalers": "the API server did not answer (timeout).\n",
 			"Bounds":     "the metrics store does not answer the autoscaler's query: no answer in time. While that is so",
 			"Permission": "the API server did not answer (timeout).\nRun the check again."} {
 			if words[title] != checkUnknown || !strings.Contains(texts[title], says) {
@@ -1293,7 +1328,8 @@ func TestTheCheckEndsWhateverHangs(t *testing.T) {
 
 // The check that cannot be made: exit code 2, one line that says why and what to type, and no list.
 func TestTheCheckThatCannotBeMade(t *testing.T) {
-	defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1)) // Check sets one for its process, which here is that of all tests
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1)) // Check sets these for its process, which here is that of all tests
+	defer log.SetOutput(log.Writer())
 	t.Setenv("KUBECONFIG", "/dev/null")
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
@@ -1333,10 +1369,18 @@ func TestTheCheckThatCannotBeMade(t *testing.T) {
 	}
 	var out strings.Builder
 	if code, err := c.run(context.Background(), key, &out); code != 2 || out.Len() != 0 || err == nil || !strings.Contains(err.Error(), ". Type the command again") ||
-		!strings.HasPrefix(err.Error(), "the autoscaler shop/web could not be read: the API server cannot be reached: dial tcp ") {
+		!strings.HasPrefix(err.Error(), "the autoscaler shop/web could not be read: the API server cannot be reached: connection refused. ") {
 		t.Errorf("%d, %q, %v", code, out.String(), err)
 	}
 	s := newCheckShop(t)
+	// Another release may decide for it: this pod knows neither what that one does nor what it may do.
+	t.Setenv("WATCH_NAMESPACES", "kitchen, office")
+	if code, err := s.checker(t).run(context.Background(), types.NamespacedName{Namespace: "shop", Name: "web-pa"}, &out); code != 2 || out.Len() != 0 || err == nil || err.Error() != "the "+
+		"operator in this pod does not look at the namespace shop, only at kitchen and office. If another release of the operator does, type the command in a pod of that one. Only if "+
+		"none does, add the namespace to operator.watchNamespaces: two that look at one namespace would both scale its workloads: "+`docs/helm.md, "How many autoscalers"` {
+		t.Errorf("%d, %q, %v", code, out.String(), err)
+	}
+	t.Setenv("WATCH_NAMESPACES", "kitchen, shop")
 	if code, err := s.checker(t).run(context.Background(), key, &out); code != 2 || out.Len() != 0 || err == nil || err.Error() != "there is no autoscaler shop/web. "+
 		"Type the name of an autoscaler, not of a Deployment. This shows those of the cluster: kubectl --kubeconfig <file> --context <context> get pa -A" {
 		t.Errorf("%d, %q, %v", code, out.String(), err)
@@ -1345,7 +1389,8 @@ func TestTheCheckThatCannotBeMade(t *testing.T) {
 
 // Checks share the memory of the operator's container, and thirty at a time ended it: there is one at a time, and the others end at once.
 func TestOneCheckAtATime(t *testing.T) {
-	defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1)) // Check sets one for its process
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1)) // Check sets these for its process
+	defer log.SetOutput(log.Writer())
 	t.Setenv("KUBECONFIG", "/dev/null")
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("KUBERNETES_SERVICE_HOST", "")
@@ -1404,10 +1449,10 @@ func TestTheCheckReadsNoEndlessList(t *testing.T) {
 	}
 	s := newCheckShop(t)
 	got := c.otherScalers(context.Background(), s.pa, &workload{Kind: "Deployment", Group: "apps", Name: "web", Namespace: "shop"})
-	if got.word != checkUnknown || got.says != "list HorizontalPodAutoscalers: the API server's answer is larger than what this command reads of one (8 MiB)." {
+	if got.word != checkUnknown || got.says != "list HorizontalPodAutoscalers: the API server's answer is larger than what this command reads of one (2 MiB)." {
 		t.Errorf("%s %s", got.word, got.says)
 	}
-	if n := sent.Load(); n > 32<<20 {
+	if n := sent.Load(); n > 16<<20 {
 		t.Errorf("%d bytes were taken", n)
 	}
 }
@@ -1437,6 +1482,10 @@ func TestTheCheckShowsNoCredentials(t *testing.T) {
 			fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"instance":%q,"%s_pod":"x"},"value":[1,"1"]}]}}`,
 				r.Header.Get("Authorization"), r.Header.Get("X-Scope-OrgID"))
 		},
+		"in a label of a good answer that is no expression": func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"%s(_pod":"x","[%s_pod":"y"},"value":[1,"1"]}]}}`,
+				r.Header.Get("X-Scope-OrgID"), r.Header.Get("Authorization"))
+		},
 		"in the status line": func(w http.ResponseWriter, r *http.Request) {
 			c, _, err := w.(http.Hijacker).Hijack()
 			if err != nil {
@@ -1464,56 +1513,168 @@ func TestTheCheckShowsNoCredentials(t *testing.T) {
 			t.Errorf("%s:\n%s", name, out)
 		}
 	}
-	// No address is shown either, but for its host: the store's has the whole query in it, and with some stores a key, and one that a login page redirects to has the
-	// state of a login. The operator's message, which the item Decisions repeats, has the whole address.
-	const key, state = "key-51c0", "st-7f3a91c2"
-	quoting := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusBadRequest)
-		fmt.Fprintf(w, "unsupported path requested: %q; no tenant %s\n", r.URL.Path, key)
-	}))
-	defer quoting.Close()
-	login := httptest.NewServer(http.RedirectHandler("http://user:pw-9@127.0.0.1:1/authorize?client_id=prometheus&state="+state, http.StatusFound))
-	defer login.Close()
-	for at, want := range map[string]string{
-		"http://127.0.0.1:1/" + key + "/prometheus": "dial tcp 127.0.0.1:1: connect: connection refused",
-		quoting.URL + "/" + key + "/prometheus":     `VM returned status 400: unsupported path requested: "/api/v1/query"; no tenant (not shown). `,
-		login.URL:                                   "dial tcp 127.0.0.1:1: connect: connection refused",
+	// An expression made of what a store sends can be no expression, and then the process ends with that text on the screen: all of them are written down here.
+	if raw, err := os.ReadFile("check.go"); err != nil || regexp.MustCompile("regexp\\.[A-Za-z]+\\((?:[^`]|`[^`]*`[^)])").Match(raw) {
+		t.Errorf("an expression in check.go is put together while it runs (%v)", err)
+	}
+	// Without credentials for the store there are still secrets: a key in its path, the state of a login, the login of a proxy. Whoever answers can write them in many ways, so
+	// nothing of the answer is shown.
+	const key, state, login = "key-51c0", "st-7f3a91c2", "c2hvcDpwdy05"
+	for name, c := range map[string]struct {
+		answer http.HandlerFunc
+		want   string
+	}{
+		"a path in a refusal": {func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprintf(w, "unsupported path requested: %q; no tenant %s\n", r.URL.Path, key)
+		}, "HTTP 400 (its text is not shown here)"},
+		"the form of a login": {func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprintf(w, `<input type="hidden" name="state" value=%q> {"login":"https:\/\/shop:pw-9@login.example\/authorize?state=%s"}`, state, state)
+		}, "the metrics store refused access (HTTP 403 Forbidden)"},
+		"the request, given back by a proxy": {func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusProxyAuthRequired)
+			fmt.Fprintf(w, "refused; request headers: map[Proxy-Authorization:[Basic %s]]", login)
+		}, "HTTP 407 (its text is not shown here)"},
+		"an address to go to": {func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Location", "http://user:pw-9@127.0.0.1:1/authorize?client_id=prometheus&state="+state)
+			w.WriteHeader(http.StatusFound)
+		}, "connection refused"},
+		"a header that is none": {func(w http.ResponseWriter, _ *http.Request) {
+			c, _, err := w.(http.Hijacker).Hijack()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			fmt.Fprintf(c, "HTTP/1.1 200 OK\r\nSet-Cookie session=%s\r\n\r\n", state)
+			_ = c.Close()
+		}, "the connection was cut or refused by a proxy, or the answer is not valid HTTP"},
 	} {
+		store := httptest.NewServer(c.answer)
+		defer store.Close()
+		at := store.URL + "/" + key + "/prometheus"
 		s := newCheckShop(t)
-		c := s.checker(t)
+		check := s.checker(t)
 		t.Setenv("PROMETHEUS_URL", at)
 		_, err := (&PredictiveAutoscalerReconciler{}).queryCurrentRPM(context.Background(), "sum(requests_total)") // what the operator writes into the status
-		if err == nil || !strings.Contains(err.Error(), key) && !strings.Contains(err.Error(), state) {
-			t.Fatalf("%s: %v", at, err)
+		if err == nil {
+			t.Fatal(name)
 		}
 		s.condition("TelemetryAvailable", false, "MetricsUnavailable", conditionMessage(err.Error()))
-		c = s.checker(t)
+		check = s.checker(t)
 		t.Setenv("PROMETHEUS_URL", at)
 		var b strings.Builder
-		code, err := c.run(context.Background(), types.NamespacedName{Namespace: "shop", Name: "web-pa"}, &b)
+		code, err := check.run(context.Background(), types.NamespacedName{Namespace: "shop", Name: "web-pa"}, &b)
 		_, texts := itemsOf(t, b.String(), code)
-		for _, secret := range []string{key, state, "query=", "authorize", "pw-9"} {
+		for _, secret := range []string{key, state, login, "query=", "authorize", "pw-9"} {
 			if strings.Contains(b.String(), secret) {
-				t.Errorf("%s: %q in\n%s", at, secret, b.String())
+				t.Errorf("%s: %q in\n%s", name, secret, b.String())
 			}
 		}
-		if err != nil || !strings.Contains(texts["Bounds"], want) || !strings.Contains(texts["Decisions"], want) {
-			t.Errorf("%s: %v\n%s\nwithout %q", at, err, b.String(), want)
+		if err != nil || !strings.Contains(texts["Bounds"], "does not answer the autoscaler's query: "+c.want) || !strings.Contains(texts["Decisions"], "TelemetryAvailable is False (MetricsUnavailable). ") {
+			t.Errorf("%s: %v\n%s\nwithout %q", name, err, b.String(), c.want)
 		}
 	}
 }
 
+// What answers in the place of the API server can give the request back, with the token of the operator's service account.
+func TestNothingOfAnotherAnswerThanTheAPIServersIsShown(t *testing.T) {
+	const token = "sa-token-3f9a"
+	status, itsOwn := http.StatusBadGateway, "" // itsOwn: an answer of the API server itself
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if itsOwn != "" {
+			const group = `"name":"autoscaling.devkuban.com","versions":[{"groupVersion":"autoscaling.devkuban.com/v1alpha1","version":"v1alpha1"}]`
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api":
+				fmt.Fprint(w, `{"kind":"APIVersions","versions":["v1"]}`)
+			case "/apis":
+				fmt.Fprint(w, `{"kind":"APIGroupList","apiVersion":"v1","groups":[{`+group+`}]}`)
+			case "/apis/autoscaling.devkuban.com":
+				fmt.Fprint(w, `{"kind":"APIGroup","apiVersion":"v1",`+group+`}`)
+			case "/apis/autoscaling.devkuban.com/v1alpha1":
+				fmt.Fprint(w, `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"autoscaling.devkuban.com/v1alpha1","resources":[{"name":"predictiveautoscalers",
+					"namespaced":true,"kind":"PredictiveAutoscaler","verbs":["get"]}]}`)
+			default:
+				w.WriteHeader(http.StatusInternalServerError)
+				fmt.Fprint(w, itsOwn)
+			}
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		w.WriteHeader(status)
+		fmt.Fprintf(w, "GET %s: no upstream for map[Authorization:[Bearer %s]]", r.URL.Path, token)
+	}))
+	defer api.Close()
+	const none = "HTTP 502 from the API server or from something in front of it (its text is not shown here)"
+	c, err := newChecker(&rest.Config{Host: api.URL}, envScheme(), "a-lease")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, unread := c.target(context.Background(), newCheckShop(t).pa)
+	others := c.otherScalers(context.Background(), newCheckShop(t).pa, &workload{Kind: "Deployment", Group: "apps", Name: "web", Namespace: "shop"})
+	for title, f := range map[string]finding{"the target": unread, "other scalers": others} {
+		if f.word != checkUnknown || !strings.Contains(f.says, none) || strings.Contains(f.says+f.do, token) {
+			t.Errorf("%s: %+v", title, f)
+		}
+	}
+	status = http.StatusNotFound // which the operator takes for a target that is not there
+	if _, f := c.target(context.Background(), newCheckShop(t).pa); f.word != checkUnknown || strings.Contains(f.says+f.do, token) || !strings.Contains(f.says, "HTTP 404 from the API server or from something in front of it") {
+		t.Errorf("%+v", f)
+	}
+	status = http.StatusBadGateway
+	// The whole command: nothing on the standard error but its one line, and in that no address.
+	defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1)) // Check sets these for its process, which here is that of all tests
+	defer log.SetOutput(log.Writer())
+	config := filepath.Join(t.TempDir(), "config")
+	if err := os.WriteFile(config, []byte(`{"apiVersion":"v1","kind":"Config","current-context":"a","contexts":[{"name":"a","context":{"cluster":"a","user":"a"}}],"users":[{"name":"a"}],
+		"clusters":[{"name":"a","cluster":{"server":"`+api.URL+`"}}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("KUBECONFIG", config)
+	var out, problems strings.Builder
+	if code := Check([]string{"shop/web-pa"}, envScheme(), "a-lease", &out, &problems); code != 2 || out.Len() != 0 || log.Writer() != io.Discard ||
+		!strings.HasPrefix(problems.String(), "check: the autoscaler shop/web-pa could not be read: "+none+". Type the command again") || strings.Contains(problems.String(), token) {
+		t.Errorf("%d, %q, %q", code, out.String(), problems.String())
+	}
+	itsOwn = `{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"InternalError","code":500,"message":"conversion webhook failed: Post \"https://hook.shop.svc:443/convert?key=k-51c0\": EOF"}`
+	problems.Reset()
+	if code := Check([]string{"shop/web-pa"}, envScheme(), "a-lease", &out, &problems); code != 2 ||
+		!strings.HasPrefix(problems.String(), `check: the autoscaler shop/web-pa could not be read: conversion webhook failed: Post "https://hook.shop.svc:443": EOF. Type the command again`) {
+		t.Errorf("%d, %q", code, problems.String())
+	}
+}
+
+// Any text can stand in a spec for the name of a target. It makes no other list than there is, and does nothing to a terminal.
+func TestTheNameOfATargetIsOneLine(t *testing.T) {
+	s := newCheckShop(t)
+	s.pa.Spec.TargetDeployment.Name = "web, mode Active\n\nok    Decisions: all is well.\n\x1b[8m\u202e\a" + strings.Repeat("x", 1<<20)
+	out, code := s.run(t)
+	itemsOf(t, out, code)
+	if first, _, _ := strings.Cut(out, "\n"); len(first) > 2000 || !strings.HasPrefix(first, "shop/web-pa scales Deployment shop/web, mode Active ok Decisions: all is well. [8m") ||
+		strings.ContainsAny(out, "\x1b\u202e\a") {
+		t.Errorf("%q", out[:min(len(out), 3000)])
+	}
+}
+
+// The path of prometheus.url often has the name of a team. The list shows the names of its containers all the same.
+func TestTheCheckHidesNoNames(t *testing.T) {
+	s := newCheckShop(t)
+	s.pod().Containers[0].Name, s.pod().Containers[0].ReadinessProbe = "team-a1", nil
+	c := s.checker(t)
+	t.Setenv("PROMETHEUS_URL", prometheusURL()+"/api/metrics/v1/team-a1")
+	var out strings.Builder
+	if _, err := c.run(context.Background(), types.NamespacedName{Namespace: "shop", Name: "web-pa"}, &out); err != nil || !strings.Contains(out.String(), "container team-a1 has no readiness probe") {
+		t.Errorf("%v\n%s", err, out.String())
+	}
+}
+
 func TestWhatIsLeftOfAnAddress(t *testing.T) {
-	t.Setenv("PROMETHEUS_URL", "https://metrics.example/select/104000/glc%5E9f2/prometheus/")
 	for text, want := range map[string]string{
-		`Get "https://metrics.example:8443/a/b?query=sum%28x%29": EOF`: `Get "https://metrics.example:8443": EOF`,
-		"see HTTPS://user:pw@host.example/x/y, or ftp://h":             "see HTTPS://host.example or ftp://h",
-		`Cannot GET /select/104000/glc^9f2/prometheus/api/v1/query`:    "Cannot GET /api/v1/query",
-		`Cannot GET /select/104000/glc%5E9f2/prometheus/api/v1/query`:  "Cannot GET /api/v1/query",
-		`Get "http://login.example/a?scope=x,y&state=st-7": EOF`:       `Get "http://login.example": EOF`,
-		`no tenant "glc^9f2"`: `no tenant "(not shown)"`,
-		"it is 104000.0 requests per second (prometheus.url)": "it is 104000.0 requests per second (prometheus.url)", // the number of a tenant is no key
-		"docs/helm.md, web/api, 5/6":                          "docs/helm.md, web/api, 5/6",
+		`Post "https://hook.shop.svc:443/convert?key=k-51c0&timeout=30s": EOF`: `Post "https://hook.shop.svc:443": EOF`,
+		"see HTTPS://user:pw@host.example/x/y, or ftp://h":                     "see HTTPS://host.example or ftp://h",
+		`Get "http://login.example/a?scope=x,y&state=st-7": EOF`:               `Get "http://login.example": EOF`,
+		"docs/helm.md, web/api, 5/6":                                           "docs/helm.md, web/api, 5/6",
 	} {
 		if got := withoutAddresses(text); got != want {
 			t.Errorf("%s: %s, want %s", text, got, want)
@@ -1524,30 +1685,45 @@ func TestWhatIsLeftOfAnAddress(t *testing.T) {
 // How long a hook waits is said only where it is written.
 func TestAPauseBeforeTheEnd(t *testing.T) {
 	for command, want := range map[string]string{
-		"sleep~15":                           "15",
-		"/bin/sleep~0.5":                     "0.5",
-		"sh~-c~sleep 15":                     "15",
-		"/bin/sh~-c~sleep 15; nginx -s quit": "15",
-		"/bin/bash~-ec~  /bin/sleep 5 && x":  "5",
-		"sh~-c~sleep 2m":                     "120",
-		"sh~-c~sleep 15 || true":             "15",
-		"sh~-c~sleep 15 & nginx -s quit":     "", // it does not wait
-		"sh~-c~sleep 15 3":                   "",
-		"sh~-c~sleep $PAUSE":                 "",
-		"sh~-c~nginx -s quit; sleep 15":      "", // how long the first part takes is not known
-		"sh~-c~asleep 15":                    "",
-		"/sleep.sh~15":                       "",
-		"sleep":                              "",
-		"":                                   "",
-		"sh~-c~sleep~10":                     "", // the script is "sleep", without a time: it fails at once
-		"sh~-c~sleep 15~name":                "15",
-		"sleep~15~3":                         "",
-		"sleep~15; nginx -s quit":            "",
-		"sh~sleep 15":                        "",
-		"env~sleep~15":                       "",
+		"sleep~15":                          "15",
+		"/usr/bin/sleep~20s":                "20",
+		"sh~-c~sleep 15":                    "15",
+		"/bin/sh~-ec~sleep 15":              "15",
+		"/usr/bin/bash~-c~  /bin/sleep 5\n": "5",
+		"sh~-c~sleep 2m":                    "120",
+		"dash~-euxc~sleep 7":                "7",
+		"/bin/sh~-nc~sleep 10":              "", // -n: the shell reads the script and runs nothing
+		"/bin/sh~-cn~sleep 10":              "",
+		"sh~-ic~sleep 10":                   "",
+		"sh~-C~sleep 10":                    "",
+		"sh~--rpc~sleep 10":                 "",
+		"ssh~-c~sleep 10":                   "",
+		"/opt/sh~-c~sleep 10":               "",
+		"/opt/sleep~10":                     "",
+		"sleep~0.5":                         "", // not every image's sleep takes it
+		"sleep~-5":                          "",
+		"sh~-c~A=/bin/sleep 10":             "", // this runs a command called 10
+		"sh~-c~sleep\n10":                   "",
+		"sh~-c~sleep 10; }":                 "", // the shell refuses the whole line
+		"sh~-c~sleep 15; nginx -s quit":     "", // and so nothing but the sleep alone is taken for one
+		"sh~-c~sleep 15 || true":            "",
+		"sh~-c~sleep 15 & nginx -s quit":    "", // it does not wait
+		"sh~-c~sleep 15 3":                  "",
+		"sh~-c~sleep $PAUSE":                "",
+		"sh~-c~nginx -s quit; sleep 15":     "", // how long the first part takes is not known
+		"sh~-c~asleep 15":                   "",
+		"/sleep.sh~15":                      "",
+		"sleep":                             "",
+		"":                                  "",
+		"sh~-c~sleep~10":                    "", // the script is "sleep", without a time: it fails at once
+		"sh~-c~sleep 15~name":               "",
+		"sleep~15~3":                        "",
+		"sleep~15; nginx -s quit":           "",
+		"sh~sleep 15":                       "",
+		"env~sleep~15":                      "",
 	} {
 		got, known := pause(&corev1.LifecycleHandler{Exec: &corev1.ExecAction{Command: strings.Split(command, "~")}})
-		if known != (want != "") || known && strconv.FormatFloat(got, 'f', -1, 64) != want {
+		if known != (want != "") || known && strconv.FormatInt(got, 10) != want {
 			t.Errorf("%q: %v, %v, want %q", command, got, known, want)
 		}
 	}
@@ -1664,8 +1840,33 @@ func TestTheCheckOfARollout(t *testing.T) {
 		return authorizationv1.SubjectAccessReviewStatus{}, nil
 	}
 	if f := s.checker(t).permission(context.Background(), w); f.word != checkLook ||
-		!strings.Contains(f.do, "Set operator.rbac.scaleWrite: true and operator.rbac.argoRollouts: true, add web-ro to operator.rbac.scaleTargets and shop to") {
+		!strings.Contains(f.do, "Set operator.rbac.scaleWrite: true and operator.rbac.argoRollouts: true, add web-ro to operator.rbac.scaleTargets if that names any, ") {
 		t.Errorf("%+v", f)
+	}
+}
+
+// Who reads the present pod template knows nothing of the pods that a release has not replaced yet. While the first version of all comes there are no others.
+func TestPodsOfAnotherVersion(t *testing.T) {
+	for name, c := range map[string]struct {
+		all, updated int32
+		mixed        bool
+	}{"all are of the present one": {4, 4, false}, "a release goes on, or does not": {4, 1, true}, "it is paused": {4, 0, true}, "none is there": {0, 0, false}} {
+		dep := &appsv1.Deployment{Status: appsv1.DeploymentStatus{Replicas: c.all, UpdatedReplicas: c.updated}}
+		if got := deploymentWorkload(dep).Mixed; got != c.mixed {
+			t.Errorf("a Deployment, %s: %v", name, got)
+		}
+	}
+	for name, c := range map[string]struct {
+		status string
+		mixed  bool
+	}{"no release": {`"currentPodHash":"b","stableRS":"b"`, false}, "a release": {`"currentPodHash":"c","stableRS":"b"`, true}, "the first version": {`"currentPodHash":"a"`, false}} {
+		ro := &unstructured.Unstructured{}
+		if err := json.Unmarshal([]byte(`{"apiVersion":"argoproj.io/v1alpha1","kind":"Rollout","metadata":{"name":"web"},"status":{`+c.status+`}}`), &ro.Object); err != nil {
+			t.Fatal(err)
+		}
+		if w, err := rolloutWorkload(ro); err != nil || w.Mixed != c.mixed {
+			t.Errorf("a Rollout, %s: %+v, %v", name, w, err)
+		}
 	}
 }
 

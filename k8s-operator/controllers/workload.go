@@ -47,6 +47,7 @@ type workload struct {
 	UID                          types.UID
 	Replicas                     int32 // the desired count; 0 is a pause
 	Ready                        int32 // the pods that serve, as the object's status counts them
+	Mixed                        bool  // pods run that do not have the present pod template: a release is under way, stuck or paused. For the check alone
 	// Neither of these is part of a decision: a target that is being deleted is scaled like any other.
 	Generation        int64
 	DeletionTimestamp *metav1.Time
@@ -178,7 +179,7 @@ func targetFailure(kind, name string, err error) (reason, message string, absent
 
 func deploymentWorkload(dep *appsv1.Deployment) *workload {
 	w := &workload{Group: appsv1.GroupName, Kind: deploymentKind, Namespace: dep.Namespace, Name: dep.Name, UID: dep.UID, Replicas: 1,
-		Ready: dep.Status.ReadyReplicas, Generation: dep.Generation, DeletionTimestamp: dep.DeletionTimestamp, object: dep}
+		Ready: dep.Status.ReadyReplicas, Mixed: dep.Status.UpdatedReplicas < dep.Status.Replicas, Generation: dep.Generation, DeletionTimestamp: dep.DeletionTimestamp, object: dep}
 	if dep.Spec.Replicas != nil { // absent means 1, and the API server writes that into every Deployment
 		w.Replicas = *dep.Spec.Replicas
 	}
@@ -273,7 +274,7 @@ func rolloutWorkload(u *unstructured.Unstructured) (*workload, error) {
 	}
 	st, canary := ro.Status, ro.Spec.Strategy.Canary
 	w := &workload{Group: rolloutGVK.Group, Kind: rolloutGVK.Kind, Namespace: u.GetNamespace(), Name: u.GetName(), UID: u.GetUID(), Replicas: 1,
-		Ready: st.ReadyReplicas, Generation: u.GetGeneration(), DeletionTimestamp: u.GetDeletionTimestamp(), Releasing: st.CurrentPodHash != st.StableRS, object: u}
+		Ready: st.ReadyReplicas, Mixed: st.StableRS != "" && st.CurrentPodHash != st.StableRS, Generation: u.GetGeneration(), DeletionTimestamp: u.GetDeletionTimestamp(), Releasing: st.CurrentPodHash != st.StableRS, object: u}
 	if ro.Spec.Replicas != nil {
 		w.Replicas = *ro.Spec.Replicas
 	}
@@ -426,11 +427,11 @@ func (w *workload) podTemplate(ctx context.Context, rd client.Reader) (*corev1.P
 // whole manifest. (TestEnvtestTheCheckOnARealAPIServer asks a real API server for all of this.)
 type countRecord struct {
 	applied, written []string // who has it in a manifest applied on the server's side, and who wrote it in another way
-	mayBeDefault     bool     // what was written may be the default of a manifest without a count
 	scaled           bool     // somebody has taken the field over by scaling
 	whole            []string // who has written a whole manifest, with the count or without it
 	manifest         bool     // there is a manifest that was applied on the client's side,
-	manifestCount    *int32   // and with this count (nil: it has none)
+	manifestCount    *int32   // and with this count (nil: it has none),
+	noNumber         bool     // or with the field and nothing in it: kubectl then takes the count away, and the default 1 comes back
 	unknown          bool     // the object has no such notes at all
 }
 
@@ -439,16 +440,20 @@ func (w *workload) countRecord() (r countRecord, err error) {
 	if raw, ok := w.object.GetAnnotations()[annotation]; ok {
 		var m struct {
 			Spec struct {
-				Replicas *int32 `json:"replicas"`
+				Replicas json.RawMessage `json:"replicas"` // nil: the field is not there, which an int32 would not tell from an empty one
 			} `json:"spec"`
 		}
-		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		err := json.Unmarshal([]byte(raw), &m)
+		if err == nil && m.Spec.Replicas != nil {
+			err = json.Unmarshal(m.Spec.Replicas, &r.manifestCount)
+		}
+		if err != nil {
 			return r, fmt.Errorf("the annotation %s cannot be read", annotation) // the text of err quotes the manifest
 		}
-		r.manifest, r.manifestCount = true, m.Spec.Replicas
+		r.manifest, r.noNumber = true, m.Spec.Replicas != nil && r.manifestCount == nil
 	}
 	noted, keeper, written := w.object.GetManagedFields(), "", [][2]string{}
-	r.unknown, r.mayBeDefault = len(noted) == 0, w.Kind == deploymentKind && w.Replicas == 1
+	r.unknown = len(noted) == 0
 	for _, m := range noted {
 		var owns struct {
 			Metadata struct {

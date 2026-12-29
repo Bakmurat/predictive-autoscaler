@@ -72,20 +72,8 @@ its next sync and the workload flaps between their answers.
   computed from. The update carries the Scale's resourceVersion, so a change in between is rejected. In both cases
   nothing is written (`action: guard_abort`, `ScalingActive=False` with reason `GuardAborted`), the old decision is
   never retried, and a fresh reconcile, with all checks, follows within about 5 s.
-- **GitOps, Helm and `kubectl apply`:** whatever applies a manifest with `replicas` sets the count back to that number each time.
-  Tools that own the target's manifest (Argo CD, Flux) will see drift on `spec.replicas`. Take `replicas` out of the manifest, or let
-  the tool ignore the field. Argo CD needs two settings for that: `ignoreDifferences` on `/spec/replicas`, and the sync option
-  `RespectIgnoreDifferences=true`. Without the second one the next sync writes the number all the same.
-  [The check](user-guide.md#ask-before-the-switch-the-check) says who has set the count, for as long as the cluster knows it.
-
-  **Take it out in the right order.** Kubernetes gives a Deployment without `replicas` its default, 1. So the first apply of a manifest
-  that no longer has the field leaves one pod, in mode `Active` until the next decision. These orders keep the count:
-
-  | The manifest is applied with | Do this |
-  |---|---|
-  | `kubectl apply` | Take `replicas` out of the file, and change nothing else in it. First `kubectl apply set-last-applied -f web.yaml`, then `kubectl apply -f web.yaml` |
-  | `kubectl apply --server-side`, or a tool that applies in this way | First scale the target up by one pod with `kubectl scale`. The new number takes the field over from the manifest. Then take `replicas` out of the file and apply it. If you apply it with `replicas` once more in between, the field goes back to the manifest, or the apply stops at a conflict |
-  | Helm 3 | There is no such order, because Helm compares with its last manifest. Do it at a quiet hour, and set the count again right after the upgrade |
+- **GitOps, Helm and `kubectl apply`:** whatever applies a manifest with `replicas` sets the count back to that number each time:
+  [A manifest with replicas](#a-manifest-with-replicas).
 - **Leader election** is on by default (`--leader-elect`, Lease `predictive-autoscaler.autoscaling.devkuban.com` in the operator's
   namespace), so only one pod of an installation reconciles at a time, even during a rolling update. Installations
   whose watched namespaces overlap coordinate only if they share the Lease namespace
@@ -93,6 +81,29 @@ its next sync and the workload flaps between their answers.
   `--leader-election-namespace`, or `--leader-elect=false` for a single local run. An API server that is away for up to
   40 s, for example during an upgrade, does not restart the operator. After a crash the next pod waits until the Lease of
   the old one runs out, at most a minute; after a normal stop it starts at once.
+
+## A manifest with replicas
+
+Whatever applies a manifest with `replicas` sets the count back to that number each time, and a tool that owns the manifest
+(Argo CD, Flux) sees a drift on `spec.replicas`. [The check](user-guide.md#ask-before-the-switch-the-check) says who has set the
+count, for as long as the cluster knows it. There are two ways out.
+
+**Let the tool ignore the field.** The manifest stays as it is. Argo CD can do that, and needs two settings: `ignoreDifferences` on
+`/spec/replicas`, and the sync option `RespectIgnoreDifferences=true`. Without the second one the next sync writes the number all
+the same.
+
+**Take `replicas` out of the manifest, in the right order.** Kubernetes gives a Deployment without `replicas` its default, 1. So the
+first apply of a manifest that no longer has the field leaves one pod, in mode `Active` until the next decision. An empty field
+(`replicas:` or `replicas: null`) does that at each `kubectl apply`. These orders keep the count:
+
+| The manifest is applied with | Do this |
+|---|---|
+| `kubectl apply` | Take `replicas` out of the file that you apply today, and change nothing else in it: an older file brings back all else that it has, too. First `kubectl apply set-last-applied -f web.yaml`, then `kubectl apply -f web.yaml` |
+| `kubectl apply --server-side` | First scale the target up by one pod with `kubectl scale`. The new number takes the field over from the manifest. Then take `replicas` out of the file and apply it. If you apply it with `replicas` once more in between, the field goes back to the manifest, or the apply stops at a conflict |
+| Flux, a Kustomization | It applies by itself, also between your steps, so stop that first: `flux suspend kustomization <name>`. Then as in the row above: one pod more, and the manifest without `replicas` into the repository. `flux resume kustomization <name>` only when its source has that commit |
+| Argo CD | Let it ignore the field, as above |
+| Helm 3, also through Flux | There is no such order, because Helm compares with its last manifest. Do it at a quiet hour, and set the count again right after the upgrade |
+| `kubectl replace` | It writes the whole object at each run, and without `replicas` that is one pod each time. Use `kubectl apply` for a target that is scaled |
 
 ## Planned
 - Watching HPAs and ScaledObjects, so that a new conflict is reported at once.

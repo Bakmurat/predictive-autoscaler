@@ -184,13 +184,21 @@ func (c *metricsStoreClient) statusWords(resp *http.Response) error {
 			"if the store has tenants, the tenant header (prometheus.headers)", code, http.StatusText(code))
 	case !c.protected():
 		body, _ := io.ReadAll(resp.Body)
-		return fmt.Errorf("VM returned status %d: %s", code, string(body))
+		return quoted{code, string(body)}
 	case code >= 300 && code < 400:
 		return fmt.Errorf("VM returned status %d: a redirect, which is not followed with credentials or headers configured; "+
 			"set prometheus.url to the address that answers", code)
 	}
 	return fmt.Errorf("VM returned status %d (the answer is not shown, because credentials or headers are configured)", code)
 }
+
+// quoted is a refusal in the words of whoever answered. The check shows the status alone.
+type quoted struct {
+	code int
+	body string
+}
+
+func (e quoted) Error() string { return fmt.Sprintf("VM returned status %d: %s", e.code, e.body) }
 
 func (c *metricsStoreClient) setHeaders(h http.Header) error {
 	if c.headers != "" {
