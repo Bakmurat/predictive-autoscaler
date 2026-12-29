@@ -137,7 +137,8 @@ time() - max(timestamp(http_requests_total{namespace="shop",service="web"}))
 ```
 
 The smallest answer is the usual delay. If it is more than half your scrape interval, the query reads too low or answers
-nothing: [change it](configuration.md#a-store-that-is-always-behind).
+nothing: [change it](configuration.md#a-store-that-is-always-behind). VictoriaMetrics hides a delay of up to 30 seconds from this query
+unless you add `nocache=1` to its address ("Disable cache" in vmui).
 
 **Does your application create the counter only with its first request?** After a restart at a quiet time the query then
 answers nothing until somebody calls, and the count is held. That is safe. If it lasts for hours, there is a

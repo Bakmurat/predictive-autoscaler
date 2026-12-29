@@ -177,7 +177,7 @@ func TestQueryCurrentRPMAsksForACompleteAnswer(t *testing.T) {
 	if err != nil || rpm != 300 {
 		t.Fatalf("a complete answer with a warning is a measurement: %v, %v", rpm, err)
 	}
-	if want := (url.Values{"query": {query}, "deny_partial_response": {"1"}, "partial_response": {"false"}}); !reflect.DeepEqual(asked, want) {
+	if want := (url.Values{"query": {query}, "deny_partial_response": {"1"}, "partial_response": {"false"}, "latency_offset": {"5s"}}); !reflect.DeepEqual(asked, want) {
 		t.Fatalf("asked %v, want %v", asked, want)
 	}
 }

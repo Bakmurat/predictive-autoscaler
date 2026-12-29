@@ -87,6 +87,7 @@ release is upgraded once. Nothing that is not listed here has to be done.
 
 | You have revision | When | What |
 |---|---|---|
+| any, and samples that reach VictoriaMetrics more than five seconds late | before the upgrade | [Write the delay into the query](#the-rate-of-five-seconds-ago-not-of-half-a-minute-ago-the-crd-stays-the-same) of every autoscaler. The store hid up to 30 seconds of it until now. |
 | 4 to 10 | **before** the CRD | [Decide which engine every autoscaler uses](#the-statistical-engine-is-the-default-crd-revision-11). An autoscaler that does not say it changes to the statistical engine the moment the CRD is there. |
 | 3 or older | before the CRD, and right after it | [The same](#the-statistical-engine-is-the-default-crd-revision-11). Your CRD does not know the field yet: make the list before, and write the engine after. The old operator does not know the field either, and goes on as before. |
 | 10 or older | in `my-values.yaml` | [The image of the new forecasting service, and no `training.targets`](#the-statistical-engine-is-the-default-crd-revision-11). |
@@ -141,6 +142,23 @@ drops every field that it does not know from the autoscalers that are stored, an
    cannot go on with the journal of a newer one. It still answers until the first forecast it made itself has its outcome, about twelve
    minutes. After that it answers HTTP 500 and decisions are reactive. Move `/state/journal.sqlite*` away on its volume and restart
    it. It then starts without evidence.
+
+## The rate of five seconds ago, not of half a minute ago (the CRD stays the same)
+
+With VictoriaMetrics every decision went by the rate of 30 seconds ago, because by default the store answers a question about now that way
+([why](configuration.md#a-store-that-is-always-behind)). Now it goes by the rate of five seconds ago, whatever `-search.latencyOffset` the
+store is set to. So in a rise the pods are asked for up to one decision sooner. Nothing changes with Prometheus and other stores, nor with
+VictoriaMetrics before v1.85.2.
+
+**There is something to do before the upgrade when your samples reach VictoriaMetrics more than five seconds late**, for example through
+remote write in large batches. The store hid that until now. Without a change the rate can read a little too low, and from a delay of more
+than a scrape interval on some decisions have none (`TelemetryAvailable=False`) and hold the count.
+
+1. Ask the store a few times for the age of the newest sample, with `nocache=1` in the address:
+   [the query](predictive-scaling.md#the-query). The smallest answer is the delay.
+2. If it is more than five seconds, write it into the query of every autoscaler, as an `offset` in all places of the counter:
+   [the form for VictoriaMetrics](configuration.md#a-store-that-is-always-behind). Keep the correction with `lifetime`. The old operator can
+   go on with the new query.
 
 ## A check before the switch (the CRD stays the same)
 
