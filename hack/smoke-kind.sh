@@ -146,7 +146,7 @@ spec:
         - name: vm
           image: $VM_IMAGE
           imagePullPolicy: IfNotPresent
-          args: ["-retentionPeriod=30d", "-search.latencyOffset=0s", "-search.disableCache"]
+          args: ["-retentionPeriod=30d"]
           ports: [{containerPort: 8428}]
 ---
 apiVersion: v1

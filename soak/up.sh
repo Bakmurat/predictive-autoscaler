@@ -57,8 +57,7 @@ print(json.dumps({"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"n
     "spec": {"strategy": {"type": "Recreate"}, "selector": {"matchLabels": {"app": "vm"}},
              "template": {"metadata": {"labels": {"app": "vm"}}, "spec": {
                  "containers": [{"name": "vm", "image": sys.argv[1], "imagePullPolicy": "Never",
-                                 "args": ["-retentionPeriod=30d", "-search.latencyOffset=0s", "-search.disableCache",
-                                          "-memory.allowedPercent=60", "-storageDataPath=/vm-data"],
+                                 "args": ["-retentionPeriod=30d", "-memory.allowedPercent=60", "-storageDataPath=/vm-data"],
                                  "ports": [{"containerPort": 8428}],
                                  "resources": {"requests": {"cpu": "100m", "memory": "128Mi"}, "limits": {"memory": "512Mi"}},
                                  "readinessProbe": {"httpGet": {"path": "/health", "port": 8428}},
