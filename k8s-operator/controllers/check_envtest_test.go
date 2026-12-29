@@ -1,0 +1,261 @@
+package controllers
+
+import (
+	"context"
+	"fmt"
+	"net/http/httptest"
+	"runtime/debug"
+	"strings"
+	"testing"
+
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
+
+	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
+)
+
+// What a real API server notes of who set a count, and what it says the operator may do. The check says only what holds here: after each command the count, and what
+// the item spec.replicas says then.
+func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
+	startEnv(t)
+	user, f := newReader(t, env), envHarness(t, autoscalerv1alpha1.ModeRecommend)
+	const (
+		pod = "  selector: {matchLabels: {app: web}}\n  template: {metadata: {labels: {app: web}}, spec: {containers: [{name: web, image: nginx}]}}\n"
+
+		nobody    = "no manifest claims it, as far as the cluster can tell."
+		scaled    = ` has written this Deployment. Whether its chart or manifest has ` + "`replicas` cannot be seen any more, because the Deployment has been scaled since."
+		without   = "the manifest of the last client-side apply has no `replicas`"
+		with3     = "applied a manifest with replicas: 3. When that is applied again, the count goes back to 3, unless"
+		held      = `"kubectl" (Apply, its last change 20`
+		wroteIt   = " wrote it. If the chart or the manifest behind that has `replicas`, its next run sets the count back to that number."
+		orDefault = " If it has none, Kubernetes has filled in the 1, and nothing sets it back."
+
+		inOrder  = "Take `replicas` out of that manifest in this order, or the count goes to 1: "
+		atClient = inOrder + "kubectl apply set-last-applied -f <the file without it>, then kubectl apply -f <the same file>. "
+		atServer = inOrder + "scale this Deployment to another number, then apply the manifest without it. "
+		quiet    = "If it has, take `replicas` out of it at a quiet hour: the run that does that sets the count to 1, once, and ends pods. "
+	)
+	type step struct {
+		command    string // of kubectl; NAME.yaml has no count, NAME-3.yaml has 3
+		count      int32
+		word, says string // or what to do about it
+	}
+	follow := func(t *testing.T, apiVersion, kind, name string, steps []step) {
+		t.Helper()
+		file := "apiVersion: " + apiVersion + "\nkind: " + kind + "\nmetadata: {name: " + name + "}\nspec:\n" + pod
+		user.write(t, name+".yaml", file)
+		user.write(t, name+"-3.yaml", file+"  replicas: 3\n")
+		for i, s := range steps {
+			command, refused := strings.CutPrefix(s.command, "refused: ")
+			if !strings.HasPrefix(command, "helm ") {
+				command = "kubectl --kubeconfig <file> --context <context> -n " + f.req.Namespace + " " + strings.ReplaceAll(command, "NAME", name)
+			}
+			if out, err := user.try(command); (err != nil) != refused || refused && !strings.Contains(out, "conflict") {
+				t.Fatalf("%s %d: %s\n%v: %s", name, i, command, err, out)
+			}
+			w, err := readWorkload(context.Background(), f.c, kind, types.NamespacedName{Namespace: f.req.Namespace, Name: name})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := manifestCount(w); w.Replicas != s.count || got.word != s.word || !strings.Contains(got.says+"\n"+got.do, s.says) {
+				t.Errorf("%s %d: %s\n%d pods, %s %s\n%s\nwant %d, %s with %q", name, i, command, w.Replicas, got.word, got.says, got.do, s.count, s.word, s.says)
+			}
+		}
+	}
+
+	t.Run("who set the count", func(t *testing.T) {
+		for name, steps := range map[string][]step{
+			"client-side": {
+				{"apply -f NAME-3.yaml", 3, checkLook, `"kubectl-client-side-apply" (Update, its last change 20`},
+				{"scale deployment NAME --replicas=3", 3, checkLook, with3}, // the same count
+				{"scale deployment NAME --replicas=5", 5, checkLook, with3}, // the API server has forgotten the manifest, its annotation has not
+				{"apply -f NAME-3.yaml", 3, checkLook, with3},
+				{"scale deployment NAME --current-replicas=3 --replicas=5", 5, checkLook, with3}, // an update of the scale, as the operator's, not a patch
+				{"apply -f NAME.yaml", 1, checkOK, without},                                      // the apply that takes the count out sets the default
+				{"scale deployment NAME --replicas=5", 5, checkOK, without},
+				{"apply -f NAME.yaml", 5, checkOK, without},
+				{`patch deployment NAME -p '{"spec":{"replicas":4}}'`, 4, checkLook, `"kubectl-patch" (Update, its last change 20`},
+			},
+			"client-side-without": {
+				{"apply -f NAME.yaml", 1, checkOK, without}, // although its manager is noted for the count
+				{"scale deployment NAME --replicas=1", 1, checkOK, without},
+				{"scale deployment NAME --replicas=5", 5, checkOK, without},
+				{"apply -f NAME.yaml", 5, checkOK, without},
+			},
+			"server-side": {
+				{"apply --server-side -f NAME-3.yaml", 3, checkLook, held},
+				{"scale deployment NAME --replicas=3", 3, checkLook, held},
+				{"scale deployment NAME --replicas=5", 5, checkUnknown, held}, // and nothing shows that the manifest has it
+				{"refused: apply --server-side -f NAME-3.yaml", 5, checkUnknown, scaled},
+				{"apply --server-side --force-conflicts -f NAME-3.yaml", 3, checkLook, held}, // as a pipeline does
+				{"apply --server-side -f NAME.yaml", 1, checkOK, nobody},                     // it was this manifest's alone
+				{"apply --server-side -f NAME-3.yaml", 3, checkLook, atServer},               // the order that keeps the count:
+				{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
+				{"apply --server-side -f NAME.yaml", 5, checkUnknown, scaled}, // it is no longer the manifest's, and that does not show either
+			},
+			"client-side-out": { // the same for a client-side apply, once after somebody has scaled and once before that
+				{"apply -f NAME-3.yaml", 3, checkLook, atClient},
+				{"scale deployment NAME --replicas=5", 5, checkLook, atClient},
+				{"apply set-last-applied -f NAME.yaml", 5, checkOK, without},
+				{"apply -f NAME.yaml", 5, checkOK, without},
+				{"apply -f NAME-3.yaml", 3, checkLook, atClient},
+				{"apply set-last-applied -f NAME.yaml", 3, checkLook, wroteIt},
+				{"apply -f NAME.yaml", 3, checkOK, without},
+			},
+			"both-sides": { // kubectl keeps the annotation of an object that was applied on the client's side before
+				{"apply -f NAME-3.yaml", 3, checkLook, atClient},
+				{"apply --server-side -f NAME-3.yaml", 3, checkLook, atServer},
+				{"scale deployment NAME --replicas=5", 5, checkLook, with3},
+				{"apply --server-side -f NAME.yaml", 5, checkOK, without},
+			},
+			"server-side-without": {
+				{"apply --server-side -f NAME.yaml", 1, checkOK, nobody},
+				{"scale deployment NAME --replicas=5", 5, checkOK, nobody}, // nobody had it, so this is not noted
+				{"apply --server-side -f NAME.yaml", 5, checkOK, nobody},
+			},
+			"create": {
+				{"create -f NAME-3.yaml", 3, checkLook, wroteIt},
+				{"scale deployment NAME --replicas=5", 5, checkUnknown, `"kubectl-create" (Update, its last change 20`},
+				{"rollout restart deployment NAME", 5, checkUnknown, scaled}, // who changes a part of the pod template has written no manifest
+				{"replace -f NAME-3.yaml", 3, checkLook, `"kubectl-replace" (Update, its last change 20`},
+			},
+			"create-without": {
+				{"create -f NAME.yaml", 1, checkLook, wroteIt + orDefault},
+				{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
+			},
+		} {
+			follow(t, "apps/v1", "Deployment", name, steps)
+		}
+	})
+	t.Run("a Rollout has no default count", func(t *testing.T) {
+		serveRollouts(t, envCfg, true)
+		follow(t, "argoproj.io/v1alpha1", "Rollout", "canary", []step{
+			{"create -f NAME.yaml", 1, checkOK, nobody},
+			{"replace -f NAME-3.yaml", 3, checkLook, `"kubectl-replace" (Update, its last change 20`},
+			{"scale rollout NAME --replicas=5", 5, checkUnknown, strings.ReplaceAll(scaled, "Deployment", "Rollout")},
+			{"replace -f NAME-3.yaml", 3, checkLook, `"kubectl-replace" (Update, its last change 20`},
+			{"apply --server-side --force-conflicts -f NAME-3.yaml", 3, checkLook, `"kubectl" (Apply) has it in a manifest.`}, // it changes nothing: no time is noted
+		})
+	})
+	t.Run("a chart", func(t *testing.T) {
+		needTool(t, "helm")
+		user.run(t, "mkdir -p mine/templates")
+		user.write(t, "mine/Chart.yaml", "apiVersion: v2\nname: mine\nversion: 0.1.0\n")
+		user.write(t, "mine/templates/web.yaml", "apiVersion: apps/v1\nkind: Deployment\nmetadata: {name: chart}\nspec:\n"+pod+
+			"  {{- with .Values.count }}\n  replicas: {{ . }}\n  {{- end }}\n")
+		upgrade := "helm --kubeconfig <file> --kube-context <context> -n " + f.req.Namespace + " upgrade --install mine ./mine --reset-values"
+		follow(t, "apps/v1", "Deployment", "chart", []step{
+			{upgrade, 1, checkLook, wroteIt + orDefault},
+			{upgrade + " --set count=3", 3, checkLook, `"helm" (`},
+			{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
+			{upgrade + " --set count=3", 3, checkLook, wroteIt},
+			{"scale deployment NAME --replicas=5", 5, checkUnknown, `"helm" (Update, its last change 20`},
+			{upgrade, 1, checkLook, orDefault}, // taken out of the chart: Helm compares with its last manifest, so nothing keeps the count
+			{"scale deployment NAME --replicas=5", 5, checkUnknown, scaled},
+			{upgrade, 5, checkUnknown, scaled},
+			{upgrade + " --set count=3", 3, checkLook, quiet},
+		})
+	})
+
+	served := httptest.NewServer(promhttp.HandlerFor(metrics.Registry, promhttp.HandlerOpts{})) // of the operator in this test process
+	defer served.Close()
+	defer func(before string) { ownMetrics = before }(ownMetrics)
+	ownMetrics = served.URL
+	shop := newCheckShop(t) // for its metrics store, which has a week of the rate that the fixture's operator measures
+	shop.rate, shop.peak = "50", "50"
+	store := httptest.NewServer(shop.store)
+	defer store.Close()
+	t.Setenv("PROMETHEUS_URL", store.URL)
+	check := func(t *testing.T, kubeconfig, key string) (out, problems string, code int) {
+		t.Helper()
+		defer debug.SetMemoryLimit(debug.SetMemoryLimit(-1)) // Check sets one for its process
+		t.Setenv("KUBECONFIG", kubeconfig)
+		var o, p strings.Builder
+		code = Check([]string{key}, envScheme(), "a-lease", &o, &p)
+		return o.String(), p.String(), code
+	}
+
+	// The whole command as the operator's service account, with what the chart grants. Of the fixture's Deployment only the pod template and the count that it was
+	// created with are something to look at: nothing that the check reads is forbidden, and nothing is changed.
+	t.Run("what the operator may do", func(t *testing.T) {
+		needTool(t, "helm")
+		type items map[string]string
+		usual := items{"Decisions": "ok", "Other scalers": "ok", "spec.replicas": "LOOK", "Pods that come": "LOOK", "Pods that go": "LOOK", "Requests": "LOOK", "Bounds": "ok",
+			"Permission": "ok"}
+		const allowed, not = "the operator may set the count of this ", "in mode Active nothing could be written: the operator's service account may not update "
+		for i, c := range []struct {
+			values  string
+			rollout bool
+			unlike  items
+			says    string // the item Permission, or the one that it points to
+		}{
+			{"", false, nil, allowed + "Deployment."},
+			{"operator: {rbac: {scaleTargets: [web]}}", false, nil, allowed + "Deployment."},
+			{"operator: {rbac: {scaleTargets: [api]}}", false, items{"Permission": "LOOK"}, not + "deployments/scale of NS/web."},
+			{"operator: {rbac: {scaleWrite: false}}", false, items{"Permission": "LOOK"}, not + "deployments/scale of NS/web."},
+			{"operator: {rbac: {argoRollouts: true}}", true, nil, allowed + "Rollout."},
+			{"operator: {rbac: {argoRollouts: true, scaleWrite: false}}", true, items{"Permission": "LOOK"}, not + "rollouts/scale of NS/web."},
+			{"operator: {rbac: {argoRollouts: false}}", true,
+				items{"Other scalers": "?", "spec.replicas": "?", "Pods that come": "?", "Pods that go": "?", "Requests": "?", "Permission": "?"},
+				"the operator is not allowed to read Rollouts here; the chart grants it with operator.rbac.argoRollouts: true"},
+		} {
+			f := envHarness(t, autoscalerv1alpha1.ModeRecommend)
+			if c.rollout {
+				serveRollouts(t, envCfg, true)
+				f.createRollout(t)
+				f.aim(t)
+				template := map[string]interface{}{"apiVersion": "apps/v1", "kind": "Deployment", "name": "web"} // the recorded Rollout has none
+				if err := f.c.Update(context.Background(), with(f.rollout(t), template, "spec", "workloadRef")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			defer forgetStageMetrics(f.req.Namespace, f.req.Name)
+			reconcileOnce(t, f.r, f.req)
+			cfg, _ := f.asTheOperator(t, fmt.Sprintf("check%d", i), c.values)
+			account := kubeconfigFor(t, cfg)
+			user.run(t, "kubectl --kubeconfig "+account+" config use-context envtest")
+			state := func() string { return f.deployment(t).ResourceVersion + " " + getPA(t, f.r, f.req).ResourceVersion }
+			before := state()
+			out, problems, code := check(t, account, f.req.String())
+			if after := state(); after != before || problems != "" {
+				t.Errorf("%q: %s before the check, %s after it, %s", c.values, before, after, problems)
+			}
+			words, texts := itemsOf(t, out, code)
+			for title, word := range words {
+				want, other := c.unlike[title]
+				if !other {
+					want = usual[title]
+				}
+				if word != want {
+					t.Errorf("%q: %s %s: %s\nwant %s", c.values, word, title, texts[title], want)
+				}
+			}
+			if says := strings.ReplaceAll(c.says, "NS", f.req.Namespace); !strings.Contains(texts["Permission"]+texts["Other scalers"], says) {
+				t.Errorf("%q: %s\nwithout %q", c.values, texts["Permission"], says)
+			}
+		}
+	})
+
+	// The operator's own write is no manifest.
+	t.Run("before and after the operator has scaled", func(t *testing.T) {
+		f := envHarness(t, autoscalerv1alpha1.ModeActive)
+		defer forgetStageMetrics(f.req.Namespace, f.req.Name)
+		for _, want := range []string{"LOOK  spec.replicas: \"", "?     spec.replicas: \""} {
+			out, problems, code := check(t, user.kubeconfig, f.req.String())
+			if problems != "" || !strings.HasPrefix(out, f.req.String()+" scales Deployment "+f.req.String()+", mode Active, ") || !strings.Contains(out, "\n"+want) {
+				t.Errorf("%s\n%s\nwithout %q", problems, out, want)
+			}
+			itemsOf(t, out, code)
+			reconcileOnce(t, f.r, f.req)
+		}
+		if n := *f.deployment(t).Spec.Replicas; n != 5 {
+			t.Errorf("%d replicas: the operator has not scaled", n)
+		}
+		out, problems, code := check(t, user.kubeconfig, f.req.Namespace+"/webb")
+		want := fmt.Sprintf("check: there is no autoscaler %s/webb. Near to that is %s. Type the same command with %[2]s at its end\n", f.req.Namespace, f.req)
+		if code != 2 || out != "" || problems != want {
+			t.Errorf("exit code %d, %q, %q, want %q", code, out, problems, want)
+		}
+	})
+}

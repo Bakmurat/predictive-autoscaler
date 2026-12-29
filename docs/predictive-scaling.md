@@ -467,6 +467,14 @@ You need not wait for `NetBenefit`: until then the reactive rule scales. But fir
 - check that the cluster has room for `maxReplicas` pods;
 - make sure that a pod can go without losing requests ([how](user-guide.md#pods-that-come-and-go-lose-no-request)).
 
+[One command](user-guide.md#ask-before-the-switch-the-check) looks at most of this, and changes nothing. It says what is worth
+a thought before the switch:
+
+```sh
+kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler exec deploy/pa-predictive-autoscaler-operator \
+  -- /manager check shop/web-pa
+```
+
 Then write `mode: Active` into `web-pa.yaml` in place of `mode: Recommend`, and apply the file again. A `patch` would
 hold only until somebody applies the file, which still says `Recommend`, for another change:
 

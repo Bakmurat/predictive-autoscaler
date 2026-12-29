@@ -72,9 +72,19 @@ its next sync and the workload flaps between their answers.
   computed from. The update carries the Scale's resourceVersion, so a change in between is rejected. In both cases
   nothing is written (`action: guard_abort`, `ScalingActive=False` with reason `GuardAborted`), the old decision is
   never retried, and a fresh reconcile, with all checks, follows within about 5 s.
-- **GitOps:** tools that own the target's manifest (Argo CD, Flux) will see drift on `spec.replicas`. Exclude that
-  field from their comparison: for example, use Argo CD `ignoreDifferences` on `/spec/replicas`, or omit `replicas`
-  from the managed manifest.
+- **GitOps, Helm and `kubectl apply`:** whatever applies a manifest with `replicas` sets the count back to that number each time.
+  Tools that own the target's manifest (Argo CD, Flux) will see drift on `spec.replicas`. Exclude that field from their comparison
+  (Argo CD: `ignoreDifferences` on `/spec/replicas`), or take `replicas` out of the manifest.
+  [The check](user-guide.md#ask-before-the-switch-the-check) says who has set the count, for as long as the cluster knows it.
+
+  **Take it out in the right order.** Kubernetes gives a Deployment without `replicas` its default, 1. So the first apply of a manifest
+  that no longer has the field leaves one pod, in mode `Active` until the next decision. These orders keep the count:
+
+  | The manifest is applied with | Do this |
+  |---|---|
+  | `kubectl apply` | Take `replicas` out of the file. First `kubectl apply set-last-applied -f web.yaml`, then `kubectl apply -f web.yaml` |
+  | `kubectl apply --server-side`, or a tool that applies in this way | Scale the target to another number, with `kubectl scale` or in mode `Active` by the operator itself. That takes the field over from the manifest. Then take `replicas` out of the file and apply it |
+  | Helm 3 | There is no such order, because Helm compares with its last manifest. Do it at a quiet hour, and set the count again right after the upgrade |
 - **Leader election** is on by default (`--leader-elect`, Lease `predictive-autoscaler.autoscaling.devkuban.com` in the operator's
   namespace), so only one pod of an installation reconciles at a time, even during a rolling update. Installations
   whose watched namespaces overlap coordinate only if they share the Lease namespace

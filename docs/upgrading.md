@@ -142,6 +142,11 @@ drops every field that it does not know from the autoscalers that are stored, an
    minutes. After that it answers HTTP 500 and decisions are reactive. Move `/state/journal.sqlite*` away on its volume and restart
    it. It then starts without evidence.
 
+## A check before the switch (the CRD stays the same)
+
+`/manager check` in the operator's pod says what could go wrong with an autoscaler in mode `Active`
+([how to use it](user-guide.md#ask-before-the-switch-the-check)). It only reads. There is nothing to do for it.
+
 ## Forecasts may act without a switch in the chart (the CRD stays the same)
 
 `operator.useCentralForecast` is `true` unless your values say otherwise; it was `false`. It concerns only autoscalers that set

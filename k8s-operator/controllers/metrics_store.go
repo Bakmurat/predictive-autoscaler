@@ -61,6 +61,7 @@ func storeNotUsable(reason string) error {
 type metricsStoreClient struct {
 	authDir, caFile, headers string
 	timeout                  time.Duration
+	most                     int64 // no more bytes are read of an answer (0: no limit; the check has one)
 
 	mu        sync.Mutex
 	transport *http.Transport

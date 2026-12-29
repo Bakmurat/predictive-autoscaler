@@ -65,6 +65,9 @@ User Guide (every feature, end to end):
   kubectl get predictiveautoscalers -A
   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "pa.fullname" . }}-operator
 
+Before an autoscaler becomes Active, this says what could go wrong with it. It only reads:
+  kubectl -n {{ .Release.Namespace }} exec deploy/{{ include "pa.fullname" . }}-operator -- /manager check <namespace>/<autoscaler>
+
 {{- if .Values.dashboards.enabled }}
 
 Grafana dashboard "Predictive Autoscaler — Help & Overview ({{ .Release.Namespace }}/{{ .Release.Name }})" is in

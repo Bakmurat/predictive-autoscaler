@@ -1114,6 +1114,21 @@ def test_the_notes_say_which_label_a_prometheus_operator_may_want(tmp_path):
     assert hint not in _render_notes(tmp_path, BASE)
 
 
+@pytest.mark.parametrize("extra", [{}, LEGACY])
+def test_the_notes_and_the_guides_offer_the_check_that_the_operator_has(tmp_path, render, extra):
+    """/manager check: the binary of the image, the word that main() knows, and the Deployment that this release creates."""
+    typed = "exec deploy/pa-predictive-autoscaler-operator -- /manager check "
+    (line,) = [x.strip() for x in _render_notes(tmp_path, _merge(BASE, extra)).splitlines() if "/manager check" in x]
+    assert line == f"kubectl -n {NS} {typed}<namespace>/<autoscaler>"
+    assert "pa-predictive-autoscaler-operator" in {d["metadata"]["name"] for d in render(extra) if d["kind"] == "Deployment"}
+    operator = ROOT / "k8s-operator"
+    assert 'ENTRYPOINT ["/manager"]' in (operator / "Dockerfile").read_text()
+    assert 'os.Args[1] == "check"' in (operator / "main.go").read_text()
+    for page in ("user-guide", "getting-started", "predictive-scaling"):
+        text = " ".join((ROOT / "docs" / f"{page}.md").read_text().replace("\\\n", " ").split())
+        assert f"--context <context> -n predictive-autoscaler {typed}shop/web-pa" in text, page
+
+
 # --- the notes of the two engines ----------------------------------------------------------------------------------
 
 def test_the_notes_say_what_a_forecast_needs_and_never_ask_for_a_training(tmp_path):

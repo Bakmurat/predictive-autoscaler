@@ -3,7 +3,6 @@ package main
 import (
 	"flag"
 	"os"
-	"strings"
 	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
@@ -49,6 +48,11 @@ var (
 )
 
 func main() {
+	// Not the operator but a second, short process in its pod, which only reads: /manager check <namespace>/<autoscaler>.
+	if len(os.Args) > 1 && os.Args[1] == "check" {
+		os.Exit(controllers.Check(os.Args[2:], scheme, leaderElectionID, os.Stdout, os.Stderr))
+	}
+
 	var metricsAddr string
 	var enableLeaderElection bool
 	var leaderElectionNamespace string
@@ -91,14 +95,10 @@ func main() {
 		LeaderElectionReleaseOnCancel: true,
 		MapperProvider:                controllers.NewRESTMapper,
 	}
-	if raw := strings.TrimSpace(os.Getenv("WATCH_NAMESPACES")); raw != "" {
-		var namespaces []string
+	if namespaces := controllers.WatchNamespacesFromEnv(); namespaces != nil {
 		watched := map[string]cache.Config{}
-		for _, ns := range strings.Split(raw, ",") {
-			if ns = strings.TrimSpace(ns); ns != "" {
-				namespaces = append(namespaces, ns)
-				watched[ns] = cache.Config{}
-			}
+		for _, ns := range namespaces {
+			watched[ns] = cache.Config{}
 		}
 		mgrOpts.Cache = cache.Options{DefaultNamespaces: watched}
 		setupLog.Info("Restricting watches to namespaces", "namespaces", namespaces)

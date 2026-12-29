@@ -175,6 +175,14 @@ day with its peak. Then remove every other owner of the replica count: an HPA, K
 GitOps tool applies ([coexistence.md](coexistence.md)). And make sure that a pod can come and go without losing requests
 ([how](user-guide.md#pods-that-come-and-go-lose-no-request)).
 
+This looks at all of it, and changes nothing. What it calls `LOOK` is worth a thought before the switch
+([more](user-guide.md#ask-before-the-switch-the-check)):
+
+```sh
+kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler exec deploy/pa-predictive-autoscaler-operator \
+  -- /manager check shop/web-pa
+```
+
 Write `mode: Active` into `web-pa.yaml` in place of `mode: Recommend`, and apply the file again:
 
 ```sh

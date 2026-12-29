@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
@@ -80,6 +81,15 @@ func targetRef(a *autoscalerv1alpha1.PredictiveAutoscaler) types.NamespacedName 
 		return types.NamespacedName{Namespace: a.Namespace, Name: ref.Name}
 	}
 	return types.NamespacedName{Namespace: a.Spec.TargetDeployment.Namespace, Name: a.Spec.TargetDeployment.Name}
+}
+
+// foreignTarget says why the target is not read ("": it is). It must be in the autoscaler's own namespace: a namespace-scoped cache could otherwise hide
+// another autoscaler of the same target from the coexistence check.
+func foreignTarget(a *autoscalerv1alpha1.PredictiveAutoscaler) string {
+	if ref := targetRef(a); ref.Namespace != "" && ref.Namespace != a.Namespace {
+		return fmt.Sprintf("targetDeployment.namespace %q differs from the autoscaler's namespace %q", ref.Namespace, a.Namespace)
+	}
+	return ""
 }
 
 // targetKind is the kind of that target.
@@ -371,4 +381,117 @@ func (w *workload) getScale(ctx context.Context, c client.SubResourceClient) (*a
 		return nil, err
 	}
 	return scale, runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, scale)
+}
+
+// podTemplate is what the workload's pods are made from. A Rollout may leave its own out and name the workload that has one (workloadRef); of these the operator
+// may read the Deployments only.
+func (w *workload) podTemplate(ctx context.Context, rd client.Reader) (*corev1.PodTemplateSpec, error) {
+	if dep, ok := w.object.(*appsv1.Deployment); ok {
+		return &dep.Spec.Template, nil
+	}
+	var ro struct {
+		Spec struct {
+			Template    corev1.PodTemplateSpec `json:"template"`
+			WorkloadRef *struct {
+				Kind string `json:"kind"`
+				Name string `json:"name"`
+			} `json:"workloadRef"`
+		} `json:"spec"`
+	}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(w.object.(runtime.Unstructured).UnstructuredContent(), &ro); err != nil {
+		return nil, fmt.Errorf("the pod template has another form than this operator knows: %w", err)
+	}
+	ref := ro.Spec.WorkloadRef
+	switch {
+	case ref == nil && len(ro.Spec.Template.Spec.Containers) == 0:
+		return nil, fmt.Errorf("the %s has no pod template", w.Kind)
+	case ref == nil:
+		return &ro.Spec.Template, nil
+	case ref.Kind != deploymentKind:
+		return nil, fmt.Errorf("the %s takes its pod template from the %s %s (workloadRef), which the operator may not read", w.Kind, ref.Kind, ref.Name)
+	}
+	dep := &appsv1.Deployment{}
+	if err := rd.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: ref.Name}, dep); err != nil {
+		return nil, fmt.Errorf("the %s takes its pod template from a Deployment (workloadRef): %w", w.Kind, err)
+	}
+	return &dep.Spec.Template, nil
+}
+
+// countRecord is what the object shows of who sets its replica count, beside those who scale it.
+//
+// The API server notes who set which field (metadata.managedFields). For a server-side apply these are the fields of its manifest. For any other request they are
+// all that it changed, and for the one that created a Deployment without a count also the default, 1. (A Rollout has no such default: Argo's controller writes the 1.)
+// Whoever scales the workload to another number takes the field over from who had it (when nobody had it, that is not noted), and nothing shows any more whether a
+// manifest has it, unless it was applied on the client's side: kubectl, and Argo CD by default, keep that manifest in an annotation. What stays is who has written a
+// whole manifest. (TestEnvtestTheCheckOnARealAPIServer asks a real API server for all of this.)
+type countRecord struct {
+	applied, written []string // who has it in a manifest applied on the server's side, and who wrote it in another way
+	mayBeDefault     bool     // what was written may be the default of a manifest without a count
+	scaled           bool     // somebody has taken the field over by scaling
+	whole            []string // who has written a whole manifest, with the count or without it
+	manifest         bool     // there is a manifest that was applied on the client's side, by this one,
+	manifestBy       string
+	manifestCount    *int32 // and with this count (nil: it has none)
+	unknown          bool   // the object has no such notes at all
+}
+
+func (w *workload) countRecord() (r countRecord, err error) {
+	const annotation = "kubectl.kubernetes.io/last-applied-configuration"
+	if raw, ok := w.object.GetAnnotations()[annotation]; ok {
+		var m struct {
+			Spec struct {
+				Replicas *int32 `json:"replicas"`
+			} `json:"spec"`
+		}
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			return r, fmt.Errorf("the annotation %s cannot be read", annotation) // the text of err quotes the manifest
+		}
+		r.manifest, r.manifestCount = true, m.Spec.Replicas
+	}
+	noted, keeper, written := w.object.GetManagedFields(), "", [][2]string{}
+	r.unknown, r.mayBeDefault = len(noted) == 0, w.Kind == deploymentKind && w.Replicas == 1
+	for _, m := range noted {
+		var owns struct {
+			Metadata struct {
+				Annotations map[string]json.RawMessage `json:"f:annotations"`
+			} `json:"f:metadata"`
+			Spec struct {
+				Replicas    json.RawMessage `json:"f:replicas"`
+				Selector    json.RawMessage `json:"f:selector"` // each whole manifest has it, or the name of the workload that has one, and who changes a part has neither
+				WorkloadRef json.RawMessage `json:"f:workloadRef"`
+			} `json:"f:spec"`
+		}
+		if m.FieldsV1 == nil || w.Kind == rolloutGVK.Kind && m.Manager == "rollouts-controller" {
+			continue
+		}
+		if err := json.Unmarshal(m.FieldsV1.Raw, &owns); err != nil {
+			return r, fmt.Errorf("metadata.managedFields cannot be read: %w", err)
+		}
+		who := fmt.Sprintf("%q (%s", m.Manager, m.Operation)
+		if m.Time != nil { // of its last change to the object, whatever that was of
+			who += ", its last change " + m.Time.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		who += ")"
+		if _, keeps := owns.Metadata.Annotations["f:"+annotation]; keeps {
+			keeper, r.manifestBy = m.Manager, who
+		}
+		if owns.Spec.Selector != nil || owns.Spec.WorkloadRef != nil {
+			r.whole = append(r.whole, who)
+		}
+		switch {
+		case owns.Spec.Replicas == nil:
+		case m.Subresource == "scale":
+			r.scaled = true
+		case m.Operation == metav1.ManagedFieldsOperationApply:
+			r.applied = append(r.applied, who)
+		default:
+			written = append(written, [2]string{m.Manager, who})
+		}
+	}
+	for _, by := range written {
+		if by[0] != keeper || !r.manifest { // the manifest says of its keeper whether the count is in it or a default
+			r.written = append(r.written, by[1])
+		}
+	}
+	return r, nil
 }

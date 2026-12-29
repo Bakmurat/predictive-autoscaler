@@ -7,6 +7,7 @@ import (
 	stderrors "errors"
 	"fmt"
 	"io"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
@@ -366,7 +367,8 @@ type VMInstantQueryResponse struct {
 	Data      struct {
 		ResultType string `json:"resultType"`
 		Result     []struct {
-			Value [2]interface{} `json:"value"` // [timestamp, "value_string"]
+			Metric json.RawMessage `json:"metric"` // its labels
+			Value  [2]interface{}  `json:"value"`  // [timestamp, "value_string"]
 		} `json:"result"`
 	} `json:"data"`
 }
@@ -491,12 +493,9 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		"target", ref.Name,
 		"namespace", ref.Namespace)
 
-	// The target must be in the autoscaler's own namespace: a namespace-scoped cache could otherwise hide another
-	// autoscaler of the same target from the coexistence check.
-	if ref.Namespace != "" && ref.Namespace != autoscaler.Namespace {
+	if why := foreignTarget(&autoscaler); why != "" {
 		recordIdentity(autoscaler.Namespace, autoscaler.Name, string(autoscaler.UID), "")
-		return r.updateStatusWithError(ctx, &autoscaler, "CrossNamespaceTarget",
-			fmt.Sprintf("targetDeployment.namespace %q differs from the autoscaler's namespace %q", ref.Namespace, autoscaler.Namespace),
+		return r.updateStatusWithError(ctx, &autoscaler, "CrossNamespaceTarget", why,
 			r.skipCentral(key, &autoscaler, "NotEvaluated", "the target is in another namespace", podCount{absent: true}))
 	}
 
@@ -654,7 +653,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	if vmErr != nil {
 		log.Info("Current request rate unavailable; the decision will hold the current replica count", "error", vmErr.Error())
 	} else if capacityOK {
-		reactiveReplicas = boundedReplicas(math.Ceil(currentRPM / capacityRPM))
+		reactiveReplicas = replicasFor(currentRPM, capacityRPM)
 	}
 	// needMeasured: the measured rate converts to a replica need only with a capacity; otherwise the decision holds.
 	needMeasured := vmErr == nil && capacityOK
@@ -1258,7 +1257,7 @@ func (r *PredictiveAutoscalerReconciler) calculatePredictedReplicasDetail(
 		return 0, false, det
 	}
 
-	desiredReplicas := boundedReplicas(math.Ceil(peakRPM / capacityRPM))
+	desiredReplicas := replicasFor(peakRPM, capacityRPM)
 	det.PeakRPM, det.Raw = peakRPM, desiredReplicas
 
 	log.Info("Predicted replicas (lead-time window)",
@@ -1300,20 +1299,42 @@ func (r *PredictiveAutoscalerReconciler) calculatePredictedReplicasDetail(
 // queryCurrentRPM runs the compiled request-rate query (requests per second, contract requests-per-second/v1) as an
 // instant query and returns requests per minute. This is the REACTIVE signal.
 func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, query string) (float64, error) {
+	rps, err := r.metricsStore().instant(ctx, query, nil, nil)
+	if err != nil {
+		return 0, err
+	}
+	return perMinute(rps)
+}
+
+// perMinute is the one RPS → RPM conversion in the operator (contract requests-per-second/v1).
+func perMinute(rps float64) (float64, error) {
+	rpm := rps * 60
+	if math.IsInf(rpm, 0) {
+		return 0, settledError{fmt.Errorf("%w: the value overflows when converted to requests per minute", errMetricsUnavailable)}
+	}
+	return rpm, nil
+}
+
+// instant is the one finite, non-negative number that a query gives now. The check alone has more parameters for the store, and looks at the labels of the answer.
+func (c *metricsStoreClient) instant(ctx context.Context, query string, more url.Values, labels *json.RawMessage) (float64, error) {
 	endpoint := strings.TrimRight(prometheusURL(), "/") + "/api/v1/query" // Prometheus redirects a path with a doubled slash
 	params := url.Values{}
+	maps.Copy(params, more)
 	params.Set("query", query)
 	params.Set("deny_partial_response", "1") // VictoriaMetrics cluster: fail rather than answer partially (also checked below)
 	params.Set("partial_response", "false")  // the same for Thanos Query, where a partial answer differs only by its warnings
 
-	resp, err := r.metricsStore().get(ctx, fmt.Sprintf("%s?%s", endpoint, params.Encode()))
+	resp, err := c.get(ctx, fmt.Sprintf("%s?%s", endpoint, params.Encode()))
 	if err != nil {
 		return 0, fmt.Errorf("VM query failed: %w", err)
+	}
+	if c.most > 0 {
+		resp.Body = http.MaxBytesReader(nil, resp.Body, c.most)
 	}
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return 0, r.metricsStore().statusError(resp)
+		return 0, c.statusError(resp)
 	}
 
 	// No error from here on quotes the answer, nor what the JSON parser or the transport says of it: it may give back the
@@ -1341,22 +1362,25 @@ func (r *PredictiveAutoscalerReconciler) queryCurrentRPM(ctx context.Context, qu
 	if vmResp.IsPartial {
 		return 0, fmt.Errorf("%w: partial response", errMetricsUnavailable)
 	}
-	rpm, err := rateIn(&vmResp)
+	value, err := valueIn(&vmResp)
 	if err != nil {
 		return 0, settledError{err}
 	}
-	return rpm, nil
+	if labels != nil {
+		*labels = vmResp.Data.Result[0].Metric
+	}
+	return value, nil
 }
 
-// rateIn is the measurement in a whole answer.
-func rateIn(vmResp *VMInstantQueryResponse) (float64, error) {
+// valueIn is the measurement in a whole answer.
+func valueIn(vmResp *VMInstantQueryResponse) (float64, error) {
 	if vmResp.Data.ResultType != "vector" {
 		return 0, fmt.Errorf("%w: the answer is not a vector (a query with scalar() gives none)", errMetricsUnavailable)
 	}
 	if n := len(vmResp.Data.Result); n == 0 {
 		return 0, errNoSeries
 	} else if n != 1 {
-		return 0, fmt.Errorf("%w: %d series, want exactly one", errMetricsUnavailable, n)
+		return 0, severalSeries(n)
 	}
 	if _, ok := vmResp.Data.Result[0].Value[0].(float64); !ok {
 		return 0, fmt.Errorf("%w: malformed sample timestamp", errMetricsUnavailable)
@@ -1367,19 +1391,14 @@ func rateIn(vmResp *VMInstantQueryResponse) (float64, error) {
 		return 0, fmt.Errorf("%w: unexpected value type in VM response", errMetricsUnavailable)
 	}
 
-	rps, err := strconv.ParseFloat(valueStr, 64)
+	value, err := strconv.ParseFloat(valueStr, 64)
 	if stderrors.Is(err, strconv.ErrSyntax) {
 		return 0, fmt.Errorf("%w: the value is not a number", errMetricsUnavailable)
 	}
-	if err != nil || math.IsNaN(rps) || math.IsInf(rps, 0) || rps < 0 {
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
 		return 0, fmt.Errorf("%w: the value is not a finite, non-negative rate", errMetricsUnavailable)
 	}
-
-	rpm := rps * 60 // the one RPS → RPM conversion in the operator (contract requests-per-second/v1)
-	if math.IsInf(rpm, 0) {
-		return 0, fmt.Errorf("%w: the value overflows when converted to requests per minute", errMetricsUnavailable)
-	}
-	return rpm, nil
+	return value, nil
 }
 
 // headroomFloor is the smallest replica count that leaves headroomPercent of spare request capacity at the measured rate:
@@ -1389,7 +1408,7 @@ func headroomFloor(rpm, perPodRPM float64, headroomPercent, maxReplicas int32) i
 	if headroomPercent <= 0 || headroomPercent >= 100 || !(perPodRPM > 0) || math.IsNaN(rpm) || math.IsInf(rpm, 0) || rpm < 0 {
 		return 0
 	}
-	f := boundedReplicas(math.Ceil(rpm / (perPodRPM * (1 - float64(headroomPercent)/100))))
+	f := replicasFor(rpm, perPodRPM*(1-float64(headroomPercent)/100))
 	if f > maxReplicas {
 		f = maxReplicas
 	}
@@ -1410,6 +1429,9 @@ func headroomEventual(state *scaleState, current, desired, floor int32) (eventua
 	}
 	return eventual, false
 }
+
+// replicasFor is how many pods a request rate needs, for the measured rate as for a forecast.
+func replicasFor(rpm, perPodRPM float64) int32 { return boundedReplicas(math.Ceil(rpm / perPodRPM)) }
 
 // boundedReplicas converts a computed replica count to int32 without wrapping: NaN and non-positive values are 0, values
 // beyond int32 saturate (the caller clamps to maxReplicas).
@@ -1451,6 +1473,14 @@ var errMetricsUnavailable = stderrors.New("current request rate unavailable")
 
 // errNoSeries is the complete, successful answer of a query that matched nothing (Reconcile adds noSeriesHint).
 var errNoSeries = fmt.Errorf("%w: 0 series, want exactly one", errMetricsUnavailable)
+
+// severalSeries is the answer of a query that gave so many series.
+type severalSeries int
+
+func (n severalSeries) Error() string {
+	return fmt.Sprintf("%v: %d series, want exactly one", errMetricsUnavailable, int(n))
+}
+func (severalSeries) Unwrap() error { return errMetricsUnavailable }
 
 // unifiedDesired is the one decision rule, shared by Reconcile and the replay harness.
 //

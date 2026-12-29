@@ -369,11 +369,51 @@ func TestEnvtestTheRolloutAPIComesAndGoes(t *testing.T) {
 	want("after Argo Rollouts was removed", "RolloutUnreadable", notServed)
 }
 
+// asTheOperator creates what the chart grants the operator with these values, in the fixture's namespace only, and returns the access of its service account.
+func (f *envFixture) asTheOperator(t *testing.T, release, values string) (*rest.Config, client.Client) {
+	t.Helper()
+	ctx := context.Background()
+	cmd := exec.Command("helm", "template", release, filepath.Join("..", "..", "charts", "predictive-autoscaler"), "-n", f.req.Namespace, "-f", "-",
+		"--set-json", `operator.watchNamespaces=["`+f.req.Namespace+`"]`, "--show-only", "templates/operator-rbac.yaml")
+	cmd.Stdin = strings.NewReader(installationValues + values)
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for docs := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(string(raw)), 4096); ; {
+		u := &unstructured.Unstructured{}
+		if err := docs.Decode(&u.Object); err != nil {
+			break
+		}
+		if u.Object == nil {
+			continue
+		}
+		if err := f.c.Create(ctx, u); err != nil {
+			t.Fatal(err)
+		}
+		if u.GetNamespace() == "" {
+			t.Cleanup(func() { _ = f.c.Delete(ctx, u) })
+		}
+	}
+	cfg := rest.CopyConfig(envCfg)
+	cfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + f.req.Namespace + ":" + release + "-predictive-autoscaler-operator",
+		Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + f.req.Namespace, "system:authenticated"}}
+	operator, err := client.New(cfg, client.Options{Scheme: envScheme()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	until(t, "the API server knows the roles", func(ctx context.Context) (bool, error) { // it learns of them a moment later
+		var pas autoscalerv1alpha1.PredictiveAutoscalerList
+		var pods corev1.PodList
+		return operator.List(ctx, &pas) == nil && operator.List(ctx, &pods, client.InNamespace(f.req.Namespace)) == nil, nil
+	})
+	return cfg, operator
+}
+
 // The operator runs as its service account, with what the chart grants and nothing else.
 func TestEnvtestTheChartGrantsWhatARolloutNeeds(t *testing.T) {
 	startEnv(t)
 	needTool(t, "helm")
-	ctx := context.Background()
 	const active, recommend = autoscalerv1alpha1.ModeActive, autoscalerv1alpha1.ModeRecommend
 	for i, c := range []struct{ values, mode, action, reason, message string }{
 		{guideBlock(t, "user-guide.md", "argoRollouts"), active, "scale_up", "ReconcileCompleted", ""},
@@ -385,47 +425,12 @@ func TestEnvtestTheChartGrantsWhatARolloutNeeds(t *testing.T) {
 		{"operator: {rbac: {argoRollouts: true, scaleWrite: false}}", active, "scale_error", "ScalingError", "read the scale subresource: rollouts.argoproj.io \"web\" is forbidden: "},
 	} {
 		f := rolloutEnv(t, c.mode)
-		release := fmt.Sprintf("ro%d", i)
-		cmd := exec.Command("helm", "template", release, filepath.Join("..", "..", "charts", "predictive-autoscaler"), "-n", f.req.Namespace, "-f", "-",
-			"--set-json", `operator.watchNamespaces=["`+f.req.Namespace+`"]`, "--show-only", "templates/operator-rbac.yaml")
-		cmd.Stdin = strings.NewReader(installationValues + c.values)
-		raw, err := cmd.Output()
-		if err != nil {
-			t.Fatal(err)
-		}
-		for docs := utilyaml.NewYAMLOrJSONDecoder(strings.NewReader(string(raw)), 4096); ; {
-			u := &unstructured.Unstructured{}
-			if err := docs.Decode(&u.Object); err != nil {
-				break
-			}
-			if u.Object == nil {
-				continue
-			}
-			if err := f.c.Create(ctx, u); err != nil {
-				t.Fatal(err)
-			}
-			if u.GetNamespace() == "" {
-				t.Cleanup(func() { _ = f.c.Delete(ctx, u) })
-			}
-		}
-		account := release + "-predictive-autoscaler-operator"
-		cfg := rest.CopyConfig(envCfg)
-		cfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:" + f.req.Namespace + ":" + account,
-			Groups: []string{"system:serviceaccounts", "system:serviceaccounts:" + f.req.Namespace, "system:authenticated"}}
-		operator, err := client.New(cfg, client.Options{Scheme: envScheme()})
-		if err != nil {
-			t.Fatal(err)
-		}
+		cfg, operator := f.asTheOperator(t, fmt.Sprintf("ro%d", i), c.values)
 		dc, err := discovery.NewDiscoveryClientForConfig(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
 		f.r.Client, f.r.APIReader, f.r.Discovery = operator, operator, RESTDiscovery{Client: dc.RESTClient()}
-		until(t, "the API server knows the roles", func(ctx context.Context) (bool, error) { // it learns of them a moment later
-			var pas autoscalerv1alpha1.PredictiveAutoscalerList
-			var pods corev1.PodList
-			return operator.List(ctx, &pas) == nil && operator.List(ctx, &pods, client.InNamespace(f.req.Namespace)) == nil, nil
-		})
 		reconcileOnce(t, f.r, f.req)
 		if got := condition(t, f.r, f.req.NamespacedName, "Ready"); got.Reason != c.reason || !strings.HasPrefix(got.Message, c.message) {
 			t.Errorf("%s: %s %q", c.values, got.Reason, got.Message)

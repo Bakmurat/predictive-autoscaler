@@ -87,7 +87,8 @@ func kubeconfigFor(t *testing.T, cfg *rest.Config) string {
 	t.Helper()
 	doc := clientcmdapi.NewConfig()
 	doc.Clusters["c"] = &clientcmdapi.Cluster{Server: cfg.Host, CertificateAuthorityData: cfg.CAData}
-	doc.AuthInfos["u"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData}
+	doc.AuthInfos["u"] = &clientcmdapi.AuthInfo{ClientCertificateData: cfg.CertData, ClientKeyData: cfg.KeyData,
+		Impersonate: cfg.Impersonate.UserName, ImpersonateGroups: cfg.Impersonate.Groups}
 	doc.Contexts["envtest"] = &clientcmdapi.Context{Cluster: "c", AuthInfo: "u"}
 	path := filepath.Join(t.TempDir(), "kubeconfig")
 	if err := clientcmd.WriteToFile(*doc, path); err != nil {
