@@ -146,8 +146,7 @@ spec:
         - name: vm
           image: $VM_IMAGE
           imagePullPolicy: IfNotPresent
-          # Nothing may be cached, for the history is written after the start. Else the store is as it comes: it answers a question about now for 30 seconds ago.
-          args: ["-retentionPeriod=30d", "-search.disableCache"]
+          args: ["-retentionPeriod=30d"]
           ports: [{containerPort: 8428}]
 ---
 apiVersion: v1
