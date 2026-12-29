@@ -11,7 +11,8 @@ spec:
         - name: vm
           image: victoriametrics/victoria-metrics:v1.153.0
           imagePullPolicy: IfNotPresent
-          args: ["-retentionPeriod=30d", "-search.latencyOffset=0s", "-search.disableCache", "-memory.allowedPercent=60"]
+          # Nothing may be cached, for the history is written after the start. Else the store is as it comes: it answers a question about now for 30 seconds ago.
+          args: ["-retentionPeriod=30d", "-search.disableCache", "-memory.allowedPercent=60"]
           ports: [{containerPort: 8428}]
           resources: {requests: {cpu: 100m, memory: 128Mi}, limits: {memory: 512Mi}}
           readinessProbe: {httpGet: {path: /health, port: 8428}}
