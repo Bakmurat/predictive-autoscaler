@@ -26,10 +26,10 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 
 		nobody   = "no manifest claims it, as far as the cluster can tell."
 		scaled   = " has written to this Deployment. Whether a chart or manifest behind that has `replicas` does not show here."
-		without  = "the manifest of the last client-side apply has no `replicas`"
+		without  = "the manifest of the last client-side apply gives no number for `replicas`"
 		with3    = "the manifest of the last client-side apply has replicas: 3 (annotation last-applied-configuration). When it is applied again, the count goes back to 3, unless"
 		held     = `"kubectl" (Apply, its last change 20`
-		wroteIt  = " wrote it. If the chart or the manifest behind that has `replicas`, its next run sets the count back to that number."
+		wroteIt  = " wrote it. If the chart or the manifest behind that has `replicas`, its next run sets the count back to that number, unless the tool ignores the field."
 		noNumber = "the manifest of the last client-side apply has `replicas` without a number (annotation last-applied-configuration). Each time that it is applied, the count goes to 1"
 	)
 	type step struct {
@@ -281,7 +281,7 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 		defer forgetStageMetrics(f.req.Namespace, f.req.Name)
 		for _, want := range []string{"LOOK  spec.replicas: \"", "?     spec.replicas: \""} {
 			out, problems, code := check(t, user.kubeconfig, f.req.String())
-			if problems != "" || !strings.HasPrefix(out, f.req.String()+" scales Deployment "+f.req.String()+", mode Active, ") || !strings.Contains(out, "\n"+want) {
+			if problems != "" || !strings.HasPrefix(out, f.req.String()+" is for Deployment "+f.req.String()+", mode Active, ") || !strings.Contains(out, "\n"+want) {
 				t.Errorf("%s\n%s\nwithout %q", problems, out, want)
 			}
 			itemsOf(t, out, code)

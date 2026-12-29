@@ -198,6 +198,7 @@ func TestRecordedRolloutsAsWorkloads(t *testing.T) {
 	full := weights(withCondition(routed, "ReplicaFailure", "True", "FailedCreate", quota), "877894d5b", 33, "65fb5ffc84", 67)
 	deleted := metav1.NewTime(startupNow)
 	full.SetDeletionTimestamp(&deleted)
+	full.SetGeneration(full.GetGeneration() + 1) // which its controller has not seen yet
 	w, err := rolloutWorkload(full)
 	if err != nil {
 		t.Fatal(err)

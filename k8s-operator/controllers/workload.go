@@ -48,7 +48,9 @@ type workload struct {
 	UID                          types.UID
 	Replicas                     int32 // the desired count; 0 is a pause
 	Ready                        int32 // the pods that serve, as the object's status counts them
-	Mixed                        bool  // pods run that do not have the present pod template: a release is under way, stuck, paused or given up. For the check alone
+	// For the check alone: the status is of an earlier generation, so nothing of it need hold; and pods run that do not have the present pod template, because a release is
+	// under way, stuck, paused or given up.
+	Behind, Mixed bool
 	// Neither of these is part of a decision: a target that is being deleted is scaled like any other.
 	Generation        int64
 	DeletionTimestamp *metav1.Time
@@ -161,6 +163,20 @@ func readWorkload(ctx context.Context, rd client.Reader, kind string, ref types.
 	return deploymentWorkload(dep), nil
 }
 
+// said is an error in the words of this program alone, and asked one that says what was asked before it gives the answer. The check shows only these words, for it does
+// not know who has written the others.
+type (
+	said  string
+	asked struct {
+		what string
+		error
+	}
+)
+
+func (s said) Error() string  { return string(s) }
+func (a asked) Error() string { return a.what + ": " + a.error.Error() }
+func (a asked) Unwrap() error { return a.error }
+
 // targetFailure is what a failed read of the target says: the reason and the message of the conditions, and whether it proves that there is no target.
 func targetFailure(kind, name string, err error) (reason, message string, absent bool) {
 	switch {
@@ -180,7 +196,7 @@ func targetFailure(kind, name string, err error) (reason, message string, absent
 
 func deploymentWorkload(dep *appsv1.Deployment) *workload {
 	w := &workload{Group: appsv1.GroupName, Kind: deploymentKind, Namespace: dep.Namespace, Name: dep.Name, UID: dep.UID, Replicas: 1,
-		Ready: dep.Status.ReadyReplicas, Mixed: dep.Status.UpdatedReplicas < dep.Status.Replicas, Generation: dep.Generation, DeletionTimestamp: dep.DeletionTimestamp, object: dep}
+		Ready: dep.Status.ReadyReplicas, Behind: dep.Status.ObservedGeneration != dep.Generation, Mixed: dep.Status.UpdatedReplicas < dep.Status.Replicas, Generation: dep.Generation, DeletionTimestamp: dep.DeletionTimestamp, object: dep}
 	if dep.Spec.Replicas != nil { // absent means 1, and the API server writes that into every Deployment
 		w.Replicas = *dep.Spec.Replicas
 	}
@@ -271,11 +287,11 @@ type rolloutShare struct {
 func rolloutWorkload(u *unstructured.Unstructured) (*workload, error) {
 	var ro rolloutObject
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &ro); err != nil {
-		return nil, fmt.Errorf("the Rollout has another form than this operator knows: %w", err)
+		return nil, asked{"the Rollout has another form than this operator knows", err}
 	}
 	st, canary := ro.Status, ro.Spec.Strategy.Canary
 	w := &workload{Group: rolloutGVK.Group, Kind: rolloutGVK.Kind, Namespace: u.GetNamespace(), Name: u.GetName(), UID: u.GetUID(), Replicas: 1,
-		Ready: st.ReadyReplicas, Mixed: st.StableRS != "" && st.CurrentPodHash != st.StableRS, Generation: u.GetGeneration(), DeletionTimestamp: u.GetDeletionTimestamp(), Releasing: st.CurrentPodHash != st.StableRS, object: u}
+		Ready: st.ReadyReplicas, Behind: fmt.Sprint(st.ObservedGeneration) != strconv.FormatInt(u.GetGeneration(), 10), Mixed: st.StableRS != "" && st.CurrentPodHash != st.StableRS, Generation: u.GetGeneration(), DeletionTimestamp: u.GetDeletionTimestamp(), Releasing: st.CurrentPodHash != st.StableRS, object: u}
 	if ro.Spec.Replicas != nil {
 		w.Replicas = *ro.Spec.Replicas
 	}
@@ -401,20 +417,20 @@ func (w *workload) podTemplate(ctx context.Context, rd client.Reader) (*corev1.P
 		} `json:"spec"`
 	}
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(w.object.(runtime.Unstructured).UnstructuredContent(), &ro); err != nil {
-		return nil, fmt.Errorf("the pod template has another form than this operator knows: %w", err)
+		return nil, asked{"the pod template has another form than this operator knows", err}
 	}
 	ref := ro.Spec.WorkloadRef
 	switch {
 	case ref == nil && len(ro.Spec.Template.Spec.Containers) == 0:
-		return nil, fmt.Errorf("the %s has no pod template", w.Kind)
+		return nil, said("the " + w.Kind + " has no pod template")
 	case ref == nil:
 		return &ro.Spec.Template, nil
 	case ref.Kind != deploymentKind:
-		return nil, fmt.Errorf("the %s takes its pod template from the %s %s (workloadRef), which the operator may not read", w.Kind, ref.Kind, ref.Name)
+		return nil, said("the " + w.Kind + " takes its pod template from another kind of object than a Deployment (workloadRef), which the operator may not read")
 	}
 	dep := &appsv1.Deployment{}
 	if err := rd.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: ref.Name}, dep); err != nil {
-		return nil, fmt.Errorf("the %s takes its pod template from a Deployment (workloadRef): %w", w.Kind, err)
+		return nil, asked{"the " + w.Kind + " takes its pod template from a Deployment (workloadRef)", err}
 	}
 	return &dep.Spec.Template, nil
 }
@@ -452,7 +468,7 @@ func (w *workload) countRecord() (r countRecord, err error) {
 			err = json.Unmarshal(m.Spec.Replicas, &r.manifestCount)
 		}
 		if err != nil {
-			return r, fmt.Errorf("the annotation %s cannot be read", annotation) // the text of err quotes the manifest
+			return r, said("the annotation " + annotation + " cannot be read")
 		}
 		// For another kind than those of Kubernetes an empty field that was there before is no difference, and kubectl sends nothing.
 		r.manifest, r.noNumber = true, m.Spec.Replicas != nil && r.manifestCount == nil && w.Kind == deploymentKind
@@ -473,7 +489,7 @@ func (w *workload) countRecord() (r countRecord, err error) {
 			continue
 		}
 		if err := json.Unmarshal(m.FieldsV1.Raw, &owns); err != nil {
-			return r, fmt.Errorf("metadata.managedFields cannot be read: %w", err)
+			return r, said("metadata.managedFields cannot be read")
 		}
 		who := fmt.Sprintf("%q (%s", m.Manager, m.Operation)
 		if m.Time != nil { // of its last change to the object, whatever that was of

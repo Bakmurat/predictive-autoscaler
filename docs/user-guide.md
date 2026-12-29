@@ -472,15 +472,19 @@ out. Below the last two stands what to do.
 | Other scalers | Does an HPA, a KEDA ScaledObject or another autoscaler set the count? Does a VPA change what the pods ask for? |
 | spec.replicas | Does a manifest or a chart set the count back? Once something has scaled the target, the cluster often no longer shows that (`?`): then look there yourself. |
 | Pods that come | Is every pod Ready that is asked for, and no release under way? Has each container a readiness probe? |
-| Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? Only a plain sleep is understood. With another hook the answer is `?`, and you look yourself. |
+| Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? Only a plain sleep is understood. With another hook the answer is `?`, and you look yourself. A native sidecar is not asked: Kubernetes ends it after the others. |
 | Requests | Does each container ask for CPU and memory? |
 | Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series? |
 | Permission | May the operator set the count of this target? |
 
 `LOOK` does not mean wrong. A container that answers no requests needs no probe and no pause, and a manifest with `replicas` does
 no harm when your GitOps tool ignores the field. That is for you to judge: the operator decides the same whatever the list says.
-Three things are not looked at: whether the cluster has room for `maxReplicas` pods, whether what they depend on can take them (a
-database, for example), and whether the application finishes its requests when it is told to end.
+Four things are not looked at: whether one pod can serve what `capacityPerReplica` says
+([how to measure it](configuration.md#measuring-capacityperreplica)), whether the cluster has room for `maxReplicas` pods, whether what
+they depend on can take them (a database, for example), and whether the application finishes its requests when it is told to end.
+
+The list has names, numbers, reasons and codes, and no message of another program: a message can have an address or a key in it.
+Where one says more, the answer names the condition, and `kubectl describe pa` shows it.
 
 The exit code is 0 when all eight are ok, and 1 when there is something to look at or something that could not be found out. It is 2
 when there is no list, and then one line says why. A 1 without a list comes from `kubectl` itself, which did not reach the operator.

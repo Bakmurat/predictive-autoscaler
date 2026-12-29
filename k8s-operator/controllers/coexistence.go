@@ -111,7 +111,7 @@ func servedAPIs(ctx context.Context, d APIDiscovery, apis ...optionalAPI) (map[o
 	}
 	groups, err := d.ServerGroups(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("API discovery: %w", err)
+		return nil, asked{"API discovery", err}
 	}
 	for _, a := range apis {
 		served, err := apiServed(ctx, d, groups, a)
@@ -138,11 +138,11 @@ func apiServed(ctx context.Context, d APIDiscovery, groups *metav1.APIGroupList,
 		hasVersion = hasVersion || v.Version == a.gv.Version
 	}
 	if !hasVersion {
-		return false, fmt.Errorf("API group %s is served without version %s, which this operator reads", a.gv.Group, a.gv.Version)
+		return false, said(fmt.Sprintf("API group %s is served without version %s, which this operator reads", a.gv.Group, a.gv.Version))
 	}
 	resources, err := d.ServerResourcesForGroupVersion(ctx, a.gv.String())
 	if err != nil {
-		return false, fmt.Errorf("API discovery of %s: %w", a.gv, err)
+		return false, asked{"API discovery of " + a.gv.String(), err}
 	}
 	for _, r := range resources.APIResources {
 		if r.Name == a.resource {
@@ -172,7 +172,7 @@ func listOptional(ctx context.Context, rd client.Reader, a optionalAPI, ns strin
 	l := &unstructured.UnstructuredList{}
 	l.SetGroupVersionKind(a.gv.WithKind(a.listKind))
 	if err := rd.List(ctx, l, client.InNamespace(ns)); err != nil {
-		return nil, fmt.Errorf("list %s.%s: %w", a.resource, a.gv.Group, err)
+		return nil, asked{"list " + a.resource + "." + a.gv.Group, err}
 	}
 	return l, nil
 }
@@ -190,7 +190,7 @@ func otherReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 
 	var hpas autoscalingv2.HorizontalPodAutoscalerList
 	if err := rd.List(ctx, &hpas, ns); err != nil {
-		return out, fmt.Errorf("list HorizontalPodAutoscalers: %w", err)
+		return out, asked{"list HorizontalPodAutoscalers", err}
 	}
 	for _, h := range hpas.Items {
 		ref := h.Spec.ScaleTargetRef
@@ -223,7 +223,7 @@ func otherReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 
 	var pas autoscalerv1alpha1.PredictiveAutoscalerList
 	if err := rd.List(ctx, &pas, client.InNamespace(pa.Namespace)); err != nil {
-		return out, fmt.Errorf("list PredictiveAutoscalers: %w", err)
+		return out, asked{"list PredictiveAutoscalers", err}
 	}
 	for _, o := range pas.Items {
 		if o.UID == pa.UID && o.Name == pa.Name {

@@ -72,8 +72,8 @@ its next sync and the workload flaps between their answers.
   computed from. The update carries the Scale's resourceVersion, so a change in between is rejected. In both cases
   nothing is written (`action: guard_abort`, `ScalingActive=False` with reason `GuardAborted`), the old decision is
   never retried, and a fresh reconcile, with all checks, follows within about 5 s.
-- **GitOps, Helm and `kubectl apply`:** whatever applies a manifest with `replicas` sets the count back to that number each time:
-  [A manifest with replicas](#a-manifest-with-replicas).
+- **GitOps, Helm and `kubectl apply`:** whatever applies a manifest with `replicas` can set the count back to that number, as a rule
+  each time: [A manifest with replicas](#a-manifest-with-replicas).
 - **Leader election** is on by default (`--leader-elect`, Lease `predictive-autoscaler.autoscaling.devkuban.com` in the operator's
   namespace), so only one pod of an installation reconciles at a time, even during a rolling update. Installations
   whose watched namespaces overlap coordinate only if they share the Lease namespace

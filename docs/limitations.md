@@ -20,11 +20,11 @@ production-ready. Known limits, most important first:
    nothing reacts to CPU: a release that makes each request more expensive gets no more pods until `capacityPerReplica`
    is measured again. An HPA that has to go on reacting to CPU can stay and
    [get the forecast as one more metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
-4. **One decision a minute, at most.** The operator decides every `prediction.updateIntervalSeconds`, rounded up to the forecast's grid:
-   60 seconds by default, and not less. An HPA looks every 15 seconds by default. So a sudden rise that no forecast knows can be
-   answered most of a minute later here. When your pods cannot take that, keep spare capacity (a lower `capacityPerReplica` than you
-   measured, or a higher `minReplicas`), or keep an HPA, leave the autoscaler in Recommend mode and
-   [give the HPA the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
+4. **As a rule, one decision a minute.** The operator decides every `prediction.updateIntervalSeconds`, rounded up to the forecast's
+   grid: 60 seconds by default, and not less. Only when the store answers again, or a write has failed, does it decide sooner. An HPA
+   looks every 15 seconds by default. So a sudden rise that no forecast knows can be answered most of a minute later here. When your
+   pods cannot take that, keep spare capacity (a lower `capacityPerReplica` than you measured, or a higher `minReplicas`), or keep an
+   HPA, leave the autoscaler in Recommend mode and [give the HPA the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 5. **No cloud request signing for the metrics store.** A bearer token, basic authentication, plain headers and a
    private CA work (helm.md). Amazon, Google and Azure managed Prometheus sign requests or use short-lived cloud
    credentials: they need a signing proxy in front. Client certificates (mutual TLS) are not supported.
