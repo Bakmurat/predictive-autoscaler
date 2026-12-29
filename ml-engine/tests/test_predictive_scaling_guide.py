@@ -1101,6 +1101,7 @@ def test_every_page_with_the_crd_command_says_what_comes_first(name, before):
 
 
 ENGINE_NOTE = "## The statistical engine is the default (CRD revision 11)"
+FRESH_NOTE = "## The rate of five seconds ago, not of half a minute ago (the CRD stays the same)"
 ACTS_NOTE = "## Forecasts may act without a switch in the chart (the CRD stays the same)"
 
 
@@ -1152,7 +1153,8 @@ def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
     rows = [(r, when, set(re.findall(r"\]\(#([\w-]+)\)", what))) for r, when, what in re.findall(r"^\| (.*?) \| (.*?) \| (.*) \|$", table, re.M)[1:] if r != "---"]
     engine, capacity, store = (anchor_of(h) for h in (ENGINE_NOTE, "## capacityPerReplica replaces the hidden defaults (CRD revision 3)",
                                                        "## Access to the metrics store (no new CRD revision)"))
-    assert [(r, links) for r, _, links in rows] == [("4 to 10", {engine}), ("3 or older", {engine}), ("10 or older", {engine}), ("5 or older", {store}),
+    assert [(r, links) for r, _, links in rows] == [("any, and samples that reach VictoriaMetrics more than five seconds late", {anchor_of(FRESH_NOTE)}),
+                                                    ("4 to 10", {engine}), ("3 or older", {engine}), ("10 or older", {engine}), ("5 or older", {store}),
                                                     ("2 or older", {capacity}), ("10, and an autoscaler sets `behavior.centralForecast`", {anchor_of(ACTS_NOTE)}),
                                                     ("10 or older", {"allow-the-forecast"}), ("2 or older", {capacity}),
                                                     ("no such CRD, but `predictiveautoscalers.autoscaler.example.com`", {"from-the-legacy-api-group-autoscalerexamplecom-to-autoscalingdevkubancom"})]
@@ -1165,6 +1167,20 @@ def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
     # Whatever else tells an owner to do something is said to be of no concern, or a choice.
     order = [page.index(h) for h in ("## Demand memory for scale-down (CRD revision 6)", "## Access to the metrics store (no new CRD revision)", "## Forecast families (CRD revision 5)")]
     assert order == sorted(order)
+
+
+def test_the_note_on_the_fresher_rate_says_who_has_to_do_what():
+    """The operator asks VictoriaMetrics for a time of its own. Who has relied on the store's own 30 seconds needs a query that says the delay, with the correction for this store in it."""
+    code = (ROOT / "k8s-operator/controllers/predictiveautoscaler_controller.go").read_text()
+    (seconds,) = re.findall(r'^const storeLatency = "(\d+)s"$', code, re.M)
+    word = {"5": "five"}[seconds]
+    note, behind = said(UPGRADING, FRESH_NOTE), said(DOCS / "configuration.md", "#### A store that is always behind")
+    assert f"more than {word} seconds late" in note and "`nocache=1`" in note and "Keep the correction with `lifetime`." in note
+    assert f"`latency_offset={seconds}s`" in behind and f"{word} seconds ago" in behind and "`nocache=1`" in behind
+    since = r"before v(\d+\.\d+\.\d+)"
+    assert len({re.search(since, x)[1] for x in (" ".join(code.replace("//", " ").split()), note, behind)}) == 1
+    (query,) = re.findall(r"with VictoriaMetrics `([^`]+)`", behind)
+    assert query.count("x[") == query.count("offset 30s") == 3 and "clamp_max(lifetime(" in query
 
 
 def test_the_note_on_the_new_default_names_everybody_who_gets_pods_by_it():

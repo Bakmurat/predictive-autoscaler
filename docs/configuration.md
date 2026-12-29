@@ -467,11 +467,15 @@ are two ways:
 
 | | Query | What it costs |
 |---|---|---|
-| Ask for the time before the delay | `sum(rate(x[2m] offset 30s)) and count(last_over_time(x[30s] offset 30s))` | A change is seen 30 seconds later. |
+| Ask for the time before the delay | `sum(rate(x[2m] offset 30s)) and count(last_over_time(x[30s] offset 30s))`; with VictoriaMetrics `sum(rate(x[2m] offset 30s) * clamp_max(lifetime(x[2m] offset 30s) / 105, 1)) and count(last_over_time(x[30s] offset 30s))` | A change is seen 30 seconds later. |
 | Take a long range | `sum(rate(x[5m])) and count(last_over_time(x[1m]))`: the range at least ten times the delay, the guard's time the delay plus two scrape intervals | A rise is seen in full only after the whole range, and the rate stays up to a tenth too low. |
 
-VictoriaMetrics answers for 30 seconds ago by itself (`-search.latencyOffset`). There only the delay beyond 30 seconds
-counts.
+**VictoriaMetrics hides a delay by itself.** It answers a question about now for 30 seconds ago, unless its flag `-search.latencyOffset`
+says another time. For an autoscaler that is long: in a rise it is half a minute in which nobody asks for pods. So the operator asks for
+five seconds ago (`latency_offset=5s`), whatever the store is set to. That is enough for samples that need a second or two on their way,
+and only a delay beyond these five seconds counts there. Versions before v1.85.2 do not know the parameter and go on answering as they are
+set. The query for the delay, above, does not show one of up to 30 seconds there, unless you add `nocache=1` to its address ("Disable
+cache" in vmui).
 
 #### A real zero
 An application that creates its counter with the first request has no counter after a restart at a quiet time. The query

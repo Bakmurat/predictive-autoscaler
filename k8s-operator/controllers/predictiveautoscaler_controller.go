@@ -1314,6 +1314,11 @@ func perMinute(rps float64) (float64, error) {
 	return rpm, nil
 }
 
+// storeLatency: VictoriaMetrics answers a question about now for 30 seconds ago, unless it is set otherwise (-search.latencyOffset), so that a delay on the way into the store does not show. In a
+// rise these are 30 seconds in which nobody asks for pods. Samples need one or two seconds on the way as a rule, so the operator asks for five seconds ago, whatever the store is set to. Its
+// versions before v1.85.2 do not know the parameter and go on answering as they are set, and no other store knows it.
+const storeLatency = "5s"
+
 // instant is the one finite, non-negative number that a query gives now. The check alone has more parameters for the store, and wants the labels of the answer.
 func (c *metricsStoreClient) instant(ctx context.Context, query string, more url.Values, labels *map[string]string) (float64, error) {
 	endpoint := strings.TrimRight(prometheusURL(), "/") + "/api/v1/query" // Prometheus redirects a path with a doubled slash
@@ -1322,6 +1327,7 @@ func (c *metricsStoreClient) instant(ctx context.Context, query string, more url
 	params.Set("query", query)
 	params.Set("deny_partial_response", "1") // VictoriaMetrics cluster: fail rather than answer partially (also checked below)
 	params.Set("partial_response", "false")  // the same for Thanos Query, where a partial answer differs only by its warnings
+	params.Set("latency_offset", storeLatency)
 
 	resp, err := c.get(ctx, fmt.Sprintf("%s?%s", endpoint, params.Encode()))
 	if err != nil {
