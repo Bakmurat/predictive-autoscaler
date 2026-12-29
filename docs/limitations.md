@@ -20,10 +20,15 @@ production-ready. Known limits, most important first:
    nothing reacts to CPU: a release that makes each request more expensive gets no more pods until `capacityPerReplica`
    is measured again. An HPA that has to go on reacting to CPU can stay and
    [get the forecast as one more metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
-4. **No cloud request signing for the metrics store.** A bearer token, basic authentication, plain headers and a
+4. **As a rule, one decision a minute.** The operator decides every `prediction.updateIntervalSeconds`, rounded up to the forecast's
+   grid: 60 seconds by default, and not less. Only when the store answers again, or a write has failed, does it decide sooner. An HPA
+   looks every 15 seconds by default. So a sudden rise that no forecast knows can be answered most of a minute later here. When your
+   pods cannot take that, keep spare capacity (a lower `capacityPerReplica` than you measured, or a higher `minReplicas`), or keep an
+   HPA, leave the autoscaler in Recommend mode and [give the HPA the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
+5. **No cloud request signing for the metrics store.** A bearer token, basic authentication, plain headers and a
    private CA work (helm.md). Amazon, Google and Azure managed Prometheus sign requests or use short-lived cloud
    credentials: they need a signing proxy in front. Client certificates (mutual TLS) are not supported.
-5. **Deployments and Argo Rollouts only.** StatefulSets and other kinds with a scale subresource are not supported. A
+6. **Deployments and Argo Rollouts only.** StatefulSets and other kinds with a scale subresource are not supported. A
    Rollout has limits of its own ([all differences](configuration.md#an-argo-rollout)):
    - No pod start is measured in the middle of a release, and a finished one begins the measurements anew. A workload that is
      released often seldom has 20 of them, and then the configured `fallbackDelaySeconds` applies.
@@ -40,7 +45,7 @@ production-ready. Known limits, most important first:
      it, and the move from a Deployment. A test client divided the requests as the Ingress of the canary says. Not tried:
      NGINX or any other router itself, Istio's subsets, the `istio` preset and mirrored requests with a Rollout, the alerts
      about one, KEDA on a Rollout, other versions of Argo Rollouts, and a real application.
-6. **The forecast knows a daily pattern only** (a preview; it raises a decision only of an autoscaler that sets
+7. **The forecast knows a daily pattern only** (a preview; it raises a decision only of an autoscaler that sets
    `behavior.centralForecast`). It is yesterday's traffic at the same time: Monday is predicted from Sunday and Saturday from
    Friday. With quiet weekends it adds nothing on Monday, and on Saturday it can add pods nobody needs. Holidays, trends
    and single events are not known. The reactive rule applies on all these days. `prediction.predictiveExtra` limits the
@@ -68,22 +73,22 @@ production-ready. Known limits, most important first:
      when it would help, and the evidence goes on saying that it pays.
    - With more than about sixteen outages a day fewer than three days are left as evidence, and the forecast is not used.
    - Where the query or the settings allow no replay there is no evidence, and the forecast is not used.
-7. **History first.** The first forecast needs one day of requests in your metrics store, and a forecast may act only
+8. **History first.** The first forecast needs one day of requests in your metrics store, and a forecast may act only
    after about four days have been recorded. A new workload is scaled by the reactive rule until then.
-8. **Single forecasting replica on a ReadWriteOnce volume:** it is a single point of failure (the operator falls back to
+9. **Single forecasting replica on a ReadWriteOnce volume:** it is a single point of failure (the operator falls back to
    the reactive rule when it is down).
-9. **Operator state in memory:** the stabilization timers, the demand memory and the forecast cache are lost on restart
-   and when leadership moves to another instance. Scale-down holds restart conservatively (see Configuration: a fresh
-   state is held as if a scale write had just happened, at least 10 minutes before a scale-down), but forecast-dependent
-   decisions may differ from an uninterrupted run.
-10. **Permissions and authentication outside the chart:** the Helm chart gives each component its own least-privilege
+10. **Operator state in memory:** the stabilization timers, the demand memory and the forecast cache are lost on restart
+    and when leadership moves to another instance. Scale-down holds restart conservatively (see Configuration: a fresh
+    state is held as if a scale write had just happened, at least 10 minutes before a scale-down), but forecast-dependent
+    decisions may differ from an uninterrupted run.
+11. **Permissions and authentication outside the chart:** the Helm chart gives each component its own least-privilege
     service account, NetworkPolicies, and TokenReview authentication over TLS between the operator and the forecasting
     service (helm.md). The plain manifests in `k8s-manifests/` still share one broad role and run the forecasting
     service without authentication.
-11. **Silent configuration mistakes:** ignored CRD fields (CPU, memory, resources, container); see configuration.md.
+12. **Silent configuration mistakes:** ignored CRD fields (CPU, memory, resources, container); see configuration.md.
     A missing per-replica capacity is no longer silent (it holds and reports `CapacityConfigured=False`), but admission
     does not require one yet.
-12. **The older engine, `legacyLstm`** ([its page](legacy-engine.md)), has limits of its own:
+13. **The older engine, `legacyLstm`** ([its page](legacy-engine.md)), has limits of its own:
     - **One training per autoscaler.** The training CronJob trains for one PredictiveAutoscaler (`TRAINING_TARGET`), on
       its compiled query. A workload without a model gets no forecast (422) and runs reactive-only. Models are keyed by
       namespace and name. Models from earlier versions carry no query provenance and must be retrained after an upgrade.
@@ -91,7 +96,7 @@ production-ready. Known limits, most important first:
     - **`metrics.requests.enabled` is `false` when it is not set**, and then it never forecasts.
     - **A heavy footprint.** The forecasting image includes TensorFlow (about 1 CPU / 1 GiB requested); the neural
       component has not shown a consistent advantage over the seasonal pattern in the evaluations so far.
-13. **The upper bound of a statistical forecast is eligible in one validated configuration only** (without
+14. **The upper bound of a statistical forecast is eligible in one validated configuration only** (without
     `behavior.centralForecast`), and not before its release gates pass: the defaults, a 60-second grid, a 60-second
     update interval, a 600-second lead, the 90 % target and the seasonal-naive family alone, with default calibration
     and trust settings. Any other grid, lead, target or family set is forecast and scored but stays reactive
@@ -102,7 +107,7 @@ production-ready. Known limits, most important first:
     40 % of the time, and they do not detect a mild sustained undercoverage. The calibration itself is not validated for
     workloads that idle at or near zero (user guide, section 11: coverage about 80 % instead of 90 % at low discrete
     load in the acceptance simulations).
-14. **No published images, chart or releases yet:** the chart is installed from the source tree (helm.md); images are
+15. **No published images, chart or releases yet:** the chart is installed from the source tree (helm.md); images are
     built from source (getting-started.md).
 
 The plan to address these is tracked by the maintainers; items 1–2 come first.

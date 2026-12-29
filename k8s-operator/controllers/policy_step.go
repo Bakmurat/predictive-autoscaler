@@ -1,7 +1,6 @@
 package controllers
 
 import (
-	"math"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -53,7 +52,7 @@ func (r *PredictiveAutoscalerReconciler) policyStep(state *scaleState, p policyP
 	d := policyDecision{}
 	measured := rpm != nil
 	if measured {
-		d.Reactive = boundedReplicas(math.Ceil(*rpm / p.CapacityRPM))
+		d.Reactive = replicasFor(*rpm, p.CapacityRPM)
 		state.demand.remember(r.now(), *rpm, time.Duration(p.DemandMemorySeconds)*time.Second, p.decisionInterval())
 	}
 	predicted, used := int32(0), false

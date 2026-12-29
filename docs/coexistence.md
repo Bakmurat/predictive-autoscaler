@@ -72,9 +72,8 @@ its next sync and the workload flaps between their answers.
   computed from. The update carries the Scale's resourceVersion, so a change in between is rejected. In both cases
   nothing is written (`action: guard_abort`, `ScalingActive=False` with reason `GuardAborted`), the old decision is
   never retried, and a fresh reconcile, with all checks, follows within about 5 s.
-- **GitOps:** tools that own the target's manifest (Argo CD, Flux) will see drift on `spec.replicas`. Exclude that
-  field from their comparison: for example, use Argo CD `ignoreDifferences` on `/spec/replicas`, or omit `replicas`
-  from the managed manifest.
+- **GitOps, Helm and `kubectl apply`:** whatever applies a manifest with `replicas` can set the count back to that number, as a rule
+  each time: [A manifest with replicas](#a-manifest-with-replicas).
 - **Leader election** is on by default (`--leader-elect`, Lease `predictive-autoscaler.autoscaling.devkuban.com` in the operator's
   namespace), so only one pod of an installation reconciles at a time, even during a rolling update. Installations
   whose watched namespaces overlap coordinate only if they share the Lease namespace
@@ -82,6 +81,31 @@ its next sync and the workload flaps between their answers.
   `--leader-election-namespace`, or `--leader-elect=false` for a single local run. An API server that is away for up to
   40 s, for example during an upgrade, does not restart the operator. After a crash the next pod waits until the Lease of
   the old one runs out, at most a minute; after a normal stop it starts at once.
+
+## A manifest with replicas
+
+Whatever applies a manifest with `replicas` sets the count back to that number, as a rule each time, and a tool that owns the
+manifest (Argo CD, Flux) sees a drift on `spec.replicas`. [The check](user-guide.md#ask-before-the-switch-the-check) says who has
+set the count, for as long as the cluster knows it. There are two ways out.
+
+**Let the tool ignore the field.** The manifest stays as it is. Argo CD can do that, and needs two settings: `ignoreDifferences` on
+`/spec/replicas`, and the sync option `RespectIgnoreDifferences=true`. Without the second one the next sync writes the number all
+the same.
+
+**Take `replicas` out of the manifest, in the right order.** Kubernetes gives a Deployment without `replicas` its default, 1, and
+Argo's controller does the same for a Rollout. So the first apply of a manifest that no longer has the field leaves one pod, in mode
+`Active` until the next decision. For a Deployment, an empty field (`replicas:` or `replicas: null`) does that at each
+`kubectl apply`. These orders keep the count:
+
+| The manifest is applied with | Do this |
+|---|---|
+| `kubectl apply` | Take `replicas` out of the file that you apply today, and change nothing else in it: an older file brings back all else that it has, too. First `kubectl apply set-last-applied -f web.yaml`, then `kubectl apply -f web.yaml` |
+| `kubectl apply --server-side` | First scale the target up by one pod with `kubectl scale`. The new number takes the field over from the manifest. Then take `replicas` out of the file and apply it. If you apply it with `replicas` once more in between, the field goes back to the manifest, or the apply stops at a conflict |
+| Flux, a Kustomization | It applies by itself, also between your steps, so stop that first: `flux suspend kustomization <name>`. Then as in the row above: one pod more, and the manifest without `replicas` into the repository. `flux resume kustomization <name>` only when its source has that commit |
+| Argo CD | Let it ignore the field, as above |
+| Helm 3, also through Flux: a Deployment | There is no such order, because Helm compares with its last manifest. Do it at a quiet hour, and set the count again right after the upgrade |
+| Helm 3, also through Flux: a Rollout | Leave `replicas` in the chart. For a Rollout, Helm compares only its two manifests, and not what is there. So it writes the number only in a release in which the number changes, and one that takes it out leaves one pod |
+| `kubectl replace` | It writes the whole object at each run, and without `replicas` that is one pod each time. Use `kubectl apply` for a target that is scaled |
 
 ## Planned
 - Watching HPAs and ScaledObjects, so that a new conflict is reported at once.

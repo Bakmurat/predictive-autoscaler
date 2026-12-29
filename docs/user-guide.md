@@ -424,7 +424,8 @@ Before you switch:
 - compare the recommendations (`Calculated`, `forecastReplicas`) with what you expect for a while;
 - remove or pause every other replica writer: HPAs, KEDA ScaledObjects (`autoscaling.keda.sh/paused: "true"`), and
   GitOps applying a fixed `replicas` ([section 10](#10-running-next-to-hpa-keda-vpa-and-gitops));
-- make sure that a pod can go without losing requests ([how](#pods-that-come-and-go-lose-no-request)).
+- make sure that a pod can go without losing requests ([how](#pods-that-come-and-go-lose-no-request));
+- let the operator look at it, too: [the check](#ask-before-the-switch-the-check).
 
 Then write `mode: Active` into the autoscaler's file, and apply it again. (A `kubectl patch` would hold only until
 somebody applies the file for another change.)
@@ -452,6 +453,43 @@ kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type m
 Writes stop at the next reconcile and the Deployment keeps its current replica count. `ScalingActive` shows
 `RecommendMode`. `Applied` keeps showing the last write made while Active. Deleting the autoscaler also stops scaling and leaves the replica count as it is (the operator uses no
 finalizer). To hand over to KEDA, follow the [paused-KEDA fallback pattern](coexistence.md#the-paused-keda-fallback-pattern).
+
+### Ask before the switch: the check
+
+One command looks at an autoscaler and at what is around it, and says what could go wrong in mode `Active`. It only reads:
+
+```sh
+kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler exec deploy/pa-predictive-autoscaler-operator \
+  -- /manager check shop/web-pa
+```
+
+It answers eight questions, always all of them. Each answer begins with `ok`, with `LOOK`, or with `?` for what could not be found
+out. Below the last two stands what to do.
+
+| Answer | The question |
+|---|---|
+| Decisions | Does the operator decide for this autoscaler now, with a measured rate and a capacity? |
+| Other scalers | Does an HPA, a KEDA ScaledObject or another autoscaler set the count? Does a VPA change what the pods ask for? |
+| spec.replicas | Does a manifest or a chart set the count back? Once something has scaled the target, the cluster often no longer shows that (`?`): then look there yourself. |
+| Pods that come | Is every pod Ready that is asked for, and no release under way? Has each container a readiness probe? |
+| Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? Only a plain sleep is understood. With another hook the answer is `?`, and you look yourself. A native sidecar is not asked: Kubernetes ends it after the others. |
+| Requests | Does each container ask for CPU and memory? |
+| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series? |
+| Permission | May the operator set the count of this target? |
+
+`LOOK` does not mean wrong. A container that answers no requests needs no probe and no pause, and a manifest with `replicas` does
+no harm when your GitOps tool ignores the field. That is for you to judge: the operator decides the same whatever the list says.
+Four things are not looked at: whether one pod can serve what `capacityPerReplica` says
+([how to measure it](configuration.md#measuring-capacityperreplica)), whether the cluster has room for `maxReplicas` pods, whether what
+they depend on can take them (a database, for example), and whether the application finishes its requests when it is told to end.
+
+The list has names, numbers, reasons and codes, and no message of another program: a message can have an address or a key in it.
+Where one says more, the answer names the condition, and `kubectl describe pa` shows it.
+
+The exit code is 0 when all eight are ok, and 1 when there is something to look at or something that could not be found out. It is 2
+when there is no list, and then one line says why. A 1 without a list comes from `kubectl` itself, which did not reach the operator.
+One check runs at a time: for several autoscalers, run them one after the other. When the operator has more than one pod, only one of
+them decides. If you have asked another one and it cannot answer for that reason, it says which pod to ask, as far as it can see that.
 
 ### Pausing a target
 
@@ -581,9 +619,9 @@ discovery, a timeout) it writes nothing either (`CheckFailed`).
   no HPA targets the Deployment any more, then switching to Active. A `paused-replicas` annotation is not a pause.
 - **VPA:** allowed, but a VPA that changes requests (any mode except `Off`) changes the per-replica capacity
   `capacityPerReplica` assumes; the operator warns with `VPAInterference=True`. Tune the two together, or use `Off`.
-- **GitOps (Argo CD, Flux):** exclude `spec.replicas` from the Deployment's comparison (Argo CD `ignoreDifferences` on
-  `/spec/replicas`) or remove `replicas` from the managed manifest. The operator cannot detect a GitOps tool, a CI job
-  or `kubectl scale` writing the count.
+- **GitOps (Argo CD, Flux):** remove `replicas` from the managed manifest ([in the right order](coexistence.md#a-manifest-with-replicas)), or let the tool
+  ignore the field (Argo CD: `ignoreDifferences` on `/spec/replicas` together with the sync option
+  `RespectIgnoreDifferences=true`). The operator cannot detect a GitOps tool, a CI job or `kubectl scale` writing the count.
 - **Recommend mode** next to an existing HPA or KEDA is safe: it reports the conflict and writes nothing anyway.
 
 Details, limits and the hand-over checklist: [coexistence.md](coexistence.md).
@@ -928,7 +966,8 @@ With Argo CD the CRD (and, with `retain: true`, the claim) are also protected fr
 
 For a forecast that is not used, start with [the status](predictive-scaling.md#5-read-the-status) and with [what happens
 when something fails](predictive-scaling.md#7-when-something-fails). The older engine's models and trainings have [a
-table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
+table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down). [The check](#ask-before-the-switch-the-check) finds
+several of the causes below by itself, and says which it is.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
@@ -947,7 +986,9 @@ table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
 | `Ready=False`, `InvalidMetricQuery` | The query uses template features other than `{{ .Namespace }}` / `{{ .Name }}`, is too long, or has a matcher without a value (`namespace=""`): Helm filled in the placeholders of an autoscaler that is part of a chart. | Rewrite the query ([configuration.md](configuration.md)). In a chart, write the plain names or escape the placeholders ([section 5](#5-create-your-first-autoscaler-in-recommend-mode)). |
 | `TelemetryAvailable=False`, "the metrics backend did not answer within 5s" (or `context deadline exceeded`, `i/o timeout`) | The operator cannot reach the store, even if your own query from elsewhere works. The port in `prometheus.url` is not the port of its Service, or `networkPolicy.prometheus` does not allow the store's pods and **their** port. Or the store is too slow. | `kubectl -n <namespace> get svc <name> -o jsonpath='{.spec.selector} {.spec.ports}'` shows the pods' labels, the Service's port and the pods' port (`targetPort`). Correct the values and upgrade the release. |
 | `TelemetryAvailable=False`, `MetricsUnavailable`; replicas do not change | The query returns no series, several series or an error; or the metrics store is down. | Run `status.metricSource.query` against your metrics store; aggregate to one series; check label names (`namespace` vs `exported_namespace`) and that a Service name differs from the Deployment name. No series at all can also mean that one of the query's two times is too short for your scrape interval, that the store is behind, or that the counter has disappeared: [run the parts one by one](predictive-scaling.md#the-query). |
+| `TelemetryAvailable=False`, "not asked: the wait allowance is used up" | Earlier questions to the metrics store have waited too long for an answer. The operator limits that time, so that one slow store does not hold up its decisions. | Look at the store. When only one autoscaler has this, its query is slow: use a recording rule. The operator asks again by itself ([the limits](configuration.md#waiting-for-the-forecasting-service-and-the-metrics-backend)). |
 | Calculated is empty, `CapacityConfigured=False` (`CapacityMissing`) | Neither `capacityPerReplica` nor `targetRPS` is set. The operator calculates nothing and holds the current count; it no longer assumes a capacity. | Measure the capacity ([how](configuration.md#measuring-capacityperreplica)) and set `metrics.requests.capacityPerReplica`. |
+| Calculated is empty, `CapacityConfigured=False` (`CapacityInvalid`) | `capacityPerReplica` is no usable number, or the deprecated `targetRPS` is set beside it. The message says which. | Correct `capacityPerReplica` (requests per second that one pod serves, above 0), and take `targetRPS` out. |
 | `CapacityConfigured=True`, `DeprecatedTargetRPS` | The capacity comes from the deprecated `targetRPS`. | Replace `targetRPS: N` with `capacityPerReplica: "N"` in one change (setting both is rejected). |
 | Calculated is always `minReplicas` | `capacityPerReplica` far too high, or the query counts another workload's traffic or is in the wrong unit (it must be per second). | Check `predictive_autoscaler_current_rpm` against what you expect (requests per minute = 60 × per second). |
 | `ForecastAvailable=False`, `Unavailable` on a new autoscaler | The history is still being loaded, or is younger than a day. | Read the message, and the two rows about `PredictionReady` below. |
@@ -981,8 +1022,8 @@ table of their own](legacy-engine.md#6-when-it-refuses-and-when-it-is-down).
 ## 16. Limitations
 
 The most important ones: during a metrics outage the replica count is held, so load changes are not followed; only
-known scalers are detected; only one request-rate series per workload is used (no CPU or memory); cloud request signing
-for the metrics store is not supported; the forecast knows a daily pattern only, and the older engine needs a model for
+known scalers are detected; only one request-rate series per workload is used (no CPU or memory); the operator decides once a
+minute; cloud request signing for the metrics store is not supported; the forecast knows a daily pattern only, and the older engine needs a model for
 each autoscaler and a heavy image; there is a single forecasting replica on a ReadWriteOnce volume; the operator's
 scale-down timers live in memory; some CRD fields are accepted but ignored; and there are no published releases
 yet. The full, ordered list: [limitations.md](limitations.md).

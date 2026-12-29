@@ -2,7 +2,6 @@ package controllers
 
 import (
 	"fmt"
-	"math"
 	"time"
 )
 
@@ -78,7 +77,7 @@ func scaleDownFloor(m *demandMemory, now time.Time, rpm, perPodRPM float64, head
 		if peak, complete = m.peak(now); !complete {
 			return min(current, maxReplicas)
 		}
-		need = min(boundedReplicas(math.Ceil(peak/perPodRPM)), maxReplicas)
+		need = min(replicasFor(peak, perPodRPM), maxReplicas)
 	}
 	floor := headroomFloor(peak, perPodRPM, headroomPercent, maxReplicas)
 	if without != nil {

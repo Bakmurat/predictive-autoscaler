@@ -715,7 +715,7 @@ target is at 0. A name that begins with `hold_` says which check held a scale-do
 - **Where it lies.** In an `emptyDir`, which is gone with the pod. To keep it, name a claim in
   `operator.forecastLedger.persistence.existingClaim`, with `operator.replicas: 1`; the chart then replaces the pod instead of
   rolling it.
-- **How to read it.** The operator's image has no shell and no `tar`, so `kubectl exec` and `kubectl cp` do not work. Mount the
+- **How to read it.** The operator's image has no shell and no `tar`, so `kubectl cp` and `kubectl exec ... cat` do not work. Mount the
   claim read-only in a pod of your own, on the same node when it is ReadWriteOnce.
 - **It is never rotated.** A decision takes about 2 KB, so an autoscaler that decides every minute writes about 3 MB a day.
   When the volume is full the operator logs `forecast log write failed` and goes on scaling.

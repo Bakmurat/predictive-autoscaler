@@ -2,9 +2,11 @@ package controllers
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -46,6 +48,9 @@ type workload struct {
 	UID                          types.UID
 	Replicas                     int32 // the desired count; 0 is a pause
 	Ready                        int32 // the pods that serve, as the object's status counts them
+	// For the check alone: the status is of an earlier generation, so nothing of it need hold; and pods run that do not have the present pod template, because a release is
+	// under way, stuck, paused or given up.
+	Behind, Mixed bool
 	// Neither of these is part of a decision: a target that is being deleted is scaled like any other.
 	Generation        int64
 	DeletionTimestamp *metav1.Time
@@ -80,6 +85,15 @@ func targetRef(a *autoscalerv1alpha1.PredictiveAutoscaler) types.NamespacedName 
 		return types.NamespacedName{Namespace: a.Namespace, Name: ref.Name}
 	}
 	return types.NamespacedName{Namespace: a.Spec.TargetDeployment.Namespace, Name: a.Spec.TargetDeployment.Name}
+}
+
+// foreignTarget says why the target is not read ("": it is). It must be in the autoscaler's own namespace: a namespace-scoped cache could otherwise hide
+// another autoscaler of the same target from the coexistence check.
+func foreignTarget(a *autoscalerv1alpha1.PredictiveAutoscaler) string {
+	if ref := targetRef(a); ref.Namespace != "" && ref.Namespace != a.Namespace {
+		return fmt.Sprintf("targetDeployment.namespace %q differs from the autoscaler's namespace %q", ref.Namespace, a.Namespace)
+	}
+	return ""
 }
 
 // targetKind is the kind of that target.
@@ -149,6 +163,20 @@ func readWorkload(ctx context.Context, rd client.Reader, kind string, ref types.
 	return deploymentWorkload(dep), nil
 }
 
+// said is an error in the words of this program alone, and asked one that says what was asked before it gives the answer. The check shows only these words, for it does
+// not know who has written the others.
+type (
+	said  string
+	asked struct {
+		what string
+		error
+	}
+)
+
+func (s said) Error() string  { return string(s) }
+func (a asked) Error() string { return a.what + ": " + a.error.Error() }
+func (a asked) Unwrap() error { return a.error }
+
 // targetFailure is what a failed read of the target says: the reason and the message of the conditions, and whether it proves that there is no target.
 func targetFailure(kind, name string, err error) (reason, message string, absent bool) {
 	switch {
@@ -168,7 +196,7 @@ func targetFailure(kind, name string, err error) (reason, message string, absent
 
 func deploymentWorkload(dep *appsv1.Deployment) *workload {
 	w := &workload{Group: appsv1.GroupName, Kind: deploymentKind, Namespace: dep.Namespace, Name: dep.Name, UID: dep.UID, Replicas: 1,
-		Ready: dep.Status.ReadyReplicas, Generation: dep.Generation, DeletionTimestamp: dep.DeletionTimestamp, object: dep}
+		Ready: dep.Status.ReadyReplicas, Behind: dep.Status.ObservedGeneration != dep.Generation, Mixed: dep.Status.UpdatedReplicas < dep.Status.Replicas, Generation: dep.Generation, DeletionTimestamp: dep.DeletionTimestamp, object: dep}
 	if dep.Spec.Replicas != nil { // absent means 1, and the API server writes that into every Deployment
 		w.Replicas = *dep.Spec.Replicas
 	}
@@ -259,11 +287,11 @@ type rolloutShare struct {
 func rolloutWorkload(u *unstructured.Unstructured) (*workload, error) {
 	var ro rolloutObject
 	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, &ro); err != nil {
-		return nil, fmt.Errorf("the Rollout has another form than this operator knows: %w", err)
+		return nil, asked{"the Rollout has another form than this operator knows", err}
 	}
 	st, canary := ro.Status, ro.Spec.Strategy.Canary
 	w := &workload{Group: rolloutGVK.Group, Kind: rolloutGVK.Kind, Namespace: u.GetNamespace(), Name: u.GetName(), UID: u.GetUID(), Replicas: 1,
-		Ready: st.ReadyReplicas, Generation: u.GetGeneration(), DeletionTimestamp: u.GetDeletionTimestamp(), Releasing: st.CurrentPodHash != st.StableRS, object: u}
+		Ready: st.ReadyReplicas, Behind: fmt.Sprint(st.ObservedGeneration) != strconv.FormatInt(u.GetGeneration(), 10), Mixed: st.StableRS != "" && st.CurrentPodHash != st.StableRS, Generation: u.GetGeneration(), DeletionTimestamp: u.GetDeletionTimestamp(), Releasing: st.CurrentPodHash != st.StableRS, object: u}
 	if ro.Spec.Replicas != nil {
 		w.Replicas = *ro.Spec.Replicas
 	}
@@ -371,4 +399,136 @@ func (w *workload) getScale(ctx context.Context, c client.SubResourceClient) (*a
 		return nil, err
 	}
 	return scale, runtime.DefaultUnstructuredConverter.FromUnstructured(u.Object, scale)
+}
+
+// podTemplate is what the workload's pods are made from. A Rollout may leave its own out and name the workload that has one (workloadRef); of these the operator
+// may read the Deployments only.
+func (w *workload) podTemplate(ctx context.Context, rd client.Reader) (*corev1.PodTemplateSpec, error) {
+	if dep, ok := w.object.(*appsv1.Deployment); ok {
+		return &dep.Spec.Template, nil
+	}
+	var ro struct {
+		Spec struct {
+			Template    corev1.PodTemplateSpec `json:"template"`
+			WorkloadRef *struct {
+				Kind string `json:"kind"`
+				Name string `json:"name"`
+			} `json:"workloadRef"`
+		} `json:"spec"`
+	}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(w.object.(runtime.Unstructured).UnstructuredContent(), &ro); err != nil {
+		return nil, asked{"the pod template has another form than this operator knows", err}
+	}
+	ref := ro.Spec.WorkloadRef
+	switch {
+	case ref == nil && len(ro.Spec.Template.Spec.Containers) == 0:
+		return nil, said("the " + w.Kind + " has no pod template")
+	case ref == nil:
+		return &ro.Spec.Template, nil
+	case ref.Kind != deploymentKind:
+		return nil, said("the " + w.Kind + " takes its pod template from another kind of object than a Deployment (workloadRef), which the operator may not read")
+	}
+	dep := &appsv1.Deployment{}
+	if err := rd.Get(ctx, types.NamespacedName{Namespace: w.Namespace, Name: ref.Name}, dep); err != nil {
+		return nil, asked{"the " + w.Kind + " takes its pod template from a Deployment (workloadRef)", err}
+	}
+	return &dep.Spec.Template, nil
+}
+
+// countRecord is what the object shows of who sets its replica count, beside those who scale it.
+//
+// The API server notes who set which field (metadata.managedFields). For a server-side apply these are the fields of its manifest. For any other request they are
+// only what it changed (and for the one that created a Deployment without a count also the default, 1; a Rollout has no such default, Argo's controller writes the 1).
+// So a chart whose number was the present one when it was applied has left no trace. Whoever scales the workload to another number takes the field over from who had it
+// (when nobody had it, that is not noted), and from then on nothing shows whether a manifest has it, unless it was applied on the client's side: kubectl, and Argo CD by
+// default, keep that manifest in an annotation. (TestEnvtestTheCheckOnARealAPIServer asks a real API server for all of this.)
+type countRecord struct {
+	applied, written []string // who has it in a manifest applied on the server's side, and who wrote it in another way
+	unseen           []string // who has written to the object, and may have it in a chart or a manifest that does not show
+	scaled           bool     // somebody has taken the field over by scaling
+	manifest         bool     // there is a manifest that was applied on the client's side,
+	manifestCount    *int32   // and with this count (nil: it has none),
+	noNumber         bool     // or with the field and nothing in it: kubectl then takes the count away, and the default 1 comes back
+	unknown          bool     // the object has no such notes at all
+}
+
+// byHand is a change of single fields with kubectl, for which there is no manifest that somebody applies again.
+var byHand = regexp.MustCompile(`^kubectl-(annotate|autoscale|edit|label|patch|rollout|scale|set)$`)
+
+func (w *workload) countRecord() (r countRecord, err error) {
+	const annotation = "kubectl.kubernetes.io/last-applied-configuration"
+	if raw, ok := w.object.GetAnnotations()[annotation]; ok {
+		var m struct {
+			Spec struct {
+				Replicas json.RawMessage `json:"replicas"` // nil: the field is not there, which an int32 would not tell from an empty one
+			} `json:"spec"`
+		}
+		err := json.Unmarshal([]byte(raw), &m)
+		if err == nil && m.Spec.Replicas != nil {
+			err = json.Unmarshal(m.Spec.Replicas, &r.manifestCount)
+		}
+		if err != nil {
+			return r, said("the annotation " + annotation + " cannot be read")
+		}
+		// For another kind than those of Kubernetes an empty field that was there before is no difference, and kubectl sends nothing.
+		r.manifest, r.noNumber = true, m.Spec.Replicas != nil && r.manifestCount == nil && w.Kind == deploymentKind
+	}
+	type entry struct{ manager, who string }
+	var applied, updated, wrote []entry // on the server's side without the count, otherwise without it, and otherwise with it
+	keeper, helm := "", false
+	for _, m := range w.object.GetManagedFields() {
+		var owns struct {
+			Metadata struct {
+				Annotations map[string]json.RawMessage `json:"f:annotations"`
+			} `json:"f:metadata"`
+			Spec struct {
+				Replicas json.RawMessage `json:"f:replicas"`
+			} `json:"f:spec"`
+		}
+		if m.FieldsV1 == nil || m.Subresource == "status" || m.Manager == "kube-controller-manager" && m.Subresource == "" || w.Kind == rolloutGVK.Kind && m.Manager == "rollouts-controller" {
+			continue
+		}
+		if err := json.Unmarshal(m.FieldsV1.Raw, &owns); err != nil {
+			return r, said("metadata.managedFields cannot be read")
+		}
+		who := fmt.Sprintf("%q (%s", m.Manager, m.Operation)
+		if m.Time != nil { // of its last change to the object, whatever that was of
+			who += ", its last change " + m.Time.UTC().Format("2006-01-02 15:04 UTC")
+		}
+		by := entry{m.Manager, who + ")"}
+		if _, keeps := owns.Metadata.Annotations["f:"+annotation]; keeps {
+			keeper = m.Manager
+		}
+		helm = helm || m.Manager == "helm"
+		switch has := owns.Spec.Replicas != nil; {
+		case m.Subresource == "scale":
+			r.scaled = true
+		case m.Operation == metav1.ManagedFieldsOperationApply && has:
+			r.applied = append(r.applied, by.who)
+		case m.Operation == metav1.ManagedFieldsOperationApply:
+			applied = append(applied, by)
+		case has:
+			wrote = append(wrote, by)
+		case !byHand.MatchString(m.Manager):
+			updated = append(updated, by)
+		}
+	}
+	if r.scaled { // it may have been theirs before that
+		updated = append(applied, updated...)
+	}
+	for _, by := range wrote {
+		if by.manager != keeper || !r.manifest { // the manifest says of its keeper whether the count is in it or a default
+			r.written = append(r.written, by.who)
+		}
+	}
+	for _, by := range updated { // `kubectl apply set-last-applied` takes the annotation over from `kubectl apply`, whose next run goes by it
+		if by.manager != keeper && by.manager != "kubectl-client-side-apply" || !r.manifest {
+			r.unseen = append(r.unseen, by.who)
+		}
+	}
+	if name := w.object.GetAnnotations()["meta.helm.sh/release-name"]; name != "" && !helm {
+		r.unseen = append(r.unseen, "a Helm release")
+	}
+	r.unknown = len(w.object.GetManagedFields()) == 0
+	return r, nil
 }

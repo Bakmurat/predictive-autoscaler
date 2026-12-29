@@ -1004,7 +1004,7 @@ type v2Policy struct {
 }
 
 func v2PredictiveReplicas(upperRPS, capacityRPM float64, reactive, minReplicas int32, maxExtra, maxPercent int64) v2Policy {
-	p := v2Policy{Uncapped: boundedReplicas(math.Ceil(upperRPS * 60 / capacityRPM))}
+	p := v2Policy{Uncapped: replicasFor(upperRPS*60, capacityRPM)}
 	base := reactive
 	if minReplicas > base {
 		base = minReplicas

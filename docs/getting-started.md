@@ -172,8 +172,16 @@ minutes of one idle pod you would pay to avoid one minute with a pod too few.
 
 You need not wait for `NetBenefit`: until then the measured traffic scales. But first watch **Calculated** for a whole
 day with its peak. Then remove every other owner of the replica count: an HPA, KEDA, or `replicas` in a manifest that a
-GitOps tool applies ([coexistence.md](coexistence.md)). And make sure that a pod can come and go without losing requests
+GitOps tool applies ([in the right order](coexistence.md#a-manifest-with-replicas)). And make sure that a pod can come and go without losing requests
 ([how](user-guide.md#pods-that-come-and-go-lose-no-request)).
+
+This looks at most of it, and changes nothing. What it calls `LOOK` or `?` is worth a thought before the switch
+([more](user-guide.md#ask-before-the-switch-the-check)):
+
+```sh
+kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler exec deploy/pa-predictive-autoscaler-operator \
+  -- /manager check shop/web-pa
+```
 
 Write `mode: Active` into `web-pa.yaml` in place of `mode: Recommend`, and apply the file again:
 
