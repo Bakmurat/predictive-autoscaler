@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -359,8 +360,7 @@ func exported(t *testing.T, ns, autoscaler, application string) []string {
 	return out
 }
 
-// Nothing of a deleted autoscaler stays on a dashboard as if it were alive, and nothing of a target it no longer has: also
-// not the series labelled with the target instead of the autoscaler, whose name is gone from the object by then.
+// Nothing of a deleted autoscaler stays on a dashboard as if it were alive, and nothing of a target it no longer has.
 func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000")
 	ns, name := req.Namespace, req.Name
@@ -376,7 +376,7 @@ func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 			t.Fatalf("setup: %+v", d)
 		}
 		for _, c := range []*prometheus.CounterVec{sanityRejectionsTotal, overestimateOverridesTotal} { // events of other decisions
-			c.WithLabelValues(target, ns).Inc()
+			c.WithLabelValues(target, ns, name).Inc()
 		}
 		if got := exported(t, ns, "", target); len(got) != perTarget {
 			t.Fatalf("setup: %d metrics are labelled with the target, %d of them exported for %s: %v", perTarget, len(got), target, got)
@@ -405,7 +405,7 @@ func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	published(other.Name)
 	gone("the former target", "", name)
 
-	// A second autoscaler of the same target (one in Recommend mode beside the Active one) publishes the target's series too.
+	// A second autoscaler of the same target (one in Recommend mode beside the Active one) has series of its own.
 	beside := getPA(t, r, req)
 	beside.Name, beside.ResourceVersion, beside.UID, beside.Spec.Mode = name+"-beside", "", "beside", autoscalerv1alpha1.ModeRecommend
 	if err := r.Create(context.Background(), beside); err != nil {
@@ -413,6 +413,15 @@ func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	}
 	second := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: beside.Name}}
 	reconcileOnce(t, r, second)
+	of := func(q ctrl.Request) (n int) { // the metrics with the target's name that this autoscaler publishes
+		for _, m := range exported(t, ns, q.Name, "") {
+			if slices.Contains(exported(t, ns, "", other.Name), m) {
+				n++
+			}
+		}
+		return n
+	}
+	was := of(second)
 	remove := func(q ctrl.Request) {
 		t.Helper()
 		if err := r.Delete(context.Background(), getPA(t, r, q)); err != nil {
@@ -422,11 +431,63 @@ func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	}
 	remove(req)
 	gone("the first autoscaler", name, "")
-	if got := exported(t, ns, "", other.Name); len(got) != perTarget {
-		t.Fatalf("the other autoscaler still has this target: %v", got)
+	if n := of(second); n != was || n < 7 {
+		t.Fatalf("the other autoscaler still has this target: %d of its %d metrics", n, was)
 	}
 	remove(second)
 	gone("after both were deleted", second.Name, other.Name)
+}
+
+// To try other settings somebody makes a second autoscaler for the same Deployment, in mode Recommend beside the one that scales it. Each has its numbers under
+// its own name: neither writes over the other's, and one that cannot measure removes only its own. So does the ledger: a line says who decided.
+func TestTwoAutoscalersOfOneDeploymentHaveTheirOwnNumbers(t *testing.T) {
+	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000") // needs 5 at the capacity of the harness
+	beside := getPA(t, r, req)
+	beside.Name, beside.ResourceVersion, beside.UID, beside.Spec.Mode = req.Name+"-beside", "", "beside", autoscalerv1alpha1.ModeRecommend
+	beside.Spec.MinReplicas = 9
+	if err := r.Create(context.Background(), beside); err != nil {
+		t.Fatal(err)
+	}
+	second := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: req.Namespace, Name: beside.Name}}
+	t.Cleanup(func() { forgetConditionMetrics(second.Namespace, second.Name) })
+	numbers := func(when string, first, other float64) {
+		t.Helper()
+		for q, want := range map[ctrl.Request]float64{req: first, second: other} {
+			got := seriesOf(t, desiredReplicasGauge, q.Namespace, q.Name)
+			if len(got) != 1 || got["application="+req.Name] != want {
+				t.Errorf("%s: desired_replicas of %s: %v, want %v", when, q.Name, got, want)
+			}
+		}
+	}
+	for range 2 { // in both orders
+		for _, q := range []ctrl.Request{req, second} {
+			reconcileOnce(t, r, q)
+			if d := lastDecision(t, path); d.AutoscalerName != q.Name || d.Application != req.Name {
+				t.Fatalf("the line of %s says %q and %q", q.Name, d.AutoscalerName, d.Application)
+			}
+		}
+	}
+	numbers("both have decided", 5, 9)
+	for q, want := range map[ctrl.Request]metav1.ConditionStatus{req: metav1.ConditionFalse, second: metav1.ConditionTrue} {
+		if c := condition(t, r, q.NamespacedName, "ConflictDetected"); c.Status != want { // only one that scales is in the way of another
+			t.Errorf("ConflictDetected of %s: %s %s: %s", q.Name, c.Status, c.Reason, c.Message)
+		}
+	}
+	if d := getPA(t, r, second); d.Status.CalculatedReplicas != 9 {
+		t.Errorf("Calculated of the second one: %d", d.Status.CalculatedReplicas)
+	}
+
+	vmServer(t, "", 500) // the second one's store answers no more
+	reconcileOnce(t, r, second)
+	if d := lastDecision(t, path); d.AutoscalerName != second.Name || d.TelemetryStatus != "unavailable" {
+		t.Fatalf("setup: %+v", d)
+	}
+	if got := seriesOf(t, currentRpmGauge, second.Namespace, second.Name); len(got) != 0 {
+		t.Errorf("the second one has no rate: %v", got)
+	}
+	if got := seriesOf(t, currentRpmGauge, req.Namespace, req.Name); got["application="+req.Name] != 3000 {
+		t.Errorf("the first one's rate went with it: %v", got)
+	}
 }
 
 // The time of the last completed decision is what tells an operator that still answers its scrape but decides nothing any

@@ -107,7 +107,7 @@ func TestReplayHarness(t *testing.T) {
 		shiftState(state, ts)
 
 		predicted := adjustForOverestimation(log, s.Predicted, s.Reactive, state,
-			s.CurrentRPM, s.Predictions, "replay", "replay")
+			s.CurrentRPM, s.Predictions, "replay", "replay", "replay")
 		// Reconcile records this after adjustment for the next ramp-up check.
 		state.lastRPM = s.CurrentRPM
 

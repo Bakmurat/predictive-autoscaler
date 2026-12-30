@@ -94,7 +94,7 @@ func rpmGaugeReconciler(t *testing.T) (*PredictiveAutoscalerReconciler, *autosca
 	t.Setenv("VICTORIAMETRICS_URL", vm.URL)
 	logPath := filepath.Join(t.TempDir(), "decisions.jsonl")
 	t.Setenv("FORECAST_LOG", logPath)
-	t.Cleanup(func() { predictedRpmGauge.DeleteLabelValues(name, a.Namespace) })
+	t.Cleanup(func() { predictedRpmGauge.DeleteLabelValues(name, a.Namespace, name) })
 	return r, a, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: a.Namespace, Name: a.Name}}, logPath
 }
 

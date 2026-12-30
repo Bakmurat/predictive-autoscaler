@@ -137,7 +137,7 @@ def test_the_dashboard_identity(dashboard):
     assert dashboard["uid"] == "pa-help-overview" and dashboard["title"] == TITLE
     names = {v["name"]: v for v in dashboard["templating"]["list"]}
     assert names["datasource"]["type"] == "datasource" and names["datasource"]["query"] == "prometheus"
-    assert {"install_namespace", "installation", "namespace", "autoscaler", "application"} <= set(names)
+    assert {"install_namespace", "installation", "namespace", "autoscaler"} <= set(names)
 
 
 def test_every_query_is_limited_to_one_installation(dashboard):
@@ -155,8 +155,7 @@ def test_every_query_is_limited_to_one_installation(dashboard):
             own = FORECASTER_SELECTOR if name in forecaster_metric_names() else INSTALL_SELECTOR
             assert f"{name}{{{own}" in q, q
     legends = [t["legendFormat"] for p in dashboard["panels"] if p["type"] == "timeseries" for t in p["targets"]]
-    assert all("{{namespace}}/{{application}}" in lf or "{{namespace}}/{{autoscaler}}" in lf
-               or "{{pa_install_namespace}} {{job}}" in lf for lf in legends)
+    assert all("{{namespace}}/{{autoscaler}}" in lf or "{{pa_install_namespace}} {{job}}" in lf for lf in legends)   # two of them can have one target
 
 
 def test_every_metric_the_dashboard_uses_is_exported_by_the_operator(dashboard):

@@ -30,7 +30,7 @@ func TestClearForecastOverride_HoldsApplyAgain(t *testing.T) {
 			if got, _ := r.calculateScaleDownTarget(logr.Discard(), state, 4, 1, 12); got >= 4 {
 				t.Fatalf("precondition: override should bypass the hold, got %d", got)
 			}
-			r.clearForecastOverride(logr.Discard(), state, "app", "ns", reason)
+			r.clearForecastOverride(logr.Discard(), state, "app", "ns", "app", reason)
 			if state.overrideActive || state.overestimateStreak != 0 || state.reEvalCounter != 0 {
 				t.Fatalf("override state not cleared: %+v", state)
 			}
@@ -48,7 +48,7 @@ func TestClearForecastOverride_HoldsApplyAgain(t *testing.T) {
 func TestClearForecastOverride_NoopWhenClean(t *testing.T) {
 	r := &PredictiveAutoscalerReconciler{}
 	state := &scaleState{lastScaleDown: time.Now()}
-	r.clearForecastOverride(logr.Discard(), state, "app", "ns", "prediction_unavailable")
+	r.clearForecastOverride(logr.Discard(), state, "app", "ns", "app", "prediction_unavailable")
 	if state.lastScaleDown.IsZero() {
 		t.Fatalf("cooldown timestamp must be preserved")
 	}

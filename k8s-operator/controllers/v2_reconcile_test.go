@@ -780,10 +780,10 @@ func (f *v2Fixture) wantNoForecast(t *testing.T, name string) {
 		t.Errorf("%s: status.prediction %+v", name, p)
 	}
 	ns, name := f.req.Namespace, f.req.Name
-	if n, e := testGauge(t, predictedReplicasGauge, name, ns), testGauge(t, predictionErrorPercentGauge, name, ns); n != 0 || e != 100 {
+	if n, e := testGauge(t, predictedReplicasGauge, name, ns, name), testGauge(t, predictionErrorPercentGauge, name, ns, name); n != 0 || e != 100 {
 		t.Errorf("%s: predicted_replicas %v, prediction_error_percent %v", name, n, e)
 	}
-	if predictedRpmGauge.DeleteLabelValues(name, ns) || predictiveExtraReplicasGauge.DeleteLabelValues(ns, name) || predictiveCappedGauge.DeleteLabelValues(ns, name) ||
+	if predictedRpmGauge.DeleteLabelValues(name, ns, name) || predictiveExtraReplicasGauge.DeleteLabelValues(ns, name) || predictiveCappedGauge.DeleteLabelValues(ns, name) ||
 		usedFamilyGauge.DeletePartialMatch(prometheus.Labels{"namespace": ns, "autoscaler": name}) > 0 {
 		t.Errorf("%s: a metric shows the forecast", name)
 	}
