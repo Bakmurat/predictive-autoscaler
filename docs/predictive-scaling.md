@@ -42,6 +42,9 @@ long to start that scaling after the rise is too late.
   it stays out on Sunday. On the other days yesterday looked like today.
 - **A sudden, single event**, such as a campaign or a news item. Yesterday did not have it.
 - **Traffic without a pattern.**
+- **A slow rise, when pods start within a minute or two.** Traffic that takes an hour to double, like that of people who
+  come to a website in the morning, is no problem for the reactive rule and its spare capacity. The forecast finds nothing
+  to save there, and stays out by itself.
 - **A Deployment that rests at 0 replicas for more than a tenth of every day.** Nobody serves its demand then, and a day of
   which so much is missing proves nothing. So the forecast is never used. When it rests only from Friday evening to Monday
   morning, both in UTC, the forecast is used from Wednesday to Friday at most.
@@ -534,6 +537,23 @@ minutes the page `/rules` of your Prometheus lists the group `predictive-autosca
 `up{job="pa-predictive-autoscaler-operator-metrics"}` is 1.
 
 What each alert means and what to do: [user guide, Alerts](user-guide.md#alerts).
+
+### Try other settings beside the ones in use
+
+Another query, another `capacityPerReplica` or another `shortageCost` can be tried without a risk. Create a second
+autoscaler for the same Deployment, under another name, with the settings that you want to try and `mode: Recommend`. It
+writes nothing, and the first one goes on scaling. `ConflictDetected=True` of the second one names the first; that is as it
+should be, and raises no alert.
+
+Compare the column `Calculated` of both, or look at both over some days:
+
+```promql
+predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler=~"web-pa|web-try"}
+```
+
+The second one collects [evidence](#5-read-the-status) of its own, from the same recorded requests. Compare nothing but
+`Calculated` and the evidence: its other numbers begin with the count that the first one has set. It asks your metrics store as
+often as the first one does, so delete it when you know enough.
 
 ## 7. When something fails
 

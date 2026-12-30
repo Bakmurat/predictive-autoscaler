@@ -243,8 +243,8 @@ func TestReconcileHoldsWhenTheCurrentRateIsUnavailable(t *testing.T) {
 					Predictions: tc.forecast, Confidence: 0.9, anchorAt: now.Add(-time.Minute), issuedAt: now,
 				}}
 			}
-			currentRpmGauge.WithLabelValues(req.Name, req.Namespace).Set(4321) // a previous measurement
-			t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace) })
+			currentRpmGauge.WithLabelValues(req.Name, req.Namespace, req.Name).Set(4321) // a previous measurement
+			t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name) })
 			rec := runRPMReconcile(t, r, req, path)
 			if rec.AppliedReplicas != 5 || rec.DesiredReplicas != 5 || rec.DesiredSource != "keep_current" {
 				t.Fatalf("metrics unavailable must hold 5 replicas: %+v", rec)
@@ -313,7 +313,7 @@ func TestReconcileStillScalesOnAMeasuredRate(t *testing.T) {
 	t.Cleanup(ml.Close)
 	t.Setenv("ML_API_URL", ml.URL)
 	rec := runRPMReconcile(t, r, req, path)
-	t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace) })
+	t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name) })
 	if rec.AppliedReplicas != 5 || rec.DesiredSource == "keep_current" || rec.TelemetryStatus != "measured" ||
 		rec.TelemetryError != nil { // 3000 rpm / 600 rpm per pod (targetRPS 10)
 		t.Fatalf("a measured rate must drive the reactive rule: %+v", rec)
@@ -331,7 +331,7 @@ func TestReconcilePublishesAMeasuredZero(t *testing.T) {
 	t.Cleanup(ml.Close)
 	t.Setenv("ML_API_URL", ml.URL)
 	rec := runRPMReconcile(t, r, req, path)
-	t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace) })
+	t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name) })
 	if rec.TelemetryStatus != "measured" || rec.DesiredSource == "keep_current" || rec.AppliedReplicas != 1 {
 		t.Fatalf("a measured zero must follow the normal rule: %+v", rec)
 	}

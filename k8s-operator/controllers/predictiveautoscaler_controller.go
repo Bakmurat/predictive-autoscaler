@@ -729,7 +729,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			// overestimate override left by earlier reconciles: a discarded forecast must not keep
 			// bypassing the scale-down holds (observed in the 2026-09-20 functional test).
 			r.recordSanityRejection(&autoscaler, key, prediction.Predictions[0], currentRPM, maxSaneRPM)
-			r.clearForecastOverride(log, r.getOrCreateScaleState(key), workload.Name, workload.Namespace, "sanity_rejected")
+			r.clearForecastOverride(log, r.getOrCreateScaleState(key), workload.Name, workload.Namespace, autoscaler.Name, "sanity_rejected")
 			predictedReplicas = reactiveReplicas
 			prediction = nil // Clear so overestimate check doesn't use garbage
 			dec.ForecastStatus = "sanity_rejected"
@@ -750,7 +750,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	if prediction != nil && predErr == nil {
 		before := predictedReplicas
 		predictedReplicas = adjustForOverestimation(
-			log, predictedReplicas, reactiveReplicas, state, currentRPM, prediction.Predictions, appName, appNS)
+			log, predictedReplicas, reactiveReplicas, state, currentRPM, prediction.Predictions, appName, appNS, autoscaler.Name)
 		if predictedReplicas != before {
 			dec.Safeguards = append(dec.Safeguards, "overestimate_cap")
 		}
@@ -767,7 +767,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		} else if useV2 {
 			reason = "forecast_contract_v2"
 		}
-		r.clearForecastOverride(log, state, appName, appNS, reason)
+		r.clearForecastOverride(log, state, appName, appNS, autoscaler.Name, reason)
 	}
 	// Track RPM for next reconcile's ramp-up detection
 	state.lastRPM = currentRPM
@@ -827,36 +827,36 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	if capacityOK {
-		predictedReplicasGauge.WithLabelValues(appName, appNS).Set(float64(predictedReplicas))
-		desiredReplicasGauge.WithLabelValues(appName, appNS).Set(float64(desiredReplicas))
+		predictedReplicasGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(float64(predictedReplicas))
+		desiredReplicasGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(float64(desiredReplicas))
 	} else {
-		predictedReplicasGauge.DeleteLabelValues(appName, appNS)
-		desiredReplicasGauge.DeleteLabelValues(appName, appNS)
+		predictedReplicasGauge.DeleteLabelValues(appName, appNS, autoscaler.Name)
+		desiredReplicasGauge.DeleteLabelValues(appName, appNS, autoscaler.Name)
 	}
 	if needMeasured {
-		actualNeededReplicasGauge.WithLabelValues(appName, appNS).Set(float64(actualNeeded))
-		predictionErrorPercentGauge.WithLabelValues(appName, appNS).Set(errorPct)
+		actualNeededReplicasGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(float64(actualNeeded))
+		predictionErrorPercentGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(errorPct)
 	} else {
-		actualNeededReplicasGauge.DeleteLabelValues(appName, appNS)
-		predictionErrorPercentGauge.DeleteLabelValues(appName, appNS)
+		actualNeededReplicasGauge.DeleteLabelValues(appName, appNS, autoscaler.Name)
+		predictionErrorPercentGauge.DeleteLabelValues(appName, appNS, autoscaler.Name)
 	}
 
 	// RPM gauges (D-08, D-09) — update every reconcile cycle
 	if dec.ForecastStatus == "used" && dec.LeadWindowPeak != nil && prediction != nil && len(prediction.Predictions) > 0 {
 		// Reuse the exact window selected for this decision, including on cached reuse.
 		// Recalculating here could select a different window at a target-time boundary.
-		predictedRpmGauge.WithLabelValues(appName, appNS).Set(*dec.LeadWindowPeak)
+		predictedRpmGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(*dec.LeadWindowPeak)
 	} else if v2pol != nil {
 		// v2: the window peak the decision used, the verified upper bound or the central forecast (requests per minute).
-		predictedRpmGauge.WithLabelValues(appName, appNS).Set(v2PeakRPS * 60)
+		predictedRpmGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(v2PeakRPS * 60)
 	} else {
 		// Absence distinguishes an unused/empty forecast from a usable forecast of zero RPM.
-		predictedRpmGauge.DeleteLabelValues(appName, appNS)
+		predictedRpmGauge.DeleteLabelValues(appName, appNS, autoscaler.Name)
 	}
 	if vmErr == nil {
-		currentRpmGauge.WithLabelValues(appName, appNS).Set(currentRPM) // a measured zero is published as zero
+		currentRpmGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(currentRPM) // a measured zero is published as zero
 	} else {
-		currentRpmGauge.DeleteLabelValues(appName, appNS) // never leave the previous measurement standing
+		currentRpmGauge.DeleteLabelValues(appName, appNS, autoscaler.Name) // never leave the previous measurement standing
 	}
 
 	log.Info("Unified scaling decision",
@@ -943,10 +943,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			guard, retrySoon = lapsed, true
 			v2out.Verdict, v2pol = v2Verdict{Reason: "DeadlinePassed", Detail: guard}, nil
 			recordV2Metrics(autoscaler.Namespace, autoscaler.Name, v2out, v2pol, reactiveReplicas)
-			predictedRpmGauge.DeleteLabelValues(appName, appNS)
-			predictedReplicasGauge.WithLabelValues(appName, appNS).Set(0)
+			predictedRpmGauge.DeleteLabelValues(appName, appNS, autoscaler.Name)
+			predictedReplicasGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(0)
 			if needMeasured {
-				predictionErrorPercentGauge.WithLabelValues(appName, appNS).Set(100) // as without a forecast
+				predictionErrorPercentGauge.WithLabelValues(appName, appNS, autoscaler.Name).Set(100) // as without a forecast
 			}
 			dec.ForecastStatus = "not_eligible"
 			dec.V2.Accepted, dec.V2.Verdict, dec.V2.VerdictDetail = false, "DeadlinePassed", guard
@@ -959,7 +959,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			r.recordDecision(dec, "guard_abort", currentReplicas)
 			return false, nil
 		}
-		if err := r.writeReplicas(wctx, workload, scale, to); err != nil {
+		if err := r.writeReplicas(wctx, autoscaler.Name, workload, scale, to); err != nil {
 			if errors.IsConflict(err) {
 				return stale(err)
 			}
@@ -1699,20 +1699,20 @@ func (r *PredictiveAutoscalerReconciler) recordForecast(
 		InferenceInputEnd: prediction.InferenceInputEnd, SequenceLength: prediction.SequenceLength,
 		Confidence: prediction.Confidence,
 	}
-	forecastIssuedTsGauge.WithLabelValues(app, ns).Set(float64(issuedAt.Unix()))
-	forecastStepMinutesGauge.WithLabelValues(app, ns).Set(stepMin)
+	forecastIssuedTsGauge.WithLabelValues(app, ns, autoscaler.Name).Set(float64(issuedAt.Unix()))
+	forecastStepMinutesGauge.WithLabelValues(app, ns, autoscaler.Name).Set(stepMin)
 	trainedTs := float64(-1)
 	if t, err := time.Parse(time.RFC3339, prediction.ModelTrainedAt); err == nil {
 		trainedTs = float64(t.Unix())
 	}
-	modelTrainedTsGauge.WithLabelValues(app, ns).Set(trainedTs)
+	modelTrainedTsGauge.WithLabelValues(app, ns, autoscaler.Name).Set(trainedTs)
 	cutoffTs := float64(-1)
 	if t, err := time.Parse(time.RFC3339, prediction.TrainingCutoff); err == nil {
 		cutoffTs = float64(t.Unix())
 	}
-	modelTrainingCutoffTsGauge.WithLabelValues(app, ns).Set(cutoffTs)
-	modelInfoGauge.DeletePartialMatch(prometheus.Labels{"application": app, "namespace": ns})
-	modelInfoGauge.WithLabelValues(app, ns, prediction.ModelName, prediction.ModelVersion).Set(1)
+	modelTrainingCutoffTsGauge.WithLabelValues(app, ns, autoscaler.Name).Set(cutoffTs)
+	modelInfoGauge.DeletePartialMatch(prometheus.Labels{"namespace": ns, "autoscaler": autoscaler.Name})
+	modelInfoGauge.WithLabelValues(app, ns, autoscaler.Name, prediction.ModelName, prediction.ModelVersion).Set(1)
 	// Horizon steps are anchored on the last observation the forecast was computed from
 	// (inference_input_end, on the ten-minute grid) when the API reports it; otherwise on the
 	// issuance time. The anchor is recorded so the scorer can see which one applied.
@@ -1725,8 +1725,8 @@ func (r *PredictiveAutoscalerReconciler) recordForecast(
 	for i, v := range prediction.Predictions {
 		step := i + 1
 		target := anchor.Add(time.Duration(float64(step) * stepMin * float64(time.Minute)))
-		forecastRpmGauge.WithLabelValues(app, ns, strconv.Itoa(step)).Set(v)
-		forecastTargetTsGauge.WithLabelValues(app, ns, strconv.Itoa(step)).Set(float64(target.Unix()))
+		forecastRpmGauge.WithLabelValues(app, ns, autoscaler.Name, strconv.Itoa(step)).Set(v)
+		forecastTargetTsGauge.WithLabelValues(app, ns, autoscaler.Name, strconv.Itoa(step)).Set(float64(target.Unix()))
 		rec.Forecasts = append(rec.Forecasts, struct {
 			Step     int     `json:"step"`
 			TargetAt string  `json:"target_at"`
@@ -1776,7 +1776,7 @@ func (r *PredictiveAutoscalerReconciler) recordSanityRejection(
 		Application: target.Name, Namespace: target.Namespace,
 		RejectedAt: time.Now().UTC().Format(time.RFC3339), NearPredictionRP: near, CurrentRPM: current, MaxSaneRPM: maxSane,
 	}
-	sanityRejectionsTotal.WithLabelValues(ev.Application, ev.Namespace).Inc()
+	sanityRejectionsTotal.WithLabelValues(ev.Application, ev.Namespace, autoscaler.Name).Inc()
 	r.appendForecastLog(ev)
 }
 
@@ -2038,7 +2038,7 @@ func (r *PredictiveAutoscalerReconciler) readScale(ctx context.Context, target *
 // body keeps the Scale's UID and resourceVersion: the API server rejects it (Conflict) if the target was replaced
 // or changed after the read. It is not retried here. With a write allowlist, the UID in that body must be the reviewed
 // one: this is the only place a replica count is written, so no path reaches the API server around the check.
-func (r *PredictiveAutoscalerReconciler) writeReplicas(ctx context.Context, target *workload, scale *autoscalingv1.Scale, replicas int32) error {
+func (r *PredictiveAutoscalerReconciler) writeReplicas(ctx context.Context, autoscaler string, target *workload, scale *autoscalingv1.Scale, replicas int32) error {
 	from := scale.Spec.Replicas
 	if replicas == from {
 		return nil // already at target
@@ -2054,7 +2054,7 @@ func (r *PredictiveAutoscalerReconciler) writeReplicas(ctx context.Context, targ
 	if err := r.SubResource("scale").Update(ctx, target.objectCopy(), client.WithSubResourceBody(scale)); err != nil {
 		return err
 	}
-	scaleEventsTotal.WithLabelValues(target.Name, target.Namespace, direction).Inc()
+	scaleEventsTotal.WithLabelValues(target.Name, target.Namespace, autoscaler, direction).Inc()
 	return nil
 }
 
@@ -2611,7 +2611,7 @@ func selectLeadTimeWindow(predictions []float64, anchor, now time.Time, horizonM
 // re-evaluation counter) when no usable forecast participates in a reconcile. The scale-down
 // holds (lastScaleUp, belowCurrentSince) and the cooldown (lastScaleDown) are untouched, so a
 // scale-down decided without a forecast goes through the normal stabilization rules.
-func (r *PredictiveAutoscalerReconciler) clearForecastOverride(log logr.Logger, state *scaleState, appName, appNS, reason string) {
+func (r *PredictiveAutoscalerReconciler) clearForecastOverride(log logr.Logger, state *scaleState, appName, appNS, autoscaler, reason string) {
 	if state == nil || (!state.overrideActive && state.overestimateStreak == 0 && state.reEvalCounter == 0) {
 		return
 	}
@@ -2620,7 +2620,7 @@ func (r *PredictiveAutoscalerReconciler) clearForecastOverride(log logr.Logger, 
 	state.overrideActive = false
 	state.overestimateStreak = 0
 	state.reEvalCounter = 0
-	overestimateStreakGauge.WithLabelValues(appName, appNS).Set(0)
+	overestimateStreakGauge.WithLabelValues(appName, appNS, autoscaler).Set(0)
 }
 
 // predictionReadyEvent reports PredictionReady transitions. Collecting evidence is normal operation, not a fault: only

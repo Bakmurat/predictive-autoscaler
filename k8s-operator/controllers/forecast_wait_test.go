@@ -419,7 +419,7 @@ func fleet(t *testing.T, r *PredictiveAutoscalerReconciler, req ctrl.Request, n 
 		t.Cleanup(func() {
 			for _, g := range []interface{ DeleteLabelValues(...string) bool }{currentRpmGauge, actualNeededReplicasGauge,
 				predictionErrorPercentGauge, predictedRpmGauge, predictedReplicasGauge, desiredReplicasGauge} {
-				g.DeleteLabelValues(name, req.Namespace)
+				g.DeleteLabelValues(name, req.Namespace, name)
 			}
 			forgetConditionMetrics(req.Namespace, name)
 			forgetV2Metrics(req.Namespace, name)

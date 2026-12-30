@@ -45,7 +45,7 @@ func (r *PredictiveAutoscalerReconciler) freshScale(ctx context.Context, dep *ap
 }
 
 func (r *PredictiveAutoscalerReconciler) writeScale(ctx context.Context, dep *appsv1.Deployment, scale *autoscalingv1.Scale, replicas int32) error {
-	return r.writeReplicas(ctx, deploymentWorkload(dep), scale, replicas)
+	return r.writeReplicas(ctx, dep.Name, deploymentWorkload(dep), scale, replicas)
 }
 
 // A Deployment fills every field but those that only a kind with releases of its own needs.

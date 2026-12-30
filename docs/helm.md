@@ -654,9 +654,8 @@ page with the rules lists the group `predictive-autoscaler`.
 The operator exports every autoscaler's conditions as `predictive_autoscaler_condition{namespace, autoscaler, type,
 status}`: 1 for the current status (`True`, `False` or `Unknown`), 0 for the other two, in the style of
 kube-state-metrics. `predictive_autoscaler_forecasting_enabled{namespace, autoscaler}` is 1 unless
-`spec.prediction.enabled` is false. All series of an autoscaler are removed with it. Those labelled with the target
-(`application`) instead of the autoscaler are removed too when it gets another target; they stay while a second autoscaler
-has the same target.
+`spec.prediction.enabled` is false. All series of an autoscaler are removed with it. Those that carry the target
+(`application`) beside the autoscaler are removed too when it gets another target.
 
 ### Dashboard
 
@@ -706,7 +705,7 @@ them, for an audit or an evaluation. It is off by default.
 
 | Line | Written |
 |---|---|
-| `"event": "decision"` | At every decision, by default once a minute for each autoscaler: the measured rate, the forecast and whether it was used, the count that the decision wanted and the one that it left, the checks that changed it (`safeguards`), and what was done (`action`). |
+| `"event": "decision"` | At every decision, by default once a minute for each autoscaler: its name (`autoscaler_name`) and its target, the measured rate, the forecast and whether it was used, the count that the decision wanted and the one that it left, the checks that changed it (`safeguards`), and what was done (`action`). |
 | all others | With engine `legacyLstm` only: every forecast that was issued (a line without `event`), the requests for them (`forecast_attempt_started`, `forecast_attempt_completed`), one line for each run of the operator (`forecast_ledger_session`), and forecasts that were discarded (`sanity_rejected`). |
 
 `action` is `scale_up` or `scale_down` when the count was written, and `recommend` in Recommend mode. `at_target` means that

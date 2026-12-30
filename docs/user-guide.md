@@ -642,7 +642,8 @@ rules. Then check in Prometheus that `up{job="pa-predictive-autoscaler-operator-
 
 ### What the operator exports
 
-Most series carry `application` (the target Deployment's name) and `namespace`:
+Most series carry `application` (the target Deployment's name), `namespace` and `autoscaler` (the PredictiveAutoscaler's
+name):
 
 - **Request rate:** `predictive_autoscaler_current_rpm` (measured, requests per minute; absent while unmeasurable) and
   `predictive_autoscaler_predicted_rpm` (the forecast peak in the lead window used by the last decision; absent when no
@@ -660,7 +661,7 @@ Most series carry `application` (the target Deployment's name) and `namespace`:
   measured. Read it with `ForecastAvailable`.
 - **Scaling:** `predictive_autoscaler_scale_events_total{direction="up"|"down"}`.
 - **What the operator asks for:** `predictive_autoscaler_decision_requests_total{request="rate"|"forecast"|"recorded_demand", outcome="answered"|"failed"|"timeout"|"not_sent"}`,
-  of all autoscalers together and without the other two labels. `not_sent`: the
+  of all autoscalers together and without these labels. `not_sent`: the
   [time set aside for answers](configuration.md#waiting-for-the-forecasting-service-and-the-metrics-backend) was used up.
 - **Forecast record** (engine `legacyLstm`): `predictive_autoscaler_forecast_rpm{step}` and
   `predictive_autoscaler_forecast_target_timestamp_seconds{step}` (one series per step),
@@ -671,7 +672,7 @@ Most series carry `application` (the target Deployment's name) and `namespace`:
 - **Guard rails** (engine `legacyLstm`): `predictive_autoscaler_sanity_rejections_total`,
   `predictive_autoscaler_overestimate_overrides_total` and `predictive_autoscaler_overestimate_streak`.
 
-Two series carry `namespace` and `autoscaler` (the PredictiveAutoscaler's name) instead:
+Two series carry only `namespace` and `autoscaler`:
 `predictive_autoscaler_condition{type, status}` (1 for each condition's current status, 0 for the other two) and
 `predictive_autoscaler_forecasting_enabled` (1 unless `spec.prediction.enabled` is false). All series of an autoscaler
 disappear with it, and those with `application` also when it gets another target. The forecasting service exports its own
@@ -835,8 +836,8 @@ The sidecar's label must match `dashboards.labels`.
 
 At the top, choose the data source, then the installation: **Installed in** (`pa_install_namespace`, the chart's
 namespace, added by the chart's scrape objects) and **Installation** (the release's full name, from the scrape `job`).
-The chart pre-selects its own installation. Every query is limited to that installation; then filter by namespace,
-autoscaler and application. Its first panel is a short version of this
+The chart pre-selects its own installation. Every query is limited to that installation; then filter by namespace
+and autoscaler. Its first panel is a short version of this
 guide; the others show the conditions table, forecasting switch, measured vs forecast request rate, replicas, scale
 events, prediction error, model age and model in use, forecast freshness, guard rails and the scrape targets. The
 repository's `grafana/dashboards/` holds further, more detailed research dashboards.

@@ -34,14 +34,14 @@ func adjustForOverestimation(
 	state *scaleState,
 	currentRPM float64,
 	predictions []float64,
-	appName, appNS string,
+	appName, appNS, autoscaler string,
 ) int32 {
 	// Skip detection when reactive is unknown
 	if reactiveReplicas == 0 {
 		state.overestimateStreak = 0
 		state.reEvalCounter = 0
 		state.overrideActive = false
-		overestimateStreakGauge.WithLabelValues(appName, appNS).Set(0)
+		overestimateStreakGauge.WithLabelValues(appName, appNS, autoscaler).Set(0)
 		return predictedReplicas
 	}
 
@@ -50,7 +50,7 @@ func adjustForOverestimation(
 		state.overestimateStreak = 0
 		state.reEvalCounter = 0
 		state.overrideActive = false
-		overestimateStreakGauge.WithLabelValues(appName, appNS).Set(0)
+		overestimateStreakGauge.WithLabelValues(appName, appNS, autoscaler).Set(0)
 		return predictedReplicas
 	}
 
@@ -63,7 +63,7 @@ func adjustForOverestimation(
 			state.overestimateStreak = 0
 			state.reEvalCounter = 0
 			state.overrideActive = false
-			overestimateStreakGauge.WithLabelValues(appName, appNS).Set(0)
+			overestimateStreakGauge.WithLabelValues(appName, appNS, autoscaler).Set(0)
 			log.Info("Overestimate check (ramp-up detected, streak reset)",
 				"predicted", predictedReplicas,
 				"reactive", reactiveReplicas,
@@ -86,7 +86,7 @@ func adjustForOverestimation(
 			state.overestimateStreak = 0
 			state.reEvalCounter = 0
 			state.overrideActive = false
-			overestimateStreakGauge.WithLabelValues(appName, appNS).Set(0)
+			overestimateStreakGauge.WithLabelValues(appName, appNS, autoscaler).Set(0)
 			triggerType := "short-term"
 			if longTermRamp && !shortTermRamp {
 				triggerType = "long-term"
@@ -111,7 +111,7 @@ func adjustForOverestimation(
 		state.overestimateStreak = 0
 	}
 
-	overestimateStreakGauge.WithLabelValues(appName, appNS).Set(float64(state.overestimateStreak))
+	overestimateStreakGauge.WithLabelValues(appName, appNS, autoscaler).Set(float64(state.overestimateStreak))
 
 	// --- Safeguard 3: Periodic re-evaluation (replaces permanent max-streak bypass) ---
 	// After max streak, count reconciles. Every 30 reconciles, reset streak to 0 so
@@ -122,7 +122,7 @@ func adjustForOverestimation(
 			state.reEvalCounter = 0
 			state.overestimateStreak = 0
 			state.overrideActive = false
-			overestimateStreakGauge.WithLabelValues(appName, appNS).Set(0)
+			overestimateStreakGauge.WithLabelValues(appName, appNS, autoscaler).Set(0)
 			log.Info("Overestimate re-evaluation: streak reset after 30 reconciles",
 				"predicted", predictedReplicas,
 				"reactive", reactiveReplicas)
@@ -155,7 +155,7 @@ func adjustForOverestimation(
 				"capped", capped,
 				"ratio", fmt.Sprintf("%.2f", ratio),
 				"streak", state.overestimateStreak)
-			overestimateOverridesTotal.WithLabelValues(appName, appNS).Inc()
+			overestimateOverridesTotal.WithLabelValues(appName, appNS, autoscaler).Inc()
 			state.overrideActive = true
 			return capped
 		}

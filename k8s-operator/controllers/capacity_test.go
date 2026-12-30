@@ -80,8 +80,8 @@ func capacityHarness(t *testing.T, mode, rpm string, req *autoscalerv1alpha1.Req
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		desiredReplicasGauge.DeleteLabelValues(creq.Name, creq.Namespace)
-		predictedReplicasGauge.DeleteLabelValues(creq.Name, creq.Namespace)
+		desiredReplicasGauge.DeleteLabelValues(creq.Name, creq.Namespace, creq.Name)
+		predictedReplicasGauge.DeleteLabelValues(creq.Name, creq.Namespace, creq.Name)
 	})
 	return r, creq, path, func() []string { return drain(rec) }
 }
@@ -187,7 +187,7 @@ func TestNoCapacityHoldsAndSaysWhy(t *testing.T) {
 				}
 				for _, g := range []interface{ DeleteLabelValues(...string) bool }{desiredReplicasGauge, predictedReplicasGauge,
 					actualNeededReplicasGauge, predictionErrorPercentGauge} {
-					if g.DeleteLabelValues(req.Name, req.Namespace) {
+					if g.DeleteLabelValues(req.Name, req.Namespace, req.Name) {
 						t.Fatal("a replica series was published without a capacity")
 					}
 				}

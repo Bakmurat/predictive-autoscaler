@@ -1112,21 +1112,25 @@ func TestAReleaseThatIsHaltedBeforeTheWrite(t *testing.T) {
 	}
 }
 
-// The series of a target carry no kind. They stay while an autoscaler has the Deployment or the Rollout with that name, and go when the last one has another
-// target, if only of the other kind.
+// The series carry the target's name without its kind. They go when their autoscaler has another target, if only of the other kind, and nobody else's do.
 func TestTheSeriesOfADeploymentAndARolloutWithOneName(t *testing.T) {
 	const ns = "one-name"
-	t.Cleanup(func() { recordTarget(ns, "b", "", "") })
+	t.Cleanup(func() { recordTarget(ns, "a", "", ""); recordTarget(ns, "b", "", "") })
 	recordTarget(ns, "a", "Deployment", "web")
 	recordTarget(ns, "b", "Rollout", "web")
-	desiredReplicasGauge.WithLabelValues("web", ns).Set(3)
-	for _, step := range []struct {
-		autoscaler, kind, target string
-		stay                     bool
-	}{{"b", "Rollout", "web", true}, {"a", "Rollout", "web", true}, {"a", "", "", true}, {"b", "Deployment", "web", false}} {
+	for _, name := range []string{"a", "b"} {
+		desiredReplicasGauge.WithLabelValues("web", ns, name).Set(3)
+	}
+	for _, step := range []struct{ autoscaler, kind, target, left string }{{"b", "Rollout", "web", "ab"}, {"a", "Rollout", "web", "b"}, {"b", "", "", ""}} {
 		recordTarget(ns, step.autoscaler, step.kind, step.target)
-		if _, exported := gaugeValue(t, desiredReplicasGauge, "web", ns); exported != step.stay {
-			t.Errorf("%+v: exported %v", step, exported)
+		left := ""
+		for _, name := range []string{"a", "b"} {
+			if len(seriesOf(t, desiredReplicasGauge, ns, name)) > 0 {
+				left += name
+			}
+		}
+		if left != step.left {
+			t.Errorf("%+v: exported of %q", step, left)
 		}
 	}
 }
