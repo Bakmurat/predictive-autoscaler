@@ -721,9 +721,10 @@ func podsThatCome(t *corev1.PodTemplateSpec) (f finding) {
 		}
 	}
 	if n := len(without); n > 0 {
-		f = lookAt("Give each container that answers requests a readinessProbe: "+inDocs("user-guide", "Pods that come and go"),
-			"%s no readiness probe, so Kubernetes takes %s for ready as soon as it runs. If %s answers requests, a new pod can get some before it can serve them.",
-			containers(without)+verb(n, " has", " have"), verb(n, "it", "each"), verb(n, "it", "one of them"))
+		f = lookAt("Give each container that answers requests or takes work from a queue a readinessProbe: "+inDocs("user-guide", "Pods that come and go"),
+			"%s no readiness probe, so Kubernetes takes %s for ready as soon as it runs. If %s answers requests, a new pod can get some before it can serve them. "+
+				"If %s takes work from a queue, a release ends the old pods before the new ones work.",
+			containers(without)+verb(n, " has", " have"), verb(n, "it", "each"), verb(n, "it", "one of them"), verb(n, "it", "one of them"))
 	}
 	if n := len(readiness); n > 0 {
 		f = f.and(fine("%s %s a readiness probe.", containers(readiness), verb(n, "has", "have")))
@@ -982,7 +983,7 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	if err != nil {
 		return notChecked("Correct the query (see Decisions): "+inDocs("user-guide", "Troubleshooting"), "the autoscaler's query is not valid, so the store cannot be asked.")
 	}
-	query, several := compiled.Query, severalSeries(0)
+	query, several, wrong := compiled.Query, severalSeries(0), notARate("")
 	ctx, cancel := context.WithTimeout(ctx, checkStoreTimeout)
 	defer cancel()
 
@@ -994,6 +995,9 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	noRate := stderrors.Is(err, errNoSeries)
 	if stderrors.As(err, &several) {
 		return lookAt(addUp, "the autoscaler's query gives %d series now, and the operator needs exactly one.%s", several, keeps)
+	} else if stderrors.As(err, &wrong) {
+		return lookAt("Correct the query. What can fall below 0 needs clamp_min(x, 0), and what it divides by must not be 0: "+inDocs("configuration", "The request-rate query"),
+			"the value of the autoscaler's query is %s now, so it is no rate.%s", string(wrong), keeps)
 	} else if err != nil && !noRate {
 		return notChecked("Look at the query, whether the store runs, at prometheus.url and at networkPolicy.prometheus: "+inDocs("user-guide", "Troubleshooting"),
 			"the metrics store gives no rate for the autoscaler's query: %s.%s", requestWords(err), keeps)

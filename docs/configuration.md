@@ -437,6 +437,10 @@ that is behind shows too little traffic for as long as that lasts, and pods are 
 a shorter delay, and that only some of the pods are measured: the rate then reads too low
 ([a guard that counts the pods](#a-guard-that-counts-the-pods)).
 
+**The value** has to be a number from 0 on. The operator takes nothing else: the count is held, and `TelemetryAvailable` says
+what is wrong with it. If a part of your query can fall below 0, for example a backlog, write `clamp_min(x, 0)` around it. A
+division by 0 gives `NaN` or infinity.
+
 **A counter of an ingress controller, a gateway or a mesh** has its own labels, and each counts something else. For ingress-nginx,
 Traefik, Envoy Gateway and Linkerd the queries are written and tried: [The request rate from a gateway](gateways.md).
 

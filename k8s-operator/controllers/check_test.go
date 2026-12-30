@@ -413,9 +413,9 @@ LOOK  Other scalers: HorizontalPodAutoscaler/web is for this Deployment, too. In
 LOOK  Pods that come: 4 pods are asked for now, and 3 are Ready. ` +
 		`ScaleOutBlocked was True when the operator last looked (Unschedulable). ` +
 		`Container web has no readiness probe, so Kubernetes takes it for ready as soon as it runs. ` +
-		`If it answers requests, a new pod can get some before it can serve them. Container log-shipper has a readiness probe.
+		`If it answers requests, a new pod can get some before it can serve them. If it takes work from a queue, a release ends the old pods before the new ones work. Container log-shipper has a readiness probe.
       If they are not just starting, look at them (kubectl describe): docs/user-guide.md, "Conditions and reasons". ` +
-		`The message of ScaleOutBlocked says more (kubectl describe pa). What to do: docs/user-guide.md, "Alerts". Give each container that answers requests a readinessProbe: docs/user-guide.md, "Pods that come and go"
+		`The message of ScaleOutBlocked says more (kubectl describe pa). What to do: docs/user-guide.md, "Alerts". Give each container that answers requests or takes work from a queue a readinessProbe: docs/user-guide.md, "Pods that come and go"
 LOOK  Pods that go: container web has no pause before its end (lifecycle.preStop). ` +
 		`If it answers requests and ends as soon as it is told to, some can still reach a pod that is gone. ` +
 		`Container log-shipper is told to wait 10 seconds before its end (lifecycle.preStop), of the 30 that a pod has for it (terminationGracePeriodSeconds).
@@ -647,7 +647,7 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 		"Pods that come": {
 			"no readiness probe": {container(func(c *corev1.Container) { c.ReadinessProbe = nil }),
 				[]string{"container web has no readiness probe, so Kubernetes takes it for ready as soon as it runs. If it answers requests, a new pod can get some before",
-					"Give each container that answers requests a readinessProbe: ", pods}},
+					"Give each container that answers requests or takes work from a queue a readinessProbe: ", pods}},
 			"two containers without any": {func(s *checkShop) {
 				s.pod().Containers[0].ReadinessProbe = nil
 				s.another("proxy")
@@ -819,6 +819,11 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 					fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"a":"1"},"value":[1,"1"]},{"metric":{"a":"2"},"value":[1,"2"]}]}}`)
 				}
 			}, []string{"the autoscaler's query gives 2 series now, and the operator needs exactly one. " + without}},
+			"a query that falls below 0": {func(s *checkShop) { s.rate = "-0.0312" },
+				[]string{no + "0312", "the value of the autoscaler's query is below 0 now, so it is no rate. While that is so, the operator keeps the count, within minReplicas and maxReplicas.\n" +
+					"Correct the query. What can fall below 0 needs clamp_min(x, 0), and what it divides by must not be 0: docs/configuration.md, \"The request-rate query\"", no + "whether the store runs"}},
+			"a query that divides by 0":   {func(s *checkShop) { s.rate = "+Inf" }, []string{"the value of the autoscaler's query is infinite now, so it is no rate. While"}},
+			"a query that divides 0 by 0": {func(s *checkShop) { s.rate = "NaN" }, []string{"the value of the autoscaler's query is not a number (NaN) now, so it is no rate. While"}},
 			"... and the pods of the week": {func(s *checkShop) {
 				one := s.store
 				s.store = func(w http.ResponseWriter, r *http.Request) {
