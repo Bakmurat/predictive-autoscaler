@@ -187,7 +187,7 @@ def once(rng, chance):
 
 
 class Kept:
-    """What a reader that keeps the store's answers must hold: per grid time the value of the last answer that covered
+    """What a reader that keeps the store's answers must hold: per grid time the value of the last answer that had one for
     it, and the time an answer first brought that value. follow() after every request and every repeat."""
 
     def __init__(self, store):
@@ -204,9 +204,7 @@ class Kept:
             for ts in range(lo, hi + 1, DT):
                 self.asked[ts] = now
                 v = got.get(ts)
-                if v is None:
-                    self.held.pop(ts, None)
-                elif self.held.get(ts, (None,))[0] != v:
+                if v is not None and self.held.get(ts, (None,))[0] != v:
                     self.held[ts] = (v, now * 1000)
         self.taken = len(self.store.answers)
 
@@ -269,7 +267,8 @@ def test_it_equals_a_full_read_on_every_grid_and_length(dt, seconds):
 def test_later_changes_show_within_the_stated_time(seed):
     """Samples hours late, backfills, corrected and deleted values: the grid is what the store said when each point was
     last asked for, and that is never longer ago than stated: a day, or an hour where a point is missing (plus one
-    request for each day that waits for its turn, and for the answer that goes out before the day is read)."""
+    request for each day that waits for its turn, and for the answer that goes out before the day is read). Only a deleted
+    value stays."""
     rng = random.Random(100 + seed)
     never, late, corrected, deleted = once(rng, 0.004), once(rng, 0.004), once(rng, 0.01), once(rng, 0.004)
     delay = {}
@@ -418,17 +417,13 @@ def test_what_is_missing_before_the_first_observation_is_a_gap_only_on_days_with
         (7200, today - 2 * DAY, today - DAY - DT), (7200 + DT, today - 3 * DAY, today - 2 * DAY - DT)]
 
 
-@pytest.mark.parametrize("begins,ends", [(T0, T0 + DT), (T0 + DAY, T0 + DAY + 1800)])
-def test_a_store_without_its_old_data_for_a_while_costs_an_hour_not_a_day(begins, ends):
-    """The part of it that holds the old days is not connected (yet): it answers 200 without them, to the first read or
-    to the daily repeats, which so replace complete days by empty ones."""
-    store = Store(lambda ts, now: None if begins <= now < ends and ts < now - 7200 else rate(ts))
+def test_a_first_read_from_a_store_without_its_old_data_costs_an_hour_not_a_day():
+    """The part of it that holds the old days is not connected yet: it answers 200 without them."""
+    store = Store(lambda ts, now: None if now < T0 + DT and ts < now - 7200 else rate(ts))
     history = rolling(store)
-    read(history, store, T0)
-    requests(history, store, ends - T0)
-    assert read(history, store, ends).missing_count > DAY // DT
-    requests(history, store, 3600, start=ends)
-    now = ends + 3600 + DT
+    assert read(history, store, T0).missing_count > DAY // DT
+    requests(history, store, 3600 + DT)
+    now = T0 + 3600 + 2 * DT
     g = read(history, store, now)
     lagged = slice(-(DAY // DT) - 1, -(DAY // DT) + OVERLAP // DT)       # what the next forecasts need comes back first
     assert g.values[lagged] == full(store, now).values[lagged]
@@ -436,6 +431,146 @@ def test_a_store_without_its_old_data_for_a_while_costs_an_hour_not_a_day(begins
     requests(history, store, DAYS * DT, start=now)
     now += (DAYS + 1) * DT
     assert same(read(history, store, now), full(store, now))
+
+
+# --- what the store does not have any more ----------------------------------------------------------------------------
+
+def journaled(history_of):
+    """`before` as the service gives it: first receipts, in order."""
+    return lambda first, last: [(ts, *history_of[ts]) for ts in sorted(history_of) if first <= ts <= last]
+
+
+def keep(known, g):
+    """What the service's journal takes from a grid: the first receipt of each time."""
+    for ts, v, at in zip(g.timestamps, g.values, g.received_at_ms):
+        if v is not None:
+            known.setdefault(ts, (v, at))
+
+
+def test_what_a_store_with_a_shorter_retention_drops_stays_and_costs_no_query_more():
+    whole, store = Store(), Store(lambda ts, now: rate(ts) if now < T0 + 3600 or ts >= now - DAY else None)
+    a, b = rolling(whole), rolling(store)
+    read(a, whole, T0), read(b, store, T0)
+    assert requests(b, store, 5 * DAY) == requests(a, whole, 5 * DAY)    # a day that is known in full is read once a day
+    now = T0 + 5 * DAY + DT
+    left, right = read(a, whole, now), read(b, store, now)
+    assert same(left, right) and left.received_at_ms == right.received_at_ms and right.missing_count == 0
+
+
+def test_a_store_that_begins_at_nothing_costs_only_the_minutes_nobody_had_read_yet():
+    """A Prometheus without a volume, restarted between two requests."""
+    lost_at = T0 + 5 * 3600 + 60
+    store = Store(lambda ts, now: rate(ts) if now < lost_at or ts >= lost_at else None)
+    history = rolling(store)
+    read(history, store, T0)
+    requests(history, store, 2 * DAY)
+    g = read(history, store, T0 + 2 * DAY + DT)
+    newest = h.watermark(lost_at, DT, SETTLE)                            # what the last request before it had read
+    assert [ts for ts, v in zip(g.timestamps, g.values) if v is None] == [ts for ts in g.timestamps if newest < ts < lost_at]
+    assert all(v in (None, rate(ts)) for ts, v in zip(g.timestamps, g.values))
+
+
+def test_after_a_restart_too_what_the_store_has_lost_is_there():
+    known, store, lost_at = {}, Store(), T0 + 1800
+    before = read(rolling(store), store, T0)
+    keep(known, before)
+    empty = Store(lambda ts, now: rate(ts) if ts >= lost_at else None)
+    now = lost_at + 3600
+    g = read(rolling(empty, before=journaled(known)), empty, now)
+    never = [ts for ts, v in zip(g.timestamps, g.values) if v is None]
+    assert never == [ts for ts in g.timestamps if before.end < ts < lost_at]            # nobody ever read those
+    assert all(v == rate(ts) for ts, v in zip(g.timestamps, g.values) if v is not None)
+    assert {at for ts, at in zip(g.timestamps, g.received_at_ms) if ts <= before.end} == {T0 * 1000}
+    # What the store has counts, also against what was read before.
+    other = Store(lambda ts, now: rate(ts) + 1)
+    assert read(rolling(other, before=journaled(known)), other, now).values == tuple(rate(ts) + 1 for ts in g.timestamps)
+
+
+def test_a_memory_that_is_wrong_about_the_time_puts_nothing_into_the_history():
+    """Off the grid, outside of what was asked for, received after now: the first two are left out, and the receipt is now."""
+    empty = Store(lambda ts, now: rate(ts) if ts >= T0 - 3600 else None)
+    asked = []
+
+    def before(first, last):
+        asked.append((first, last))
+        return [(first - DT, 1.0, 1), (first + 1, 2.0, 1), (first, 3.0, (T0 + DAY) * 1000), (last + DT, 4.0, 1)]
+
+    g = read(rolling(empty, before=before), empty, T0)
+    got = {ts: (v, at) for ts, v, at in zip(g.timestamps, g.values, g.received_at_ms) if v is not None and ts < T0 - 3600}
+    assert got == {first: (3.0, T0 * 1000) for first, _ in asked} and len(asked) == 4
+    assert max(g.received_at_ms[-10:]) == T0 * 1000
+
+
+def test_two_stores_that_take_turns_have_no_gap_between_them():
+    """Two Prometheus servers behind one address. Each was restarted once and has a gap of its own."""
+    gaps = [(T0 - 10 * 3600, T0 - 8 * 3600), (T0 - 6 * 3600, T0 - 5 * 3600 - 1800)]
+    store = Store(lambda ts, now: None if gaps[store.turn][0] <= ts < gaps[store.turn][1] else rate(ts))
+    store.turn = 0
+    history = rolling(store)
+    assert read(history, store, T0).missing_count == 7200 // DT
+    store.turn = 1                                                       # it answers when the day is read again
+    requests(history, store, 3600 + DT)
+    assert read(history, store, T0 + 3600 + 2 * DT).missing_count == 0
+
+
+@pytest.mark.parametrize("seed", range(8))
+def test_nothing_that_was_read_is_ever_missing_again(seed):
+    """Losses of the whole past, a shorter retention, deleted values, late samples, corrections, outages and restarts of
+    the service: each point is what the last answer that had it said, or after a restart what the journal has."""
+    rng = random.Random(300 + seed)
+    never, late, corrected, deleted = once(rng, 0.02), once(rng, 0.03), once(rng, 0.02), once(rng, 0.02)
+    delay, losses, days = {}, sorted(T0 + rng.randrange(6 * DAY) for _ in range(3)), rng.choice((1, 2, 9))
+
+    def value(ts, now):
+        begins = max([x for x in losses if x <= now] + [now - days * DAY])
+        if ts < begins or never(ts) or deleted(ts) and now > ts + 7000:
+            return None
+        if late(ts) and now < ts + delay.setdefault(ts, rng.randrange(SETTLE, 4 * 3600)):
+            return None
+        return rate(ts) + (1.0 if corrected(ts) and now >= ts + 5 * 3600 else 0.0)
+
+    store, known = Store(value), {}
+    history, kept, filled = rolling(store, before=journaled(known)), Kept(store), 0
+    for now in random_requests(rng, 700):
+        if rng.random() < 0.01:
+            history = rolling(store, before=journaled(known))
+            kept.restart()
+        if rng.random() < 0.03:
+            store.fail = lambda lo, hi: throw(TransportFailure("connection refused"))
+        try:
+            g = read(history, store, now)
+        except HistoryUnavailable:
+            continue
+        finally:
+            store.fail = None
+        if kept.newest is not None and g.end - kept.newest > DAY:
+            kept.restart()
+        kept.follow(g.end)
+        for ts in g.timestamps:                                          # what no answer since the restart had
+            if ts not in kept.held and ts in known:
+                kept.held[ts] = known[ts]
+        kept.check(g)
+        filled += sum(v is not None and store.value(ts, now) is None for ts, v in zip(g.timestamps, g.values))
+        keep(known, g)
+        repeat(history, store, now)
+        kept.follow(g.end)
+    assert filled > 1000
+
+
+def test_the_log_says_once_that_the_store_has_lost_what_it_had(caplog):
+    lost_at = T0 + 1800
+    store = Store(lambda ts, now: None if now >= lost_at and ts < lost_at else rate(ts))
+    history = rolling(store)
+    read(history, store, T0)
+    requests(history, store, 2 * DAY)
+    said = [r.getMessage() for r in caplog.records if "any more" in r.getMessage()]
+    assert len(said) == 1 and "shop/web" in said[0] and "the rates that were read before are kept" in said[0]
+    caplog.clear()                                                       # a gap that was always there is no loss
+    store = Store(lambda ts, now: None if ts < T0 - DAY or T0 - 9000 <= ts < T0 - 1800 else rate(ts))
+    history = rolling(store)
+    read(history, store, T0)
+    requests(history, store, DAY + 7200)
+    assert not [r for r in caplog.records if "any more" in r.getMessage()]
 
 
 UNREADABLE = {"too slow": lambda lo, hi: throw(TransportFailure("exchange exceeded its 20 s deadline")),
@@ -1681,6 +1816,103 @@ def test_a_new_epoch_and_a_restart_journal_only_what_is_new(tmp_path):
     assert after[:len(before)] == before and len(after) == len(before) + 2      # read again, journaled once
     assert again.store.corrections(t.observed(again)) == []
     again.close()
+
+
+# --- a metrics store that has lost its past ----------------------------------------------------------------------------
+
+class Older:
+    """The times before `begins`, as Backend.missing wants them: a Prometheus without a volume that started then."""
+
+    def __init__(self, begins):
+        self.begins = begins
+
+    def __contains__(self, ts):
+        return ts < self.begins
+
+
+def test_a_store_that_lost_its_past_costs_no_forecast_neither_now_nor_after_a_restart(tmp_path, monkeypatch):
+    prom = Prom()
+    svc, clock = t.make(tmp_path, backend=prom)
+
+    def right(svc, i):
+        r = c.response_from_wire(t.ask(svc, clock, t.T0 + i * t.DT))
+        assert r.point_rps == tuple(t.rps(ts - DAY) for ts in r.target_timestamps)
+        clock.advance(5000)
+        svc.maintain()
+
+    for i in range(5):
+        right(svc, i)
+    prom.missing = Older(t.T0 + 4 * t.DT)                                # what no request had read yet is still there
+    for i in range(5, 40):
+        if i % 3 == 0:
+            all_due(svc)
+        right(svc, i)
+    series = t.observed(svc)
+    before = svc.store.observations(series, 0, 10 ** 11)
+    assert svc.store.corrections(series) == []
+    svc.close()
+    again, clock = t.make(tmp_path, backend=prom, clock=clock)           # the service, too: it has its journal only
+    for i in range(40, 60):
+        right(again, i)
+    after = again.store.observations(series, 0, 10 ** 11)
+    assert after[:len(before)] == before and len(after) == len(before) + 20 and again.store.corrections(series) == []
+    # Another query has no such past. So changing it makes the service forget what the store does not have.
+    again.close()
+    monkeypatch.setattr(t, "QUERY", f"({t.QUERY})")
+    monkeypatch.setattr(t, "SHA", hashlib.sha256(t.QUERY.encode()).hexdigest())
+    other, clock = t.make(tmp_path, backend=prom, clock=clock, reader=t.Reader())
+    e = refused(lambda: t.ask(other, clock, t.T0 + 61 * t.DT))
+    assert (e.status, e.reason) == (503, "HistoryInsufficient")
+    other.close()
+
+
+def test_a_history_takes_only_the_rates_of_its_own_query_and_grid_from_the_journal(tmp_path):
+    cluster = Varied({"pa-0": "uid-0", "pa-1": "uid-1", "pa-2": "uid-2"})
+    cluster.prediction = {"pa-1": {"settlementSeconds": 60}, "pa-2": {"sampleIntervalSeconds": 600, "updateIntervalSeconds": 600}}
+    svc, clock = t.make(tmp_path, reader=cluster, backend=Prom(), max_autoscalers=3)
+    for name in cluster.live:
+        cluster.ask(svc, clock, name, 2)
+    old, names = t.T0 - 5 * DAY, {}
+    for i, name in enumerate(cluster.live):                              # a rate of its own under the name of each
+        settings = c.resolve_settings(cluster.get(f"/predictiveautoscalers/{name}"))
+        names[name] = service_module.observed_series(svc._histories[("shop", name)].signal, settings)
+        svc.store.record_observations(names[name], [(old, float(i + 1), 1)], "0" * 64)
+    assert len(set(names.values())) == 3
+    assert [svc._histories[("shop", name)].before(old, old) for name in cluster.live] == [[(old, float(i + 1), 1)] for i in range(3)]
+    svc.close()
+
+
+def test_a_journal_that_cannot_be_read_costs_the_request_and_no_day(tmp_path, monkeypatch):
+    """The store has lost its past, the service has just started, and its journal fails: no day counts as read then, and the next request has all of them. In
+    a history that is there a gap in the newest minutes costs one request, too."""
+    prom, dead = Prom(), lambda *a: throw(StoreError("the journal is unavailable"))
+    svc, clock = t.make(tmp_path, backend=prom)
+    t.ask(svc, clock, t.T0)
+    prom.missing = Older(t.T0 - DAY // 2)
+    svc._histories.clear()                                               # as if the service had just started
+    with monkeypatch.context() as m:
+        m.setattr(svc.store, "observations", dead)
+        e = refused(lambda: t.ask(svc, clock, t.T0 + t.DT))
+        assert e.status == 503 and "1 of 3 days" in str(e) and "could not be looked up in the forecast journal" in str(e), e
+        assert not svc._histories[("shop", "web-pa")].there(t.T0 + t.DT)
+    r = c.response_from_wire(t.ask(svc, clock, t.T0 + 2 * t.DT))
+    assert r.point_rps == tuple(t.rps(ts - DAY) for ts in r.target_timestamps)
+
+    history, newest = svc._histories[("shop", "web-pa")], t.T0 + 2 * t.DT
+    kept = {d: (day.values.copy(), day.received.copy(), day.since) for d, day in history._days.items()}
+    prom.missing = {newest}
+    with monkeypatch.context() as m:
+        m.setattr(svc.store, "observations", dead)
+        e = refused(lambda: t.ask(svc, clock, t.T0 + 4 * t.DT))
+        assert e.status == 503 and "could not be looked up in the forecast journal" in str(e), e
+        assert all(np.array_equal(day.values, kept[d][0], equal_nan=True) and np.array_equal(day.received, kept[d][1]) and day.since == kept[d][2]
+                   for d, day in history._days.items())                  # nothing of the answer was taken
+    prom.missing = set()
+    t.ask(svc, clock, t.T0 + 5 * t.DT)
+    store, svc.store = svc.store, None                                   # it never opened
+    assert svc._journaled("a series", 0, 1) == []
+    svc.store = store
+    svc.close()
 
 
 # --- a new recipe name on an existing journal ---------------------------------------------------------------------------

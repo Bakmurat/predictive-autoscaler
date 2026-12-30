@@ -337,8 +337,9 @@ NetworkPolicies and renders one CiliumNetworkPolicy for all its pods that allows
 ## Persistence
 
 The forecasting service keeps one volume, `ReadWriteOnce`, 2 GiB by default: its journal
-([State](#the-statistical-forecaster)). Losing it loses the evidence for the forecast's upper bound, nothing else: the
-request history is in your metrics store, and the evidence for the central forecast in each autoscaler's status.
+([State](#the-statistical-forecaster)). Losing it loses the evidence for the forecast's upper bound, and the request rates that your
+metrics store [does not have any more](configuration.md#what-the-statistical-service-reads-from-the-metrics-store). Nothing else: the
+other rates are read again, and the evidence for the central forecast is in each autoscaler's status.
 
 The older engine keeps its models on another volume, shared with its trainer
 ([what that volume needs](legacy-engine.md#7-the-model-volume)).

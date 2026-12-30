@@ -143,6 +143,16 @@ drops every field that it does not know from the autoscalers that are stored, an
    minutes. After that it answers HTTP 500 and decisions are reactive. Move `/state/journal.sqlite*` away on its volume and restart
    it. It then starts without evidence.
 
+## The history stays when the metrics store loses it (the CRD stays the same)
+
+The forecasting service goes on with the request rates that it has read, also when the metrics store does not have them any more, for
+example after a restart of a Prometheus without a volume. Before, there was no forecast for up to a day then. After its own restart it
+takes them from its journal, which has recorded them all along: so this holds from the first start of the new version on. There is nothing
+to do for it.
+
+**Did you delete samples in the store so that they do not become a forecast?** That alone does not help any more:
+[what does](configuration.md#what-the-statistical-service-reads-from-the-metrics-store).
+
 ## The rate of five seconds ago, not of half a minute ago (the CRD stays the same)
 
 With VictoriaMetrics every decision went by the rate of 30 seconds ago, because by default the store answers a question about now that way

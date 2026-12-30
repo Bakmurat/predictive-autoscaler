@@ -92,13 +92,14 @@ stopped, so slow lookups cannot keep the check from ever reaching a later regist
 
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Callable, Dict, Mapping, Optional, Tuple
+from typing import Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 
@@ -571,9 +572,8 @@ class ForecastService:
         """The journal gets what it does not have: new points, and values that are not the journal's and were received after
         them. (Another autoscaler with the same query may have read the store later than this one, and journaled that first.)
         The first request looks at its whole history for them, and so does the first one after that was read anew. Every other
-        one looks at what is not as in the request before: that is the last minute, as a rule. What the journal has of a point
-        never changes, and an unchanged value keeps its receipt time. So only a value is missed that was away between two
-        requests and came back: it was received anew."""
+        one looks at what is not as in the request before: that is the last minute, as a rule. That misses nothing: what the
+        journal has of a point never changes, and in the history a value stays until another one comes, with its receipt time."""
         name = (bound.signal.namespace, bound.autoscaler_name)
         source = series_key, grid.beginning
         compared, before = self._recorded.get(name, (None, None))
@@ -990,7 +990,7 @@ class ForecastService:
                                    "before its history was read; nothing is issued")
             wanted = RollingHistory(self.config.prometheus_url, sig, interval_s=s.sample_interval_seconds,
                                     history_seconds=s.history_days * DAY, settlement_s=s.settlement_seconds,
-                                    fetch=self.fetch)
+                                    fetch=self.fetch, before=functools.partial(self._journaled, observed_series(sig, s)))
             kept = self._histories.get(name)
             if kept is None or kept.key != wanted.key:
                 self._histories[name] = wanted
@@ -998,6 +998,14 @@ class ForecastService:
                     self._first_reads.drop(kept)
                 return wanted
             return kept
+
+    def _journaled(self, series: str, first: int, last: int) -> List[Tuple[int, float, int]]:
+        """What the journal has of a query's rates. When it fails the answer of the store is not taken either: nothing would be
+        issued now, and with the next request both are asked again."""
+        try:
+            return self.store.observations(series, first, last) if self.store is not None else []
+        except StoreError as e:
+            raise HistoryUnavailable("the rates that were read before could not be looked up in the forecast journal") from e
 
     def loading(self, body) -> Optional[ServiceError]:
         """The answer to the request `body` while it waits for the first read of its history, or for its turn to begin
