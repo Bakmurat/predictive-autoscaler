@@ -45,7 +45,7 @@ import (
 
 // The check: /manager check <namespace>/<autoscaler>, what could go wrong with this autoscaler in mode Active. The operator can be right and a request is still
 // lost, because whether it does good depends on things around it that it can read and never mentions. So somebody asks once, before the switch, and gets the
-// answers to eight questions, always all of them and in the same order. It is a command and no condition: nothing runs all the time, and nothing holds a
+// answers to nine questions, always all of them and in the same order. It is a command and no condition: nothing runs all the time, and nothing holds a
 // decision back.
 //
 // It is a second, short process in the operator's pod, with the operator's service account, its access to the metrics store and its own code for the other
@@ -135,6 +135,7 @@ type checker struct {
 	now       func() time.Time
 	lease     types.NamespacedName // that the pods of the operator elect the one on that decides
 	pod       string               // this one
+	peak      float64              // the highest rate of the last seven days, per minute, that Bounds has found (0: none, or not known)
 }
 
 func newChecker(cfg *rest.Config, scheme *runtime.Scheme, lease string) (*checker, error) {
@@ -335,8 +336,9 @@ func (c *checker) run(ctx context.Context, key types.NamespacedName, out io.Writ
 		{"Pods that come", ofTarget(func() finding { return missingPods(a, w).and(ofPods(podsThatCome)()) })},
 		{"Pods that go", ofPods(podsThatGo)},
 		{"Requests", ofPods(podRequests)},
-		{"Bounds", func() finding { return c.bounds(ctx, a, w) }},
 		{"Permission", ofTarget(func() finding { return c.permission(ctx, w) })},
+		{"Bounds", func() finding { return c.bounds(ctx, a, w) }}, // these two ask the metrics store about seven days, which can take long
+		{"One pod", func() finding { return c.onePod(ctx, a) }},
 	}
 	number := map[string]int{}
 	for _, q := range questions {
@@ -881,7 +883,61 @@ func podRequests(t *corev1.PodTemplateSpec) finding {
 	return fine("%s %s for CPU and memory.", containers(names), verb(len(names), "asks", "ask"))
 }
 
-// --- 7: is maxReplicas enough? ----------------------------------------------------------------------------------------
+// --- 7: may the operator write? ---------------------------------------------------------------------------------------
+
+func (c *checker) permission(ctx context.Context, w *workload) finding {
+	plural, _ := meta.UnsafeGuessKindToResource(schema.GroupVersionKind{Group: w.Group, Kind: w.Kind})
+	var says, do []string
+	refused := false
+	allowlist, err := WriteAllowlistFromEnv()
+	why := allowlist.refusal(w.Kind, w.Namespace, w.Name, w.UID)
+	if err != nil {
+		why = err.Error()
+	}
+	if why != "" {
+		refused, says = true, append(says, why)
+		do = append(do, fmt.Sprintf("Put namespace %s, name %s and uid %s into operator.writeAllowlist and upgrade the release: ", w.Namespace, w.Name, w.UID)+
+			inDocs("helm", "Limiting the replica write to reviewed Deployments, by UID"))
+	}
+	// A write begins with a read of the count.
+	mayNot, err := inTime(ctx, checkAPITimeout, func(ctx context.Context) (verbs []string, err error) {
+		for _, does := range []string{"get", "update"} {
+			ask := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorizationv1.ResourceAttributes{
+				Namespace: w.Namespace, Verb: does, Group: plural.Group, Resource: plural.Resource, Subresource: "scale", Name: w.Name}}}
+			if err = c.api.Create(ctx, ask); err != nil {
+				return verbs, err
+			} else if !ask.Status.Allowed {
+				verbs = append(verbs, does)
+			}
+		}
+		return verbs, nil
+	})
+	switch {
+	case err != nil:
+		says = append(says, "Whether the operator has the permission is not known: "+apiWords(err))
+		do = append(do, "Run the check again.")
+	case mayNot != nil:
+		refused = true
+		says = append(says, fmt.Sprintf("the operator's service account may not %s %s/scale of %s/%s", allOf(mayNot), plural.Resource, w.Namespace, w.Name))
+		grant := "operator.rbac.scaleWrite: true"
+		if w.Kind != deploymentKind {
+			grant += " and operator.rbac.argoRollouts: true"
+		}
+		do = append(do, fmt.Sprintf("Set %s, add %s to operator.rbac.scaleTargets if that names any, and upgrade the release: ",
+			grant, w.Name)+inDocs("helm", "Limiting the replica write to named Deployments"))
+	}
+	switch {
+	case refused:
+		return lookAt(strings.Join(do, ". "), "in mode Active nothing could be written: %s", sentences(says))
+	case err != nil:
+		return notChecked("Run the check again.", "%s.", apiWords(err))
+	case allowlist != nil:
+		return fine("the operator may set the count of this %s, and operator.writeAllowlist has it as it is now.", w.Kind)
+	}
+	return fine("the operator may set the count of this %s.", w.Kind)
+}
+
+// --- 8: is maxReplicas enough? ----------------------------------------------------------------------------------------
 
 const (
 	peakRange    = "[7d:1m]"  // the last seven days, one look a minute, as the operator usually decides: looks at the full five minutes miss a burst at each full hour
@@ -1012,6 +1068,7 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 		return f.and(lookAt("If the application had requests, the query is wrong: "+inDocs("predictive-scaling", "The query"),
 			"the highest rate "+looks+"is 0. For that rate alone the operator calculates minReplicas, %d.%s", a.Spec.MinReplicas, part))
 	}
+	c.peak = peak
 	needed, tooFew := replicasFor(peak, perPod), ""
 	if needed > a.Spec.MaxReplicas {
 		tooFew = ", too few for it"
@@ -1067,58 +1124,86 @@ func ofOnePod(labels map[string]string) (f finding) {
 	return f
 }
 
-// --- 8: may the operator write? ---------------------------------------------------------------------------------------
+// --- 9: did a pod ever get as many requests as it is said to serve? ---------------------------------------------------
 
-func (c *checker) permission(ctx context.Context, w *workload) finding {
-	plural, _ := meta.UnsafeGuessKindToResource(schema.GroupVersionKind{Group: w.Group, Kind: w.Kind})
-	var says, do []string
-	refused := false
-	allowlist, err := WriteAllowlistFromEnv()
-	why := allowlist.refusal(w.Kind, w.Namespace, w.Name, w.UID)
+const (
+	perPodStep     = 7 * time.Minute // between two looks, so that they go through all minutes of the hour: every five minutes they would never see what comes at each full hour
+	perPodRange    = "[7d:7m]"
+	perPodQuantile = "0.98"          // the highest looks, half an hour a day, are left out: in a daily rise few pods are ready for many requests, and that they got them does not say that they could serve them
+	perPodWeek     = 156 * time.Hour // six days and a half are the week, for what its usual peak is
+	perPodSeen     = 0.8             // of capacityPerReplica: a capacity is about 80 % of what a load test gave
+)
+
+// onePod compares capacityPerReplica with what a ready pod got in the last seven days. A number that nobody has measured is the usual reason for too few pods after the
+// switch: until then there were enough of them to hide it, and from then on each one gets up to that many requests. Whether they were answered in time is not seen here.
+func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler) finding {
+	measure, compare := inDocs("configuration", "Measuring capacityPerReplica"), inDocs("predictive-scaling", "What one pod can serve")
+	if c.peak == 0 {
+		return notChecked("See Bounds first. Then: "+measure, "this needs the capacity and the rates of the last 7 days too: see Bounds.")
+	}
+	perPod, _, _ := perReplicaCapacityRPM(a.Spec) // Bounds has compared both with the week
+	ref := targetRef(a)
+	compiled, err := compileMetricQuery(requestsSource(a), ref.Namespace, ref.Name)
 	if err != nil {
-		why = err.Error()
+		return notChecked("Correct the query (see Decisions): "+measure, "the autoscaler's query is not valid.")
 	}
-	if why != "" {
-		refused, says = true, append(says, why)
-		do = append(do, fmt.Sprintf("Put namespace %s, name %s and uid %s into operator.writeAllowlist and upgrade the release: ", w.Namespace, w.Name, w.UID)+
-			inDocs("helm", "Limiting the replica write to reviewed Deployments, by UID"))
+	// Two clusters in one store can each have a workload of this name. Then the number of its pods is known only when it is the same in both.
+	alike := func(series string) string { return "(max(" + series + ") == min(" + series + "))" }
+	ready := alike(fmt.Sprintf("predictive_autoscaler_target_ready_replicas{namespace=%q,autoscaler=%q}", a.Namespace, a.Name))
+	from := "for a Rollout only the operator's own metrics say it"
+	if known := readyPodsSeries(a); known != "" {
+		ready, from = alike(known)+" or "+ready, "kube_deployment_status_replicas_ready of kube-state-metrics, or the operator's own metrics"
 	}
-	// A write begins with a read of the count.
-	mayNot, err := inTime(ctx, checkAPITimeout, func(ctx context.Context) (verbs []string, err error) {
-		for _, does := range []string{"get", "update"} {
-			ask := &authorizationv1.SelfSubjectAccessReview{Spec: authorizationv1.SelfSubjectAccessReviewSpec{ResourceAttributes: &authorizationv1.ResourceAttributes{
-				Namespace: w.Namespace, Verb: does, Group: plural.Group, Resource: plural.Resource, Subresource: "scale", Name: w.Name}}}
-			if err = c.api.Create(ctx, ask); err != nil {
-				return verbs, err
-			} else if !ask.Status.Allowed {
-				verbs = append(verbs, does)
-			}
-		}
-		return verbs, nil
-	})
+	each := "((" + compiled.Query + ") / on() ((" + ready + ") > 0))" + perPodRange
+	ctx, cancel := context.WithTimeout(ctx, checkStoreTimeout/2) // for both questions
+	defer cancel()
+	more := url.Values{"max_lookback": {"5m"}, "timeout": {(checkStoreTimeout / 2).String()}}
+	looks, _, err := c.ask(ctx, checkStoreTimeout/2, "count_over_time("+each+")", more)
+	covered := time.Duration(looks) * perPodStep
+	if stderrors.Is(err, errNoSeries) || err == nil && covered < 24*time.Hour {
+		return notChecked("Run the check again after a whole day with its peak, or compare it yourself: "+compare, "for less than a whole day of the last 7 the store has both a rate and "+
+			"how many pods were ready, one at least (%s; two different numbers, as from two clusters, are none). So nobody can see here how many requests one pod got.", from)
+	}
+	var got float64
+	if err == nil {
+		got, _, err = c.ask(ctx, checkStoreTimeout/2, "quantile_over_time("+perPodQuantile+", "+each+")", more)
+	}
+	if err == nil {
+		got, err = perMinute(got)
+	}
+	if err != nil {
+		return notChecked("Run the check again. If it says the same then: "+compare, "the store gave no number for the requests that one ready pod got: %s.", requestWords(err))
+	}
+	written, _ := strconv.ParseFloat(strconv.FormatFloat(perPod/60, 'g', 6, 64), 64) // as it stands in the spec, and not what is left after times 60 and by 60
+	capacity := strconv.FormatFloat(written, 'f', -1, 64)
+	says := fmt.Sprintf("in the last 7 days a ready pod got up to %s requests per second (its highest moments, 2 %% of the time, are left out), and capacityPerReplica is %s.", roundRate(got), capacity)
+	most, active := perPod, capacity                                           // what a pod can get in mode Active
+	if least := c.peak / float64(max(1, a.Spec.MinReplicas)); least < perPod { // minReplicas can be more than the requests need
+		most, active = least, roundRate(least)
+	}
 	switch {
-	case err != nil:
-		says = append(says, "Whether the operator has the permission is not known: "+apiWords(err))
-		do = append(do, "Run the check again.")
-	case mayNot != nil:
-		refused = true
-		says = append(says, fmt.Sprintf("the operator's service account may not %s %s/scale of %s/%s", allOf(mayNot), plural.Resource, w.Namespace, w.Name))
-		grant := "operator.rbac.scaleWrite: true"
-		if w.Kind != deploymentKind {
-			grant += " and operator.rbac.argoRollouts: true"
-		}
-		do = append(do, fmt.Sprintf("Set %s, add %s to operator.rbac.scaleTargets if that names any, and upgrade the release: ",
-			grant, w.Name)+inDocs("helm", "Limiting the replica write to named Deployments"))
+	case got >= perPodSeen*most && most < perPodSeen*perPod:
+		return fine("%s With minReplicas %d no pod gets more than %s in mode Active while the requests are those of these days, so more was never tried.", says, a.Spec.MinReplicas, active)
+	case got >= perPodSeen*most:
+		return fine("%s Whether the pods answered them in time is not seen here.", says)
+	case covered < perPodWeek:
+		return notChecked("Run the check again when a whole week is recorded, or measure it: "+measure, "%s But the store has both a rate and the number of ready pods for only roughly %s of these "+
+			"days, so the usual peak can be missing.", says, lasting(covered))
 	}
-	switch {
-	case refused:
-		return lookAt(strings.Join(do, ". "), "in mode Active nothing could be written: %s", sentences(says))
-	case err != nil:
-		return notChecked("Run the check again.", "%s.", apiWords(err))
-	case allowlist != nil:
-		return fine("the operator may set the count of this %s, and operator.writeAllowlist has it as it is now.", w.Kind)
+	begin := "measure it"
+	if got >= 0.06 { // a thousandth of a request per second
+		begin = "begin with " + roundRate(got)
 	}
-	return fine("the operator may set the count of this %s.", w.Kind)
+	return lookAt("If "+capacity+" comes from a load test, all is well. If nobody has measured it, "+begin+": "+measure,
+		"%s In mode Active a pod gets up to %s, more than it did nearly all the time.", says, active)
+}
+
+// roundRate is a rate per minute as requests per second, for a reader who does not calculate with it.
+func roundRate(rpm float64) string {
+	if rps := rpm / 60; rps < 10 {
+		return strconv.FormatFloat(rps, 'g', 2, 64)
+	}
+	return strings.TrimSuffix(strconv.FormatFloat(rpm/60, 'f', 1, 64), ".0")
 }
 
 // --- words -------------------------------------------------------------------------------------------------------------

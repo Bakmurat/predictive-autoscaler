@@ -463,7 +463,7 @@ kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler exec de
   -- /manager check shop/web-pa
 ```
 
-It answers eight questions, always all of them. Each answer begins with `ok`, with `LOOK`, or with `?` for what could not be found
+It answers nine questions, always all of them. Each answer begins with `ok`, with `LOOK`, or with `?` for what could not be found
 out. Below the last two stands what to do.
 
 | Answer | The question |
@@ -474,8 +474,9 @@ out. Below the last two stands what to do.
 | Pods that come | Is every pod Ready that is asked for, and no release under way? Has each container a readiness probe? |
 | Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? Only a plain sleep is understood. With another hook the answer is `?`, and you look yourself. A native sidecar is not asked: Kubernetes ends it after the others. |
 | Requests | Does each container ask for CPU and memory? |
-| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series? |
 | Permission | May the operator set the count of this target? |
+| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series? |
+| One pod | Did a ready pod get nearly as many requests in the last seven days as `capacityPerReplica` says that it can serve, or as many as it can ever get beside `minReplicas`? This needs the number of ready pods in your metrics store, from kube-state-metrics or from the operator's own metrics (`?` with less than a day of it, or when the few days that are known do not settle it). |
 
 `LOOK` does not mean wrong. A container that answers no requests needs no probe and no pause, and a manifest with `replicas` does
 no harm when your GitOps tool ignores the field. That is for you to judge: the operator decides the same whatever the list says.
@@ -486,7 +487,7 @@ they depend on can take them (a database, for example), and whether the applicat
 The list has names, numbers, reasons and codes, and no message of another program: a message can have an address or a key in it.
 Where one says more, the answer names the condition, and `kubectl describe pa` shows it.
 
-The exit code is 0 when all eight are ok, and 1 when there is something to look at or something that could not be found out. It is 2
+The exit code is 0 when all nine are ok, and 1 when there is something to look at or something that could not be found out. It is 2
 when there is no list, and then one line says why. A 1 without a list comes from `kubectl` itself, which did not reach the operator.
 One check runs at a time: for several autoscalers, run them one after the other. When the operator has more than one pod, only one of
 them decides. If you have asked another one and it cannot answer for that reason, it says which pod to ask, as far as it can see that.

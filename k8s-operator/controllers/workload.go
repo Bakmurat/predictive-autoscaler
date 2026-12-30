@@ -104,6 +104,16 @@ func targetKind(a *autoscalerv1alpha1.PredictiveAutoscaler) string {
 	return deploymentKind
 }
 
+// readyPodsSeries is where kube-state-metrics has the number of the target's Ready pods. It is empty for a Rollout: kube-state-metrics knows none, and a
+// Deployment of the same name is another workload.
+func readyPodsSeries(a *autoscalerv1alpha1.PredictiveAutoscaler) string {
+	if targetKind(a) == rolloutGVK.Kind {
+		return ""
+	}
+	ref := targetRef(a)
+	return fmt.Sprintf("kube_deployment_status_replicas_ready{namespace=%q,deployment=%q}", ref.Namespace, ref.Name)
+}
+
 // describesTarget says whether the status is about the target that the spec names now. A status without a kind is from an operator that knew Deployments only,
 // and does not say which one it was.
 func describesTarget(a *autoscalerv1alpha1.PredictiveAutoscaler) bool {

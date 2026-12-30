@@ -153,6 +153,13 @@ to do for it.
 **Did you delete samples in the store so that they do not become a forecast?** That alone does not help any more:
 [what does](configuration.md#what-the-statistical-service-reads-from-the-metrics-store).
 
+## The check asks what one pod got (the CRD stays the same)
+
+`/manager check` compares `capacityPerReplica` with the requests that a ready pod really got in the last seven days, as a ninth question,
+"One pod" ([what it needs](user-guide.md#ask-before-the-switch-the-check)). A script that waits for the exit code 0 gets a 1 when your
+metrics store does not know how many pods were ready, or when no pod got nearly so many requests. The question about the permission
+now comes before the two that ask the store about seven days.
+
 ## The rate of five seconds ago, not of half a minute ago (the CRD stays the same)
 
 With VictoriaMetrics every decision went by the rate of 30 seconds ago, because by default the store answers a question about now that way

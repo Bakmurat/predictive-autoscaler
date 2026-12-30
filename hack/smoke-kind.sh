@@ -246,11 +246,12 @@ wait_for 240 "the autoscaler compiles its query and measures telemetry" sh -c "[
 pass "cold install: query compiled, telemetry measured, reactive recommendation $(k -n demo get pa web-pa -o jsonpath='{.status.calculatedReplicas}'), nothing scaled"
 
 # The check runs in the operator's pod, with its service account and behind its network policy. This Deployment has its count in a manifest that was
-# applied, and no readiness probe, no pause before its end and no requests. All else is in order.
+# applied, and no readiness probe, no pause before its end and no requests. The metrics store does not know how many pods were ready, so nobody can say
+# what one pod got. All else is in order.
 checked="$(k -n "$NS" exec deploy/pa-predictive-autoscaler-operator -- /manager check demo/web-pa 2>"$WORK/check.err")" && code=0 || code=$?
 words="$(printf '%s\n' "$checked" | awk '/^(ok|LOOK|[?]) /{printf "%s ", $1}')"
-[ "$code $words" = "1 ok ok LOOK LOOK LOOK LOOK ok ok " ] || die "the check ended with $code: $checked $(cat "$WORK/check.err")"
-pass "the check of web-pa read everything, and found the four things to look at"
+[ "$code $words" = "1 ok ok LOOK LOOK LOOK LOOK ok ok ? " ] || die "the check ended with $code: $checked $(cat "$WORK/check.err")"
+pass "the check of web-pa read everything that is there, and found the four things to look at"
 
 # 2. real permissions
 can() { k auth can-i --as="system:serviceaccount:$NS:pa-predictive-autoscaler-$1" "${@:2}" 2>/dev/null || true; }
