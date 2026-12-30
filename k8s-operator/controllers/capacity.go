@@ -56,7 +56,7 @@ func asWritten(rpm float64) string {
 // capacityCondition is the CapacityConfigured condition for a spec: its status, reason and message.
 func capacityCondition(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (ok bool, reason, msg string) {
 	if rpm, source, ok := perReplicaCapacityRPM(spec); ok {
-		each := asWritten(rpm) + " " + unitOf(spec.Metrics.Requests.Source) + " per replica from spec.metrics.requests."
+		each := asWritten(rpm) + unitOf(spec.Metrics.Requests.Source) + " per replica from spec.metrics.requests."
 		if source == capacitySourceTargetRPS {
 			return true, "DeprecatedTargetRPS", each + "targetRPS (deprecated: set capacityPerReplica instead)"
 		}

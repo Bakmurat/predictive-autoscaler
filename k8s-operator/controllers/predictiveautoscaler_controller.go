@@ -412,7 +412,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	key := req.NamespacedName.String()
-	mine := r.of(key)
+	mine := r.ofObject(key, &autoscaler)
 	// A retry comes first, after a failed /scale write or a missing rate: nothing runs before it is due, also not the reconcile that
 	// the failure's own status update triggers, and it does not wait for the next interval or grid origin.
 	retry := !mine.retryAt.IsZero()
@@ -437,6 +437,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			log.Error(err, "Failed to read the autoscaler past the cache; nothing is decided before that")
 			return ctrl.Result{RequeueAfter: staleDecisionRetry}, nil
 		}
+		mine = r.ofObject(key, &autoscaler)
 	}
 
 	if retry {

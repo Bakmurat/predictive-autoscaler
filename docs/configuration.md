@@ -794,8 +794,8 @@ replay before. The evidence is what your store has given, with the start times (
 knows. So it makes no other difference whether the operator was away or restarted, whether the query was invalid for a
 while, or at which hour the replay is made. A day that your store gets or corrects later is another one in the replays after
 the forecasting service has [read it again](#what-the-statistical-service-reads-from-the-metrics-store), within a day. One
-that it loses stays as it was read. Let the store keep at least `prediction.historyDays` days all the same: a new autoscaler
-begins with what is there.
+that it loses stays as it was read. Let the store keep at least `prediction.historyDays` days all the same: an autoscaler with a
+query that is new to the service begins with what is there.
 
 **An outage that the operator saw** is not compared, and both virtual fleets hold. It begins when a quarter of the pods or
 more were Ready and are not now, or are gone, and lasts until fewer than a quarter are missing. The new pods of a scale-out
@@ -1080,15 +1080,20 @@ With one decision a minute that is about 51,000 points a day for one autoscaler 
 backfill shows when its day is read again. On the day of the first recorded point, the time before it is not a gap.
 
 **What was read once stays**, also when the store does not have it any more: a Prometheus without a volume begins with
-nothing at every restart, some stores keep fewer days than `historyDays`, and two Prometheus servers behind one address
+nothing when its pod is replaced, some stores keep fewer days than `historyDays`, and two Prometheus servers behind one address
 have different gaps. The service goes on with the rates that it has read, for `historyDays`. After its own restart it takes
 them from its journal, as they were received first. What the store does have always counts, so a corrected value is taken
 over. Only the minutes that nobody had read yet are lost: the last two or three before the store went away. The service's log says once when an hour or
 more of what was read is missing in the store.
 
+**The journal goes by the query, not by the autoscaler.** One that you delete and create again, or another one with the same
+query, step and settlement time, begins with the rates that were read for the former one, also with those that the store does
+not have any more.
+
 **To make it forget**, for example a load test that must not become a forecast, it is not enough to delete the samples in the
 store. Change the query as well: one more pair of parentheses around it will do. For the service that is another query, with
-a history of its own, and it reads only what the store has now. The evidence for forecasts starts again, too. Do the same
+a history of its own, and it reads only what the store has now. The evidence for forecasts starts again, too. It has to be a
+query that no autoscaler of this installation has had before: the rates of a former one come back from the journal. Do the same
 when `prometheus.url` or the tenant header named the wrong store for a while: its rates would fill the gaps of the right one.
 
 No decision waits for a day that is read again. If the store does not give that day, it stays in use as it was read

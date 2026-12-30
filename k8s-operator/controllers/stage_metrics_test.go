@@ -864,3 +864,89 @@ func TestV2SaysWhyTheServiceHasNoForecastYet(t *testing.T) {
 		})
 	}
 }
+
+// An autoscaler that was deleted and created again under its name, before a reconcile saw that it was gone, is another one: it has nothing of what the operator remembers of the
+// former, and none of its series. Nor does one whose new target cannot be read go on showing what the forecast added for the old one, and how far it was trusted.
+func TestNothingOfAFormerAutoscalerOrTargetStays(t *testing.T) {
+	ctx := context.Background()
+	r, req, _, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	ns, name, key := req.Namespace, req.Name, req.String()
+	t.Cleanup(func() { forgetConditionMetrics(ns, name) })
+	forecast := func() { // as a decision with a forecast leaves them
+		forecastRpmGauge.WithLabelValues(name, ns, name, "1").Set(9)
+		modelInfoGauge.WithLabelValues(name, ns, name, "m", "1").Set(1)
+		scaleEventsTotal.WithLabelValues(name, ns, name, "up").Inc()
+		predictiveExtraReplicasGauge.WithLabelValues(ns, name).Set(2)
+		predictiveCappedGauge.WithLabelValues(ns, name).Set(1)
+		predictionGateGauge.WithLabelValues(ns, name, "Trusted").Set(1)
+	}
+	left := func() (all []string) {
+		for what, c := range map[string]prometheus.Collector{"forecast": forecastRpmGauge, "model": modelInfoGauge, "events": scaleEventsTotal, "extra": predictiveExtraReplicasGauge,
+			"capped": predictiveCappedGauge, "gate": predictionGateGauge} {
+			if len(seriesOf(t, c, ns, name)) > 0 {
+				all = append(all, what)
+			}
+		}
+		slices.Sort(all)
+		return all
+	}
+	again := func(uid types.UID) {
+		t.Helper()
+		a := getPA(t, r, req)
+		if err := r.Delete(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		a.ResourceVersion, a.UID, a.Status = "", uid, autoscalerv1alpha1.PredictiveAutoscalerStatus{}
+		if err := r.Create(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	again("uid-first")
+	reconcileOnce(t, r, req)
+	forecast()
+	reconcileOnce(t, r, req)
+	if got := left(); !slices.Equal(got, []string{"events", "forecast", "model"}) { // no forecast for this decision, so it added nothing. The rest is of the older engine, with its times
+		t.Errorf("the same autoscaler: %v", got)
+	}
+	forecast()
+	r.of(key).lastReconcile = time.Now()
+	again("uid-second")
+	if _, err := r.Reconcile(ctx, req); err != nil { // the former one had just been decided: this one does not wait for that
+		t.Fatal(err)
+	}
+	if got := left(); len(got) > 0 || len(seriesOf(t, currentRpmGauge, ns, name)) != 1 || r.of(key).uid != "uid-second" {
+		t.Errorf("another one of its name: %v, %v", got, r.of(key).uid)
+	}
+	forecast()
+	a := getPA(t, r, req)
+	a.Spec.TargetDeployment.Name = "gone"
+	if err := r.Update(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, req)
+	if got := left(); len(got) > 0 || condition(t, r, req.NamespacedName, "Ready").Reason != "DeploymentNotFound" {
+		t.Errorf("a target that is not there: %v", got)
+	}
+	// The cache still shows that one, and the API server has the next of the name already.
+	forecast()
+	a = getPA(t, r, req)
+	a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{CentralForecast: &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: 120}}
+	if err := r.Update(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	r.of(key).lastReconcile = time.Time{}
+	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+		opts ...client.GetOption) error {
+		err := c.Get(ctx, key, obj, opts...)
+		if a, ok := obj.(*autoscalerv1alpha1.PredictiveAutoscaler); ok {
+			a.UID = "uid-third"
+		}
+		return err
+	}})
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if got := left(); len(got) > 0 || r.of(key).uid != "uid-third" {
+		t.Errorf("one that the cache does not show yet: %v, %v", got, r.of(key).uid)
+	}
+}

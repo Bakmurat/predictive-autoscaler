@@ -372,6 +372,7 @@ func TestTheSumInTheGuideIsTheVerdict(t *testing.T) {
 func TestWhatIsKeptUnderANameKnowsWhoseItIs(t *testing.T) {
 	kept := map[string]string{
 		"memories":                "see its fields",
+		"memories.uid":            "says whose all of these are: with another one they are forgotten (ofObject)",
 		"memories.central":        "begins again for another autoscaler (evidenceOf)",
 		"memories.scale":          "begins again for another autoscaler or target",
 		"memories.prediction":     "is bound to the autoscaler, the target and the signal (forecastBinding)",

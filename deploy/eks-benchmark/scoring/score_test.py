@@ -268,6 +268,8 @@ class MainGate(unittest.TestCase):
         class P:
             def __init__(self, *_): pass
             def range(self, q, s, e, st):
+                if "scale_events_total" in q and not q.startswith("sum("):       # two autoscalers have scaled it, one after the other
+                    raise RuntimeError(f"query returned 2 series, expected 1: {q}")
                 out, t = [], s
                 while t <= e: out.append((t.timestamp(), 3.0)); t += timedelta(seconds=st)
                 return out
@@ -278,6 +280,8 @@ class MainGate(unittest.TestCase):
         with self.assertRaises(SystemExit) as cm:
             score.main(fixture_args(path) + ["--prom", "http://x", "--forecast-log", path, "--start", iso(T0), "--end", iso(T0 + timedelta(hours=1)),
                         "--app", "a", "--namespace", "n", "--controls", "", "--out", path + ".result"])
+        with open(path + ".result") as f:
+            self.assertEqual(json.load(f)["replicas"]["a"]["scale_events_from_operator_counter"], {"up": 3, "down": 3})
         os.unlink(path); os.unlink(path + ".result"); self.assertIn("issuance coverage", str(cm.exception))
 
 

@@ -33,12 +33,13 @@ by one point. It keeps what it read, per UTC day, and no query of it asks for mo
     for whole, or GAP_REPEAT_S after that while a point is missing in it or all of them (a store that has lost sight of
     its old data for a minute answers without a series, too). What is missing before the first observation, on the day
     that has it, is no gap. No request waits for this: a request finds at most one day that is due, the one asked for
-    longest ago, and repeat() reads it. If that fails, for whatever reason, the day stays as it is until its next turn.
+    longest ago, and repeat() reads it. If the store fails, the day stays as it is until its next turn; if `before` does
+    (below), until the next request.
 So a change of a point older than the overlap shows when its day is read again; everything else is as in a full read,
 but for what the store does not have any more. Where an answer has nothing, a value that was received before stays: the one
 that is kept here, or after a restart the one that `before` knows (for the service, its journal, which has the first value
 that was received for a time: a correction that came later is lost with the store). A Prometheus without a volume begins at
-nothing with every restart, many keep fewer days than a forecast can use, and two of them behind one address have different
+nothing when its pod is replaced, many keep fewer days than a forecast can use, and two of them behind one address have different
 gaps. What an answer has always counts. So a sample that is deleted in the store stays here, and the rates of another store,
 which a wrong address named, fill the gaps of the right one, until the query is another one.
 received_at_ms is when a point was first received with its present value. response_sha256 is over the bodies of all its
@@ -405,7 +406,7 @@ class RollingHistory:
                 return
             lo, hi = again
             day = self._days[lo // DAY * DAY]
-            day.asked_s = self._latest_s
+            asked_s, day.asked_s = day.asked_s, self._latest_s
         digest = hashlib.sha256()
         try:
             samples, at_ms = self._asker(digest, deadline_s, monotonic, receipt_ms)(lo, hi)
@@ -414,7 +415,11 @@ class RollingHistory:
         with self._lock:
             if self._days.get(lo // DAY * DAY) is day:             # not when the history started again meanwhile
                 self._digest.update(digest.digest())
-                self._take(lo, hi, samples, at_ms, self._latest_s)
+                try:
+                    self._take(lo, hi, samples, at_ms, self._latest_s)
+                except HistoryUnavailable:         # the store has answered, and only `before` has not: due with the next request
+                    day.asked_s = asked_s
+                    raise
 
     def _asker(self, digest, deadline_s: float, monotonic: Callable[[], float], receipt_ms: Callable[[], int]):
         return _asker(self.base_url, self.signal, self.interval_s, digest, monotonic(), fetch=self.fetch,

@@ -18,7 +18,7 @@ not pay on the last days stays out.
 - **A Deployment**, and nothing else that scales it. An HPA may stay while you only look, or for good:
   [it can use the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 - **A metrics store with the Prometheus query API**, and in it a **counter of the requests** that arrive at the
-  Deployment. Best is one that keeps its data over a restart: the chart `kube-prometheus-stack` does that only
+  Deployment. Best is one that keeps its data when its pod is replaced: the chart `kube-prometheus-stack` does that only
   [with a volume](predictive-scaling.md#2-what-you-need). A store that needs a token, a tenant header or a private CA has
   [its own values](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca).
 - **Time or history.** The first forecast needs one day of this counter. A forecast may act after about four days of it:
@@ -136,7 +136,7 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 `pa` is short for `predictiveautoscalers`. After a minute or two the status must say:
 
 1. `Ready=True`: the Deployment was found, and the query is valid.
-2. `CapacityConfigured=True`: with the requests per second you set.
+2. `CapacityConfigured=True`: with the number that you set.
 3. `TelemetryAvailable=True`: the query returned one number. If it is False, read the message, then
    [what to check](predictive-scaling.md#5-read-the-status).
 4. **Calculated**, in the first command: the pods it would run now. Compare it with what you run. If it is far off, the

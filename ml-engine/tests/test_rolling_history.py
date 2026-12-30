@@ -1915,6 +1915,39 @@ def test_a_journal_that_cannot_be_read_costs_the_request_and_no_day(tmp_path, mo
     svc.close()
 
 
+def test_a_day_whose_gap_the_journal_could_not_fill_is_read_again_with_the_next_request(tmp_path, monkeypatch, caplog):
+    """Yesterday has a gap, and the store corrects another minute of it. While that day is read again the journal fails: nothing of the answer is taken, and the
+    day does not wait for another day until the correction is in use."""
+    prom = Prom()
+    svc, clock = t.make(tmp_path, backend=prom)
+    yesterday = midnight(t.T0 - DAY)
+    prom.missing, corrected = {yesterday + 9 * t.DT}, yesterday + 20 * t.DT
+    t.ask(svc, clock, t.T0 + t.DT)
+    day = svc._histories[("shop", "web-pa")]._days[yesterday]
+    was = float(day.values[20])
+    prom.value = lambda ts: 70.0 if ts == corrected else t.rps(ts)
+    t.ask(svc, clock, t.T0 + 2 * t.DT)                                   # the days of a first read are not due for a day (an hour with a gap)
+    svc.maintain()
+    assert float(day.values[20]) == was
+    day.asked_s -= 3600
+    asked = lambda: sum(hi - lo > DAY // 2 and midnight(lo) == yesterday for lo, hi in prom.queries)
+    before = asked()
+    with monkeypatch.context() as m:
+        m.setattr(svc.store, "observations", lambda *a: throw(StoreError("the journal is unavailable")))
+        svc._histories[("shop", "web-pa")]._again = (yesterday, yesterday + DAY - t.DT)     # as a request leaves it
+        svc.maintain()
+    assert asked() == before + 1 and float(day.values[20]) == was
+    [w] = [rec.getMessage() for rec in caplog.records if "recorded day" in rec.getMessage()]
+    assert "could not be looked up in the forecast journal" in w
+    t.ask(svc, clock, t.T0 + 3 * t.DT)
+    svc.maintain()
+    assert asked() == before + 2 and float(day.values[20]) == 70.0
+    t.ask(svc, clock, t.T0 + 4 * t.DT)                                   # and that was its turn
+    svc.maintain()
+    assert asked() == before + 2
+    svc.close()
+
+
 # --- a new recipe name on an existing journal ---------------------------------------------------------------------------
 
 V1 = "seasonal-naive/daily/v1"

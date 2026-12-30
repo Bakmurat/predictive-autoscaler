@@ -250,6 +250,7 @@ func clearReconcileStages(ns, name string) {
 	}
 	forgetPredictionWindow(ns, name)
 	forgetCentral(ns, name)
+	forgetV2Metrics(ns, name) // what the forecast added to that decision, and how far it is trusted
 }
 
 // stageReplicas is one reconcile's replica count at each stage. requested is nil when the write path intended

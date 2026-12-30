@@ -60,10 +60,10 @@ long to start that scaling after the rise is too late.
   into the address: the chart refuses it.
 - **A counter of the requests** that arrive at the Deployment, in that store. Application libraries, service meshes and
   ingress controllers export one.
-- **Better: a store that keeps its data over a restart.** The forecasting service remembers the rates that it has read. But a
-  new autoscaler, or a changed query, begins with what the store has. A Prometheus without a volume has nothing after every
-  restart. The chart `kube-prometheus-stack` has no volume until you write a `storageSpec` into its values, under
-  `prometheus:` and `prometheusSpec:`. The chart `prometheus` has one.
+- **Better: a store that keeps its data when its pod is replaced.** The forecasting service remembers the rates that it has read.
+  But a query that is new to it begins with what the store has, and a Prometheus without a volume has nothing then. The chart
+  `kube-prometheus-stack` has no volume until you write a `storageSpec` into its values, under `prometheus:` and `prometheusSpec:`.
+  The chart `prometheus` has one.
 - **A default storage class** for one 2 GiB volume (ReadWriteOnce).
 - **History, if you have it.** With at least four complete UTC days of this counter in the store the forecast can act
   within minutes: one day for the forecast to look back on, and three to judge it. With less, it can act once
@@ -355,7 +355,7 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 `pa` is short for `predictiveautoscalers`. Go through the conditions in this order. Each needs the one before it.
 
 1. **`Ready=True`**: the operator found the Deployment and could compile the query.
-2. **`CapacityConfigured=True`**: the message names the requests per second you set.
+2. **`CapacityConfigured=True`**: the message names the number that you set.
 3. **`TelemetryAvailable=True`**: the query returns one number. If it is False, read the message:
    - "the query matched nothing": run the query in `status.metricSource.query` yourself, part by part
      ([section 3](#the-query)).

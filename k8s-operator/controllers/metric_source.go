@@ -38,13 +38,13 @@ var (
 	emptyMatcher = regexp.MustCompile("[{,]\\s*([a-zA-Z_][a-zA-Z0-9_]*\\s*=\\s*(?:\"\"|''|``))|" + promString)
 )
 
-// unitOf is what the numbers of an autoscaler count, for a reader. A query is the user's own, so only the counter in it says so: the CPU that containers or processes use, or
-// requests.
+// unitOf is what the numbers of an autoscaler count, to be put after one of them for a reader. Of a query of the user's own nobody can say it (requests, messages, CPU cores, a
+// backlog divided by a time), and then it is nothing.
 func unitOf(src *autoscalerv1alpha1.MetricSource) string {
-	if src != nil && (strings.Contains(src.Query, "cpu_usage_seconds_total") || strings.Contains(src.Query, "process_cpu_seconds_total")) {
-		return "CPU cores"
+	if src != nil && src.Preset == autoscalerv1alpha1.PresetPrometheus {
+		return ""
 	}
-	return "requests per second"
+	return " requests per second"
 }
 
 type compiledMetricQuery struct {

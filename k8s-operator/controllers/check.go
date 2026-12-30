@@ -510,7 +510,7 @@ func (c *checker) decisions(ctx context.Context, a *autoscalerv1alpha1.Predictiv
 		}
 	}
 	// The status and the metric are written one after the other, so they can be of two decisions, and no sentence has something of both.
-	const works = "by the autoscaler's status the request rate is measured and one pod's capacity is set"
+	const works = "by the autoscaler's status the rate is measured and one pod's capacity is set"
 	switch {
 	case atZero.word != "" || found.word != "":
 		return atZero.and(found)
@@ -728,7 +728,7 @@ func podsThatCome(t *corev1.PodTemplateSpec) (f finding) {
 	if n := len(without); n > 0 {
 		f = lookAt("Give each container that answers requests or takes work from a queue a readinessProbe: "+inDocs("user-guide", "Pods that come and go"),
 			"%s no readiness probe, so Kubernetes takes %s for ready as soon as it runs. If %s answers requests, a new pod can get some before it can serve them. "+
-				"If %s takes work from a queue, a release ends the old pods before the new ones work.",
+				"If %s takes work from a queue, a release can end old pods before the new ones take work.",
 			containers(without)+verb(n, " has", " have"), verb(n, "it", "each"), verb(n, "it", "one of them"), verb(n, "it", "one of them"))
 	}
 	if n := len(readiness); n > 0 {
@@ -946,23 +946,24 @@ func (c *checker) permission(ctx context.Context, w *workload) finding {
 // --- 8: is maxReplicas enough? ----------------------------------------------------------------------------------------
 
 const (
-	peakRange    = "[7d:1m]"               // the last seven days, one look a minute, as the operator usually decides: looks at the full five minutes miss a burst at each full hour
-	coveredRange = " >= 0 < +Inf)[7d:15m]" // for how much of them the query gives a rate. What is no number, infinite or below 0 is none, and the operator keeps the count then
-	coveredStep  = 15 * time.Minute
-	longAgo      = "946684800" // the year 2000: no store has anything from then
+	peakRange = "[7d:1m]"       // the last seven days, one look a minute, as the operator usually decides: looks at the full five minutes miss a burst at each full hour
+	aRateOnly = " >= 0 < +Inf"  // what is no number, infinite or below 0 is no rate, and the operator keeps the count then
+	thinStep  = 7 * time.Minute // for how much of the week there is a rate, and what one pod got. Such looks go through all minutes of the hour: every five minutes, or every quarter of an hour, they would never see what comes, or is missing, at each full hour
+	thinRange = "[7d:7m]"
+	longAgo   = "946684800" // the year 2000: no store has anything from then
 )
 
 // bounds is what the operator found when it last looked, and then the week in the store. A decision counts a forecast too, and sees a burst that is shorter than a look.
 func (c *checker) bounds(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload) (f finding) {
 	if is := foundTrue(a, w, "ScalingLimited"); is != nil {
-		f = lookAt(raiseMax(a), "ScalingLimited was True when the operator last looked (%s).", is.Reason)
+		f = lookAt(raiseMax(), "ScalingLimited was True when the operator last looked (%s).", is.Reason)
 	}
 	return f.and(c.week(ctx, a, w != nil && w.Replicas == 0))
 }
 
-func raiseMax(a *autoscalerv1alpha1.PredictiveAutoscaler) string {
-	return "Look first whether the query gives " + unitOf(requestsSource(a)) + ". If it does, raise maxReplicas as far as the cluster and what the application depends on can " +
-		"take it, or measure capacityPerReplica again: " + inDocs("user-guide", "Troubleshooting")
+func raiseMax() string {
+	return "Look first whether the query counts the same as capacityPerReplica, and per second. If it does, raise maxReplicas as far as the cluster and what the application " +
+		"depends on can take it, or measure capacityPerReplica again: " + inDocs("user-guide", "Troubleshooting")
 }
 
 var (
@@ -1016,7 +1017,7 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	}
 	alone := f // what is known when the week has no answer
 	if needed := replicasFor(now, perPod); needed > a.Spec.MaxReplicas {
-		alone = f.and(lookAt(raiseMax(a), "now there are %s %s. That needs %s, and maxReplicas is %d, too few for it.",
+		alone = f.and(lookAt(raiseMax(), "the rate is now %s%s. That needs %s, and maxReplicas is %d, too few for it.",
 			perSecond(now, perPod), unitOf(requestsSource(a)), pods(needed), a.Spec.MaxReplicas))
 	}
 	if word := notReplayable(query); word != "" {
@@ -1060,18 +1061,18 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	if pod.word == "" { // there was no answer for now, or it came from another part of the query
 		f = f.and(ofOnePod(labels))
 	}
-	steps, _, err := c.ask(ctx, checkStoreTimeout, "count_over_time((("+query+")"+coveredRange+")", inWeek)
+	steps, _, err := c.ask(ctx, checkStoreTimeout, "count_over_time((("+query+")"+aRateOnly+")"+thinRange+")", inWeek)
 	part, less, do := "", false, afterADay // for how much of the week there is an answer, and whether the usual peak can be missing in it
-	switch covered := time.Duration(steps) * coveredStep; {
+	switch covered := time.Duration(steps) * thinStep; {
 	case always || hidden:
 		if part, less = "With such a query nobody can see for how much of them the store has anything", true; always {
 			do = "" // the query comes first
 		}
 	case err != nil && !stderrors.Is(err, errNoSeries):
 		part, less, do = "The store did not say for how much of them the query gives a rate", true, "Run the check again."
-	case covered < coveredStep:
+	case covered < thinStep:
 		part, less = "The query gives a rate for only a few minutes of them", true
-	case covered < 167*time.Hour: // an hour is less than the first decimal shows. A quarter counts when it has one sample
+	case covered < 167*time.Hour: // an hour is less than the first decimal shows
 		part, less = "The query gives a rate for roughly "+lasting(covered)+" of them", covered < 24*time.Hour
 	}
 	if part != "" {
@@ -1087,11 +1088,11 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	if needed > a.Spec.MaxReplicas {
 		tooFew = ", too few for it"
 	}
-	says := fmt.Sprintf("the highest rate "+looks+"is %s %s. That needs %s, and maxReplicas is %d%s.%s", perSecond(peak, perPod), unitOf(requestsSource(a)), pods(needed),
+	says := fmt.Sprintf("the highest rate "+looks+"is %s%s. That needs %s, and maxReplicas is %d%s.%s", perSecond(peak, perPod), unitOf(requestsSource(a)), pods(needed),
 		a.Spec.MaxReplicas, tooFew, part)
 	switch {
 	case tooFew != "":
-		return f.and(lookAt(raiseMax(a), "%s", says))
+		return f.and(lookAt(raiseMax(), "%s", says))
 	case less:
 		return f.and(notChecked(do, "%s", says))
 	}
@@ -1142,8 +1143,6 @@ func ofOnePod(labels map[string]string) (f finding) {
 // --- 9: did a pod ever get as many requests as it is said to serve? ---------------------------------------------------
 
 const (
-	perPodStep     = 7 * time.Minute // between two looks, so that they go through all minutes of the hour: every five minutes they would never see what comes at each full hour
-	perPodRange    = "[7d:7m]"
 	perPodQuantile = "0.98"          // the highest looks, half an hour a day, are left out: in a daily rise few pods are ready for many requests, and that they got them does not say that they could serve them
 	perPodWeek     = 156 * time.Hour // six days and a half are the week, for what its usual peak is
 	perPodSeen     = 0.8             // of capacityPerReplica: a capacity is about 80 % of what a load test gave
@@ -1164,17 +1163,21 @@ func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 	}
 	// Two clusters in one store can each have a workload of this name. Then the number of its pods is known only when it is the same in both.
 	alike := func(series string) string { return "(max(" + series + ") == min(" + series + "))" }
-	ready := alike(fmt.Sprintf("predictive_autoscaler_target_ready_replicas{namespace=%q,autoscaler=%q}", a.Namespace, a.Name))
+	// A rate looks back, so right after pods have gone it has the requests of these, too. It belongs to the highest number of the last five minutes, not to that of now.
+	// The operator's own number does not say of which target it is, and this autoscaler can have had another one. The rate that it writes beside that number has the name.
+	own := fmt.Sprintf("{namespace=%q,autoscaler=%q", a.Namespace, a.Name)
+	ready := alike("max_over_time((predictive_autoscaler_target_ready_replicas" + own + "} and on (namespace, autoscaler) predictive_autoscaler_current_rpm" + own +
+		fmt.Sprintf(",application=%q})[5m:30s])", ref.Name))
 	from := "for a Rollout only the operator's own metrics say it"
 	if known := readyPodsSeries(a); known != "" {
-		ready, from = alike(known)+" or "+ready, "kube_deployment_status_replicas_ready of kube-state-metrics, or the operator's own metrics"
+		ready, from = alike("max_over_time("+known+"[5m])")+" or "+ready, "kube_deployment_status_replicas_ready of kube-state-metrics, or the operator's own metrics"
 	}
-	each := "((" + compiled.Query + ") / on() ((" + ready + ") > 0))" + perPodRange
+	each := "(((" + compiled.Query + ")" + aRateOnly + ") / on() ((" + ready + ") > 0))" + thinRange
 	ctx, cancel := context.WithTimeout(ctx, checkStoreTimeout/2) // for both questions
 	defer cancel()
 	more := url.Values{"max_lookback": {"5m"}, "timeout": {(checkStoreTimeout / 2).String()}}
 	looks, _, err := c.ask(ctx, checkStoreTimeout/2, "count_over_time("+each+")", more)
-	covered := time.Duration(looks) * perPodStep
+	covered := time.Duration(looks) * thinStep
 	if stderrors.Is(err, errNoSeries) || err == nil && covered < 24*time.Hour {
 		return notChecked("Run the check again after a whole day with its peak, or compare it yourself: "+compare, "for less than a whole day of the last 7 the store has both a rate and "+
 			"how many pods were ready, one at least (%s; two different numbers, as from two clusters, are none). So nobody can see here how many requests one pod got.", from)
@@ -1190,7 +1193,7 @@ func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 		return notChecked("Run the check again. If it says the same then: "+compare, "the store gave no number for the requests that one ready pod got: %s.", requestWords(err))
 	}
 	capacity := asWritten(perPod)
-	says := fmt.Sprintf("in the last 7 days the query gave up to %s %s for each ready pod (the highest moments, 2 %% of the time, are left out), and capacityPerReplica is %s.", roundRate(got),
+	says := fmt.Sprintf("in the last 7 days the query gave up to %s%s for each ready pod (the highest moments, 2 %% of the time, are left out), and capacityPerReplica is %s.", roundRate(got),
 		unitOf(requestsSource(a)), capacity)
 	most, active := perPod, capacity                                           // what a pod can get in mode Active
 	if least := c.peak / float64(max(1, a.Spec.MinReplicas)); least < perPod { // minReplicas can be more than the requests need
@@ -1198,7 +1201,8 @@ func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 	}
 	switch {
 	case got >= perPodSeen*most && most < perPodSeen*perPod:
-		return fine("%s With minReplicas %d no pod gets more than %s in mode Active while the load is that of these days, so more was never tried.", says, a.Spec.MinReplicas, active)
+		return fine("%s With minReplicas %d a pod gets %s on average at the highest rate of these days, when all of them are ready. Whether the pods answered in time is not seen here.",
+			says, a.Spec.MinReplicas, active)
 	case got >= perPodSeen*most:
 		return fine("%s Whether the pods answered in time is not seen here.", says)
 	case covered < perPodWeek:
@@ -1207,7 +1211,7 @@ func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 	}
 	begin := "measure it"
 	if got >= 0.06 { // a thousandth of a request per second
-		begin = "begin with " + roundRate(got)
+		begin = "begin with " + roundRate(got) + ", but only if the pods kept up with that then (answers in time, no errors, no growing queue)"
 	}
 	return lookAt("If "+capacity+" comes from a load test, all is well. If nobody has measured it, "+begin+": "+measure,
 		"%s In mode Active a pod gets up to %s, more than it did nearly all the time.", says, active)
