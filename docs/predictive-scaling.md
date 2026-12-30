@@ -171,7 +171,8 @@ quantile_over_time(0.98, (
 ```
 
 The ready pods come from kube-state-metrics, which the usual Prometheus charts install. Look at your latency in these
-days, too: if your users had to wait, take less.
+days, too: if your users had to wait, take less. The [check](user-guide.md#ask-before-the-switch-the-check) compares this rate
+with your number.
 
 Measure again when a release makes a request more expensive. Nothing here reacts to CPU.
 
