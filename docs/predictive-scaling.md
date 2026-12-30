@@ -55,7 +55,7 @@ long to start that scaling after the rise is too late.
   If it needs a token, a password, a tenant header or a private CA, read
   [helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca) first. Never write a password
   into the address: the chart refuses it.
-- **A counter of the requests** that arrive at the Deployment, in that store. Application libraries, service meshes and
+- **A counter of the requests** that arrive at the Deployment, in that store (or [the CPU of its pods](cpu.md)). Libraries, meshes and
   ingress controllers export one.
 - **A store that keeps its data over a restart**, and for eight days at least. A Prometheus without a volume begins with
   nothing every time, and then there can be no forecast for up to a day. The chart `kube-prometheus-stack` has no volume
@@ -83,7 +83,7 @@ changes the number. But when your store has no sample of the counter from the la
 nothing. To the operator that means "not known": it keeps the pod count, and an alert follows after ten minutes. Without
 the guard, a store that falls behind would show less and less traffic, and the operator would remove pods under full
 load. A counter from an ingress controller, a gateway or a mesh works as well: [here are the queries](gateways.md) for four of
-them. Does your application take its work from a queue? [Kafka and RabbitMQ](workers.md).
+them. Does your application take its work from a queue? [Kafka and RabbitMQ](workers.md). No counter at all? [The CPU](cpu.md).
 
 **Both times depend on how often your pods are scraped.** The sample is for every 15 seconds. This is how many samples
 your store got from one pod in ten minutes:
@@ -173,7 +173,7 @@ quantile_over_time(0.98, (
 The ready pods come from kube-state-metrics, which the usual Prometheus charts install. Look at your latency in these
 days, too: if your users had to wait, take less.
 
-Measure again when a release makes a request more expensive. Nothing here reacts to CPU.
+Measure again when a release makes a request more expensive. A rate of requests does not show that.
 
 ### How long a pod takes to start
 
@@ -674,9 +674,9 @@ What to know about it:
    count.
 4. **Switch to Active** (section 6). While an HPA is left, the operator refuses to write.
 
-**What you give up:** an HPA on CPU adds pods whenever the pods are busy, for any reason. This autoscaler sees only
-requests. If a release makes each request twice as expensive, it does not notice. Keep an alert on the workload's
-latency and CPU, and measure the capacity again.
+**What you give up:** an HPA on CPU adds pods whenever the pods are busy, for any reason. With a rate of requests, this
+autoscaler sees only these. If a release makes each request twice as expensive, it does not notice. Keep an alert on the
+workload's latency and CPU, and measure the capacity again.
 
 ## 9. Stop or go back
 
@@ -705,7 +705,7 @@ latency and CPU, and measure the capacity again.
 - **A daily pattern only.** Weekdays, holidays and trends are not known, and on the day the clocks change the pattern is
   one hour off.
 - **Deployments and Argo Rollouts only.**
-- **One rate only:** requests per second, or [messages of a queue](workers.md). CPU and memory are not used.
+- **One number only:** requests per second, [messages of a queue](workers.md), or [the CPU that all pods use](cpu.md).
 - **No cloud request signing** for the metrics store, and no client certificates.
 - **One forecasting service**, one pod with one volume. While it is down, scaling is reactive.
 - **No scaling to zero and no schedules.**

@@ -14,13 +14,12 @@ production-ready. Known limits, most important first:
    target: an HPA, an unpaused KEDA ScaledObject, or another Active PredictiveAutoscaler. It does not detect other
    writers (CI jobs, `kubectl scale`, GitOps applying `replicas`), and the check is not atomic. A write is refused if
    the replica count changed after the decision (see coexistence.md).
-3. **One request-rate series per workload.** The `istio` preset needs Istio sidecars. Other sources need a `prometheus`
-   query, restricted to `{{ .Namespace }}` and `{{ .Name }}` substitutions, that returns exactly one series in requests
-   per second, or in [messages per second](workers.md) for an application that takes its work from a queue. CPU and memory
-   are not supported. Active mode needs the HPA removed, and after that
-   nothing reacts to CPU: a release that makes each request more expensive gets no more pods until `capacityPerReplica`
-   is measured again. An HPA that has to go on reacting to CPU can stay and
-   [get the forecast as one more metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
+3. **One number per workload.** The `istio` preset needs Istio sidecars. Other sources need a `prometheus` query, restricted
+   to `{{ .Namespace }}` and `{{ .Name }}` substitutions, that returns exactly one series: requests per second,
+   [messages per second](workers.md) of a queue, or [the CPU cores](cpu.md) that all pods use. Memory is not supported.
+   Active mode needs the HPA removed, and with a number of requests nothing reacts to CPU after that: a release that makes
+   each request more expensive gets no more pods until `capacityPerReplica` is measured again. An HPA that has to go on
+   reacting to CPU can stay and [get the forecast as one more metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 4. **As a rule, one decision a minute.** The operator decides every `prediction.updateIntervalSeconds`, rounded up to the forecast's
    grid: 60 seconds by default, and not less. Only when the store answers again, or a write has failed, does it decide sooner. An HPA
    looks every 15 seconds by default. So a sudden rise that no forecast knows can be answered most of a minute later here. When your

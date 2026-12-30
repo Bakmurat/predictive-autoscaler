@@ -267,7 +267,7 @@ def documented_autoscalers():
 
 def test_no_example_names_the_default_engine_and_every_one_of_the_older_engine_does():
     found = dict(documented_autoscalers())
-    assert {"docs/getting-started.md", "docs/predictive-scaling.md", "docs/user-guide.md", "docs/legacy-engine.md",
+    assert {"docs/getting-started.md", "docs/predictive-scaling.md", "docs/user-guide.md", "docs/cpu.md", "docs/legacy-engine.md",
             "quickstart/predictive/autoscalers.yaml", "k8s-operator/config/samples/autoscaler_v1alpha1_predictiveautoscaler.yaml",
             "examples/nginx-test/nginx-test-predictive-autoscaler.yaml"} == set(found)
     for name, pa in documented_autoscalers():
@@ -819,6 +819,110 @@ def test_the_alert_finds_a_backlog_that_stays(tmp_path, tool, title):
                for k in before if k.startswith(("kafka_consumergroup_lag{", "rabbitmq_detailed_queue_messages{"))}
     tool(tmp_path, every, before | with_another_pod(title, every, before), [(f"count({alert} / 2)", at, [1]) for at in (600, 1200)] + [
         (f"count({alert.replace('> 600', '> 250')})", at, [1]) for at in range(600 + 2 * every, 901, every)])       # no error, and with VictoriaMetrics half the time for a minute
+
+
+# --- the CPU that an application uses ------------------------------------------------------------------------------------
+# docs/cpu.md. The labels are those of a kubelet and of kube-state-metrics in a real cluster (kind, 2026-12-30).
+
+CPU_PAGE = DOCS / "cpu.md"
+CADVISOR = 'cpu="total",endpoint="https-metrics",instance="172.18.0.3:10250",job="kubelet",metrics_path="/metrics/cadvisor",namespace="shop",node="n1"'
+RESOURCE = 'instance="n1",job="kubelet",metrics_path="/metrics/resource",namespace="shop"'      # the second address that the chart of VictoriaMetrics reads
+
+
+def cpu_autoscaler():
+    """The page's autoscaler, and its query for the example's names."""
+    (block,) = re.findall(r"^```yaml\n(.*?)^```$", CPU_PAGE.read_text(), re.M | re.S)
+    requests = yaml.safe_load(block)["spec"]["metrics"]["requests"]
+    return requests, requests["source"]["query"].replace("{{ .Namespace }}", "shop").replace("{{ .Name }}", "web")
+
+
+def cpu_series(name, cores, burns=0.0, start=0, ready_after=0, stop=10**9, total=1800, every=15, states=1, again=None, unseen=False, addresses=1):
+    """The counters of one pod: it begins at `start`, burns `burns` cores until it is ready, then uses `cores`, and ends at `stop`. Its containers can
+    start `again`. cAdvisor counts two containers, the pause container and the whole pod; kube-state-metrics runs `states` times, and with `unseen` its
+    first read of the pod came when that was ready. With two `addresses` the store has the counters of the containers from /metrics/resource, too."""
+    cpu, ready, used, began = [], [], 0.0, start
+    for t in range(0, total + 1, every):
+        if not start <= t <= stop:
+            cpu.append("stale" if stop < t <= stop + every else "_"), ready.append(cpu[-1])
+            continue
+        if t == again:
+            used, began = 0.0, again
+        up = t >= began + ready_after or again is not None and t < again
+        cpu.append(used), ready.append("1" if up else "_" if unseen else "0")
+        used += every * (cores if up else burns)
+    parts = {f'container="web",{CADVISOR}': 0.75, f'container="proxy",{CADVISOR}': 0.25, CADVISOR: 1, f'image="registry.k8s.io/pause:3.10",{CADVISOR}': 0.001}
+    if addresses == 2:
+        parts |= {f'container="{c}",{RESOURCE}': part for c, part in (("web", 0.75), ("proxy", 0.25))}
+    out = {f'container_cpu_usage_seconds_total{{{labels},pod="{name}"}}': " ".join(v if isinstance(v, str) else f"{part * v:.4f}" for v in cpu)
+           for labels, part in parts.items()}
+    for k in range(states):
+        where = f'container="kube-state-metrics",endpoint="http",instance="10.244.0.{7 + k}:8080",job="kube-state-metrics",namespace="shop",pod="{name}"'
+        out[f'kube_pod_status_ready{{condition="true",{where}}}'] = " ".join(ready)
+        out[f'kube_pod_status_ready{{condition="false",{where}}}'] = " ".join({"1": "0", "0": "1"}.get(r, r) for r in ready)
+    return out
+
+
+PODS = [f"web-64f587d556-{p}" for p in ("gjnlq", "glsq8", "l2l66", "7lvlv")]
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+@pytest.mark.parametrize("what", ["four pods", "kube-state-metrics twice", "two addresses of a kubelet", "neighbours", "a pod that starts", "a pod that starts unseen",
+                                  "a container that starts again", "a pod that ends", "no kube-state-metrics"])
+def test_the_query_for_the_cpu_counts_the_pods_that_have_been_ready_for_two_minutes(tmp_path, tool, what):
+    """Four pods with 0.2 cores each. Asked at full minutes only: promtool has the samples of these."""
+    query, series = cpu_autoscaler()[1], {}
+    for p in PODS:
+        series |= cpu_series(p, 0.2, states=2 if what.startswith("kube-state") else 1, addresses=2 if what.startswith("two addresses") else 1,
+                             stop=600 if (what, p) == ("a pod that ends", PODS[0]) else 10**9)
+    asked = [(at, 0.8) for at in (300, 600, 900, 1500)]
+    if what == "neighbours":                                                  # a Deployment, two DaemonSets, a Job and a CronJob whose names begin like this one's
+        for p in ("web-api-6cfd6fcdc7-99cqp", "web-agent-wgv9n", "web-db-tvmpr", "web-migrate-m95rr", "web-29783520-x7k2p", "web-0"):
+            series |= cpu_series(p, 0.9)
+    elif what == "a pod that starts":                                         # ready after 40 seconds in which it burned 40 core-seconds
+        series |= cpu_series("web-64f587d556-zzzzz", 0.2, burns=1.0, start=600, ready_after=40)
+        asked = [(600, 0.8), (660, 0.8), (720, 0.8), (780, 1.0), (1500, 1.0)]
+    elif what == "a pod that starts unseen":                                  # it burned for 40 seconds, and the first read of kube-state-metrics found it ready
+        series |= cpu_series("web-64f587d556-zzzzz", 0.2, burns=1.0, start=600, ready_after=40, unseen=True)
+        asked = [(600, 0.8), (660, 0.8), (720, 0.8), (780, 1.0), (1500, 1.0)]
+    elif what == "a container that starts again":                             # it was ready two minutes ago, and then it burned for 40 seconds
+        series |= cpu_series(PODS[0], 0.2, burns=1.0, ready_after=40, again=600)
+        asked = [(540, 0.8), (600, 0.6), (660, 0.6), (720, 0.6), (780, 0.8), (1500, 0.8)]
+    elif what == "a pod that ends":                                           # Prometheus lets it fade, VictoriaMetrics counts it in full for as long
+        asked = [(600, 0.8), (720, 0.6), (780, 0.6), (1500, 0.6)]
+    elif what == "no kube-state-metrics":
+        series, asked = {k: v for k, v in series.items() if "kube_pod" not in k}, [(600, None), (900, None)]
+    tool(tmp_path, 15, series, [(f"round({query}, 0.01)", at, [] if v is None else [v]) for at, v in asked]
+         + [(query, 1800 + 60, []), (query, 1800 + 120, [])])                 # the store got the last sample at 1800
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_the_query_for_the_cpu_with_the_times_for_a_store_that_reads_it_every_30_seconds(tmp_path, tool):
+    text, query, series = section(CPU_PAGE, "## What the query does"), cpu_autoscaler()[1], {}
+    (longer,) = re.findall(r"every 30 seconds, as with the chart of VictoriaMetrics, write `(\w+)` in all three places", " ".join(text.split()))
+    query = query.replace("[2m]", f"[{longer}]").replace("offset 2m", f"offset {longer}")
+    assert query.count(longer) == 3 and "2m" not in query and seconds(longer) == 180
+    for p in PODS:
+        series |= cpu_series(p, 0.2, every=30)
+    series |= cpu_series("web-64f587d556-zzzzz", 0.2, burns=1.0, start=600, ready_after=60, every=30)
+    tool(tmp_path, 30, series, [(f"round({query}, 0.01)", at, [v]) for at, v in ((600, 0.8), (720, 0.8), (780, 0.8), (900, 1.0), (1800, 1.0))])
+
+
+def test_the_numbers_of_the_page_for_the_cpu():
+    requests, query = cpu_autoscaler()
+    text = CPU_PAGE.read_text()
+    millis = lambda v: int(v.removesuffix("m"))
+    ask, target = re.search(r'capacityPerReplica: "175m" +# CPU request x target of the HPA: (\w+) x (\d+) %', text).groups()
+    each = millis(requests["capacityPerReplica"])
+    assert each * 100 == millis(ask) * int(target)
+    jumps = re.findall(r"^\| (\d+m) \| (\d+m) \| ([\d.]+) times \|$", text, re.M)
+    assert len(jumps) == 3 and all(a == ask and f"{millis(limit) / each:.1f}" == times for a, limit, times in jumps)
+    assert [seconds(d) for d in re.findall(r"\[(\w+)\]", query)] == [120, 120, 60] and re.findall(r"offset (\w+)", query) == ["2m"]
+    assert "the three `2m` have to be the same" in text
+    # Kubernetes cuts "<Deployment>-<hash>-" at 58 characters and puts five behind it.
+    (pattern,) = set(re.findall(r'pod=~"web(-[^"]+)"', query))
+    (longest,) = [int(n) for n in re.findall(r"has more than (\d+) characters", text)]
+    for n, fits in ((longest, True), (longest + 1, False)):
+        assert bool(re.fullmatch("w" * n + pattern, f'{"w" * n}-64f587d556-'[:58] + "x7k2p")) is fits
 
 
 def pod(name, every, phase, end, rate, start=0, stop=10**9, lost=None):

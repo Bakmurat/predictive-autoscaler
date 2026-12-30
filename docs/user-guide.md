@@ -41,8 +41,8 @@ Both answers divide by one number you configure: the request rate one replica se
 (`capacityPerReplica`). Without it the operator calculates nothing and holds the current count; it never assumes one.
 
 Use it for a stateless Deployment whose traffic follows a daily pattern and whose pods take long enough to start that
-scaling after the rise is too late. It is less useful for traffic without a repeating pattern. Only the request rate is
-used, or the [messages of a queue](workers.md); CPU and memory are not.
+scaling after the rise is too late. It is less useful for traffic without a repeating pattern. It goes by one number: the
+request rate, the [messages of a queue](workers.md), or [the CPU that all pods use](cpu.md). Memory is not used.
 
 The forecast is the request rate of one day earlier, read from your metrics store. Nothing is trained.
 **[Getting started](getting-started.md)** is the shortest way to it, and
