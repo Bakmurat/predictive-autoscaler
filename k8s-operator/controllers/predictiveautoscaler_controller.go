@@ -1416,7 +1416,7 @@ func valueIn(vmResp *VMInstantQueryResponse) (float64, error) {
 		return 0, fmt.Errorf("%w: the value is not a number", errMetricsUnavailable)
 	}
 	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
-		return 0, fmt.Errorf("%w: the value is not a finite, non-negative rate", errMetricsUnavailable)
+		return 0, wrongWith(value) // out of range: ParseFloat gives an infinity with its error
 	}
 	return value, nil
 }
@@ -1501,6 +1501,24 @@ func (n severalSeries) Error() string {
 	return fmt.Sprintf("%v: %d series, want exactly one", errMetricsUnavailable, int(n))
 }
 func (severalSeries) Unwrap() error { return errMetricsUnavailable }
+
+// notARate is the answer of a query whose one value is no rate, and says what is wrong with it. The value itself is never shown: it is what the store has sent.
+type notARate string
+
+func wrongWith(value float64) notARate {
+	switch {
+	case math.IsNaN(value):
+		return "not a number (NaN)"
+	case math.IsInf(value, 0):
+		return "infinite"
+	}
+	return "below 0"
+}
+
+func (what notARate) Error() string {
+	return fmt.Sprintf("%v: the value is not a finite, non-negative rate: it is %s", errMetricsUnavailable, string(what))
+}
+func (notARate) Unwrap() error { return errMetricsUnavailable }
 
 // unifiedDesired is the one decision rule, shared by Reconcile and the replay harness.
 //

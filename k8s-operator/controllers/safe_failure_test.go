@@ -135,6 +135,7 @@ func TestQueryCurrentRPMOnlyAcceptsOneFiniteMeasurement(t *testing.T) {
 		{"nan", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"NaN"]}]}}`, 200, 0, false},
 		{"inf", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"+Inf"]}]}}`, 200, 0, false},
 		{"overflow_after_conversion", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"1e308"]}]}}`, 200, 0, false},
+		{"too_large", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"1e999"]}]}}`, 200, 0, false},
 		{"negative", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"-3"]}]}}`, 200, 0, false},
 		{"not_a_number", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"x"]}]}}`, 200, 0, false},
 		{"http_error", `oops`, 503, 0, false},
@@ -155,6 +156,10 @@ func TestQueryCurrentRPMOnlyAcceptsOneFiniteMeasurement(t *testing.T) {
 			}
 			if tc.code == 200 && !errors.Is(err, errMetricsUnavailable) {
 				t.Fatalf("error %v is not errMetricsUnavailable", err)
+			}
+			said := map[string]string{"nan": "rate: it is not a number (NaN)", "inf": "rate: it is infinite", "too_large": "rate: it is infinite", "negative": "rate: it is below 0"}[tc.name]
+			if value := new(notARate); errors.As(err, value) != (said != "") || !strings.Contains(err.Error(), said) {
+				t.Errorf("%v\nwithout %q", err, said)
 			}
 		})
 	}
