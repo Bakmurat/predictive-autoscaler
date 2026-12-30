@@ -439,6 +439,7 @@ a shorter delay, and that only some of the pods are measured: the rate then read
 
 **A counter of an ingress controller, a gateway or a mesh** has its own labels, and each counts something else. For ingress-nginx,
 Traefik, Envoy Gateway and Linkerd the queries are written and tried: [The request rate from a gateway](gateways.md).
+For consumers of Kafka and RabbitMQ: [Applications that take their work from a queue](workers.md).
 
 #### Istio with VictoriaMetrics
 The `istio` preset is the same plain `sum(rate(...[1m]))` for every store. With VictoriaMetrics it therefore reads too

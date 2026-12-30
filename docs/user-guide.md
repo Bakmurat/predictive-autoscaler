@@ -42,7 +42,7 @@ Both answers divide by one number you configure: the request rate one replica se
 
 Use it for a stateless Deployment whose traffic follows a daily pattern and whose pods take long enough to start that
 scaling after the rise is too late. It is less useful for traffic without a repeating pattern. Only the request rate is
-used; CPU and memory are not.
+used, or the [messages of a queue](workers.md); CPU and memory are not.
 
 The forecast is the request rate of one day earlier, read from your metrics store. Nothing is trained.
 **[Getting started](getting-started.md)** is the shortest way to it, and
@@ -477,8 +477,9 @@ out. Below the last two stands what to do.
 | Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series? |
 | Permission | May the operator set the count of this target? |
 
-`LOOK` does not mean wrong. A container that answers no requests needs no probe and no pause, and a manifest with `replicas` does
-no harm when your GitOps tool ignores the field. That is for you to judge: the operator decides the same whatever the list says.
+`LOOK` does not mean wrong. A container that answers no requests needs no pause, and a probe only if it takes its work from a queue
+([why](workers.md#what-your-consumer-needs)). And a manifest with `replicas` does no harm when your GitOps tool ignores the field.
+That is for you to judge: the operator decides the same whatever the list says.
 Four things are not looked at: whether one pod can serve what `capacityPerReplica` says
 ([how to measure it](configuration.md#measuring-capacityperreplica)), whether the cluster has room for `maxReplicas` pods, whether what
 they depend on can take them (a database, for example), and whether the application finishes its requests when it is told to end.
@@ -589,7 +590,7 @@ of five seconds. In each case 24 pods were removed under a steady load:
 | finishes its requests first | requests were lost | none was lost |
 
 An application that takes its work from a queue needs the same care in another form: on the stop signal it takes nothing new,
-and finishes what it has begun or gives it back.
+and finishes what it has begun or gives it back ([what else it needs](workers.md#what-your-consumer-needs)).
 
 **Try it before you switch to Active**, in a test environment, with requests like your real ones and at least one pod more
 than they need. In Recommend mode the autoscaler leaves your count alone. Take one pod away, look for errors where your users
@@ -856,7 +857,7 @@ Each rule watches only its own installation, and every alert carries `pa_release
 | `PredictiveAutoscalerConflict` | warning | Another replica writer has had the same target as an Active autoscaler for 5 minutes; nothing is written. An autoscaler in Recommend mode beside an HPA never fires it. | Remove or pause the writer in `status.conflicts`, or switch this autoscaler to Recommend. |
 | `PredictiveAutoscalerNotScaling` | warning | An Active autoscaler has had `ScalingActive=False` for 10 minutes, so its replica count does not follow the demand. A paused target never fires it; a conflict and a missing request rate have their own alerts. | Read the `ScalingActive` reason ([section 6](#6-read-its-status)): `CheckFailed` (the operator's permissions or API discovery), `TargetNotAllowed` (`operator.writeAllowlist`), `CapacityMissing`, `ReleaseHold` (resume or end the release of [the Rollout](#an-argo-rollout)), or the reason of a failing reconcile. |
 | `PredictiveAutoscalerScaleOutBlocked` | warning | Pods of the target have been unschedulable, or could not be created, for 10 minutes (`ScaleOutBlocked`), or the controller of a Rollout has not followed the replica count for that long. | Read the condition's message. Add or free node capacity, raise the quota, correct the Rollout's spec, resume or end its release, or start the controller of Argo Rollouts again. |
-| `PredictiveAutoscalerAtMaximum` | warning | The demand has needed more than `maxReplicas` for at least half of the time (`ScalingLimited`). It fires about 15 minutes after a lasting shortage began. | Raise `maxReplicas` if the cluster and what the workload depends on can take it, or measure `capacityPerReplica` again. |
+| `PredictiveAutoscalerAtMaximum` | warning | The demand has needed more than `maxReplicas` for at least half of the time (`ScalingLimited`). It fires about 15 minutes after a lasting shortage began. | Raise `maxReplicas` if the cluster and what the workload depends on can take it, or measure `capacityPerReplica` again. For a consumer of Kafka: [not beyond its partitions](workers.md#kafka). |
 | `PredictiveAutoscalerModelStale` | warning | Engine `legacyLstm` only: forecasts in the last hour came from a model whose training data ends more than 26 hours ago. | Check the training CronJob (schedule, failed jobs, logs, `activeDeadlineSeconds`); train by hand ([how](legacy-engine.md#4-train-and-check-the-forecast)). |
 | `PredictiveAutoscalerNotDeciding` | critical | The operator runs, but completed its last decision for this autoscaler more than 10 minutes ago (or, by a clock that was changed since, in the future). Nothing is scaled or recommended meanwhile, and all other metrics and conditions show the state of that time. | Read the operator's log, check the clock of its node, and restart the operator pod. If `updateIntervalSeconds` is above 600, raise `metrics.alerts.decisionStaleMinutes` instead. |
 | `PredictiveAutoscalerOperatorDown` | critical | No operator scrape target has been up for 10 minutes. | Check the operator pod, its events and log. An unready operator after an upgrade usually means an old CRD ([section 13](#13-upgrading-and-the-api-group-migration)). Also check the scrape object and NetworkPolicy `metricsFrom`. |

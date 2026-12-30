@@ -83,7 +83,7 @@ changes the number. But when your store has no sample of the counter from the la
 nothing. To the operator that means "not known": it keeps the pod count, and an alert follows after ten minutes. Without
 the guard, a store that falls behind would show less and less traffic, and the operator would remove pods under full
 load. A counter from an ingress controller, a gateway or a mesh works as well: [here are the queries](gateways.md) for four of
-them.
+them. Does your application take its work from a queue? [Kafka and RabbitMQ](workers.md).
 
 **Both times depend on how often your pods are scraped.** The sample is for every 15 seconds. This is how many samples
 your store got from one pod in ten minutes:
@@ -705,7 +705,7 @@ latency and CPU, and measure the capacity again.
 - **A daily pattern only.** Weekdays, holidays and trends are not known, and on the day the clocks change the pattern is
   one hour off.
 - **Deployments and Argo Rollouts only.**
-- **The request rate only.** CPU, memory and queue lengths are not used.
+- **One rate only:** requests per second, or [messages of a queue](workers.md). CPU and memory are not used.
 - **No cloud request signing** for the metrics store, and no client certificates.
 - **One forecasting service**, one pod with one volume. While it is down, scaling is reactive.
 - **No scaling to zero and no schedules.**
