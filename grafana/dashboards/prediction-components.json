@@ -89,13 +89,13 @@
           {
             "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
             "expr": "predictive_autoscaler_predicted_rpm{application=\"$application\", namespace=\"$namespace\"}",
-            "legendFormat": "Predicted RPM",
+            "legendFormat": "Predicted RPM {{autoscaler}}",
             "refId": "A"
           },
           {
             "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
             "expr": "predictive_autoscaler_current_rpm{application=\"$application\", namespace=\"$namespace\"}",
-            "legendFormat": "Actual RPM",
+            "legendFormat": "Actual RPM {{autoscaler}}",
             "refId": "B"
           }
         ]
@@ -282,13 +282,13 @@
           {
             "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
             "expr": "predictive_autoscaler_predicted_replicas{application=\"$application\", namespace=\"$namespace\"}",
-            "legendFormat": "ML Predicted",
+            "legendFormat": "ML Predicted {{autoscaler}}",
             "refId": "A"
           },
           {
             "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
             "expr": "predictive_autoscaler_actual_needed_replicas{application=\"$application\", namespace=\"$namespace\"}",
-            "legendFormat": "Actual Needed",
+            "legendFormat": "Actual Needed {{autoscaler}}",
             "refId": "B"
           },
           {
@@ -328,19 +328,19 @@
           {
             "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
             "expr": "predictive_autoscaler_overestimate_streak{application=\"$application\", namespace=\"$namespace\"}",
-            "legendFormat": "Streak Count",
+            "legendFormat": "Streak Count {{autoscaler}}",
             "refId": "A"
           },
           {
             "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
             "expr": "predictive_autoscaler_prediction_error_percent{application=\"$application\", namespace=\"$namespace\"}",
-            "legendFormat": "Error %",
+            "legendFormat": "Error % {{autoscaler}}",
             "refId": "B"
           },
           {
             "datasource": { "type": "prometheus", "uid": "${DS_PROMETHEUS}" },
             "expr": "increase(predictive_autoscaler_overestimate_overrides_total{application=\"$application\", namespace=\"$namespace\"}[5m])",
-            "legendFormat": "Overrides (5m)",
+            "legendFormat": "Overrides (5m) {{autoscaler}}",
             "refId": "C"
           }
         ]

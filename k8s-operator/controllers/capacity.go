@@ -47,15 +47,20 @@ func perReplicaCapacityRPM(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (rp
 	return 0, "", false
 }
 
+// asWritten is a capacity per minute as it stands in the spec, and not what is left of it after times 60 and by 60 (0.17500000000000002 for 175m).
+func asWritten(rpm float64) string {
+	rps, _ := strconv.ParseFloat(strconv.FormatFloat(rpm/60, 'g', 12, 64), 64)
+	return strconv.FormatFloat(rps, 'f', -1, 64)
+}
+
 // capacityCondition is the CapacityConfigured condition for a spec: its status, reason and message.
 func capacityCondition(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (ok bool, reason, msg string) {
 	if rpm, source, ok := perReplicaCapacityRPM(spec); ok {
-		rps := strconv.FormatFloat(rpm/60, 'g', -1, 64)
+		each := asWritten(rpm) + " " + unitOf(spec.Metrics.Requests.Source) + " per replica from spec.metrics.requests."
 		if source == capacitySourceTargetRPS {
-			return true, "DeprecatedTargetRPS", fmt.Sprintf("%s requests per second per replica from spec.metrics.requests.targetRPS "+
-				"(deprecated: set capacityPerReplica instead)", rps)
+			return true, "DeprecatedTargetRPS", each + "targetRPS (deprecated: set capacityPerReplica instead)"
 		}
-		return true, "CapacityPerReplica", fmt.Sprintf("%s requests per second per replica from spec.metrics.requests.capacityPerReplica", rps)
+		return true, "CapacityPerReplica", each + "capacityPerReplica"
 	}
 	req := spec.Metrics.Requests
 	if req != nil && req.CapacityPerReplica != nil {

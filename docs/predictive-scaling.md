@@ -540,20 +540,31 @@ What each alert means and what to do: [user guide, Alerts](user-guide.md#alerts)
 
 ### Try other settings beside the ones in use
 
-Another query, another `capacityPerReplica` or another `shortageCost` can be tried without a risk. Create a second
-autoscaler for the same Deployment, under another name, with the settings that you want to try and `mode: Recommend`. It
-writes nothing, and the first one goes on scaling. `ConflictDetected=True` of the second one names the first; that is as it
-should be, and raises no alert.
+Another query, another `capacityPerReplica` or another `shortageCost` can be tried while the autoscaler in use goes on scaling.
+Create a second one for the same Deployment, under another name, with the settings that you want to try and `mode: Recommend`.
+It writes nothing. `ConflictDetected=True` of the second one names the first; that is as it should be, and raises no alert. Its
+other alerts come as those of any autoscaler do.
 
-Compare the column `Calculated` of both, or look at both over some days:
+- **It is one more autoscaler for the forecasting service**, which serves 8 by default. If you have as many as it serves, raise
+  `maxAutoscalers` first ([what to raise with it](helm.md#how-many-autoscalers)). If you do not, one that scales can lose its
+  forecast to the second one when the service starts again.
+- **Do not do this with the engine `legacyLstm`.** It keeps one model for each Deployment, so training the second autoscaler
+  replaces the model of the first.
+- **Look first whether the second one says `TelemetryAvailable=True`.** Without a rate it holds the count, and that is the
+  count that the first one has set. So it agrees with the first one, whatever you try.
+
+Compare the column `Calculated` of both, or look at both over some days. The second line leaves out the times without a rate:
 
 ```promql
 predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler=~"web-pa|web-try"}
+and on (namespace, autoscaler) predictive_autoscaler_condition{type="TelemetryAvailable",status="True"} == 1
 ```
 
 The second one collects [evidence](#5-read-the-status) of its own, from the same recorded requests. Compare nothing but
-`Calculated` and the evidence: its other numbers begin with the count that the first one has set. It asks your metrics store as
-often as the first one does, so delete it when you know enough.
+`Calculated` and the evidence: its other numbers begin with the count that the first one has set. **For another
+`capacityPerReplica` both show how many pods you would have, and not whether so many are enough:** a number that is too high
+always looks better. [Measure it](configuration.md#measuring-capacityperreplica). The second one asks your metrics store as often
+as the first one does, so delete it when you know enough.
 
 ## 7. When something fails
 

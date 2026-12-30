@@ -538,8 +538,13 @@ func (c *checker) decisions(ctx context.Context, a *autoscalerv1alpha1.Predictiv
 	if foundTrue(a, w, "ScalingLimited") != nil {
 		cut = " (maxReplicas: see Bounds)"
 	}
-	return fine("%s, and %s %s calculated%s. %s. The operator last decided at %s.", works, pods(a.Status.CalculatedReplicas), verb(int(a.Status.CalculatedReplicas), "is", "are"),
+	f := fine("%s, and %s %s calculated%s. %s. The operator last decided at %s.", works, pods(a.Status.CalculatedReplicas), verb(int(a.Status.CalculatedReplicas), "is", "are"),
 		cut, present, last.UTC().Format("15:04:05 UTC"))
+	if a.Spec.Metrics.CPU != nil || a.Spec.Metrics.Memory != nil {
+		return f.and(lookAt("Take them out of the autoscaler: "+inDocs("configuration", "The request-rate query"),
+			"the fields spec.metrics.cpu and spec.metrics.memory change nothing: the operator goes by the query in spec.metrics.requests alone."))
+	}
+	return f
 }
 
 // leader is the pod of the operator that leads, "" when that is not known. A Lease has the host name of its holder, and it ends when that no longer renews it.
@@ -941,8 +946,8 @@ func (c *checker) permission(ctx context.Context, w *workload) finding {
 // --- 8: is maxReplicas enough? ----------------------------------------------------------------------------------------
 
 const (
-	peakRange    = "[7d:1m]"  // the last seven days, one look a minute, as the operator usually decides: looks at the full five minutes miss a burst at each full hour
-	coveredRange = "[7d:15m]" // how much of them the store has
+	peakRange    = "[7d:1m]"               // the last seven days, one look a minute, as the operator usually decides: looks at the full five minutes miss a burst at each full hour
+	coveredRange = " >= 0 < +Inf)[7d:15m]" // for how much of them the query gives a rate. What is no number, infinite or below 0 is none, and the operator keeps the count then
 	coveredStep  = 15 * time.Minute
 	longAgo      = "946684800" // the year 2000: no store has anything from then
 )
@@ -950,16 +955,20 @@ const (
 // bounds is what the operator found when it last looked, and then the week in the store. A decision counts a forecast too, and sees a burst that is shorter than a look.
 func (c *checker) bounds(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload) (f finding) {
 	if is := foundTrue(a, w, "ScalingLimited"); is != nil {
-		f = lookAt(raiseMax, "ScalingLimited was True when the operator last looked (%s).", is.Reason)
+		f = lookAt(raiseMax(a), "ScalingLimited was True when the operator last looked (%s).", is.Reason)
 	}
 	return f.and(c.week(ctx, a, w != nil && w.Replicas == 0))
 }
 
+func raiseMax(a *autoscalerv1alpha1.PredictiveAutoscaler) string {
+	return "Look first whether the query gives " + unitOf(requestsSource(a)) + ". If it does, raise maxReplicas as far as the cluster and what the application depends on can " +
+		"take it, or measure capacityPerReplica again: " + inDocs("user-guide", "Troubleshooting")
+}
+
 var (
-	raiseMax = "Look first whether the query gives requests per second. If it does, raise maxReplicas as far as the cluster and what the application depends on can take it, " +
-		"or measure capacityPerReplica again: " + inDocs("user-guide", "Troubleshooting")
 	addUp = "Look whether the query adds up all pods, as sum(...) does: " + inDocs("predictive-scaling", "The query")
 	parts = "Run the query yourself, part by part: " + inDocs("predictive-scaling", "The query")
+	aRate = "Correct the query. What can fall below 0 needs clamp_min(x, 0), and what it divides by must not be 0: " + inDocs("configuration", "The request-rate query")
 	// Labels that can have another value for another pod or scrape target (app_kubernetes_io_instance is one of the whole application), and a number that a query has
 	// without any counter.
 	aPod    = regexp.MustCompile(`(?i)(^|_)pod(_?(name|ip|uid|id))?$|^(exported_)?(service_)?instance(_id)?$`)
@@ -996,8 +1005,7 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	if stderrors.As(err, &several) {
 		return lookAt(addUp, "the autoscaler's query gives %d series now, and the operator needs exactly one.%s", several, keeps)
 	} else if stderrors.As(err, &wrong) {
-		return lookAt("Correct the query. What can fall below 0 needs clamp_min(x, 0), and what it divides by must not be 0: "+inDocs("configuration", "The request-rate query"),
-			"the value of the autoscaler's query is %s now, so it is no rate.%s", string(wrong), keeps)
+		return lookAt(aRate, "the value of the autoscaler's query is %s now, so it is no rate.%s", string(wrong), keeps)
 	} else if err != nil && !noRate {
 		return notChecked("Look at the query, whether the store runs, at prometheus.url and at networkPolicy.prometheus: "+inDocs("user-guide", "Troubleshooting"),
 			"the metrics store gives no rate for the autoscaler's query: %s.%s", requestWords(err), keeps)
@@ -1008,8 +1016,8 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	}
 	alone := f // what is known when the week has no answer
 	if needed := replicasFor(now, perPod); needed > a.Spec.MaxReplicas {
-		alone = f.and(lookAt(raiseMax, "now there are %s requests per second. That needs %s, and maxReplicas is %d, too few for it.",
-			perSecond(now, perPod), pods(needed), a.Spec.MaxReplicas))
+		alone = f.and(lookAt(raiseMax(a), "now there are %s %s. That needs %s, and maxReplicas is %d, too few for it.",
+			perSecond(now, perPod), unitOf(requestsSource(a)), pods(needed), a.Spec.MaxReplicas))
 	}
 	if word := notReplayable(query); word != "" {
 		return alone.and(notChecked("Compare it yourself: "+yourself+inDocs("configuration", "Evidence from the recorded demand"),
@@ -1043,6 +1051,8 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 		return alone.and(notChecked("If the counter is new, run the check again after a whole day with its peak. If it is not, compare the times in the query with the scrape interval: "+
 			inDocs("predictive-scaling", "The query"), "the autoscaler's query has an answer now, but it had none at any full minute of the last 7 days. That is so when the counter is "+
 			"new, and when a time in the query is too short for the scrape interval: then the operator often finds no rate."))
+	case stderrors.As(err, &wrong):
+		return alone.and(lookAt(aRate, "the value of the autoscaler's query was %s in the last 7 days, at least for a time. While that is so, it is no rate, and %s.", string(wrong), keepsCount))
 	case err != nil:
 		return alone.and(notChecked("Run the check again. If it says the same then: "+yourself+inDocs("user-guide", "Troubleshooting"),
 			"the store gave no number for the last 7 days: %s.", requestWords(err)))
@@ -1050,7 +1060,7 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	if pod.word == "" { // there was no answer for now, or it came from another part of the query
 		f = f.and(ofOnePod(labels))
 	}
-	steps, _, err := c.ask(ctx, checkStoreTimeout, "count_over_time(("+query+")"+coveredRange+")", inWeek)
+	steps, _, err := c.ask(ctx, checkStoreTimeout, "count_over_time((("+query+")"+coveredRange+")", inWeek)
 	part, less, do := "", false, afterADay // for how much of the week there is an answer, and whether the usual peak can be missing in it
 	switch covered := time.Duration(steps) * coveredStep; {
 	case always || hidden:
@@ -1058,11 +1068,11 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 			do = "" // the query comes first
 		}
 	case err != nil && !stderrors.Is(err, errNoSeries):
-		part, less, do = "The store did not say for how much of them the query has an answer", true, "Run the check again."
+		part, less, do = "The store did not say for how much of them the query gives a rate", true, "Run the check again."
 	case covered < coveredStep:
-		part, less = "The query has an answer for only a few minutes of them", true
+		part, less = "The query gives a rate for only a few minutes of them", true
 	case covered < 167*time.Hour: // an hour is less than the first decimal shows. A quarter counts when it has one sample
-		part, less = "The query has an answer for roughly "+lasting(covered)+" of them", covered < 24*time.Hour
+		part, less = "The query gives a rate for roughly "+lasting(covered)+" of them", covered < 24*time.Hour
 	}
 	if part != "" {
 		part = " " + part + map[bool]string{true: ", so the usual peak can be missing.", false: "."}[less]
@@ -1077,10 +1087,11 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 	if needed > a.Spec.MaxReplicas {
 		tooFew = ", too few for it"
 	}
-	says := fmt.Sprintf("the highest rate "+looks+"is %s requests per second. That needs %s, and maxReplicas is %d%s.%s", perSecond(peak, perPod), pods(needed), a.Spec.MaxReplicas, tooFew, part)
+	says := fmt.Sprintf("the highest rate "+looks+"is %s %s. That needs %s, and maxReplicas is %d%s.%s", perSecond(peak, perPod), unitOf(requestsSource(a)), pods(needed),
+		a.Spec.MaxReplicas, tooFew, part)
 	switch {
 	case tooFew != "":
-		return f.and(lookAt(raiseMax, "%s", says))
+		return f.and(lookAt(raiseMax(a), "%s", says))
 	case less:
 		return f.and(notChecked(do, "%s", says))
 	}
@@ -1178,18 +1189,18 @@ func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 	if err != nil {
 		return notChecked("Run the check again. If it says the same then: "+compare, "the store gave no number for the requests that one ready pod got: %s.", requestWords(err))
 	}
-	written, _ := strconv.ParseFloat(strconv.FormatFloat(perPod/60, 'g', 6, 64), 64) // as it stands in the spec, and not what is left after times 60 and by 60
-	capacity := strconv.FormatFloat(written, 'f', -1, 64)
-	says := fmt.Sprintf("in the last 7 days a ready pod got up to %s requests per second (its highest moments, 2 %% of the time, are left out), and capacityPerReplica is %s.", roundRate(got), capacity)
+	capacity := asWritten(perPod)
+	says := fmt.Sprintf("in the last 7 days the query gave up to %s %s for each ready pod (the highest moments, 2 %% of the time, are left out), and capacityPerReplica is %s.", roundRate(got),
+		unitOf(requestsSource(a)), capacity)
 	most, active := perPod, capacity                                           // what a pod can get in mode Active
 	if least := c.peak / float64(max(1, a.Spec.MinReplicas)); least < perPod { // minReplicas can be more than the requests need
 		most, active = least, roundRate(least)
 	}
 	switch {
 	case got >= perPodSeen*most && most < perPodSeen*perPod:
-		return fine("%s With minReplicas %d no pod gets more than %s in mode Active while the requests are those of these days, so more was never tried.", says, a.Spec.MinReplicas, active)
+		return fine("%s With minReplicas %d no pod gets more than %s in mode Active while the load is that of these days, so more was never tried.", says, a.Spec.MinReplicas, active)
 	case got >= perPodSeen*most:
-		return fine("%s Whether the pods answered them in time is not seen here.", says)
+		return fine("%s Whether the pods answered in time is not seen here.", says)
 	case covered < perPodWeek:
 		return notChecked("Run the check again when a whole week is recorded, or measure it: "+measure, "%s But the store has both a rate and the number of ready pods for only roughly %s of these "+
 			"days, so the usual peak can be missing.", says, lasting(covered))

@@ -343,38 +343,38 @@ type TargetDeployment struct {
 
 // MetricsConfig defines metrics to monitor
 type MetricsConfig struct {
-	// CPU metrics configuration
+	// CPU is ignored: the operator goes by the query in requests.source alone, which can ask for the CPU that the pods use.
 	CPU *CPUMetric `json:"cpu,omitempty"`
 
-	// Memory metrics configuration
+	// Memory is ignored: the operator goes by the query in requests.source alone.
 	Memory *MemoryMetric `json:"memory,omitempty"`
 
 	// Request rate metrics configuration
 	Requests *RequestsMetric `json:"requests,omitempty"`
 }
 
-// CPUMetric defines CPU metric configuration
+// CPUMetric is accepted and ignored.
 type CPUMetric struct {
-	// Enabled indicates if CPU metrics should be used
+	// Enabled is ignored
 	// +kubebuilder:default=true
 	// +optional
 	Enabled bool `json:"enabled"`
 
-	// TargetPercent is the target CPU utilization percentage
+	// TargetPercent is ignored
 	// +kubebuilder:default=70
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100
 	TargetPercent int32 `json:"targetPercent,omitempty"`
 }
 
-// MemoryMetric defines memory metric configuration
+// MemoryMetric is accepted and ignored.
 type MemoryMetric struct {
-	// Enabled indicates if memory metrics should be used
+	// Enabled is ignored
 	// +kubebuilder:default=true
 	// +optional
 	Enabled bool `json:"enabled"`
 
-	// TargetPercent is the target memory utilization percentage
+	// TargetPercent is ignored
 	// +kubebuilder:default=60
 	// +kubebuilder:validation:Minimum=1
 	// +kubebuilder:validation:Maximum=100

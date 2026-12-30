@@ -334,10 +334,10 @@ of Argo Rollouts v1.9.1 and v1.10.1, and [tried](limitations.md) with the contro
   blue-green release was active and not stable yet (its analysis after the promotion was running). The active version
   keeps its size then, until another one is active. `ControllerBehind`: the controller has not taken note of the new count.
   That takes a second when it runs, so it is probably not running.
-- **Metrics tell a Rollout from a Deployment by its name only.** That holds for the operator's metrics with the label
-  `application`, and for `destination_workload` of Istio. While a Rollout and a Deployment of the same name both run,
-  the `istio` preset counts the requests of both. The [conflict check](coexistence.md) does not mix them up: an HPA on
-  the Deployment is no conflict for an autoscaler of the Rollout.
+- **Istio's metrics tell a Rollout from a Deployment by its name only** (`destination_workload`). While a Rollout and a
+  Deployment of the same name both run, the `istio` preset counts the requests of both. The operator's own metrics have the
+  label `autoscaler` beside `application`, so each autoscaler has its own. The [conflict check](coexistence.md) does not mix
+  them up either: an HPA on the Deployment is no conflict for an autoscaler of the Rollout.
 
 ### Waiting for the forecasting service and the metrics backend
 The forecast and the current request rate are requested inside the reconcile, before the decision. A few workers decide
@@ -439,7 +439,7 @@ a shorter delay, and that only some of the pods are measured: the rate then read
 
 **The value** has to be a number from 0 on. The operator takes nothing else: the count is held, and `TelemetryAvailable` says
 what is wrong with it. If a part of your query can fall below 0, for example a backlog, write `clamp_min(x, 0)` around it. A
-division by 0 gives `NaN` or infinity.
+division by 0 gives infinity, and 0 / 0 gives `NaN` with Prometheus and no answer at all with VictoriaMetrics.
 
 **A counter of an ingress controller, a gateway or a mesh** has its own labels, and each counts something else. For ingress-nginx,
 Traefik, Envoy Gateway and Linkerd the queries are written and tried: [The request rate from a gateway](gateways.md).

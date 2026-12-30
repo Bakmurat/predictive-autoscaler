@@ -174,32 +174,33 @@ spec:
                 description: Metrics configuration for predictions
                 properties:
                   cpu:
-                    description: CPU metrics configuration
+                    description: 'CPU is ignored: the operator goes by the query in
+                      requests.source alone, which can ask for the CPU that the pods
+                      use.'
                     properties:
                       enabled:
                         default: true
-                        description: Enabled indicates if CPU metrics should be used
+                        description: Enabled is ignored
                         type: boolean
                       targetPercent:
                         default: 70
-                        description: TargetPercent is the target CPU utilization percentage
+                        description: TargetPercent is ignored
                         format: int32
                         maximum: 100
                         minimum: 1
                         type: integer
                     type: object
                   memory:
-                    description: Memory metrics configuration
+                    description: 'Memory is ignored: the operator goes by the query
+                      in requests.source alone.'
                     properties:
                       enabled:
                         default: true
-                        description: Enabled indicates if memory metrics should be
-                          used
+                        description: Enabled is ignored
                         type: boolean
                       targetPercent:
                         default: 60
-                        description: TargetPercent is the target memory utilization
-                          percentage
+                        description: TargetPercent is ignored
                         format: int32
                         maximum: 100
                         minimum: 1

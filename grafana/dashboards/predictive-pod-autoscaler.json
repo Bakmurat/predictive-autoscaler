@@ -2201,7 +2201,7 @@
             "uid": "${datasource}"
           },
           "expr": "predictive_autoscaler_prediction_error_percent{application=\"$application\"}",
-          "legendFormat": "Error %",
+          "legendFormat": "Error % {{autoscaler}}",
           "refId": "A"
         }
       ],
@@ -2354,7 +2354,7 @@
           "editorMode": "code",
           "expr": "predictive_autoscaler_predicted_replicas{application=\"$application\"}",
           "hide": false,
-          "legendFormat": "Predicted",
+          "legendFormat": "Predicted {{autoscaler}}",
           "range": true,
           "refId": "A"
         },
@@ -2366,7 +2366,7 @@
           "editorMode": "code",
           "expr": "predictive_autoscaler_actual_needed_replicas{application=\"$application\"}",
           "hide": false,
-          "legendFormat": "Actual Needed",
+          "legendFormat": "Actual Needed {{autoscaler}}",
           "range": true,
           "refId": "B"
         },
@@ -2714,7 +2714,7 @@
             "uid": "${datasource}"
           },
           "expr": "rate(predictive_autoscaler_overestimate_overrides_total{application=\"$application\"}[5m])",
-          "legendFormat": "Override Rate",
+          "legendFormat": "Override Rate {{autoscaler}}",
           "refId": "A"
         }
       ],
@@ -2780,7 +2780,7 @@
       "targets": [
         {
           "expr": "predictive_autoscaler_overestimate_streak{application=\"$application\"}",
-          "legendFormat": "{{application}}",
+          "legendFormat": "{{autoscaler}}",
           "refId": "A"
         }
       ],
@@ -3805,7 +3805,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "predictive_autoscaler_overestimate_streak{application=\"$application\", namespace=\"$namespace\"}",
-          "legendFormat": "streak",
+          "legendFormat": "streak {{autoscaler}}",
           "refId": "A"
         }
       ],
@@ -3901,7 +3901,7 @@
             "uid": "${DS_PROMETHEUS}"
           },
           "expr": "predictive_autoscaler_overestimate_overrides_total{application=\"$application\", namespace=\"$namespace\"}",
-          "legendFormat": "overrides total",
+          "legendFormat": "overrides total {{autoscaler}}",
           "refId": "A"
         }
       ],
