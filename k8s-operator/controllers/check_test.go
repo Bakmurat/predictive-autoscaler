@@ -2001,7 +2001,7 @@ func TestAPauseBeforeTheEnd(t *testing.T) {
 	}
 }
 
-// A Rollout has the same eight items. Its pod template can be in a Deployment that it names.
+// A Rollout has the same nine items. Its pod template can be in a Deployment that it names.
 func TestTheCheckOfARollout(t *testing.T) {
 	const template = `"template":{"spec":{"containers":[{"name":"web","image":"nginx","readinessProbe":{"httpGet":{"port":80}},
 		"lifecycle":{"preStop":{"sleep":{"seconds":10}}},"resources":{"limits":{"cpu":1,"memory":"64Mi"}}}]}}`

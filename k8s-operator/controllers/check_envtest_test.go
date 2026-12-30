@@ -219,8 +219,8 @@ func TestEnvtestTheCheckOnARealAPIServer(t *testing.T) {
 	t.Run("what the operator may do", func(t *testing.T) {
 		needTool(t, "helm")
 		type items map[string]string
-		usual := items{"Decisions": "ok", "Other scalers": "ok", "spec.replicas": "LOOK", "Pods that come": "LOOK", "Pods that go": "LOOK", "Requests": "LOOK", "Bounds": "ok",
-			"Permission": "ok"}
+		usual := items{"Decisions": "ok", "Other scalers": "ok", "spec.replicas": "LOOK", "Pods that come": "LOOK", "Pods that go": "LOOK", "Requests": "LOOK", "Permission": "ok",
+			"Bounds": "ok", "One pod": "ok"}
 		const allowed, not = "the operator may set the count of this ", "in mode Active nothing could be written: the operator's service account may not "
 		for i, c := range []struct {
 			values  string
