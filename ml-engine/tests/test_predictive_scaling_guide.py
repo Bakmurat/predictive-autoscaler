@@ -418,11 +418,11 @@ PROMETHEUS = rf"sum\(rate\({X}\[(?P<range>\w+)\]\)\){GUARD}"
 VICTORIAMETRICS = (rf"sum\(rate\({X}\[(?P<range>\w+)\]\) \* clamp_max\(lifetime\((?P=x)\[(?P=range)\]\) / (?P<covered>\d+), 1\)\)"
                    rf"{GUARD}")
 REAL_ZERO = PROMETHEUS + r" or \(0 \* sum\(up\{[^}]*\} == 1\) unless count\(last_over_time\((?P=x)\[1h\]\)\)\)"
-THIRD_LINE = (r"and sum\(last_over_time\(up(?P<up>\{[^}]*\})\[(?P<fresh>\w+)\]\)\) "
+THIRD_LINE = (r"and sum\(max by \(pod\) \(last_over_time\(up(?P<up>\{[^}]*\})\[(?P<fresh>\w+)\]\)\)\) "
               r">= 0\.7 \* max\(min_over_time\(kube_deployment_status_replicas_ready(?P<ready>\{[^}]*\})\[2m\]\)\)")
 PODS_COUNTED = PROMETHEUS + " " + THIRD_LINE
 PER_POD = (r"quantile_over_time\(0\.98, \( sum\(rate\((?P<x>[^\[\]]+)\[(?P<range>\w+)\]\)\) "
-           r"/ \(max\(kube_deployment_status_replicas_ready\{[^}]*\}\) > 0\) \)\[7d:7m\]\)")
+           r"/ \(max\(max_over_time\(kube_deployment_status_replicas_ready\{[^}]*\}\[5m\]\)\) > 0\) \)\[7d:7m\]\)")
 QUERY_PAGES = ["predictive-scaling.md", "getting-started.md", "user-guide.md", "configuration.md"]
 
 
@@ -515,19 +515,20 @@ def test_the_first_form_answers_the_rate_or_nothing_and_never_a_false_zero(tmp_p
 @pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
 @pytest.mark.parametrize("what,seen", [
     ("all are scraped", [40, 40, 40]), ("one of four scrapes fails", [40, None, 30]), ("two of four scrapes fail", [40, [], []]),
-    ("two of four are in a server that is lost", [40, [], []]), ("twice as many are ready now", [40, 40, 40]),
+    ("two of four fail, with two ports each", [40, [], []]), ("two of four are in a server that is lost", [40, [], []]), ("twice as many are ready now", [40, 40, 40]),
     ("nobody counts the ready pods any more", [40, 40, []])])
 def test_the_guard_that_counts_the_pods(tmp_path, tool, what, seen):
     """Four pods with 10 requests/s each, scraped every 15 s. After ten minutes something happens; the rate is asked for before
     it, after a minute and a half, and after four. A pod that is not scraped has no counter, so without this guard the rate
     would be half of the truth in the third and the fourth case. Three quarters are let through, as the page says."""
     (query,) = [q for q in sample_queries(DOCS / "configuration.md") if re.fullmatch(PODS_COUNTED, q)]
-    gone = {"one of four scrapes fails": 1, "two of four scrapes fail": 2, "two of four are in a server that is lost": 2}.get(what, 0)
+    gone = {"one of four scrapes fails": 1, "two of four scrapes fail": 2, "two of four are in a server that is lost": 2, "two of four fail, with two ports each": 2}.get(what, 0)
     series = {}
     for k in range(4):
         labels, away = f'{{{LABELS},pod="{k}"}}', k < gone
         series[f"http_requests_total{labels}"] = "0+150x40 stale" if away else "0+150x80"
-        series[f"up{labels}"] = "1x80" if not away else "1x40 stale" if "server" in what else "1x40 0x40"
+        for port in ("",) if "ports" not in what else ('endpoint="http",', 'endpoint="metrics",'):       # four of the eight scrapes still work
+            series[f"up{{{port}{labels[1:]}"] = "1x80" if not away else "1x40 stale" if "server" in what else "1x40 0x40"
     ready = {"twice as many are ready now": "4x40 8x40", "nobody counts the ready pods any more": "4x40 stale"}.get(what, "4x80")
     if "twice" in what:                                                    # the new ones are found half a minute after they are ready
         series |= {f'{m}{{{LABELS},pod="{k}"}}': f"_x42 {v}" for k in range(4, 8) for m, v in (("up", "1x38"), ("http_requests_total", "0x38"))}
@@ -539,19 +540,23 @@ def test_the_guard_that_counts_the_pods(tmp_path, tool, what, seen):
 def test_the_rate_that_a_ready_pod_got(tmp_path, tool):
     """Seven days, a sample a minute: 4 pods and 100 requests/s; for ten hours 240 requests/s and 8 pods, so 30 for each; and once 20 minutes of 400 before the
     pods are there, 100 for each, which do not count. While no pod is ready there is no number. And a second application, with 240 requests/s for 4 pods in the
-    first four minutes of every hour: looks at the full five minutes would hardly see them."""
+    first four minutes of every hour: looks at the full five minutes would hardly see them. And a third, with 4 pods and one pod in turn, a quarter of an hour
+    each, and always 20 requests/s for a pod: right after three have gone, the rate still has their requests."""
     (query,) = [q for q in sample_queries(PAGE) if re.fullmatch(PER_POD, q)]
-    count, counter, ready, hourly, every_hour = 0, [], [], 0, []
+    count, counter, ready, hourly, every_hour, turns, in_turn, there = 0, [], [], 0, [], 0, [], []
     for m in range(7 * 1440 + 10):
         busy, burst, away = 3000 <= m < 3600, 5000 <= m < 5020, 7000 <= m < 7060
         count += 60 * (240 if busy else 400 if burst else 100)
         hourly += 60 * (240 if 0 < m % 60 <= 4 else 80)
         counter.append(str(count)), ready.append("8" if busy else "0" if away else "4"), every_hour.append(str(hourly))
-    pods, other = 'kube_deployment_status_replicas_ready{namespace="shop",deployment="%s"}', lambda q: q.replace('deployment="web"', 'deployment="hourly"').replace('service="web"', 'service="hourly"')
+        turns += 60 * 20 * (4 if (m - 1) // 15 % 2 == 0 else 1)
+        in_turn.append(str(turns)), there.append("4" if m // 15 % 2 == 0 else "1")
+    pods, other = 'kube_deployment_status_replicas_ready{namespace="shop",deployment="%s"}', lambda q, name="hourly": re.sub('(deployment|service)="web"', rf'\1="{name}"', q)
     series = {f"http_requests_total{{{LABELS}}}": " ".join(counter), pods % "web": " ".join(ready),
-              other(f"http_requests_total{{{LABELS}}}"): " ".join(every_hour), pods % "hourly": " ".join(["4"] * len(ready))}
+              other(f"http_requests_total{{{LABELS}}}"): " ".join(every_hour), pods % "hourly": " ".join(["4"] * len(ready)),
+              other(f"http_requests_total{{{LABELS}}}", "turns"): " ".join(in_turn), pods % "turns": " ".join(there)}
     tool(tmp_path, 60, series, [(f"round({query}, 0.01)", (7 * 1440 + 5) * 60, [30]), (f"round({query.replace('[7d:7m]', '[30m:5m]')}, 0.01)", 7055 * 60, []),
-                                (f"round({other(query)}, 0.01)", (7 * 1440 + 5) * 60, [60])])
+                                (f"round({other(query)}, 0.01)", (7 * 1440 + 5) * 60, [60]), (f"round({other(query, 'turns')}, 0.01)", (7 * 1440 + 5) * 60, [20])])
 
 
 # --- the queries for a gateway -----------------------------------------------------------------------------------------
@@ -626,6 +631,17 @@ def test_the_query_for_a_gateway_counts_what_the_page_says(tmp_path, tool, title
 
 
 @pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_the_query_for_ingress_nginx_without_a_canary(tmp_path, tool):
+    """nginx has the label `canary` with the name of the Ingress for the requests that it gave to the canary, and empty for the others."""
+    text, (query, _) = " ".join(section(GATEWAYS, "## ingress-nginx").split()), gateway("ingress-nginx")
+    more, place = re.search(r"`(,canary=[^`]+)` behind `([^`]+)`, in both lines, leaves the canary out", text).groups()
+    assert query.count(place) == 2
+    series = {f'nginx_ingress_controller_requests{{{SCRAPED % (1, 1)},exported_namespace="shop",exported_service="web-svc",ingress="web",status="200"{c}}}': f"0+{n * 30}x40"
+              for c, n in (("", 7), (',canary="web-canary"', 3))}
+    tool(tmp_path, 30, series, [(query, 600, [10]), (query.replace(place, place + more), 600, [7])])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
 @pytest.mark.parametrize("title", ["ingress-nginx", "Traefik", "Envoy Gateway"])
 def test_the_third_line_notices_a_pod_of_the_gateway_that_is_not_scraped(tmp_path, tool, title):
     """Two pods of the gateway; after ten minutes one of them cannot be scraped, for five."""
@@ -674,15 +690,18 @@ def queue_queries(title):
         every = seconds(objects[0]["spec"]["endpoints"][0]["interval"])
     for q in queries:
         times = {seconds(d) for d in re.findall(r"\[(\w+)\]", q)}
-        assert times == {120, 2 * every} | ({86400} if title == "RabbitMQ" else set()) and 120 >= 4 * every             # the guide's own rule, and the last day
+        assert times == {120, 2 * every} and 120 >= 4 * every                  # the guide's own rule
     (gone_in,) = {int(n) for q in queries for n in re.findall(r"\) / (\d+)", q)}
+    if title == "Kafka":                                                       # the numbers of partitions of the two examples; both are asked here with twelve
+        assert [re.findall(r">= (\d+)", q) for q in queries] == [["12", "12"], ["120", "120"]] and "for a topic with 120 partitions" in WORKERS.read_text()
+        queries = [q.replace(">= 120", f">= {PARTITIONS}") for q in queries]
     return queries, every, gone_in
 
 
 def queue_series(title, every, arrive, waits, minutes=20):
     """The raw series of `minutes`: `arrive` messages a second, all together or {partition: messages}, and what waits, {partition: messages}. Others are there that
-    must not count. RabbitMQ with "restarted" for the arrivals: a counter that ended after four minutes, because no message has come since; with None: one that
-    nobody reads."""
+    must not count. RabbitMQ with "restarted" for the arrivals: a counter that ended after four minutes, because no message has come since, or because nobody
+    reads it any more; with None: one that nobody has ever read."""
     n, out = minutes * 60 // every, {}
     if title == "Kafka":
         for p in range(PARTITIONS):
@@ -708,24 +727,38 @@ def queue_series(title, every, arrive, waits, minutes=20):
     ("Kafka", 60, {0: 2000, 7: 1000}, 3000), ("RabbitMQ", 60, {0: 3000}, 3000),
     ("Kafka", 0, {p: -1 for p in range(3, 12)}, 0),                            # partitions from which the group has never read; nothing arrives
     ("Kafka", 60, {p: -3643 for p in range(11)} | {11: 3000}, 3000),           # the topic was made again: the group's old offsets are ahead of the new ones
-    ("RabbitMQ", "restarted", {}, 0), ("RabbitMQ", "restarted", {0: 3000}, 3000)])
+])
 def test_the_query_for_a_queue_counts_what_arrives_and_what_waits(tmp_path, tool, title, arrive, waits, more):
     queries, every, gone_in = queue_queries(title)
-    query, want = queries[-1], round((0 if arrive == "restarted" else arrive) + more / gone_in, 2)
+    query, want = queries[-1], round(arrive + more / gone_in, 2)
     tool(tmp_path, every, queue_series(title, every, arrive, waits),
          [(f"round({query}, 0.01)", at, [want]) for at in (600, 900, 1200)] + [(query, 1200 + 4 * every, [])])
 
 
 @pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_a_part_of_the_partitions_is_not_taken_for_all(tmp_path, tool):
+    """156 messages a second over 12 partitions. After ten minutes the exporter shows eight of them, because it cannot reach one of the brokers. 104 a second are
+    left, and the query for whole partitions would go from 240 to 120: half of the pods."""
+    queries, every, _ = queue_queries("Kafka")
+    series = queue_series("Kafka", every, 156, {})
+    for name, values in series.items():
+        if int(re.search(r'partition="(\d+)"', name)[1]) >= 8:
+            series[name] = re.sub(r"x\d+ stale", f"x{600 // every} stale", values)
+    for query, before in zip(queries, (240, 156)):
+        tool(tmp_path, every, series, [(f"round({query}, 0.01)", at, [before]) for at in (300, 600)] + [(query, at, []) for at in (660 + every, 720, 900, 1200)])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
 @pytest.mark.parametrize("waits", [{}, {0: 3000}])
 def test_a_counter_of_arrivals_that_nobody_reads_is_not_taken_for_no_messages(tmp_path, tool, waits):
-    """The object of RabbitMQ's documentation lacks this family. A query that says 0 then takes the pods away while they keep up with a full load. So does the one for
-    VictoriaMetrics, whose other line stands in place of the first."""
+    """The object of RabbitMQ's documentation lacks this family, and somebody can take it out later. A query that says 0 then takes the pods away while they keep up
+    with a full load. The store cannot tell that from a broker that has restarted at a quiet time. The same holds for the line for VictoriaMetrics."""
     (query,), every, _ = queue_queries("RabbitMQ")
     other = re.findall(r"^```promql\n(.*?)^```$", section(WORKERS, "## With VictoriaMetrics"), re.M | re.S)[1]
-    first = query.split(" or ")[0]
+    first = query.split(" + sum(")[0]
     asked = [query] + [query.replace(first, re.sub(r"\s+", " ", other).strip())] * (tool is vmalert)
-    tool(tmp_path, every, queue_series("RabbitMQ", every, None, waits), [(q, at, []) for q in asked for at in (600, 1200)])
+    for arrivals in (None, "restarted"):
+        tool(tmp_path, every, queue_series("RabbitMQ", every, arrivals, waits), [(q, at, []) for q in asked for at in (600, 1200)])
 
 
 def with_another_pod(title, every, before):
@@ -773,6 +806,12 @@ def test_the_query_for_few_partitions_asks_for_so_many_pods_that_the_busiest_one
         assert pods(rate) == (enough if arrive <= PARTITIONS * PER_WORKER else 2 * PARTITIONS), (arrive, rate)
         if arrive == 0 or PARTITIONS * PER_WORKER % arrive:                    # on the edge between two counts the last digit of a sum decides
             tool(tmp_path, every, queue_series("Kafka", every, arrive, {}), [(f"round({query}, 0.01)", 600, [round(rate, 2)]), (query, 1200 + 4 * every, [])])
+    # Long work: a constant that is rounded to 0 asks for no pods at all, and one that is rounded up for one pod too many.
+    text = " ".join(section(WORKERS, "## Kafka").split())
+    seldom, small = re.search(r"never to 0: with one message in ten minutes \(([\d.]+) per second\) it is ([\d.]+)\.", text).groups()
+    assert f"it is {PARTITIONS} x {PER_WORKER}. Never round it up: {PARTITIONS} x 20.7 is {int(PARTITIONS * 20.7)}." in text
+    assert 0.99 * PARTITIONS / 600 < float(small) <= PARTITIONS * float(seldom) <= PARTITIONS / 600
+    tool(tmp_path, every, queue_series("Kafka", every, 0, {p: 250 for p in range(PARTITIONS)}), [(f"round({query.replace(whole, small)}, 0.0001)", 600, [2 * float(small)])])
 
 
 @pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
@@ -836,10 +875,15 @@ def cpu_autoscaler():
     return requests, requests["source"]["query"].replace("{{ .Namespace }}", "shop").replace("{{ .Name }}", "web")
 
 
-def cpu_series(name, cores, burns=0.0, start=0, ready_after=0, stop=10**9, total=1800, every=15, states=1, again=None, unseen=False, addresses=1):
-    """The counters of one pod: it begins at `start`, burns `burns` cores until it is ready, then uses `cores`, and ends at `stop`. Its containers can
+def cpu_query():
+    return cpu_autoscaler()[1]
+
+
+def cpu_series(name, cores, burns=0.0, start=0, ready_after=0, stop=10**9, total=1800, every=15, states=1, again=None, unseen=False, addresses=1, out=lambda t: False, lost=10**9):
+    """The counters of one pod: it begins at `start`, burns `burns` cores until it is ready, then uses `cores` (or cores(t)), and ends at `stop`. Its containers can
     start `again`. cAdvisor counts two containers, the pause container and the whole pod; kube-state-metrics runs `states` times, and with `unseen` its
-    first read of the pod came when that was ready. With two `addresses` the store has the counters of the containers from /metrics/resource, too."""
+    first read of the pod came when that was ready. With two `addresses` the store has the counters of the containers from /metrics/resource, too. While out(t) it
+    is not Ready, and works on. Its node is `lost`: nobody can measure it from then on, and 45 seconds later it is not Ready."""
     cpu, ready, used, began = [], [], 0.0, start
     for t in range(0, total + 1, every):
         if not start <= t <= stop:
@@ -848,8 +892,8 @@ def cpu_series(name, cores, burns=0.0, start=0, ready_after=0, stop=10**9, total
         if t == again:
             used, began = 0.0, again
         up = t >= began + ready_after or again is not None and t < again
-        cpu.append(used), ready.append("1" if up else "_" if unseen else "0")
-        used += every * (cores if up else burns)
+        cpu.append(used if t < lost else "_"), ready.append(("0" if out(t) or t >= lost + 45 else "1") if up else "_" if unseen else "0")
+        used += every * (burns if not up else cores(t) if callable(cores) else cores)
     parts = {f'container="web",{CADVISOR}': 0.75, f'container="proxy",{CADVISOR}': 0.25, CADVISOR: 1, f'image="registry.k8s.io/pause:3.10",{CADVISOR}': 0.001}
     if addresses == 2:
         parts |= {f'container="{c}",{RESOURCE}': part for c, part in (("web", 0.75), ("proxy", 0.25))}
@@ -865,46 +909,142 @@ def cpu_series(name, cores, burns=0.0, start=0, ready_after=0, stop=10**9, total
 PODS = [f"web-64f587d556-{p}" for p in ("gjnlq", "glsq8", "l2l66", "7lvlv")]
 
 
-@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
-@pytest.mark.parametrize("what", ["four pods", "kube-state-metrics twice", "two addresses of a kubelet", "neighbours", "a pod that starts", "a pod that starts unseen",
-                                  "a container that starts again", "a pod that ends", "no kube-state-metrics"])
-def test_the_query_for_the_cpu_counts_the_pods_that_have_been_ready_for_two_minutes(tmp_path, tool, what):
-    """Four pods with 0.2 cores each. Asked at full minutes only: promtool has the samples of these."""
-    query, series = cpu_autoscaler()[1], {}
+def cpu_cases(what):
+    """Four pods with 0.2 cores each and one event at 600 seconds, and what the query has to say at which second: the highest of five minutes, so a pod that ends,
+    or starts again, is missed only after that time, and then the others have its load."""
+    series, asked = {}, [(at, 0.8) for at in (300, 600, 900, 1500)]
+    more, one = {}, PODS[0]
+    if what == "an overload":                                                 # all have too much to do: of each minute they are Ready for half, each at another time
+        more = {p: dict(cores=lambda t: 0.2 if t < 600 else 0.5, out=lambda t, k=k: t >= 600 and (t + 15 * k) % 60 >= 30) for k, p in enumerate(PODS)}
+        asked = [(600, 0.8)] + [(at, 2.0) for at in range(720, 1801, 60)]
+    elif what == "a pod that is not Ready for nine minutes":                 # and works on: an HPA counts it, too
+        more = {one: dict(out=lambda t: 600 <= t < 1140)}
+        asked = [(at, 0.8) for at in range(600, 1801, 60)]
+    elif what == "a node that is lost":                                       # two pods were there, and the others get their load when Kubernetes notices it
+        more = {p: dict(lost=600) if k < 2 else dict(cores=lambda t: 0.2 if t < 645 else 0.4) for k, p in enumerate(PODS)}
+        asked = [(600, 0.8)] + [(at, 0.8) for at in range(1080, 1801, 60)]
+    elif what == "a pod that ends":
+        more = {one: dict(stop=600)}
     for p in PODS:
-        series |= cpu_series(p, 0.2, states=2 if what.startswith("kube-state") else 1, addresses=2 if what.startswith("two addresses") else 1,
-                             stop=600 if (what, p) == ("a pod that ends", PODS[0]) else 10**9)
-    asked = [(at, 0.8) for at in (300, 600, 900, 1500)]
+        series |= cpu_series(p, **{"cores": 0.2, "states": 2 if what.startswith("kube-state") else 1, "addresses": 2 if what.startswith("two addresses") else 1, **more.get(p, {})})
     if what == "neighbours":                                                  # a Deployment, two DaemonSets, a Job and a CronJob whose names begin like this one's
         for p in ("web-api-6cfd6fcdc7-99cqp", "web-agent-wgv9n", "web-db-tvmpr", "web-migrate-m95rr", "web-29783520-x7k2p", "web-0"):
             series |= cpu_series(p, 0.9)
-    elif what == "a pod that starts":                                         # ready after 40 seconds in which it burned 40 core-seconds
-        series |= cpu_series("web-64f587d556-zzzzz", 0.2, burns=1.0, start=600, ready_after=40)
+    elif what.startswith("a pod that starts"):                                # ready after 40 seconds in which it burned 40 core-seconds; `unseen`: the first read of it found it ready
+        series |= cpu_series("web-64f587d556-zzzzz", 0.2, burns=1.0, start=600, ready_after=40, unseen=what.endswith("unseen"))
         asked = [(600, 0.8), (660, 0.8), (720, 0.8), (780, 1.0), (1500, 1.0)]
-    elif what == "a pod that starts unseen":                                  # it burned for 40 seconds, and the first read of kube-state-metrics found it ready
-        series |= cpu_series("web-64f587d556-zzzzz", 0.2, burns=1.0, start=600, ready_after=40, unseen=True)
-        asked = [(600, 0.8), (660, 0.8), (720, 0.8), (780, 1.0), (1500, 1.0)]
-    elif what == "a container that starts again":                             # it was ready two minutes ago, and then it burned for 40 seconds
-        series |= cpu_series(PODS[0], 0.2, burns=1.0, ready_after=40, again=600)
-        asked = [(540, 0.8), (600, 0.6), (660, 0.6), (720, 0.6), (780, 0.8), (1500, 0.8)]
-    elif what == "a pod that ends":                                           # Prometheus lets it fade, VictoriaMetrics counts it in full for as long
-        asked = [(600, 0.8), (720, 0.6), (780, 0.6), (1500, 0.6)]
+    elif what == "a container that starts again":                             # it was ready two minutes ago, and then it burned for 40 seconds: this counts, as for an HPA
+        series |= cpu_series(one, 0.2, burns=1.0, ready_after=40, again=600)
+        asked = [(600, 0.8), (1080, 0.8), (1500, 0.8)]
+    elif what == "a pod that ends":
+        asked = [(600, 0.8), (840, 0.8), (900, 0.6), (1500, 0.6)]
     elif what == "no kube-state-metrics":
         series, asked = {k: v for k, v in series.items() if "kube_pod" not in k}, [(600, None), (900, None)]
-    tool(tmp_path, 15, series, [(f"round({query}, 0.01)", at, [] if v is None else [v]) for at, v in asked]
-         + [(query, 1800 + 60, []), (query, 1800 + 120, [])])                 # the store got the last sample at 1800
+    elif what.startswith("a kubelet"):                                        # that pod is taken for as busy as the others
+        series = {k: v for k, v in series.items() if not ("cpu_usage" in k and PODS[0] in k)}
+    return series, asked
 
 
-@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
-def test_the_query_for_the_cpu_with_the_times_for_a_store_that_reads_it_every_30_seconds(tmp_path, tool):
-    text, query, series = section(CPU_PAGE, "## What the query does"), cpu_autoscaler()[1], {}
-    (longer,) = re.findall(r"every 30 seconds, as with the chart of VictoriaMetrics, write `(\w+)` in all three places", " ".join(text.split()))
-    query = query.replace("[2m]", f"[{longer}]").replace("offset 2m", f"offset {longer}")
-    assert query.count(longer) == 3 and "2m" not in query and seconds(longer) == 180
-    for p in PODS:
-        series |= cpu_series(p, 0.2, every=30)
-    series |= cpu_series("web-64f587d556-zzzzz", 0.2, burns=1.0, start=600, ready_after=60, every=30)
-    tool(tmp_path, 30, series, [(f"round({query}, 0.01)", at, [v]) for at, v in ((600, 0.8), (720, 0.8), (780, 0.8), (900, 1.0), (1800, 1.0))])
+CPU_CASES = ["four pods", "kube-state-metrics twice", "two addresses of a kubelet", "neighbours", "a pod that starts", "a pod that starts unseen",
+             "a container that starts again", "a pod that ends", "no kube-state-metrics", "a kubelet that cannot be read", "an overload", "a pod that is not Ready for nine minutes",
+             "a node that is lost"]
+ENGINES = pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])      # asked at full minutes only: promtool has the samples of these
+
+
+def cores(query, asked):
+    return [(f"round({query}, 0.01)", at, [] if v is None else [round(v, 3)]) for at, v in asked]
+
+
+@ENGINES
+@pytest.mark.parametrize("what", CPU_CASES)
+def test_the_query_for_the_cpu(tmp_path, tool, what):
+    series, asked = cpu_cases(what)
+    tool(tmp_path, 15, series, cores(cpu_query(), asked) + [(cpu_query(), 1800 + 120, [])])               # the store got the last sample at 1800
+
+
+@ENGINES
+@pytest.mark.parametrize("every", [10, 15, 30, 60])
+def test_the_query_for_the_cpu_sees_a_sudden_load_in_time(tmp_path, tool, every):
+    """Whatever the time between two reads is: at a constant load the number is right, and it has the whole of a load that doubles after a minute. With
+    seldom reads VictoriaMetrics needs a second one, because it begins with the sample before the range."""
+    series = reduce(operator.or_, (cpu_series(p, lambda t: 0.2 if t < 600 else 0.4, every=every, total=1500) for p in PODS))
+    seen = 720 if tool is vmalert and every > 20 else 660
+    tool(tmp_path, every, series, cores(cpu_query(), [(at, 0.8) for at in range(300, 601, 60)] + [(at, 1.6) for at in range(seen, 1501, 60)]))
+
+
+def test_the_query_for_the_cpu_looks_twice_a_minute(tmp_path):
+    """The operator asks at any second, and the looks are at full and half minutes. (promtool has only the samples up to the last full minute.)"""
+    series = reduce(operator.or_, (cpu_series(p, lambda t: 0.2 if t < 630 else 0.4, total=900) for p in PODS))
+    vmalert(tmp_path, 15, series, cores(cpu_query(), [(660, 1.2), (690, 1.6), (900, 1.6)]))
+
+
+@ENGINES
+def test_the_query_for_the_cpu_with_reads_every_30_seconds_that_keep_the_kubelets_times(tmp_path, tool):
+    """The kubelet looks at a container every 10 to 20 seconds and gives that time with the value: here 20 and 40 seconds lie between two samples in turn, for
+    two pods at other times than for the others. From two samples in a minute Prometheus' rate() would be a sixth too low."""
+    series = {}
+    for k, p in enumerate(PODS):
+        for name, values in cpu_series(p, 0.2, every=10).items():
+            keep = {(30 * (k % 2)) % 60, (30 * (k % 2) + 20) % 60}
+            series[name] = " ".join(v if "status_ready" in name or 10 * i % 60 in keep else "_" for i, v in enumerate(values.split()))
+    tool(tmp_path, 10, series, [(f"abs(({cpu_query()}) / 0.8 - 1) < bool 0.03", at, [1]) for at in range(420, 1801, 60)])
+
+
+def cpu_changes():
+    """The table "When the query needs a change": {the case: (what to write, in place of what, how many times)}."""
+    rows = dict(re.findall(r"^\| ([^|]+?) \| ([^|]+?) \|$", section(CPU_PAGE, "## When the query needs a change"), re.M))
+    times = {"six": 6, "twelve": 12}
+    find = lambda case: next(v for k, v in rows.items() if case in k)                       # noqa: E731
+    one = re.match(r"Write `([^`]+)`, with its name, in place of `([^`]+)`, (\w+) times\.", find("one container")).groups()
+    more = re.search(r"such as `([^`]+)`, into each pair of braces behind a metric's name, (\w+) times\.", find("several clusters")).groups()
+    name, point, count = re.search(r"For `([^`]+)` write `([^`]+)` in place of `\{\{ \.Name \}\}`, (\w+) times\.", find("a point")).groups()
+    return (one[0], one[1], times[one[2]]), (more[0], times[more[1]]), (name, point, times[count]), find("of the Deployment has more"), find("together")
+
+
+@ENGINES
+def test_the_changes_that_the_page_has_for_the_query(tmp_path, tool):
+    """One container of two, which has three quarters of the CPU; another cluster with a Deployment of the same name; a name with a point beside one without."""
+    (web, every_one, six), (cluster, twelve), (dotted, point, twelve_names), _, _ = cpu_changes()
+    query, template = cpu_query(), cpu_autoscaler()[0]["source"]["query"]
+    here = reduce(operator.or_, (cpu_series(p, 0.2) for p in PODS))
+    assert query.count(every_one) == six
+    asked = cores(query.replace(every_one, web), [(at, 0.6) for at in (600, 1500)])
+    tool(tmp_path, 15, here, asked)
+    there = reduce(operator.or_, (cpu_series(p.replace("64f587d556", "7bdf4c99d8"), 0.5) for p in PODS))
+    both = {k.replace("{", "{" + cluster + ",", 1): v for k, v in here.items()} | {k.replace("{", '{cluster="two",', 1): v for k, v in there.items()}
+    mine, n = re.subn(r"(?<=[a-z]\{)(?=namespace=)", cluster + ",", query)
+    assert n == twelve
+    tool(tmp_path, 15, both, cores(mine, [(600, 0.8), (1500, 0.8)]) + cores(query, [(600, 2.8)]))
+    names = reduce(operator.or_, (cpu_series(p.replace("web", n), c) for n, c in ((dotted, 0.2), (dotted.replace(".", "-"), 1.2)) for p in PODS))
+    filled_in = template.replace("{{ .Namespace }}", "shop")
+    assert filled_in.count("{{ .Name }}") == twelve_names
+    tool(tmp_path, 15, names, cores(filled_in.replace("{{ .Name }}", point), [(600, 0.8), (1500, 0.8)]) + cores(filled_in.replace("{{ .Name }}", dotted), [(600, 5.6)]))
+
+
+@ENGINES
+def test_the_query_for_long_names(tmp_path, tool):
+    """Kubernetes cuts "<Deployment>-<hash>-" at 58 characters and puts five behind it. And a query may have 2,048 characters."""
+    query, text = cpu_autoscaler()[0]["source"]["query"], CPU_PAGE.read_text()
+    *_, long, together = cpu_changes()
+    new, old, count, most = re.fullmatch(r"Kubernetes .*? Write `([^`]+)` in place of `([^`]+)`, (\w+) times\. This is good up to (\d+) characters\.", long).groups()
+    assert query.count(old + '"') == {"twelve": 12}[count]
+    spare, kept = re.fullmatch(r"The query .*? 2,048 .*? Take `([^`]+)` out of every line but the three with (`\[10m\]` and `\[2m\]`)\. .*", together).groups()
+    block = re.search(r"        query: >-\n(.*?)\n  prediction:", text, re.S)[1].splitlines()
+    shorter = [line if any(w in line for w in re.findall(r"`([^`]+)`", kept)) else line.replace(spare, "") for line in block]
+    assert sum(spare in line for line in shorter) == 3
+    shorter = " ".join(line.strip() for line in shorter)
+    fill = lambda q, namespace, name: q.replace("{{ .Namespace }}", namespace).replace("{{ .Name }}", name)
+    (limit,) = map(int, re.findall(r"have more than (\d+) characters together", text))
+    assert len(fill(query, "n" * 20, "w" * (limit - 20))) <= 2048 < len(fill(query, "n" * 20, "w" * (limit - 19)))
+    assert max(len(fill(shorter, "n" * 59, "w" * 46)), len(fill(shorter, "n" * 63, "w" * 45)), len(query)) <= 2048
+    # The shorter one, in a store that has the same Deployment in another namespace.
+    here = reduce(operator.or_, (cpu_series(p, 0.2) for p in PODS))
+    there = {k.replace('namespace="shop"', 'namespace="shop-2"'): v for k, v in reduce(operator.or_, (cpu_series(p.replace("64f587d556", "7bdf4c99d8"), 0.5) for p in PODS)).items()}
+    tool(tmp_path, 15, here | there, cores(fill(shorter, "shop", "web"), [(600, 0.8), (1500, 0.8)]) + cores(fill(query, "shop-2", "web"), [(600, 2.0)]))
+    for n in (int(re.search(r"has more than (\d+) characters", text)[1]) + 1, int(most)):
+        name = "w" * n
+        cut = reduce(operator.or_, (cpu_series(f"{name}-64f587d556-"[:58] + p[-5:], 0.2) for p in PODS))
+        tool(tmp_path, 15, cut, cores(fill(query.replace(old + '"', new + '"'), "shop", name), [(600, 0.8)]) + cores(fill(query, "shop", name), [(600, None)]))
 
 
 def test_the_numbers_of_the_page_for_the_cpu():
@@ -916,9 +1056,6 @@ def test_the_numbers_of_the_page_for_the_cpu():
     assert each * 100 == millis(ask) * int(target)
     jumps = re.findall(r"^\| (\d+m) \| (\d+m) \| ([\d.]+) times \|$", text, re.M)
     assert len(jumps) == 3 and all(a == ask and f"{millis(limit) / each:.1f}" == times for a, limit, times in jumps)
-    assert [seconds(d) for d in re.findall(r"\[(\w+)\]", query)] == [120, 120, 60] and re.findall(r"offset (\w+)", query) == ["2m"]
-    assert "the three `2m` have to be the same" in text
-    # Kubernetes cuts "<Deployment>-<hash>-" at 58 characters and puts five behind it.
     (pattern,) = set(re.findall(r'pod=~"web(-[^"]+)"', query))
     (longest,) = [int(n) for n in re.findall(r"has more than (\d+) characters", text)]
     for n, fits in ((longest, True), (longest + 1, False)):

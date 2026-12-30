@@ -57,8 +57,8 @@ long to start that scaling after the rise is too late.
   into the address: the chart refuses it.
 - **A counter of the requests** that arrive at the Deployment, in that store (or [the CPU of its pods](cpu.md)). Libraries, meshes and
   ingress controllers export one.
-- **A store that keeps its data over a restart**, and for eight days at least. A Prometheus without a volume begins with
-  nothing every time, and then there can be no forecast for up to a day. The chart `kube-prometheus-stack` has no volume
+- **A store that keeps its data when its pod is replaced**, and for eight days at least. A Prometheus without a volume begins
+  with nothing then, and there can be no forecast for up to a day. The chart `kube-prometheus-stack` has no volume
   until you write a `storageSpec` into its values, under `prometheus:` and `prometheusSpec:`. The chart `prometheus` has
   one. The 10 and 15 days that they keep by default are enough.
 - **A default storage class** for one 2 GiB volume (ReadWriteOnce).
@@ -159,18 +159,19 @@ short of pods. Too low, and you pay for idle ones.
 Measure it with a load test on one pod with its production resources, and take about 80 % of the highest rate that still
 met the target ([how](configuration.md#measuring-capacityperreplica)).
 
-**No load test yet?** Take the highest rate per ready pod at which the service met its target in the last days. With the
-same mix of requests this can only be too low. For the last seven days this gives the rate that a ready pod got. The highest
-moments, 2 % of the time, are left out: at the beginning of a rise many requests meet few pods.
+**No load test yet?** Begin with the highest rate per ready pod at which the service met its target in the last days. It is
+what your pods have served already, and nobody knows how much more they can. For the last seven days this gives the rate that a
+ready pod got. The highest moments, 2 % of the time, are left out: at the beginning of a rise many requests meet few pods.
 
 ```promql
 quantile_over_time(0.98, (
   sum(rate(http_requests_total{namespace="shop",service="web"}[2m]))
-  / (max(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}) > 0)
+  / (max(max_over_time(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}[5m])) > 0)
 )[7d:7m])
 ```
 
-The ready pods come from kube-state-metrics, which the usual Prometheus charts install. Look at your latency in these
+`[5m]` has to be longer than the range of the rate: right after pods have gone, the rate still has their requests. The ready
+pods come from kube-state-metrics, which the usual Prometheus charts install. Look at your latency in these
 days, too: if your users had to wait, take less.
 
 Measure again when a release makes a request more expensive. A rate of requests does not show that.
