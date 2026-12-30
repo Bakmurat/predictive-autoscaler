@@ -19,7 +19,7 @@ import (
 func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 	fence := regexp.MustCompile("(?ms)^( *)```(yaml|promql)\n(.*?)^ *```$")
 	inline := regexp.MustCompile("`(sum\\(rate\\([^`]+)`")
-	for page, least := range map[string]int{"predictive-scaling.md": 3, "getting-started.md": 1, "legacy-engine.md": 1, "user-guide.md": 2, "gateways.md": 4, "workers.md": 5,
+	for page, least := range map[string]int{"predictive-scaling.md": 3, "getting-started.md": 1, "legacy-engine.md": 1, "user-guide.md": 2, "gateways.md": 4, "workers.md": 11,
 		"configuration.md": 8} {
 		text, err := os.ReadFile(filepath.Join("..", "..", "docs", page))
 		if err != nil {
