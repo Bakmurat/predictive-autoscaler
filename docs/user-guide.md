@@ -475,8 +475,8 @@ out. Below the last two stands what to do.
 | Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? Only a plain sleep is understood. With another hook the answer is `?`, and you look yourself. A native sidecar is not asked: Kubernetes ends it after the others. |
 | Requests | Does each container ask for CPU and memory? |
 | Permission | May the operator set the count of this target? |
-| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series? |
-| One pod | Did a ready pod get nearly as many requests in the last seven days as `capacityPerReplica` says that it can serve, or as many as it can ever get beside `minReplicas`? This needs the number of ready pods in your metrics store, from kube-state-metrics or from the operator's own metrics (`?` with less than a day of it, or when the few days that are known do not settle it). |
+| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series, and never a value that is no rate? |
+| One pod | Did a ready pod get nearly as many requests in the last seven days as `capacityPerReplica` says that it can serve, or as many as it can ever get beside `minReplicas`? This needs the number of ready pods in your metrics store, from kube-state-metrics or from the operator's own metrics (`?` with less than a day of it, or when the few days that are known do not settle it). It says little when the query counts something besides the requests of the pods, such as a backlog, or rounds. |
 
 `LOOK` does not mean wrong. A container that answers no requests needs no probe and no pause, and a manifest with `replicas` does
 no harm when your GitOps tool ignores the field. That is for you to judge: the operator decides the same whatever the list says.

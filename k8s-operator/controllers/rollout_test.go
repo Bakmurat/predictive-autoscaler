@@ -1112,7 +1112,8 @@ func TestAReleaseThatIsHaltedBeforeTheWrite(t *testing.T) {
 	}
 }
 
-// The series carry the target's name without its kind. They go when their autoscaler has another target, if only of the other kind, and nobody else's do.
+// The series carry the target's name without its kind and namespace. They go when their autoscaler has another target, if only of the other kind or elsewhere, and
+// nobody else's do.
 func TestTheSeriesOfADeploymentAndARolloutWithOneName(t *testing.T) {
 	const ns = "one-name"
 	t.Cleanup(func() { recordTarget(ns, "a", "", ""); recordTarget(ns, "b", "", "") })

@@ -56,6 +56,27 @@ func TestPerReplicaCapacityRPM(t *testing.T) {
 	}
 }
 
+// The message has the number as it was written, and what the query counts.
+func TestTheCapacityIsShownAsItWasWritten(t *testing.T) {
+	of := func(query string) *autoscalerv1alpha1.MetricSource {
+		return &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: query}
+	}
+	cpu := of(`sum(rate(container_cpu_usage_seconds_total{container!=""}[2m]))`)
+	for _, c := range []struct {
+		written string
+		source  *autoscalerv1alpha1.MetricSource
+		want    string
+	}{{"175m", cpu, "0.175 CPU cores"}, {"1.1", cpu, "1.1 CPU cores"}, {"500m", of(`sum(rate(process_cpu_seconds_total{job="web"}[2m]))`), "0.5 CPU cores"},
+		{"175m", nil, "0.175 requests per second"}, {"33.333333", nil, "33.333333 requests per second"}, {"1M", nil, "1000000 requests per second"},
+		{"40", of(`sum(rate(http_requests_total{job="web"}[2m]))`), "40 requests per second"}} {
+		spec := autoscalerv1alpha1.PredictiveAutoscalerSpec{Metrics: autoscalerv1alpha1.MetricsConfig{
+			Requests: &autoscalerv1alpha1.RequestsMetric{CapacityPerReplica: quantity(c.written), Source: c.source}}}
+		if _, _, says := capacityCondition(spec); says != c.want+" per replica from spec.metrics.requests.capacityPerReplica" {
+			t.Errorf("%s: %s, want %s", c.written, says, c.want)
+		}
+	}
+}
+
 // A forecast is never converted to replicas on a guessed capacity (the former 30,000 rpm fallback).
 func TestAForecastIsNotConvertedWithoutACapacity(t *testing.T) {
 	r, a, _, _ := rpmGaugeReconciler(t)

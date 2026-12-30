@@ -153,9 +153,17 @@ to do for it.
 **Did you delete samples in the store so that they do not become a forecast?** That alone does not help any more:
 [what does](configuration.md#what-the-statistical-service-reads-from-the-metrics-store).
 
+## Two autoscalers of one Deployment have their own numbers (the CRD stays the same)
+
+The operator's metrics with the label `application` have the label `autoscaler`, too. So a second autoscaler that [tries other
+settings](predictive-scaling.md#try-other-settings-beside-the-ones-in-use) no longer writes over the numbers of the first. The chart's
+alerts and its dashboard go by the new label. **Do you have a rule or a graph of your own** that joins these metrics by
+`on (namespace, application)`? Write `on (namespace, autoscaler)`: with a second autoscaler it fails otherwise. A line in the decision
+ledger says in `autoscaler_name` whose decision it was.
+
 ## The check asks what one pod got (the CRD stays the same)
 
-`/manager check` compares `capacityPerReplica` with the requests that a ready pod really got in the last seven days, as a ninth question,
+`/manager check` compares `capacityPerReplica` with what the query gave for each ready pod in the last seven days, as a ninth question,
 "One pod" ([what it needs](user-guide.md#ask-before-the-switch-the-check)). A script that waits for the exit code 0 gets a 1 when your
 metrics store does not know how many pods were ready, or when no pod got nearly so many requests. The question about the permission
 now comes before the two that ask the store about seven days.

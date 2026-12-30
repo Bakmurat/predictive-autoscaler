@@ -199,7 +199,7 @@ var targetMetrics = []interface{ DeletePartialMatch(prometheus.Labels) int }{pre
 	forecastIssuedTsGauge, forecastStepMinutesGauge, modelTrainedTsGauge, modelTrainingCutoffTsGauge, modelInfoGauge,
 	scaleEventsTotal, desiredReplicasGauge}
 
-// targetOfAutoscaler remembers every autoscaler's target ("namespace/autoscaler" -> its kind and name): once it has another
+// targetOfAutoscaler remembers every autoscaler's target ("namespace/autoscaler" -> its kind, namespace and name): once it has another
 // one, nothing else says that the series of targetMetrics with the former one are still there.
 var targetOfAutoscaler sync.Map
 

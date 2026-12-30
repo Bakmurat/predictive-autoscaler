@@ -359,7 +359,7 @@ ok    Pods that go: container web is told to wait 10 seconds before its end (lif
 ok    Requests: container web asks for CPU and memory.
 ok    Permission: the operator may set the count of this Deployment.
 ok    Bounds: the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 6 pods, and maxReplicas is 12.
-ok    One pod: in the last 7 days a ready pod got up to 38.2 requests per second (its highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. Whether the pods answered them in time is not seen here.
+ok    One pod: in the last 7 days the query gave up to 38.2 requests per second for each ready pod (the highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. Whether the pods answered in time is not seen here.
 
 0 to look at, 0 not checked, 9 ok. Nothing was changed: this command only reads.
 Not looked at: whether one pod can serve what capacityPerReplica says, whether the cluster has room for 12 pods (maxReplicas), whether what they depend on can take them, and whether the application finishes its requests when it is told to end.
@@ -375,7 +375,7 @@ Not looked at: whether one pod can serve what capacityPerReplica says, whether t
 	}
 	const kube, own = `kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}`, `predictive_autoscaler_target_ready_replicas{namespace="shop",autoscaler="web-pa"}`
 	const each = `((` + query + `) / on() (((max(` + kube + `) == min(` + kube + `)) or (max(` + own + `) == min(` + own + `))) > 0))[7d:7m]`
-	if !slices.Equal(asked, []string{query + "  ", query + " 946684800 ", "max_over_time((" + query + ")[7d:1m])  5m", "count_over_time((" + query + ")[7d:15m])  5m",
+	if !slices.Equal(asked, []string{query + "  ", query + " 946684800 ", "max_over_time((" + query + ")[7d:1m])  5m", "count_over_time(((" + query + ") >= 0 < +Inf)[7d:15m])  5m",
 		"count_over_time(" + each + ")  5m", "quantile_over_time(0.98, " + each + ")  5m"}) {
 		t.Errorf("the store was asked %q", asked)
 	}
@@ -426,7 +426,7 @@ LOOK  Bounds: ScalingLimited was True when the operator last looked (TooManyRepl
 		`The highest rate of the last 7 days, one look a minute, is 520.0 requests per second. That needs 13 pods, and maxReplicas is 12, too few for it.
       Look first whether the query gives requests per second. If it does, raise maxReplicas as far as the cluster and what the application depends on can take it, ` +
 		`or measure capacityPerReplica again: docs/user-guide.md, "Troubleshooting"
-LOOK  One pod: in the last 7 days a ready pod got up to 17 requests per second (its highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. ` +
+LOOK  One pod: in the last 7 days the query gave up to 17 requests per second for each ready pod (the highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. ` +
 		`In mode Active a pod gets up to 40, more than it did nearly all the time.
       If 40 comes from a load test, all is well. If nobody has measured it, begin with 17: docs/configuration.md, "Measuring capacityPerReplica"
 
@@ -472,6 +472,10 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 	)
 	unmeasured := func(s *checkShop) {
 		s.condition("TelemetryAvailable", false, "MetricsUnavailable", "the store is away.")
+	}
+	cores := func(s *checkShop) { // the query counts the CPU that the pods use
+		s.pa.Spec.Metrics.Requests.Source.Query = `sum(rate(container_cpu_usage_seconds_total{namespace="shop",container!=""}[2m]))`
+		s.pa.Spec.Metrics.Requests.CapacityPerReplica, s.rate, s.peak, s.onePod = quantity("175m"), "0.6", "1.2", "0.162"
 	}
 	fields := func(entries ...metav1.ManagedFieldsEntry) func(*checkShop) {
 		return func(s *checkShop) { s.web.ManagedFields = entries }
@@ -532,6 +536,12 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 				s.condition("ScalingLimited", true, "TooManyReplicas", "the decision needs 13 replicas and maxReplicas is 12")
 				s.condition("ScaleOutBlocked", true, "QuotaExceeded", "exceeded quota")
 			}, []string{"the autoscaler's status shows no decision for this Deployment yet: the last one there was for another one of the same name.\n", "Run the check again in 3 minutes. "}},
+			"a target for the CPU, as an HPA has it": {func(s *checkShop) {
+				s.pa.Spec.Metrics.CPU = &autoscalerv1alpha1.CPUMetric{Enabled: true, TargetPercent: 70}
+			},
+				[]string{"The operator last decided at 22:50:01 UTC. The fields spec.metrics.cpu and spec.metrics.memory change nothing: the operator goes by the query in " +
+					"spec.metrics.requests alone.\nTake them out of the autoscaler: docs/configuration.md, \"The request-rate query\""}},
+			"... or for the memory": {func(s *checkShop) { s.pa.Spec.Metrics.Memory = &autoscalerv1alpha1.MemoryMetric{} }, []string{" The fields spec.metrics.cpu and spec.metrics.memory change"}},
 			"two of them are False": {func(s *checkShop) {
 				unmeasured(s)
 				s.condition("CapacityConfigured", false, "CapacityInvalid", "b")
@@ -723,7 +733,7 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 		},
 		"One pod": {
 			"never nearly so many": {func(s *checkShop) { s.onePod = "22.345" },
-				[]string{"a ready pod got up to 22.3 requests per second (its highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. In mode Active a pod gets up to 40, more than",
+				[]string{"the query gave up to 22.3 requests per second for each ready pod (the highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. In mode Active a pod gets up to 40, more than",
 					"\nIf 40 comes from a load test, all is well. If nobody has measured it, begin with 22.3: docs/configuration.md"}},
 			"a little less than four fifths": {func(s *checkShop) { s.onePod = "31.99" }, []string{"up to 32 requests per second", "begin with 32: "}},
 			"a rare and heavy request": {func(s *checkShop) {
@@ -773,8 +783,8 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 				s.store = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }
 			}, []string{"ScalingLimited was True when the operator last looked (TooManyReplicas). The metrics store gives no rate for"}},
 			"too few pods in the few hours that are there": {func(s *checkShop) { s.steps, s.pa.Spec.MaxReplicas = "20", 5 },
-				[]string{"the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 6 pods, and maxReplicas is 5, too few for it. The query has an " +
-					"answer for roughly 5 hours of them, so the usual peak can be missing.\n"}},
+				[]string{"the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 6 pods, and maxReplicas is 5, too few for it. The query gives a " +
+					"rate for roughly 5 hours of them, so the usual peak can be missing.\n"}},
 			"a query that finds nothing now": {func(s *checkShop) { s.rate = "" }, []string{"the autoscaler's query has no answer now. While that is so, the operator keeps the count, " +
 				"within minReplicas and maxReplicas. The highest rate of the last 7 days, one look a minute, is 239.5", "\nRun the query yourself, part by part: " + theQuery}},
 			"... nor in the last seven days": {func(s *checkShop) { s.rate, s.peak, s.steps = "", "", "" },
@@ -819,11 +829,19 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 					fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{"a":"1"},"value":[1,"1"]},{"metric":{"a":"2"},"value":[1,"2"]}]}}`)
 				}
 			}, []string{"the autoscaler's query gives 2 series now, and the operator needs exactly one. " + without}},
+			"the CPU of the pods, and too few pods for it": {func(s *checkShop) { cores(s); s.peak = "2.4" },
+				[]string{"the highest rate of the last 7 days, one look a minute, is 2.4 CPU cores. That needs 14 pods, and maxReplicas is 12, too few for it.\n" +
+					"Look first whether the query gives CPU cores. If it does, raise maxReplicas", no + "requests per second"}},
+			"... and too few now": {func(s *checkShop) { cores(s); s.rate, s.peak, s.steps = "2.4", "", "" },
+				[]string{"now there are 2.4 CPU cores. That needs 14 pods, and maxReplicas is 12, too few for it.", no + "requests per second"}},
 			"a query that falls below 0": {func(s *checkShop) { s.rate = "-0.0312" },
 				[]string{no + "0312", "the value of the autoscaler's query is below 0 now, so it is no rate. While that is so, the operator keeps the count, within minReplicas and maxReplicas.\n" +
 					"Correct the query. What can fall below 0 needs clamp_min(x, 0), and what it divides by must not be 0: docs/configuration.md, \"The request-rate query\"", no + "whether the store runs"}},
 			"a query that divides by 0":   {func(s *checkShop) { s.rate = "+Inf" }, []string{"the value of the autoscaler's query is infinite now, so it is no rate. While"}},
 			"a query that divides 0 by 0": {func(s *checkShop) { s.rate = "NaN" }, []string{"the value of the autoscaler's query is not a number (NaN) now, so it is no rate. While"}},
+			"... and one that did so at night": {func(s *checkShop) { s.peak = "+Inf" },
+				[]string{"the value of the autoscaler's query was infinite in the last 7 days, at least for a time. While that is so, it is no rate, and the operator keeps the count, within " +
+					"minReplicas and maxReplicas.\nCorrect the query. What can fall below 0", no + "Run the check again", no + "highest rate"}},
 			"... and the pods of the week": {func(s *checkShop) {
 				one := s.store
 				s.store = func(w http.ResponseWriter, r *http.Request) {
@@ -965,25 +983,29 @@ func TestTheCheckFindsNothingWrong(t *testing.T) {
 			}), "CPU and memory are asked for, by the pod as a whole or by its containers."},
 		},
 		"One pod": {
-			"four fifths of it": {func(s *checkShop) { s.onePod = "32" }, "a ready pod got up to 32 requests per second"},
+			"four fifths of it": {func(s *checkShop) { s.onePod = "32" }, "the query gave up to 32 requests per second for each ready pod"},
 			"more than it": {func(s *checkShop) { s.onePod = "51.27" },
-				"a ready pod got up to 51.3 requests per second (its highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. Whether the pods answered them"},
+				"the query gave up to 51.3 requests per second for each ready pod (the highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. Whether the pods answered"},
 			"with the deprecated name": {func(s *checkShop) {
 				s.pa.Spec.Metrics.Requests.CapacityPerReplica, s.pa.Spec.Metrics.Requests.TargetRPS = nil, 40
 			}, "and capacityPerReplica is 40."},
 			// Four pods are there whatever comes: none of them ever gets nearly 40, now or in mode Active.
 			"minReplicas are enough for the week": {func(s *checkShop) { s.onePod, s.rate, s.peak, s.pa.Spec.MinReplicas = "15", "50", "60", 4 },
-				"up to 15 requests per second (its highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. With minReplicas 4 no pod gets more than 15 in mode Active while the requests are those of these days"},
+				"up to 15 requests per second for each ready pod (the highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. With minReplicas 4 no pod gets more than 15 in mode Active while the load is that of these days"},
 			"seen on the one day that is known": {func(s *checkShop) { s.onePod, s.looks = "36", "206" }, "up to 36 requests per second"},
+			"the CPU that it used": {func(s *checkShop) {
+				s.pa.Spec.Metrics.Requests.Source.Query = `sum(rate(container_cpu_usage_seconds_total{container!=""}[2m]))`
+				s.pa.Spec.Metrics.Requests.CapacityPerReplica, s.rate, s.peak, s.onePod = quantity("175m"), "0.6", "1.2", "0.162"
+			}, "in the last 7 days the query gave up to 0.16 CPU cores for each ready pod (the highest moments, 2 % of the time, are left out), and capacityPerReplica is 0.175. Whether the pods answered in time"},
 		},
 		"Bounds": {
 			"more requests now, and pods enough for them": {func(s *checkShop) { s.rate = "300" }, "is 300.0 requests per second. That needs 8 pods, and"},
 			"exactly maxReplicas":                         {func(s *checkShop) { s.pa.Spec.MaxReplicas = 6 }, "That needs 6 pods, and maxReplicas is 6."}, // the headroom adds no pod
-			"a store of two days":                         {steps("192"), "is 239.5 requests per second. That needs 6 pods, and maxReplicas is 12. The query has an answer for roughly 2 days of them."},
-			"a store of 47 hours":                         {steps("188"), "The query has an answer for roughly 47 hours of them."},
-			"a store of one day":                          {steps("96"), "The query has an answer for roughly 24 hours of them."},
-			"a store that was away for a day":             {steps("576"), "The query has an answer for roughly 6 days of them."},
-			"a store that was away for some hours":        {steps("660"), "The query has an answer for roughly 6.8 days of them."},
+			"a store of two days":                         {steps("192"), "is 239.5 requests per second. That needs 6 pods, and maxReplicas is 12. The query gives a rate for roughly 2 days of them."},
+			"a store of 47 hours":                         {steps("188"), "The query gives a rate for roughly 47 hours of them."},
+			"a store of one day":                          {steps("96"), "The query gives a rate for roughly 24 hours of them."},
+			"a store that was away for a day":             {steps("576"), "The query gives a rate for roughly 6 days of them."},
+			"a store that was away for some hours":        {steps("660"), "The query gives a rate for roughly 6.8 days of them."},
 			"vector() where it answers nothing by itself": {func(s *checkShop) {
 				s.pa.Spec.Metrics.Requests.Source.Query += " + vector(0)"
 			}, "the highest rate of the last 7 days, "},
@@ -1209,7 +1231,7 @@ func TestWhatTheCheckCannotRead(t *testing.T) {
 			"less than a day of them": {func(s *checkShop) { s.onePod, s.looks = "17", "205" }, []string{"for less than a whole day of the last 7 the store has both a rate and how many pods were ready"}, false},
 			// Saturday and a part of Sunday say nothing about the days of work: no number to begin with.
 			"a day and two hours of them": {func(s *checkShop) { s.onePod, s.looks = "6", "223" },
-				[]string{"up to 6 requests per second (its highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. But the store has both a rate and the number of ready pods for only roughly 26 hours of these days, so the usual peak can be missing.",
+				[]string{"up to 6 requests per second for each ready pod (the highest moments, 2 % of the time, are left out), and capacityPerReplica is 40. But the store has both a rate and the number of ready pods for only roughly 26 hours of these days, so the usual peak can be missing.",
 					"\nRun the check again when a whole week is recorded, or measure it: docs/configuration.md, \"Measuring capacityPerReplica\""}, false},
 			"six days of them": {func(s *checkShop) { s.onePod, s.looks = "17", "1337" }, []string{"for only roughly 6.4 days of these days"}, false},
 			"a store that refuses only this": {func(s *checkShop) {
@@ -1246,11 +1268,11 @@ func TestWhatTheCheckCannotRead(t *testing.T) {
 					"for the scrape interval: then the operator often finds no rate.\nIf the counter is new, run the check again after a whole day with its peak. If it is not, compare the " +
 					"times in the query with the scrape interval: " + `docs/predictive-scaling.md, "The query"`}, false},
 			"a counter from some minutes ago": {func(s *checkShop) { s.steps = "" },
-				[]string{"the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 6 pods, and maxReplicas is 12. The query has an answer for only " +
+				[]string{"the highest rate of the last 7 days, one look a minute, is 239.5 requests per second. That needs 6 pods, and maxReplicas is 12. The query gives a rate for only " +
 					"a few minutes of them, so the usual peak can be missing.\n", afterADay}, false},
 			"a store of five hours": {func(s *checkShop) { s.steps = "20" },
-				[]string{"The query has an answer for roughly 5 hours of them, so the usual peak can be missing.\n", afterADay}, false},
-			"a store of less than a day": {func(s *checkShop) { s.steps = "95" }, []string{"The query has an answer for roughly 23 hours of them, so the usual peak can be missing.\n"}, false},
+				[]string{"The query gives a rate for roughly 5 hours of them, so the usual peak can be missing.\n", afterADay}, false},
+			"a store of less than a day": {func(s *checkShop) { s.steps = "95" }, []string{"The query gives a rate for roughly 23 hours of them, so the usual peak can be missing.\n"}, false},
 			"how much of the week the store has, with an answer for each look": {func(s *checkShop) { // and a store that refuses to look back to the year 2000
 				s.pa.Spec.Metrics.Requests.Source.Query += " or Vector (0)"
 				all := s.store
@@ -1271,7 +1293,7 @@ func TestWhatTheCheckCannotRead(t *testing.T) {
 					}
 					all(w, r)
 				}
-			}, []string{"The store did not say for how much of them the query has an answer, so the usual peak can be missing.\nRun the check again."}, false},
+			}, []string{"The store did not say for how much of them the query gives a rate, so the usual peak can be missing.\nRun the check again."}, false},
 			"a query that says nothing about the past": {query("sum(rate(requests_total[2m] @ end()))"),
 				[]string{`the autoscaler's query uses "@", which is not known to give for a past time what it gave then`, "Evidence from the recorded demand"}, false},
 			"a query that is invalid": {query(`sum({{ .Secret }})`), []string{"the autoscaler's query is not valid, so the store cannot be asked.\nCorrect the query (see Decisions): "}, false},

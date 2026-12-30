@@ -468,7 +468,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	mine.lastReconcile = time.Now()
 	kind, ref := targetKind(&autoscaler), targetRef(&autoscaler)
-	recordTarget(autoscaler.Namespace, autoscaler.Name, kind, ref.Name)
+	recordTarget(autoscaler.Namespace, autoscaler.Name, kind, ref.Namespace+"/"+ref.Name)
 	if autoscaler.Spec.CentralForecast() == nil {
 		mine.central = nil // the status drops it too, also when this reconcile fails
 	}
