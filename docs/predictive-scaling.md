@@ -57,6 +57,10 @@ long to start that scaling after the rise is too late.
   into the address: the chart refuses it.
 - **A counter of the requests** that arrive at the Deployment, in that store. Application libraries, service meshes and
   ingress controllers export one.
+- **A store that keeps its data over a restart**, and for eight days at least. A Prometheus without a volume begins with
+  nothing every time, and then there can be no forecast for up to a day. The chart `kube-prometheus-stack` has no volume
+  until you write a `storageSpec` into its values, under `prometheus:` and `prometheusSpec:`. The chart `prometheus` has
+  one. The 10 and 15 days that they keep by default are enough.
 - **A default storage class** for one 2 GiB volume (ReadWriteOnce).
 - **History, if you have it.** With at least four complete UTC days of this counter in the store the forecast can act
   within minutes: one day for the forecast to look back on, and three to judge it. With less, it can act once
@@ -78,7 +82,8 @@ sum(rate(http_requests_total{namespace="shop",service="web"}[2m]))
 changes the number. But when your store has no sample of the counter from the last 30 seconds, the whole query answers
 nothing. To the operator that means "not known": it keeps the pod count, and an alert follows after ten minutes. Without
 the guard, a store that falls behind would show less and less traffic, and the operator would remove pods under full
-load. A counter from an ingress controller or a mesh works as well: write it, with its own labels, in both lines.
+load. A counter from an ingress controller, a gateway or a mesh works as well: [here are the queries](gateways.md) for four of
+them.
 
 **Both times depend on how often your pods are scraped.** The sample is for every 15 seconds. This is how many samples
 your store got from one pod in ten minutes:
@@ -124,7 +129,8 @@ Run the query in your store before you go on. Look at the value now, and at the 
 If it answers nothing, run its parts alone, in this order:
 
 1. `http_requests_total{namespace="shop",service="web"}`: nothing means a wrong label. Leave out one label after the
-   other until lines appear, and read the right ones there.
+   other until lines appear, and read the right ones there. Often they are `exported_namespace` and `exported_service`:
+   Prometheus renames a counter's own labels when what it scrapes has labels of the same names.
 2. `sum(rate(...[2m]))`: nothing means that the range is too short for your scrape interval.
 3. `count(last_over_time(...[30s]))`: nothing means that the guard's time is too short for it, or that your store is
    behind.
@@ -151,8 +157,21 @@ target**. Everything is divided by it, so it is the most important number here. 
 short of pods. Too low, and you pay for idle ones.
 
 Measure it with a load test on one pod with its production resources, and take about 80 % of the highest rate that still
-met the target ([how](configuration.md#measuring-capacityperreplica)). No load test yet? Take the highest rate per ready
-pod at which the service met its target in the last weeks. With the same mix of requests this can only be too low.
+met the target ([how](configuration.md#measuring-capacityperreplica)).
+
+**No load test yet?** Take the highest rate per ready pod at which the service met its target in the last days. With the
+same mix of requests this can only be too low. For the last seven days this gives the rate that a ready pod got. The highest
+moments, 2 % of the time, are left out: at the beginning of a rise many requests meet few pods.
+
+```promql
+quantile_over_time(0.98, (
+  sum(rate(http_requests_total{namespace="shop",service="web"}[2m]))
+  / (max(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}) > 0)
+)[7d:7m])
+```
+
+The ready pods come from kube-state-metrics, which the usual Prometheus charts install. Look at your latency in these
+days, too: if your users had to wait, take less.
 
 Measure again when a release makes a request more expensive. Nothing here reacts to CPU.
 

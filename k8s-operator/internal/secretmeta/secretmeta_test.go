@@ -386,12 +386,8 @@ func TestBadRequestsNeverReachTheServer(t *testing.T) {
 
 func TestTheRequestsOwnDeadlineHoldsEvenForAClientWithoutATimeout(t *testing.T) {
 	release := make(chan struct{})
-	a := newAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		select {
-		case <-release:
-		case <-r.Context().Done():
-		}
-	})
+	// It answers nothing before the end of the test. One that ended with the client's deadline would answer then, and a client that was held up could still read that.
+	a := newAPI(t, func(http.ResponseWriter, *http.Request) { <-release })
 	defer close(release)
 	base, _ := url.Parse(a.srv.URL)
 	req := a.request()

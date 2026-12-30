@@ -8,8 +8,8 @@ production-ready. Known limits, most important first:
    Only the bounds are still enforced. There is no scale-to-zero: a target at 0 replicas is paused, not managed.
    The count is also held while the store is behind or the request counter has disappeared, if the query has its
    [guard](configuration.md#the-request-rate-query). The guard does not notice a store that is less than two scrape
-   intervals behind, or scrapes that fail for many pods for a long time: the rate then reads too low, and pods are
-   removed.
+   intervals behind, or one that has only some of the pods: the rate then reads too low, and pods are removed. For the
+   second there is [a guard that counts the pods](configuration.md#a-guard-that-counts-the-pods).
 2. **Only known scalers are detected.** In `Active` mode the operator refuses to scale while one of these has the same
    target: an HPA, an unpaused KEDA ScaledObject, or another Active PredictiveAutoscaler. It does not detect other
    writers (CI jobs, `kubectl scale`, GitOps applying `replicas`), and the check is not atomic. A write is refused if
@@ -74,7 +74,8 @@ production-ready. Known limits, most important first:
    - With more than about sixteen outages a day fewer than three days are left as evidence, and the forecast is not used.
    - Where the query or the settings allow no replay there is no evidence, and the forecast is not used.
 8. **History first.** The first forecast needs one day of requests in your metrics store, and a forecast may act only
-   after about four days have been recorded. A new workload is scaled by the reactive rule until then.
+   after about four days have been recorded. A new workload is scaled by the reactive rule until then. A Prometheus
+   without a volume loses this history with every restart, and then there can be no forecast for up to a day.
 9. **Single forecasting replica on a ReadWriteOnce volume:** it is a single point of failure (the operator falls back to
    the reactive rule when it is down).
 10. **Operator state in memory:** the stabilization timers, the demand memory and the forecast cache are lost on restart

@@ -29,7 +29,7 @@ results.
 | `metrics.requests.capacityPerReplica` | quantity, > 0 and ≤ 1,000,000 | no, but nothing is scaled without it | **none** | yes | Requests per second **one ready replica** serves within its SLO (for example its p99 latency target) under the real request mix. Decimals are allowed (`"12.5"`, or `12500m`). The reactive rule, the forecast rule and the scale-down headroom floor all divide by this one value. There is no default: without a capacity the operator calculates no replica count and holds the current one (see [the decision rule](#decision-rule)). Measure it with a load test ([below](#measuring-capacityperreplica)). |
 | `metrics.requests.targetRPS` | int ≥ 1 | no | — | yes | **Deprecated:** the integer form of `capacityPerReplica`, with the same meaning. Still honoured (`CapacityConfigured` reason `DeprecatedTargetRPS`); move to `capacityPerReplica`. The API server rejects an object that sets both. |
 | `metrics.requests.source.preset` | `istio` \| `prometheus` | no | `istio` | yes | Where the request rate comes from. `istio` uses `sum(rate(istio_requests_total{reporter="destination",destination_workload="<name>",destination_workload_namespace="<namespace>"}[1m]))`; `prometheus` uses `source.query`. The range of a rate should be at least four times the scrape interval, so `istio` needs a scrape every 15 s or faster. With slower scrapes, and with VictoriaMetrics, use `prometheus` with the same counter: [the request-rate query](#the-request-rate-query). |
-| `metrics.requests.source.query` | string ≤ 2 KiB | with `prometheus` only | — | yes | An instant PromQL expression returning **exactly one series, in requests per second**, for the target. It may use only `{{ .Namespace }}` and `{{ .Name }}` (the target), escaped as PromQL string content. No other template features are allowed: no functions, conditions or variables. An invalid query sets `Ready=False` (reason `InvalidMetricQuery`), and nothing is written. An equality matcher without a value (`service=""`) is invalid too: it selects the series that lack the label, not this workload's (where that is meant, write `=~""`). **In a Helm chart, Helm itself fills in the two placeholders, with nothing:** write the plain names there, or `{{ "{{ .Namespace }}" }}` and `{{ "{{ .Name }}" }}`. The forms for each metrics store, and an example for ingress-nginx: [the request-rate query](#the-request-rate-query). Make the range at least four times the scrape interval (`[1m]` for 15 s, `[5m]` for 60 s): with fewer than two samples in it `rate` returns no series, and the count is held. `{{ .Name }}` is the Deployment's name: if the Service is named differently, write the Service's name into the query. Check which namespace label your scrape keeps (`namespace` or `exported_namespace`), and that the series counts this Deployment's traffic only. |
+| `metrics.requests.source.query` | string ≤ 2 KiB | with `prometheus` only | — | yes | An instant PromQL expression returning **exactly one series, in requests per second**, for the target. It may use only `{{ .Namespace }}` and `{{ .Name }}` (the target), escaped as PromQL string content. No other template features are allowed: no functions, conditions or variables. An invalid query sets `Ready=False` (reason `InvalidMetricQuery`), and nothing is written. An equality matcher without a value (`service=""`) is invalid too: it selects the series that lack the label, not this workload's (where that is meant, write `=~""`). **In a Helm chart, Helm itself fills in the two placeholders, with nothing:** write the plain names there, or `{{ "{{ .Namespace }}" }}` and `{{ "{{ .Name }}" }}`. The forms for each metrics store: [the request-rate query](#the-request-rate-query). The counters of ingress-nginx, Traefik, Envoy Gateway and Linkerd: [gateways.md](gateways.md). Make the range at least four times the scrape interval (`[1m]` for 15 s, `[5m]` for 60 s): with fewer than two samples in it `rate` returns no series, and the count is held. `{{ .Name }}` is the Deployment's name: if the Service is named differently, write the Service's name into the query. Check which labels your store shows (`namespace` or `exported_namespace`, `service` or `exported_service`), and that the series counts this Deployment's traffic only. |
 | `metrics.cpu.*`, `metrics.memory.*` | — | no | enabled, 70 / 60 % | **no** | Accepted, ignored: only the request rate is used. |
 | `prediction.enabled` | bool | no | true | yes | `false` = reactive-only. |
 | `prediction.engine` | `statistical` \| `legacyLstm` | no | `statistical` | yes | Where the forecasts come from. `statistical` is the demand of one day earlier, without training (forecast contract v2, [below](#forecast-contract-v2-engine-statistical-preview)). `legacyLstm` is [the older engine](legacy-engine.md). The chart installs the service of one of them (`forecaster.engine`): the two must agree. |
@@ -186,7 +186,8 @@ waits for the cooldown, and pods that may have been added stay for the stabiliza
 exactly one finite, non-negative sample counts as a measurement; a failed or partial query, an empty result (no series),
 several series or a non-finite value is "unavailable" — never zero traffic. The operator and the forecasting service ask
 the store to fail rather than answer partially (`deny_partial_response=1` for VictoriaMetrics, `partial_response=false` for
-Thanos Query; Prometheus ignores both). Without a measurement the operator holds the
+Thanos Query; Prometheus ignores both). Thanos Query does so only for some seconds: then it no longer counts the lost part among
+its own and answers without it ([what helps](#a-guard-that-counts-the-pods)). Without a measurement the operator holds the
 current replica count, whether or not a forecast exists: it neither scales down on
 missing data nor scales on a forecast alone. The decision ledger records `telemetry_status: unavailable` with the reason and
 the safeguard `telemetry_unavailable_hold`, and the measurement gauges (current RPM, actual need, prediction error) are
@@ -433,17 +434,11 @@ than a tenth off; with a range of only four scrape intervals, up to a quarter.
 is older than two scrape intervals: the store is down or behind, nobody scrapes, or the counter has disappeared. Then
 the count is held, and `PredictiveAutoscalerTelemetryUnavailable` fires after ten minutes. Without the guard, a store
 that is behind shows too little traffic for as long as that lasts, and pods are removed. What the guard cannot notice is
-a shorter delay, and scrapes that fail for many pods over a long time: the rate then reads too low.
+a shorter delay, and that only some of the pods are measured: the rate then reads too low
+([a guard that counts the pods](#a-guard-that-counts-the-pods)).
 
-For ingress-nginx, whose metrics endpoint serves the counter for all its Services:
-
-```yaml
-source:
-  preset: prometheus
-  query: >-
-    sum(rate(nginx_ingress_controller_requests{namespace="{{ .Namespace }}",service="{{ .Name }}"}[2m]))
-    and count(last_over_time(nginx_ingress_controller_requests{namespace="{{ .Namespace }}",service="{{ .Name }}"}[30s]))
-```
+**A counter of an ingress controller, a gateway or a mesh** has its own labels, and each counts something else. For ingress-nginx,
+Traefik, Envoy Gateway and Linkerd the queries are written and tried: [The request rate from a gateway](gateways.md).
 
 #### Istio with VictoriaMetrics
 The `istio` preset is the same plain `sum(rate(...[1m]))` for every store. With VictoriaMetrics it therefore reads too
@@ -457,6 +452,33 @@ source:
     * clamp_max(lifetime(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[2m]) / 105, 1))
     and count(last_over_time(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[30s]))
 ```
+
+#### A guard that counts the pods
+The guard above notices when no pod at all is measured. When only some are missing, the rate is too low, and after the
+stabilization window the operator removes pods that are needed. That can happen in two ways:
+
+- **Several Prometheus servers share the pods (shards), behind one Thanos Query.** When one of them is lost, Thanos Query
+  answers with the pods of the others after some seconds, without an error.
+- **The scrapes of some pods fail for a long time:** a network policy stops them, or a node cannot be reached.
+
+If one of these can happen to you, add a third line that compares the pods that were scraped with those that are ready:
+
+```promql
+sum(rate(http_requests_total{namespace="shop",service="web"}[2m]))
+  and count(last_over_time(http_requests_total{namespace="shop",service="web"}[30s]))
+  and sum(last_over_time(up{namespace="shop",service="web"}[30s]))
+      >= 0.7 * max(min_over_time(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}[2m]))
+```
+
+When fewer than seven of ten ready pods were scraped in the last 30 seconds, this answers nothing, and the count is held.
+When fewer are missing, the rate is that much too low: a tenth of the pods, a tenth of the rate. After the pods can be scraped
+again, the rate stays too low for as long as the range of the first line. With the default settings no pod goes for that: a
+scale-down needs more time.
+`up` is 1 for every pod whose last scrape worked, under the labels of that scrape. The second number comes from
+kube-state-metrics, which the usual Prometheus charts install; both have to be in the store that the operator asks. `[30s]`
+is two scrape intervals, as above. New pods count two minutes after they became ready, because Prometheus needs a moment to
+find them. For the counter of a gateway, ask for [the pods of the gateway](gateways.md#a-gateway-with-several-pods) in both
+places. With VictoriaMetrics, the first line is the one of the second form.
 
 #### A store that is always behind
 A store that gets its samples by remote write can be some seconds behind all the time. `time() - max(timestamp(x))` is

@@ -417,6 +417,11 @@ PROMETHEUS = rf"sum\(rate\({X}\[(?P<range>\w+)\]\)\){GUARD}"
 VICTORIAMETRICS = (rf"sum\(rate\({X}\[(?P<range>\w+)\]\) \* clamp_max\(lifetime\((?P=x)\[(?P=range)\]\) / (?P<covered>\d+), 1\)\)"
                    rf"{GUARD}")
 REAL_ZERO = PROMETHEUS + r" or \(0 \* sum\(up\{[^}]*\} == 1\) unless count\(last_over_time\((?P=x)\[1h\]\)\)\)"
+THIRD_LINE = (r"and sum\(last_over_time\(up(?P<up>\{[^}]*\})\[(?P<fresh>\w+)\]\)\) "
+              r">= 0\.7 \* max\(min_over_time\(kube_deployment_status_replicas_ready(?P<ready>\{[^}]*\})\[2m\]\)\)")
+PODS_COUNTED = PROMETHEUS + " " + THIRD_LINE
+PER_POD = (r"quantile_over_time\(0\.98, \( sum\(rate\((?P<x>[^\[\]]+)\[(?P<range>\w+)\]\)\) "
+           r"/ \(max\(kube_deployment_status_replicas_ready\{[^}]*\}\) > 0\) \)\[7d:7m\]\)")
 QUERY_PAGES = ["predictive-scaling.md", "getting-started.md", "user-guide.md", "configuration.md"]
 
 
@@ -436,9 +441,9 @@ def seconds(duration):
 
 @pytest.mark.parametrize("name", QUERY_PAGES)
 def test_every_sample_query_is_one_of_the_two_guarded_forms(name):
-    queries, forms = sample_queries(DOCS / name), [PROMETHEUS, VICTORIAMETRICS] + [REAL_ZERO] * (name == "configuration.md")
+    queries, forms = sample_queries(DOCS / name), [PROMETHEUS, VICTORIAMETRICS] + [REAL_ZERO, PODS_COUNTED] * (name == "configuration.md")
     assert queries
-    for q in queries:
+    for q in [q for q in queries if not re.fullmatch(PER_POD, q)]:                       # that one is no autoscaler's query
         (m,) = [m for m in (re.fullmatch(f, q) for f in forms) if m] or pytest.fail(q)
         assert seconds(m["range"]) >= 2 * seconds(m["guard"]), q          # four scrape intervals and two
         if "covered" in m.groupdict():                                      # the range less one scrape interval
@@ -457,7 +462,7 @@ def scrape_table():
 def test_the_two_times_follow_the_scrape_interval():
     for samples, interval, smallest, guard in scrape_table():
         assert (samples, smallest, guard) == (600 // interval, 4 * interval, 2 * interval)
-    for q in sample_queries(PAGE):                         # the page says: for a scrape every 15 seconds
+    for q in [q for q in sample_queries(PAGE) if not re.fullmatch(PER_POD, q)]:           # the page says: for a scrape every 15 seconds
         m = re.fullmatch(PROMETHEUS, q) or re.fullmatch(VICTORIAMETRICS, q)
         assert seconds(m["range"]) >= 4 * 15 and seconds(m["guard"]) == 2 * 15, q
 
@@ -504,6 +509,146 @@ def test_the_first_form_answers_the_rate_or_nothing_and_never_a_false_zero(tmp_p
              (f"count({query})", end + interval, [1])]                     # one failed scrape is no outage
     promtool(tmp_path, interval, counter("a", rate) | counter("b", rate), asked)
     promtool(tmp_path, interval, counter("a", rate + " stale") | counter("b", rate + " stale") | up, asked)
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+@pytest.mark.parametrize("what,seen", [
+    ("all are scraped", [40, 40, 40]), ("one of four scrapes fails", [40, None, 30]), ("two of four scrapes fail", [40, [], []]),
+    ("two of four are in a server that is lost", [40, [], []]), ("twice as many are ready now", [40, 40, 40]),
+    ("nobody counts the ready pods any more", [40, 40, []])])
+def test_the_guard_that_counts_the_pods(tmp_path, tool, what, seen):
+    """Four pods with 10 requests/s each, scraped every 15 s. After ten minutes something happens; the rate is asked for before
+    it, after a minute and a half, and after four. A pod that is not scraped has no counter, so without this guard the rate
+    would be half of the truth in the third and the fourth case. Three quarters are let through, as the page says."""
+    (query,) = [q for q in sample_queries(DOCS / "configuration.md") if re.fullmatch(PODS_COUNTED, q)]
+    gone = {"one of four scrapes fails": 1, "two of four scrapes fail": 2, "two of four are in a server that is lost": 2}.get(what, 0)
+    series = {}
+    for k in range(4):
+        labels, away = f'{{{LABELS},pod="{k}"}}', k < gone
+        series[f"http_requests_total{labels}"] = "0+150x40 stale" if away else "0+150x80"
+        series[f"up{labels}"] = "1x80" if not away else "1x40 stale" if "server" in what else "1x40 0x40"
+    ready = {"twice as many are ready now": "4x40 8x40", "nobody counts the ready pods any more": "4x40 stale"}.get(what, "4x80")
+    if "twice" in what:                                                    # the new ones are found half a minute after they are ready
+        series |= {f'{m}{{{LABELS},pod="{k}"}}': f"_x42 {v}" for k in range(4, 8) for m, v in (("up", "1x38"), ("http_requests_total", "0x38"))}
+    series['kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}'] = ready
+    tool(tmp_path, 15, series, [(f"round({query}, 0.01)", at, v if isinstance(v, list) else [v]) for at, v in zip((600, 690, 840), seen) if v is not None])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_the_rate_that_a_ready_pod_got(tmp_path, tool):
+    """Seven days, a sample a minute: 4 pods and 100 requests/s; for ten hours 240 requests/s and 8 pods, so 30 for each; and once 20 minutes of 400 before the
+    pods are there, 100 for each, which do not count. While no pod is ready there is no number. And a second application, with 240 requests/s for 4 pods in the
+    first four minutes of every hour: looks at the full five minutes would hardly see them."""
+    (query,) = [q for q in sample_queries(PAGE) if re.fullmatch(PER_POD, q)]
+    count, counter, ready, hourly, every_hour = 0, [], [], 0, []
+    for m in range(7 * 1440 + 10):
+        busy, burst, away = 3000 <= m < 3600, 5000 <= m < 5020, 7000 <= m < 7060
+        count += 60 * (240 if busy else 400 if burst else 100)
+        hourly += 60 * (240 if 0 < m % 60 <= 4 else 80)
+        counter.append(str(count)), ready.append("8" if busy else "0" if away else "4"), every_hour.append(str(hourly))
+    pods, other = 'kube_deployment_status_replicas_ready{namespace="shop",deployment="%s"}', lambda q: q.replace('deployment="web"', 'deployment="hourly"').replace('service="web"', 'service="hourly"')
+    series = {f"http_requests_total{{{LABELS}}}": " ".join(counter), pods % "web": " ".join(ready),
+              other(f"http_requests_total{{{LABELS}}}"): " ".join(every_hour), pods % "hourly": " ".join(["4"] * len(ready))}
+    tool(tmp_path, 60, series, [(f"round({query}, 0.01)", (7 * 1440 + 5) * 60, [30]), (f"round({query.replace('[7d:7m]', '[30m:5m]')}, 0.01)", 7055 * 60, []),
+                                (f"round({other(query)}, 0.01)", (7 * 1440 + 5) * 60, [60])])
+
+
+# --- the queries for a gateway -----------------------------------------------------------------------------------------
+# docs/gateways.md. The labels are those that a real installation of each had (kind, 2026-12-30).
+
+GATEWAYS = DOCS / "gateways.md"
+SCRAPED = 'container="c",endpoint="metrics",instance="10.244.0.%d:9100",namespace="gw",pod="gw-%d",service="gw-metrics"'
+
+
+def gateway(title):
+    """The section of one gateway: its query for the example's names, and all its YAML."""
+    text = section(GATEWAYS, f"## {title}")
+    found = [yaml.safe_load(b) for b in re.findall(r"^```yaml\n(.*?)^```$", text, re.M | re.S)]
+    (query,) = [m["source"]["query"] for m in found if "source" in m]
+    return query.replace("{{ .Namespace }}", "shop").replace("{{ .Name }}", "web"), [m for m in found if "source" not in m]
+
+
+def switched_on(title, objects):
+    """How often Prometheus then reads the counter: what the object says, or the default of the chart that brings it."""
+    if title == "Envoy Gateway":
+        (monitor,) = [m for m in objects if m.get("kind") == "PodMonitor"]
+        (endpoint,) = monitor["spec"]["podMetricsEndpoints"]
+        assert monitor["metadata"]["labels"] == {"release": "kps"}
+        return seconds(endpoint["interval"])
+    assert "release: kps" in json.dumps(objects).replace('"', "")
+    return {"ingress-nginx": 30, "Traefik": 30, "Linkerd": 10}[title]
+
+
+# What the gateway counts in a minute, from two of its pods: (counter, labels, requests a minute, whether it counts). Sixty are one a second.
+COUNTED = {
+    "ingress-nginx": (20, [
+        *[("nginx_ingress_controller_requests", f'exported_namespace="shop",exported_service="web-svc",ingress="{i}",status="{s}"', n, True)
+          for i, s, n in (("web", "200", 420), ("web-api", "200", 120), ("web", "503", 30), ("web", "499", 30))],
+        ("nginx_ingress_controller_requests", 'exported_namespace="shop",exported_service="web-svc",ingress="web",status="308"', 120, False),
+        ("nginx_ingress_controller_requests", 'exported_namespace="shop",exported_service="api-svc",ingress="web",status="200"', 300, False),
+        ("nginx_ingress_controller_requests", 'exported_namespace="stage",exported_service="web-svc",ingress="web",status="200"', 300, False)]),
+    "Traefik": (20, [
+        *[("traefik_router_requests_total", f'exported_service="shop-web-svc-8000@kubernetes",router="{r}",code="{s}"', n, True)
+          for r, s, n in (("shop-web@kubernetes", "200", 480), ("shop-api@kubernetes", "200", 60), ("shop-web@kubernetes", "503", 60))],
+        ("traefik_router_requests_total", 'exported_service="shop-web-svc-8001@kubernetes",router="other",code="200"', 300, False),
+        ("traefik_service_requests_total", 'exported_service="shop-web-svc-8000@kubernetes",code="200"', 900, False)]),
+    # 480 with a connection, 120 of them new tries; 120 found no pod, 64 no room in the queue, 56 were too many at a time: 600
+    "Envoy Gateway": (20, [
+        *[(f"envoy_cluster_upstream_rq_{c}", 'envoy_cluster_name="httproute/shop/web-route/rule/%d"' % rule, n // 2, None) for rule in (0, 1)
+          for c, n in (("total", 480), ("retry", 120), ("pending_failure_eject", 120), ("pending_overflow", 64), ("active_overflow", 56))],
+        ("envoy_cluster_upstream_rq_total", 'envoy_cluster_name="httproute/shop/web-route-2/rule/0"', 300, False),
+        ("envoy_cluster_upstream_rq_completed", 'envoy_cluster_name="httproute/shop/web-route/rule/0"', 300, False)]),
+    "Linkerd": (20, [
+        ("request_total", 'direction="inbound",deployment="web",target_port="8000",route_name="default",namespace="shop"', 600, True),
+        ("request_total", 'direction="inbound",deployment="web",target_port="8000",route_name="probe",namespace="shop"', 60, False),
+        ("request_total", 'direction="inbound",deployment="web",target_port="4191",route_name="default",namespace="shop"', 60, False),
+        ("request_total", 'direction="outbound",deployment="web",target_port="8000",route_name="default",namespace="shop"', 300, False)]),
+}
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+@pytest.mark.parametrize("title", COUNTED)
+def test_the_query_for_a_gateway_counts_what_the_page_says(tmp_path, tool, title):
+    query, objects = gateway(title)
+    every, (want, counters) = switched_on(title, objects), COUNTED[title]
+    m = re.search(r" and count\(last_over_time\((?P<x>[^\[\]]+)\[(?P<guard>\w+)\]\)\)$", re.sub(r"\s+", " ", query))
+    assert query.startswith(f"sum(rate({m['x']}[2m]))") and set(re.findall(r"\[(\w+)\]", query)) == {"2m", m["guard"]}
+    assert seconds(m["guard"]) == 2 * every and 120 >= 4 * every                # the page's own rule
+    if title != "Envoy Gateway":
+        assert sum(n for _, _, n, counts in counters if counts) == want * 60 / 2      # of each of two pods
+    series = {}
+    for name, labels, n, _ in counters:
+        for p in (1, 2):
+            scraped = "" if title == "Linkerd" else SCRAPED % (p, p) + ","
+            series[f'{name}{{{scraped}{labels}{"" if scraped else f",pod={json.dumps(str(p))}"}}}'] = f"0+{n * every // 60}x{1200 // every} stale"
+    tool(tmp_path, every, series, [(f"round({query}, 0.01)", at, [want]) for at in (300, 600, 1200)] + [(query, 1200 + 4 * every, [])])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+@pytest.mark.parametrize("title", ["ingress-nginx", "Traefik", "Envoy Gateway"])
+def test_the_third_line_notices_a_pod_of_the_gateway_that_is_not_scraped(tmp_path, tool, title):
+    """Two pods of the gateway; after ten minutes one of them cannot be scraped, for five."""
+    text, (query, objects) = section(GATEWAYS, "## A gateway with several pods"), gateway(title)
+    every = switched_on(title, objects)
+    line = re.search(THIRD_LINE, re.sub(r"\s+", " ", re.search(r"^```promql\n(.*?)^```$", text, re.M | re.S)[1]))
+    rows = {r[0]: r[1:] for r in re.findall(r"^\| ([^|]+) \| `(\{[^|]+\})\[(\w+)\]` \| `(\{[^|]+\})\[2m\]` \|$", text, re.M)}
+    assert set(rows) == {"ingress-nginx", "Traefik", "Envoy Gateway"} and rows["Traefik"] == (line["up"], line["fresh"], line["ready"])
+    up, fresh, ready = rows[title]
+    assert seconds(fresh) == 2 * every
+    query = f"{query}\n" + line[0].replace(line["up"], up).replace(line["ready"], ready).replace(f"[{line['fresh']}]", f"[{fresh}]")
+    n, series = every * 600 // 2 // 60, {f"kube_deployment_status_replicas_ready{ready}": f"2x{1500 // every}"}
+    away = 600 // every
+    for p in (1, 2):
+        there = f'{up[:-1]},pod="gw-{p}"}}'
+        series[f"up{there}"] = f"1x{1500 // every}" if p == 1 else f"1x{away} 0x{300 // every - 1} 1x{600 // every}"
+        name, labels = [(c, l) for c, l, _, counts in COUNTED[title][1] if counts is not False][0]
+        series[f'{name}{{{labels},pod="gw-{p}"}}'] = f"0+{n}x{1500 // every}" if p == 1 else (
+            f"0+{n}x{away} _x{300 // every - 1} {n * 900 // every}+{n}x{600 // every - 1}")
+    if title == "Envoy Gateway":                                                  # the other four are there, and 0
+        series |= {f'envoy_cluster_upstream_rq_{c}{{envoy_cluster_name="httproute/shop/web-route/rule/0",pod="gw-1"}}': f"0x{1500 // every}"
+                   for c in ("retry", "pending_failure_eject", "pending_overflow", "active_overflow")}
+    tool(tmp_path, every, series, [(f"round({query}, 0.01)", at, [10]) for at in (300, 600)] + [(query, at, []) for at in (600 + 2 * every, 750, 870)]
+         + [(f"round({query}, 0.01)", 1200, [10])])
 
 
 def pod(name, every, phase, end, rate, start=0, stop=10**9, lost=None):
