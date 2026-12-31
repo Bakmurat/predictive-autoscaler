@@ -27,11 +27,9 @@ Each run uploads a `release-inventory-X.Y.Z` artifact (version, source commit, i
    that differs from either), update `docs/upgrading.md`, and merge to `main` with every CI check green (the workflow
    checks them on the tagged commit itself).
 
-   **For the first release**, these pages still say that nothing is published and that images are built from source:
-   `README.md`, `docs/getting-started.md`, `docs/helm.md`, `docs/legacy-engine.md`, `docs/limitations.md`,
-   `docs/predictive-scaling.md` and `docs/user-guide.md`. Give the `helm upgrade --install` command
-   [below](#installing-a-release) there instead, in the same change: a newcomer reads the pages at the tag. The first
-   section of `docs/upgrading.md` builds images as well.
+   The commands in `docs/getting-started.md`, `docs/helm.md`, `docs/legacy-engine.md`, `docs/predictive-scaling.md`,
+   `docs/upgrading.md` and `docs/user-guide.md` name the version: change it there, too. A test compares it with the chart's.
+   What an upgrade needs from the reader stands in `docs/upgrading.md`.
 2. Optional dry run: run the `release` workflow by hand with `version: X.Y.Z`. It runs the gate, builds the three images
    and checks the packaged chart, and pushes nothing.
 3. Look for known vulnerabilities in what the images contain. The Go of `k8s-operator/Dockerfile` has to be a version that still
@@ -41,8 +39,11 @@ Each run uploads a `release-inventory-X.Y.Z` artifact (version, source commit, i
    (cd k8s-operator && go run golang.org/x/vuln/cmd/govulncheck@latest .)
    pipx run pip-audit --no-deps -r ml-engine/requirements-statistical.txt
    ```
-4. Tag and push: `git tag -s vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z`.
-5. If a release fails half-way (for example one image pushed), that version is **abandoned**: never delete its packages
+4. Tag and push: `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z` (with `-s` in place of `-a` if you have a key to sign it).
+5. When the packages can be pulled, install the release on a cluster of its own as `docs/getting-started.md` says. Then publish it in the list
+   of releases, to which the guides lead, with the inventory of the run:
+   `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file <notes> <inventory>`.
+6. If a release fails half-way (for example one image pushed), that version is **abandoned**: never delete its packages
    to reuse the number, and never rerun it (the preflight refuses). Fix the cause and release the next patch version.
 
 ## Installing a release

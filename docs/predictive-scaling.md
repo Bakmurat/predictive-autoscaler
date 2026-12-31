@@ -233,32 +233,14 @@ saved enough, or until the next day. If you keep `minReplicas` far above what th
 
 ## 4. Install and create the autoscaler
 
-No release is published yet, so build the two images from a checkout. Every command names the kubeconfig and the
-context, so that nothing lands on the wrong cluster: replace `<file>`, `<context>` and `<registry>`, and `<tag>` with
-what the last command here prints. It is the commit, so that every version gets a tag of its own.
-
-```sh
-TAG=$(git rev-parse --short=12 HEAD)
-docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
-docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
-  -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
-docker push <registry>/predictive-autoscaler-operator:$TAG
-docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
-echo $TAG
-```
-
-- **Your nodes have another CPU than your computer**, for example an Apple laptop? Add `--platform linux/amd64`, or your
-  nodes' platform, to both `docker build` commands. Otherwise the pods stop with `exec format error`.
-- **The registry is private?** First create the namespace `predictive-autoscaler` and, in it, a
-  [pull Secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/). Then name the
-  Secret in the values: `images.pullSecrets: [{name: regcred}]`.
+The chart and its two images are released together, for amd64 and arm64. These commands install version 0.1.0;
+[the list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases) names the newest one. To run images from your
+own registry, or a build of your own, name them in the values ([how](helm.md#your-own-images)). Every command names the
+kubeconfig and the context, so that nothing lands on the wrong cluster: replace `<file>` and `<context>`.
 
 `my-values.yaml`:
 
 ```yaml
-images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
-  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical, tag: "<tag>"}
 prometheus:
   url: http://prometheus-server.monitoring.svc:80       # your store's query API, without /api/v1: its Service and port
                                                         # kube-prometheus-stack: the Service named ...-prometheus, port 9090
@@ -269,7 +251,8 @@ networkPolicy:
 ```
 
 ```sh
-helm --kubeconfig <file> --kube-context <context> upgrade --install pa charts/predictive-autoscaler \
+helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 

@@ -81,7 +81,7 @@ This backfills eight synthetic days, trains a model, verifies a fresh forecast, 
 proves the installation and scaling loop; it does not measure forecast quality. See the [quickstart](quickstart/README.md)
 for status, stopping and cleanup, or [getting started](docs/getting-started.md) to install against your own metrics.
 The chart works with a Prometheus-compatible API and a workload request counter; Istio and KEDA are optional.
-There are no published release images yet: build from source or use this quickstart.
+The first release is 0.1.0: [getting started](docs/getting-started.md) installs it. This quickstart builds from source.
 
 ### Declare an autoscaler
 

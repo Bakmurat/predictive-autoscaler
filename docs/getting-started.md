@@ -1,6 +1,6 @@
 # Getting started
 
-This page takes one Deployment of yours from nothing to predictive scaling: two images, one values file, one autoscaler.
+This page takes one Deployment of yours from nothing to predictive scaling: one chart, one values file, one autoscaler.
 Up to step 6 nothing changes in your workload. Nothing is trained: the forecast is the request rate of one day earlier.
 
 **It helps** when the same rise comes every day at about the same time, and new pods need a while to start. It is not
@@ -13,8 +13,8 @@ not pay on the last days stays out.
 
 ## 1. What you need
 
-- **Kubernetes** 1.33 to 1.35 (tested; later versions are not), Helm, and a default storage class for one 2 GiB volume
-  (ReadWriteOnce). Start on a test cluster.
+- **Kubernetes** 1.33 to 1.35 (tested; later versions are not), Helm 3.8 or later, and a default storage class for one
+  2 GiB volume (ReadWriteOnce). Start on a test cluster.
 - **A Deployment**, and nothing else that scales it. An HPA may stay while you only look, or for good:
   [it can use the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 - **A metrics store with the Prometheus query API**, and in it a **counter of the requests** that arrive at the
@@ -25,34 +25,20 @@ not pay on the last days stays out.
   one to look back on and three to judge it. If your store has them, that takes minutes. If not, it takes these days, and
   the measured traffic scales meanwhile.
 
-## 2. Build the images
+## 2. Choose the version
 
-No release is published yet, so build the two images from source, in the root folder of a checkout of this repository.
-`<registry>` is yours. The last command prints the `<tag>` for the next step.
+The commands here install version 0.1.0. [The list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases)
+names the newest one: write its number in place of 0.1.0. The chart and its two images come from `ghcr.io`, for amd64 and
+arm64, and you can [verify who has built them](releasing.md#verifying-a-release).
 
-```sh
-TAG=$(git rev-parse --short=12 HEAD)
-docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
-docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
-  -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
-docker push <registry>/predictive-autoscaler-operator:$TAG
-docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
-echo $TAG
-```
-
-If your nodes have another CPU than your computer, add `--platform linux/amd64`, or your nodes' platform, to both
-`docker build` commands. Is the registry private? First create the namespace `predictive-autoscaler` and, in it, a
-[pull Secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/). Then name the
-Secret in the values: `images.pullSecrets: [{name: regcred}]`.
+Do your nodes have no way to `ghcr.io`, or do you want to build the images yourself? Then the values of the next step name your
+registry too ([how](helm.md#your-own-images)).
 
 ## 3. Install the chart
 
 `my-values.yaml`:
 
 ```yaml
-images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
-  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical, tag: "<tag>"}
 prometheus:
   url: http://prometheus-server.monitoring.svc:80   # your store's Service and its port, without /api/v1
                                                     # kube-prometheus-stack: the Service named ...-prometheus, port 9090
@@ -63,7 +49,8 @@ networkPolicy:
 ```
 
 ```sh
-helm --kubeconfig <file> --kube-context <context> upgrade --install pa charts/predictive-autoscaler \
+helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 

@@ -99,16 +99,14 @@ forecast quality. Details: [quickstart/README.md](../quickstart/README.md).
 
 Requirements: Kubernetes 1.33–1.35 (tested; the chart admits any version from 1.33, later ones are untested), Helm, a
 default storage class (ReadWriteOnce), and a Prometheus-compatible query API holding your workload's request counter.
-Istio is needed only for the `istio` metric preset; KEDA is optional. There are no published release images yet: build
-them from source ([getting-started.md](getting-started.md#2-build-the-images)), which also gives you the `<tag>` below.
+Istio is needed only for the `istio` metric preset; KEDA is optional. The chart and its images are released together
+([the list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases)); you can also run
+[images of your own](helm.md#your-own-images).
 Always pass an explicit kubeconfig and context, and start on a test cluster.
 
 The values you must set:
 
 ```yaml
-images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
-  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical, tag: "<tag>"}
 prometheus:
   url: http://prometheus-server.monitoring.svc:80          # your query API: its Service and port
                                                             # (kube-prometheus-stack: ...-prometheus, port 9090)
@@ -118,7 +116,8 @@ networkPolicy:
 ```
 
 ```sh
-helm --kubeconfig <file> --kube-context <context> upgrade --install pa charts/predictive-autoscaler \
+helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 
@@ -907,9 +906,6 @@ tag, for with the old one no pod is replaced. Helm never upgrades a CRD. Before 
 one, apply it:
 
 ```sh
-kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts \
-  -f charts/predictive-autoscaler/crds/
-# from a release, without a checkout:
 helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z | \
   kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f -
 ```
@@ -1026,8 +1022,7 @@ The most important ones: during a metrics outage the replica count is held, so l
 known scalers are detected; only one request-rate series per workload is used (no CPU or memory); the operator decides once a
 minute; cloud request signing for the metrics store is not supported; the forecast knows a daily pattern only, and the older engine needs a model for
 each autoscaler and a heavy image; there is a single forecasting replica on a ReadWriteOnce volume; the operator's
-scale-down timers live in memory; some CRD fields are accepted but ignored; and there are no published releases
-yet. The full, ordered list: [limitations.md](limitations.md).
+scale-down timers live in memory; and some CRD fields are accepted but ignored. The full, ordered list: [limitations.md](limitations.md).
 
 ## 17. Glossary
 
