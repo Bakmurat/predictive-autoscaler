@@ -412,10 +412,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	key := req.NamespacedName.String()
-	mine := r.of(key) // it can still be of a former object of this name, and it stays as it is until it is sure which one is there now
+	mine := r.ofObject(key, &autoscaler)
 	// A retry comes first, after a failed /scale write or a missing rate: nothing runs before it is due, also not the reconcile that
 	// the failure's own status update triggers, and it does not wait for the next interval or grid origin.
-	retry := mine.uid == autoscaler.UID && !mine.retryAt.IsZero()
+	retry := !mine.retryAt.IsZero()
 	again := false // this is the second decision of its interval, for want of the rate
 	if retry {
 		if wait := mine.retryAt.Sub(r.now()); wait > 0 {
@@ -436,9 +436,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		} else if err != nil { // the queue's own back-off would grow for as long as this fails, and hold the decisions for as long after it
 			log.Error(err, "Failed to read the autoscaler past the cache; nothing is decided before that")
 			return ctrl.Result{RequeueAfter: staleDecisionRetry}, nil
+		} else if autoscaler.UID != mine.uid { // created again under its name, and the cache still shows the former one: with that, each look would forget what the last one did
+			return ctrl.Result{RequeueAfter: staleDecisionRetry}, nil
 		}
 	}
-	mine = r.ofObject(key, &autoscaler) // the cache may show the former one for a while: with that, each look would begin anew
 
 	if retry {
 		again = again && mine.usualAt.Sub(r.now()) >= missingRateRest // the look and the read take time, too

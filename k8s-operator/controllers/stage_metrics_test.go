@@ -947,7 +947,7 @@ func TestNothingOfAFormerAutoscalerOrTargetStays(t *testing.T) {
 	if got := left(); len(got) > 0 || condition(t, r, req.NamespacedName, "Ready").Reason != "DeploymentNotFound" {
 		t.Errorf("a target that is not there: %v", got)
 	}
-	// The cache still shows that one, and the API server has the next of the name already.
+	// The API server has the next one of the name already, and the cache still shows that one: until it has the next one, everything stays as it is.
 	forecast()
 	a = getPA(t, r, req)
 	a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{CentralForecast: &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: 120}}
@@ -966,42 +966,59 @@ func TestNothingOfAFormerAutoscalerOrTargetStays(t *testing.T) {
 	if _, err := r.Reconcile(ctx, req); err != nil {
 		t.Fatal(err)
 	}
-	if got := left(); len(got) > 0 || r.of(key).uid != "uid-third" {
+	if got := left(); len(got) != 6 || r.of(key).uid != "uid-second" {
 		t.Errorf("one that the cache does not show yet: %v, %v", got, r.of(key).uid)
 	}
 }
 
-// An autoscaler was deleted and created again under its name, and the cache goes on showing the former one for some looks. The API server has the next one: it is decided once for its
-// time, and what it has decided stays.
+// An autoscaler was deleted and made again under its name, and the operator's cache still shows the former one. Until the cache has the new one, nothing is decided, written or forgotten. So what
+// the operator remembers is never of an object that the cache does not have yet, and the retry after a failed write, for one, comes when it is due.
 func TestACacheThatShowsTheFormerAutoscalerForAWhile(t *testing.T) {
 	ctx := context.Background()
 	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120) // five pods
 	view, key := f.behind(t), f.req.NamespacedName.String()
+	next := func(uid types.UID) *autoscalerv1alpha1.PredictiveAutoscaler {
+		a := f.pa(t)
+		if err := f.r.Delete(ctx, a.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+		a.ResourceVersion, a.UID, a.Status = "", uid, autoscalerv1alpha1.PredictiveAutoscalerStatus{}
+		if err := f.r.Create(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		return f.pa(t)
+	}
+	former := next("uid-former")
 	f.reconcile(t)
-	former := f.pa(t).DeepCopy()
-	if err := f.r.Delete(ctx, former.DeepCopy()); err != nil {
-		t.Fatal(err)
-	}
-	next := former.DeepCopy()
-	next.ResourceVersion, next.UID, next.Status = "", "uid-next", autoscalerv1alpha1.PredictiveAutoscalerStatus{}
-	if err := f.r.Create(ctx, next); err != nil {
-		t.Fatal(err)
-	}
+	next("uid-next")
 	d := targetOf(t, f)
 	d.Spec.Replicas = ptrTo(int32(1))
 	if err := f.r.Update(ctx, d); err != nil {
 		t.Fatal(err)
 	}
-	f.at(70)
 	before := f.stub.requests.Load()
-	for look := 1; look <= 3; look++ {
-		view.cached = former.DeepCopy()
-		if _, err := f.r.Reconcile(ctx, f.req); err != nil {
-			t.Fatal(err)
+	look := func(second int, cached *autoscalerv1alpha1.PredictiveAutoscaler, wait time.Duration, uid types.UID, decided bool, pods int32) {
+		t.Helper()
+		f.at(second)
+		if cached != nil {
+			view.cached = cached.DeepCopy()
 		}
-		up := seriesOf(t, scaleEventsTotal, f.req.Namespace, f.req.Name)
-		if asked, uid := f.stub.requests.Load()-before, f.r.of(key).uid; asked != 1 || uid != "uid-next" || len(up) != 1 || replicasOf(t, f.r, f.req.NamespacedName) != 5 {
-			t.Fatalf("look %d: %d forecasts asked for, it remembers %s, %v", look, asked, uid, up)
+		res, err := f.r.Reconcile(ctx, f.req)
+		if asked := f.stub.requests.Load() > before; err != nil || res.RequeueAfter != wait || asked != decided || f.r.of(key).uid != uid || replicasOf(t, f.r, f.req.NamespacedName) != pods {
+			t.Errorf("at %d: %v, %v; a forecast was asked for: %t; it remembers %s; %d pods", second, res, err, asked, f.r.of(key).uid, replicasOf(t, f.r, f.req.NamespacedName))
 		}
+	}
+	for _, second := range []int{70, 75, 130} {
+		look(second, former, staleDecisionRetry, former.UID, false, 1)
+	}
+	failingScaleWrites(f.r, 1)
+	look(135, nil, failedWriteRetry, "uid-next", true, 1)
+	look(140, nil, 10*time.Second, "uid-next", true, 1)
+	if up := seriesOf(t, scaleEventsTotal, f.req.Namespace, f.req.Name); len(up) > 0 {
+		t.Errorf("scale events of the former one: %v", up)
+	}
+	look(150, nil, 31*time.Second, "uid-next", true, 5)
+	if up := seriesOf(t, scaleEventsTotal, f.req.Namespace, f.req.Name); len(up) != 1 {
+		t.Errorf("scale events: %v", up)
 	}
 }
