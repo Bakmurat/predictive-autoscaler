@@ -107,31 +107,30 @@ func application(s *corev1.PodSpec, template *corev1.PodTemplateSpec) (app *core
 }
 
 // podsAsk is what these pods ask for. The template says something else while a release changes it, does not get on or is a canary, and it does not have what is put into a pod when that is
-// created: a container of a service mesh, a request that a LimitRange fills in. nil: none of them asks for CPU, and lacks says why not ("": there are no pods).
+// created: a container of a service mesh, a request that a LimitRange fills in. nil: one of them lacks a request, as lacks says, and the others cannot stand for it, or there are no pods ("").
+// An HPA calculates nothing then either (but it does with a request of 0, which is none here).
 // former is what they asked for at the last look. What most of them ask for stays the same for as long as two in five of them still do: a canary that waits with half of the pods has the
 // majority now and then, and each time the evidence for the forecast would begin anew.
 func podsAsk(pods []*corev1.Pod, former *podCPU) (asked *podCPU, lacks string) {
-	times := map[int64]int{}
-	sum, n := int64(0), 0
+	if len(pods) == 0 {
+		return nil, ""
+	}
+	times, sum := map[int64]int{}, int64(0)
 	for _, p := range pods {
 		micro, why := askedCPU(&p.Spec)
 		if why != "" {
-			lacks = "in the pods that run, " + why
-			continue
+			return nil, "in the pods that run, " + why
 		}
-		sum, n = sum+micro, n+1
+		sum += micro
 		times[micro]++
 	}
-	if n == 0 {
-		return nil, lacks
-	}
-	asked = &podCPU{Mean: sum / int64(n)}
+	asked = &podCPU{Mean: sum / int64(len(pods))}
 	for micro, n := range times { // of two that are as frequent the smaller one, which asks for more pods
 		if most := times[asked.Usual]; n > most || n == most && micro < asked.Usual {
 			asked.Usual = micro
 		}
 	}
-	if former != nil && 5*times[former.Usual] >= 2*n {
+	if former != nil && 5*times[former.Usual] >= 2*len(pods) {
 		asked.Usual = former.Usual
 	}
 	return asked, ""
@@ -215,7 +214,7 @@ func (r *PredictiveAutoscalerReconciler) measureCPU(ctx context.Context, key str
 		defer cancel()
 	}
 	ask := func(key, version string) (float64, error) {
-		query, _ := cpuQuery(w.Namespace, w.Name, version)
+		query, _ := cpuQuery(w.Namespace, w.Name, version) // Reconcile has refused the names for which there is none
 		return r.measureRPM(ctx, key, query, again)
 	}
 	now, err := ask(key, versions[0])
@@ -244,8 +243,8 @@ func cpuQuery(namespace, name, version string) (string, error) {
 	return of.in("max_over_time((" +
 		"avg(sum by (pod) (avg by (pod, container) (rate(USED[1m]) and count_over_time(USED[1m]) > 2 or rate(USED[90s]))) and on (pod) SETTLED)" +
 		" * max(count(SETTLED) or min_over_time(sum by (condition) (max by (pod, condition) (READY unless on (pod) ENDING))[150s:30s]))" +
-		" unless count(READY == 1 unless on (pod) last_over_time(USED[90s])) > 0.3 * count(READY == 1)" +
-		" unless count(last_over_time(USED[90s]) unless on (pod) READY) > 0.3 * count(last_over_time(USED[90s]))" +
+		" unless count(count by (pod) (READY == 1) unless on (pod) last_over_time(USED[90s])) > 0.3 * count(count by (pod) (READY == 1))" +
+		" unless count(count by (pod) (last_over_time(USED[90s])) unless on (pod) READY) > 0.3 * count(count by (pod) (last_over_time(USED[90s])))" +
 		")[5m:30s]) and count(last_over_time(USED[2m]))"), err
 }
 
@@ -271,8 +270,12 @@ func (c cpuSeries) in(query string) string {
 func cpuSeriesOf(namespace, name, version string) (of cpuSeries, err error) {
 	hash := "[4-9b-df]{6,10}-"       // the digits of a ReplicaSet's hash are written with these ten characters
 	switch left := 57 - len(name); { // of "<name>-<hash>-" 58 characters are left, and five come behind them
-	case left < 0:
-		return of, fmt.Errorf("%w: the name %s is too long to tell its pods by theirs, because Kubernetes cuts these at 63 characters. Write a query: docs/cpu.md", errInvalidMetricQuery, name)
+	case left < 4: // the three first digits of a hash can be those of another workload's name: web-cdc
+		return of, fmt.Errorf("%w: the name %s is too long to tell its pods from those of another workload whose name begins with it, because Kubernetes cuts the names of pods at 63 characters. "+
+			"Write a query: docs/cpu.md", errInvalidMetricQuery, name)
+	case version != "" && left < 10: // so many digits a hash has at most. Without the last ones that of another version can look the same
+		return of, fmt.Errorf("%w: the name %s is too long to tell the versions of a blue-green Rollout by the names of their pods, because Kubernetes cuts these at 63 characters. "+
+			"Write a query: docs/cpu.md", errInvalidMetricQuery, name)
 	case version != "":
 		hash = regexp.QuoteMeta((version + "-")[:min(left, len(version)+1)])
 	case left <= 6: // no hash is so short that its hyphen is left

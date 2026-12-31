@@ -954,6 +954,41 @@ func TestTheCPUOfAPreviewIsNoDemand(t *testing.T) {
 	}
 }
 
+// The name of this one has 48 characters, and of the hash behind it Kubernetes can cut the end: nobody could tell the preview's pods from the others. As a canary it needs no such difference.
+func TestABlueGreenRolloutWhoseNameIsTooLongForIt(t *testing.T) {
+	r, req, _, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "42") // 0.70 cores
+	now := startupNow
+	r.Clock = func() time.Time { return now }
+	a := getPA(t, r, req)
+	a.Spec.Metrics, a.Spec.Prediction = byCPUAlone(70), autoscalerv1alpha1.PredictionConfig{}
+	if err := r.Update(context.Background(), a); err != nil || len(req.Name) != 48 {
+		t.Fatal(err, req.Name)
+	}
+	api := onRollout(t, r, req)
+	for i := range 2 {
+		p := rolloutPod(podSpec{name: fmt.Sprintf("web-h1-%d", i), hash: "h1", createdAgo: time.Hour, readyAfter: time.Second})
+		p.Spec.Containers = []corev1.Container{{Name: "web", Resources: asking("250m", "64Mi")}}
+		api.pods = append(api.pods, p)
+	}
+	for _, c := range []struct {
+		strategy map[string]interface{}
+		reason   string
+		written  int
+	}{{blueGreenStrategy, "InvalidMetricQuery", 0}, {canaryStrategy, "ReconcileCompleted", 1}} {
+		now = now.Add(time.Minute)
+		api.is(req, rolloutObj(c.strategy, "h1", "h1", 2, 2), rolloutSet("h1", 2))
+		if _, err := r.Reconcile(context.Background(), req); err != nil {
+			t.Fatal(err)
+		}
+		if got := condition(t, r, req.NamespacedName, "Ready"); got.Reason != c.reason || c.written == 0 && !strings.Contains(got.Message, "too long to tell the versions of a blue-green Rollout by the names of their pods") {
+			t.Errorf("%v: %s %s", c.strategy, got.Reason, got.Message)
+		}
+		if len(api.written) != c.written {
+			t.Errorf("%v: written %v", c.strategy, api.written)
+		}
+	}
+}
+
 // What stops a decision at the read of the Rollout is one of three things, and each has its own words. Two of them mean that there is no Rollout, so nobody
 // serves: an outage in the evidence for the central forecast. When the operator may not or cannot look, nothing is known, and nothing is written down.
 func TestARolloutThatCannotBeRead(t *testing.T) {

@@ -50,15 +50,19 @@ spec:
 There is no query to write and nothing to measure. The demand is the CPU of all pods, and one pod can take `targetPercent` of the CPU
 that it asks for, with all its containers. With a request of 250m that is 175m here. The autoscaler takes the request from the pods
 that run, as your HPA does. So it counts a container that is put into the pods when they are created, such as the proxy of a service
-mesh, and it follows a release that changes the request, pod by pod.
+mesh, and it follows a release that changes the request, pod by pod. When it cannot read the pods, the last request that it knows counts for
+two more decisions, which remove no pod. After that the count is held.
 
 **What it needs:**
 
-- **Each container asks for CPU** (`resources.requests.cpu`), in the pod template or by a LimitRange. Your HPA needs that, too.
+- **Each container asks for CPU** (`resources.requests.cpu`), in the pod template or by a LimitRange, and so does one that something
+  else puts into the pods. Your HPA needs that, too. While one of the pods lacks it, the count is held. That is so until the end of the
+  release with which you add it.
 - **Three series in your store:** `container_cpu_usage_seconds_total` from the kubelets, and `kube_pod_status_ready` and
   `kube_pod_deletion_timestamp` from kube-state-metrics, all with the name of the application's pod in the label `pod`.
   kube-prometheus-stack has them, and so has the chart of VictoriaMetrics. For kube-state-metrics, a ServiceMonitor of your own needs
-  `honorLabels: true`, and a scrape job `honor_labels: true`. The third one is there only while a pod ends.
+  `honorLabels: true`, and a scrape job `honor_labels: true`. The third one is there only while a pod ends. The first one has one number
+  for each container (`cpu="total"`): a cAdvisor of your own that gives one for each CPU of the node will not do.
 - **A read every 30 seconds or more often,** as with these two charts. One a minute is not enough: when many pods end at once, the
   number can be several times too high for five minutes, and an HPA that reads it starts them again.
 - **A store for this cluster alone.** If yours holds several, [change the query](#when-the-query-needs-a-change).
@@ -100,8 +104,10 @@ max_over_time((
       and on (pod) SETTLED)
     * max(count(SETTLED) or min_over_time(
         sum by (condition) (max by (pod, condition) (READY unless on (pod) ENDING))[150s:30s]))
-    unless count(READY == 1 unless on (pod) last_over_time(USED[90s])) > 0.3 * count(READY == 1)
-    unless count(last_over_time(USED[90s]) unless on (pod) READY) > 0.3 * count(last_over_time(USED[90s]))
+    unless count(count by (pod) (READY == 1) unless on (pod) last_over_time(USED[90s]))
+      > 0.3 * count(count by (pod) (READY == 1))
+    unless count(count by (pod) (last_over_time(USED[90s])) unless on (pod) READY)
+      > 0.3 * count(count by (pod) (last_over_time(USED[90s])))
 )[5m:30s])
 and count(last_over_time(USED[2m]))
 ```
@@ -123,17 +129,23 @@ Each part is there because the number was wrong without it:
 | the mean (`avg`) times the number (`count`), and not the sum | While the kubelet of one node could not be read, its pods were missing. |
 | the lines from `max(` on: at least as many pods as were Ready at every look of the last two minutes | While a release replaced ten pods one by one, the number fell to 0.8 of the demand. The new pods did not count yet, and the old ones were gone. |
 | `unless on (pod) ENDING`: ... but not those that are told to end | While a node was drained, its pods were still Ready and had no requests any more. The number was up to 1.5 times the demand for five minutes. |
-| the two lines with `unless count`: a look does not count while the store lacks the CPU or the readiness of more than three in ten of the pods | When the CPU of three of four pods could not be read, the last one stood for all four. When the readiness of half of the pods was missing, the number was half of the demand. |
+| the two parts with `unless count`: a look does not count while the store lacks the CPU or the readiness of more than three in ten of the pods | When the CPU of three of four pods could not be read, the last one stood for all four. When the readiness of half of the pods was missing, the number was half of the demand. |
 | `avg by (pod, container)` | The chart of VictoriaMetrics reads the counter from two addresses of each kubelet. The number was twice as high. |
 | `[1m]`, or `[90s]` when the last minute has fewer than three samples | The answer to a sudden load came a minute later. |
 | the highest value of five minutes, `[5m:30s]` | New pods take load from the others before they count themselves. For these minutes, and in every rollout, the number was too low. |
 | the last line | It is [the guard](predictive-scaling.md#the-query): without a fresh sample there is no answer, and the count is held. |
 
 `container!=""` leaves out the series of the whole pod. The pattern behind `pod=~` is the way in which Kubernetes names the pods of a
-Deployment. It leaves out those of a Deployment `web-api`, a DaemonSet `web-agent` or a Job `web-migrate`. A Deployment with a name of
-more than 57 characters is refused, because Kubernetes cuts the names of its pods. For that one take the query of an autoscaler with a
-shorter name, write `"<first 58 characters of the name>.{5}"` behind each `pod=~`, and
-[give it to the autoscaler yourself](#when-the-query-needs-a-change).
+Deployment. It leaves out those of a Deployment `web-api`, a DaemonSet `web-agent` or a Job `web-migrate`.
+
+**Two kinds of names are too long for it,** because Kubernetes cuts the names of the pods at 63 characters. The autoscaler says
+`InvalidMetricQuery` for them. Take the query of an autoscaler with a shorter name, write another pattern behind each `pod=~`, and
+[give it to the autoscaler yourself](#when-the-query-needs-a-change):
+
+| Name | Why | Pattern |
+|---|---|---|
+| more than 47 characters, of a blue-green Rollout | Its versions could look alike. | `"<name>-[4-9b-df]{4,10}-?.{5}"` for up to 53 characters. It counts the preview, too. |
+| more than 53 characters | The pods could be those of another workload whose name begins with this one, such as `<name>-db`. | `"<first 53 characters of the name>.{10}"`. It counts the pods of every workload whose name begins so. Use it only when there is no other one. |
 
 These limits are left:
 

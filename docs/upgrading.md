@@ -88,7 +88,8 @@ release is upgraded once. Nothing that is not listed here has to be done.
 | You have revision | When | What |
 |---|---|---|
 | any, and samples that reach VictoriaMetrics more than five seconds late | before the upgrade | [Write the delay into the query](#the-rate-of-five-seconds-ago-not-of-half-a-minute-ago-the-crd-stays-the-same) of every autoscaler. The store hid up to 30 seconds of it until now. |
-| any, and an autoscaler has `spec.metrics.cpu` without a query and without a capacity | before the upgrade | [Decide whether it is to go by the CPU](#an-autoscaler-can-go-by-the-cpu-the-crd-stays-the-same). Until now it held the count, and in mode `Active` it scales from the upgrade on. |
+| any, and an autoscaler has `spec.metrics.cpu` without a query and without a capacity | before the upgrade | [Decide whether it is to go by the CPU](#an-autoscaler-can-go-by-the-cpu-the-crd-stays-the-same). Until now it held the count. From the upgrade on it scales, in mode `Active` or through an HPA or KEDA that reads its number. |
+| any, and an autoscaler says `InvalidMetricQuery` because its query exceeds 2048 bytes | before the upgrade | [Decide whether it is to scale](#an-autoscaler-can-go-by-the-cpu-the-crd-stays-the-same), in mode `Active` or through an HPA or KEDA that reads its number. The limit is 8,192 now. |
 | 4 to 10 | **before** the CRD | [Decide which engine every autoscaler uses](#the-statistical-engine-is-the-default-crd-revision-11). An autoscaler that does not say it changes to the statistical engine the moment the CRD is there. |
 | 3 or older | before the CRD, and right after it | [The same](#the-statistical-engine-is-the-default-crd-revision-11). Your CRD does not know the field yet: make the list before, and write the engine after. The old operator does not know the field either, and goes on as before. |
 | 10 or older | in `my-values.yaml` | [The image of the new forecasting service, and no `training.targets`](#the-statistical-engine-is-the-default-crd-revision-11). |
@@ -159,23 +160,27 @@ to do for it.
 
 `spec.metrics.cpu` was accepted and ignored. Now an autoscaler that has it, and neither a query nor a capacity in
 `spec.metrics.requests`, goes by [the CPU of its pods](cpu.md). **Is there one like that in your cluster?** Until now it held the count
-(`CapacityConfigured=False`, reason `CapacityMissing`). After the upgrade it calculates one, and in mode `Active` it scales. This shows
-those that have the field:
+(`CapacityConfigured=False`, reason `CapacityMissing`). After the upgrade it calculates one. In mode `Active` it scales then, and in any
+mode an HPA, or KEDA, that reads its number does. This shows those that have the field:
 
 ```sh
 kubectl --kubeconfig <file> --context <context> get predictiveautoscalers.autoscaling.devkuban.com -A -o \
-  custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,MODE:.spec.mode,CPU:.spec.metrics.cpu.targetPercent,ENABLED:.spec.metrics.cpu.enabled,CAPACITY:.spec.metrics.requests.capacityPerReplica,TARGETRPS:.spec.metrics.requests.targetRPS,SOURCE:.spec.metrics.requests.source.preset,ENGINE:.spec.prediction.engine'
+  custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,MODE:.spec.mode,CPU:.spec.metrics.cpu.targetPercent,ENABLED:.spec.metrics.cpu.enabled,CAPACITY:.spec.metrics.requests.capacityPerReplica,TARGETRPS:.spec.metrics.requests.targetRPS,SOURCE:.spec.metrics.requests.source.preset,ENGINE:.spec.prediction.engine,READY:.status.conditions[?(@.type=="Ready")].reason'
 ```
 
 It concerns those with a number under CPU, `true` under ENABLED, `<none>` under CAPACITY, TARGETRPS and SOURCE, and `statistical` or
 `<none>` under ENGINE. **To keep one as it was**, take the field `cpu` out of its manifest before the upgrade.
 
+**Has one `InvalidMetricQuery` under READY,** and does `kubectl describe pa` say that its query `exceeds 2048 bytes`? It held the count,
+too, and had no number for an HPA. A query can have 8,192 now, so it works after the upgrade, and scales in the same two ways. To keep
+it as it was, set `mode: Recommend`, and take its number out of your HPA or KEDA.
+
 The CRD has the same revision. Apply it again all the same: `targetPercent` can be more than 100 then, and a query can have 8,192
 characters.
 
 `/manager check` knows an HPA, or KEDA, that [has the forecast as one of its metrics](predictive-scaling.md#keep-it-and-give-it-the-forecast):
-it says `ok` now, and `LOOK` when the HPA, or the one that KEDA has made, shows no value for it, or when no forecast is allowed to take
-part in this number.
+it says `ok` now. It says `LOOK` when that is not as in the guide: another target than 1, a lower `maxReplicas`, no value for the
+metric, or no forecast that can take part in the number.
 
 ## Two autoscalers of one Deployment have their own numbers (the CRD stays the same)
 

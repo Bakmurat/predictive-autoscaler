@@ -574,6 +574,9 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	// Compiled every reconcile and published in status before any consumer (the forecasting service, the trainer)
 	// resolves it; an invalid configuration withdraws the previous compiled query and the cached forecast.
 	compiled, err := compileMetricQuery(requestsSource(&autoscaler), workload.Namespace, workload.Name)
+	if err == nil && hasCPU(requestsSource(&autoscaler)) { // of a blue-green Rollout a decision asks for each version by itself (measureCPU)
+		_, err = cpuQuery(workload.Namespace, workload.Name, workload.Serving)
+	}
 	if err != nil {
 		autoscaler.Status.MetricSource = nil
 		mine.prediction = nil
@@ -1055,6 +1058,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	// Recommend mode: the decision is complete and recorded, nothing is written and no scale history is advanced.
 	stabilized, applied := int32(0), int32(0)
 	readinessHold, headroomHold, headroomPct := false, false, autoscaler.Spec.ScaleDownHeadroomPercent()
+	unread := false // a removal waits, because what the pods ask for is known from a look before this one alone
 	if paused {
 		// Before the mode: a paused target is not written in Active mode and gets no recommendation in Recommend mode.
 		log.Info("Target paused (0 desired replicas): not scaling", "mode", mode)
@@ -1120,6 +1124,9 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		target, held := currentReplicas, ""
 		if !hold {
 			target, held = r.calculateScaleDownTarget(log, state, currentReplicas, eventual, autoscaler.Spec.MaxReplicas)
+			if unread = startup.AskedBefore && hasCPU(requestsSource(&autoscaler)) && target < currentReplicas; unread { // the next look that can read the pods removes them
+				target, held = currentReplicas, heldStabilizing
+			}
 		}
 		if readinessHold {
 			log.Info("Scale-down held: the target is not ready", "desired", desiredReplicas, "ready", ready, "lostReadiness", startup.Lost,
@@ -1164,7 +1171,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	// The next decision goes on from this one, if nothing has had a say in it that tell does not know. stabilized is 0 when nothing was decided for this
 	// target, and when its write was aborted.
-	if workload.Hold == "" {
+	if workload.Hold == "" && !unread {
 		state.left = stabilized
 	}
 

@@ -891,9 +891,10 @@ def cpu_autoscaler():
     return short["spec"], own["metrics"]["requests"]
 
 
-def cpu_query():
-    """The query of the operator for spec.metrics.cpu, as the page writes it (cpu_target_test.go compares the page with the code)."""
+def cpu_query(asked=""):
+    """The query of the operator for spec.metrics.cpu, as the page writes it (cpu_target_test.go compares the page with the code), or another one that is asked with its abbreviations."""
     query, words = re.findall(r"^```\n(.*?)^```$", section(CPU_PAGE, "## What it stands for"), re.M | re.S)
+    query = asked or query
     for word, means in (line.split(" = ", 1) for line in words.strip().splitlines()):
         query = query.replace(word, means)
     return " ".join(query.split())
@@ -1075,6 +1076,22 @@ def test_the_query_for_the_cpu_holds_with_one_of_three_pods_missing(tmp_path, to
     tool(tmp_path, 15, series, cores(cpu_query(), [(600, 0.6)] + [(at, None) for at in range(1020, 1801, 60)]))
 
 
+@ENGINES
+@pytest.mark.parametrize("missing", ["unread", "unknown"])
+def test_the_query_for_the_cpu_counts_the_pods_that_are_missing_and_not_their_series(tmp_path, tool, missing):
+    """One of three pods is missing, and the two others have twice as many series: their CPU comes from two addresses, and kube-state-metrics runs twice for them. It is one of three all the same."""
+    series = reduce(operator.or_, (cpu_series(p, 0.2, **({missing: 600} if k == 0 else {"addresses": 2, "states": 2})) for k, p in enumerate(PODS[:3])))
+    tool(tmp_path, 15, series, cores(cpu_query(), [(600, 0.6)] + [(at, None) for at in range(1020, 1801, 60)]))
+
+
+@ENGINES
+@pytest.mark.parametrize("missing,others", [("unread", 0.8), ("unknown", 0.6)])
+def test_the_query_for_the_cpu_goes_on_without_one_of_four_pods_whose_series_come_twice(tmp_path, tool, missing, others):
+    """The other way round: the missing pod is the one with twice as many series. It is one of four, and the look counts: without its CPU the three others stand for it, and without its state it is left out."""
+    series = reduce(operator.or_, (cpu_series(p, 0.2, **({missing: 600, "addresses": 2, "states": 2} if k == 0 else {})) for k, p in enumerate(PODS[:4])))
+    tool(tmp_path, 15, series, cores(cpu_query(), [(600, 0.8)] + [(at, others) for at in range(1020, 1801, 60)]))
+
+
 def once_a_minute(series, seconds):
     """What a store has of a counter that it reads once a minute, each pod at its own second, and of the states that it reads every 30 seconds (from series with a sample every 10)."""
     keep = lambda name, i: i % 3 == 0 if "status_ready" in name else 10 * i % 60 == seconds[re.search('pod="(.*?)"', name)[1]]                    # noqa: E731
@@ -1087,6 +1104,31 @@ def test_the_query_for_the_cpu_with_reads_once_a_minute(tmp_path, tool):
     pair = PODS[:2]
     series = reduce(operator.or_, (cpu_series(p, 0.2, every=10) for p in pair))
     tool(tmp_path, 10, once_a_minute(series, dict(zip(pair, (10, 40)))), [(f"abs(({cpu_query()}) / 0.4 - 1) < bool 0.05", at, [1]) for at in range(420, 1801, 60)])
+
+
+@ENGINES
+@pytest.mark.parametrize("seldom,reads", [(0, 40), (1, 10), (3, 10)])
+def test_the_check_asks_how_often_the_store_reads_the_pod_that_it_reads_least(tmp_path, tool, seldom, reads):
+    """The kubelets of some nodes can be read more seldom than the others. The number is wrong with these already, so the check's question (check.go) is about them."""
+    question = cpu_query(re.search(r'pod\.in\("(min\(max by \(pod\).*?)"\)', (ROOT / "k8s-operator/controllers/check.go").read_text())[1])
+    series = {}
+    for k, p in enumerate(PODS[:3]):
+        for name, values in cpu_series(p, 0.2, addresses=2).items():
+            series[name] = " ".join(v if k >= seldom or i % 4 == k else "_" for i, v in enumerate(values.split()))
+    tool(tmp_path, 15, series, [(f"abs(({question}) - {reads}) <= bool 1", at, [1]) for at in range(900, 1801, 60)])
+
+
+def test_the_patterns_for_names_that_are_too_long():
+    """The page has one for a blue-green Rollout whose versions could look alike, and one for a name of which nothing of the hash is left. Kubernetes cuts "<name>-<hash>-" at 58 characters."""
+    pod = lambda name, digits: f"{name}-{digits}-"[:58] + "x7k2p"                                                                                      # noqa: E731
+    rollout, longer = re.findall(r'^\| more than \d+ characters.*?\| `"(.*?)"`', CPU_PAGE.read_text(), re.M)
+    for n in range(48, 64):
+        name, digits = ("shop-front-" * 6)[:n].rstrip("-").ljust(n, "w"), ("64f587d556", "7bdf4c99d", "5c8d6f77", "bf4d99")
+        for pattern in ([rollout] if n <= 53 else []) + ([longer] if n > 53 else []):
+            mine = re.compile(pattern.replace("<name>", re.escape(name)).replace("<first 53 characters of the name>", re.escape(name[:53])))
+            assert all(mine.fullmatch(pod(name, d)) for d in digits), (n, pattern)
+            if pattern == rollout:
+                assert not [x for x in ("-api", "-db", "-cdc", "-preview", "-backend") for d in digits if mine.fullmatch(pod(name + x, d))], n
 
 
 @ENGINES
@@ -1109,8 +1151,7 @@ def test_the_query_for_the_cpu_misses_no_lost_state_with_reads_once_a_minute(tmp
 def test_the_question_of_the_check_how_often_the_cpu_is_read(tmp_path, tool, every, enough):
     """It goes by pods that are ten minutes old and still there. After a release there is none of them for ten minutes, so there is no answer, and nobody is told to read more often."""
     code = (DOCS.parent / "k8s-operator" / "controllers" / "check.go").read_text()
-    used = re.search(r'container_cpu_usage_seconds_total\{.*?\}(?=\[)', cpu_query())[0]
-    question = re.search(r'pod\.in\("(max\(count_over_time\(.*?)"\)', code)[1].replace("USED", used)
+    question = cpu_query(re.search(r'pod\.in\("(min\(max by \(pod\).*?)"\)', code)[1])
     bar = int(re.search(r"readsOfCPU = (\d+)", code)[1])
     released = 600 // every * every
     series = {}
@@ -1807,6 +1848,7 @@ def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
                                                        "## Access to the metrics store (no new CRD revision)"))
     assert [(r, links) for r, _, links in rows] == [("any, and samples that reach VictoriaMetrics more than five seconds late", {anchor_of(FRESH_NOTE)}),
                                                     ("any, and an autoscaler has `spec.metrics.cpu` without a query and without a capacity", {anchor_of(CPU_NOTE)}),
+                                                    ("any, and an autoscaler says `InvalidMetricQuery` because its query exceeds 2048 bytes", {anchor_of(CPU_NOTE)}),
                                                     ("4 to 10", {engine}), ("3 or older", {engine}), ("10 or older", {engine}), ("5 or older", {store}),
                                                     ("2 or older", {capacity}), ("10, and an autoscaler sets `behavior.centralForecast`", {anchor_of(ACTS_NOTE)}),
                                                     ("10 or older", {"allow-the-forecast"}), ("2 or older", {capacity}),
@@ -1826,7 +1868,10 @@ def test_the_note_on_the_cpu_shows_whom_it_concerns():
     """Each column of its command is a field that there is, and the words behind it say what each of them has to show."""
     note = section(UPGRADING, CPU_NOTE)
     columns = dict(re.findall(r"([A-Z]+):(\.[\w.]+)", re.search(r"custom-columns='(.*?)'", note)[1]))
+    assert '[?(@.type=="Ready")].reason' in note and columns.pop("READY") == ".status.conditions" and "**Has one `InvalidMetricQuery` under READY,**" in note
     assert [p for name, p in columns.items() if name not in ("NAMESPACE", "NAME") and not crd_field(p.strip("."))] == []
+    limit = int(re.search(r"maxRenderedQuery = (\d+)", (ROOT / "k8s-operator/controllers/metric_source.go").read_text())[1])
+    assert f"A query can have {limit:,} now" in " ".join(note.split())
     words = " ".join(note.split("```")[2].split())
     assert set(columns) - {"NAMESPACE", "NAME", "MODE"} == {c for c in columns if re.search(rf"\b{c}\b", words)}
 

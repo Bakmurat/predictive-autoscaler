@@ -64,6 +64,10 @@ var startupListTimeout = 3 * time.Second
 // target out often makes the API server slow too.
 const lostReadinessMemory = 5 * time.Minute
 
+// bridgedLooks: for so many looks that cannot read the pods, what these asked for before counts on: enough to add pods, and not to take some away, because a release may have halved it since.
+// Without them a list that fails once in five minutes would begin the wait before a removal anew each time, and the count would never go down. For longer nobody knows the amount, and the count is held.
+const bridgedLooks = 2
+
 type startupSample struct {
 	created time.Time
 	seconds int64
@@ -90,8 +94,9 @@ type startupTracker struct {
 	served     map[types.UID]struct{}
 	lost       int32 // at the last successful look, which was at lostAt
 	lostAt     time.Time
-	asks       *podCPU // what they ask for, by that look (startupObservation.Asks)
-	askNothing string
+	asks       *podCPU // what they ask for, by the last look that knew it
+	askNothing string  // why the last look that could read them did not
+	missed     int     // the looks since then that could not
 	// active is the version of a blue-green Rollout that has the traffic (workload.Serving), and before the one that had it until switched.
 	active, before string
 	switched       time.Time
@@ -127,8 +132,9 @@ type startupObservation struct {
 	PendingPod      string // its name (for the log)
 	Blocked         string // Unschedulable, or what the workload says (workload.Blocked)
 	BlockedMsg      string
-	Asks            *podCPU  // what the pods that serve ask for, by the last look that worked and found some (podsAsk); nil: there was none, or
-	AskNothing      string   // they ask for no CPU, and why nobody knows it then
+	Asks            *podCPU  // what the pods that serve ask for (podsAsk), and while there are none, what the last ones did; nil: nobody knows it, or
+	AskNothing      string   // one of them asks for no CPU, and which
+	AskedBefore     bool     // both are of a look before, for this one could not read the pods (bridgedLooks)
 	Versions        []string // whose CPU is the demand (startupTracker.versions)
 }
 
@@ -330,11 +336,18 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 			template = &rs.Spec.Template
 		}
 		asks, nothing := podsAsk(atWork(pods.Items, serving, template), tr.asks)
-		if tr.askNothing = nothing; asks != nil || nothing != "" { // while there are no pods, what the last ones asked for: the template lacks what is put into them
+		if tr.askNothing, tr.missed = nothing, 0; asks != nil { // while there are no pods, what the last ones asked for: the template lacks what is put into them
 			tr.asks = asks
 		}
+	} else {
+		tr.missed++
 	}
-	obs.Asks, obs.AskNothing = tr.asks, tr.askNothing
+	if tr.missed <= bridgedLooks {
+		obs.AskNothing, obs.AskedBefore = tr.askNothing, tr.missed > 0
+		if tr.askNothing == "" {
+			obs.Asks = tr.asks
+		}
+	}
 	if now.Sub(tr.lostAt) <= lostReadinessMemory {
 		obs.Lost = tr.lost
 	}

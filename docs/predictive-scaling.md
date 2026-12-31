@@ -666,8 +666,9 @@ add the number to that HPA in the way described here.
 
 4. **Look at both ends.** Asked by hand, your store answers the query with the number that `kubectl get pa` shows under
    `Calculated`. `kubectl describe hpa` lists the new metric with a value, not `<unknown>`, and `ScalingActive` is `True`.
-   [The check](user-guide.md#ask-before-the-switch-the-check) then says `ok` at "Other scalers".
    The value there is the number divided by the present pods: `1500m / 1` with four pods means that six are wanted.
+   [The check](user-guide.md#ask-before-the-switch-the-check) then says `ok` at "Other scalers", and `?` with a formula of KEDA
+   or with another query than the one above.
 
 What to know about it:
 

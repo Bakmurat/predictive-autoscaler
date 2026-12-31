@@ -193,9 +193,13 @@ func TestWhatTheRunningPodsAskFor(t *testing.T) {
 		"a helper beside the application crashes": {slices.Concat(pods(3, old, "web=250m", "log=10m"), crashing("log", pods(1, busy, "web=1", "log=20m"), true)), "450m", "260m", ""},
 		"all are told to end":                     {pods(4, gone, "web=100m", "istio-proxy=100m"), "200m", "200m", ""},
 		"... and one has begun":                   {slices.Concat(pods(4, gone, "web=100m"), pods(1, down, "web=500m")), "500m", "500m", ""},
-		"a release that takes the request away":   {slices.Concat(pods(1, old, "web=250m"), pods(1, late, "web=")), "250m", "250m", ""},
-		"no request at all":                       {pods(2, old, "web=250m", "log="), "", "", "in the pods that run, container log asks for none (resources.requests.cpu)"},
-		"no pods":                                 {nil, "", "", ""},
+		// An HPA calculates nothing either when one of the pods lacks a request: the others cannot stand for it.
+		"a release that takes the request away": {slices.Concat(pods(1, old, "web=250m"), pods(1, late, "web=")), "", "", "in the pods that run, container web asks for none (resources.requests.cpu)"},
+		"something puts a container without a request into most of the pods": {slices.Concat(pods(1, old, "web=250m", "proxy=250m"), pods(7, old, "web=250m", "proxy=")), "", "",
+			"in the pods that run, container proxy asks for none (resources.requests.cpu)"},
+		"... and into one that does not count": {slices.Concat(pods(2, old, "web=250m"), pods(1, down, "web=250m", "proxy=")), "250m", "250m", ""},
+		"no request at all":                    {pods(2, old, "web=250m", "log="), "", "", "in the pods that run, container log asks for none (resources.requests.cpu)"},
+		"no pods":                              {nil, "", "", ""},
 	} {
 		var all []corev1.Pod
 		for _, p := range c.pods {
@@ -298,11 +302,16 @@ func TestTheQueryForTheCPUOfAWorkload(t *testing.T) {
 		base := name + "-" + hash + "-"
 		return base[:min(len(base), 58)] + "x7k2p"
 	}
-	for n := 1; n <= 57; n++ {
+	for n := 1; n <= 53; n++ {
 		name := strings.Repeat("w", n)
 		for _, hash := range []string{"64f587d556", "7bdf4c99d", "5c8d6f77"} {
 			if pod := named(name, hash); !pods(name).MatchString(pod) {
 				t.Errorf("%d characters: %s is not counted", n, pod)
+			}
+			for _, other := range []string{"-api", "-backend", "-bff", "-canary", "-cdc", "-consumer", "-cron", "-db", "-dispatcher", "-frontend", "-v2", "-worker"} {
+				if pod := named(name+other, hash); pods(name).MatchString(pod) {
+					t.Errorf("%d characters: %s is counted, a pod of %s", n, pod, other)
+				}
 			}
 		}
 	}
@@ -311,16 +320,21 @@ func TestTheQueryForTheCPUOfAWorkload(t *testing.T) {
 			t.Errorf("%s is counted", other)
 		}
 	}
-	// While a blue-green release waits, only the pods of the version count that has the traffic, however long the names are.
-	for n := 1; n <= 57; n++ {
+	// While a blue-green release waits, only the pods of the version count that has the traffic. Of a name with more than 47 characters Kubernetes can cut the hash, and two versions then look alike.
+	for n := 1; n <= 53; n++ {
 		name := strings.Repeat("w", n)
 		for _, hash := range []string{"64f587d556", "7bdf4c99d", "5c8d6f77"} {
 			q, err := cpuQuery("shop", name, hash)
-			if err != nil {
+			if n > 47 {
+				if !errors.Is(err, errInvalidMetricQuery) || !strings.Contains(err.Error(), "to tell the versions of a blue-green Rollout by the names of their pods") {
+					t.Errorf("%d characters, version %s: %v", n, hash, err)
+				}
+				continue
+			} else if err != nil {
 				t.Fatal(err)
 			}
 			one := regexp.MustCompile("^(?:" + strings.ReplaceAll(regexp.MustCompile(`pod=~"((?:[^"\\]|\\.)*)"`).FindStringSubmatch(q)[1], `\\`, `\`) + ")$")
-			if preview := named(name, "55c9b8d6f4"); !one.MatchString(named(name, hash)) || n <= 51 && one.MatchString(preview) { // of the hash of a longer name too little is left
+			if preview := named(name, hash[:len(hash)-1]+"4"); !one.MatchString(named(name, hash)) || one.MatchString(preview) || one.MatchString(named(name, "55c9b8d6f4")) {
 				t.Errorf("%d characters, version %s: %s", n, hash, one)
 			}
 			if word := notReplayable(q); word != "" {
@@ -332,15 +346,18 @@ func TestTheQueryForTheCPUOfAWorkload(t *testing.T) {
 		t.Error("a point in the name stands for any character")
 	}
 	// It can be copied into an autoscaler and changed there, as the guide says, with the longest names, too.
-	longest, err := cpuQuery(strings.Repeat("n", 63), strings.Repeat("w", 57), "")
+	longest, err := cpuQuery(strings.Repeat("n", 63), strings.Repeat("w", 53), "")
 	if err != nil || len(longest) <= 4096 {
 		t.Errorf("%d characters, %v", len(longest), err)
 	}
 	if _, err := compileMetricQuery(&autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: longest}, "shop", "web"); err != nil {
 		t.Errorf("the operator's own query is refused as one of the user's: %v", err)
 	}
-	if _, err := compileMetricQuery(&autoscalerv1alpha1.MetricSource{Preset: presetCPU}, "shop", strings.Repeat("w", 58)); !errors.Is(err, errInvalidMetricQuery) || !strings.Contains(err.Error(), "docs/cpu.md") {
-		t.Errorf("a name of 58 characters: %v", err)
+	for _, n := range []int{54, 57, 58, 63} { // of the hash of a longer name so little is left that it could be the rest of another name
+		if _, err := compileMetricQuery(&autoscalerv1alpha1.MetricSource{Preset: presetCPU}, "shop", strings.Repeat("w", n)); !errors.Is(err, errInvalidMetricQuery) ||
+			!strings.Contains(err.Error(), "from those of another workload whose name begins with it") || !strings.Contains(err.Error(), "docs/cpu.md") {
+			t.Errorf("a name of %d characters: %v", n, err)
+		}
 	}
 }
 
@@ -501,18 +518,135 @@ func TestAReleaseThatAsksForMoreCPU(t *testing.T) {
 	run(0, 8, time.Second)
 	says("without them", "0.35", 4, true)
 	asks("1") // the template says something else again, and this is not what counts:
-	away, pods = errors.New("the API server is away"), nil
+	// Nobody can read the pods. What they asked for before counts for two looks, and then no longer: a release may have changed it since, and the count would be wrong for as long as this lasts. It is
+	// held then, and the evidence is kept.
+	away = errors.New("the API server is away")
 	says("the pods cannot be read", "0.35", 4, false)
-	away = nil
+	says("... at the next look either", "0.35", 4, false)
+	for range 3 {
+		minute++
+		f.at(10 + 60*minute)
+		f.reconcile(t)
+		if c := f.cond(t, "CapacityConfigured"); c.Reason != "CPURequestUnknown" || !strings.Contains(c.Message, "that is not known: the pods could not be read. No replica count") {
+			t.Errorf("the pods cannot be read: %s %s", c.Reason, c.Message)
+		}
+	}
+	away, pods = nil, nil
 	says("the old pods are gone, and the new ones not yet there", "0.35", 4, false)
 	run(4, 0, 0)
 	for i := range pods {
 		pods[i].Spec.Containers[0].Resources = asking("", "64Mi")
 	}
-	f.at(10 + 60*(minute+1))
+	minute++
+	f.at(10 + 60*minute)
 	f.reconcile(t)
 	if c := f.cond(t, "CapacityConfigured"); c.Reason != "CPURequestUnknown" || !strings.Contains(c.Message, "in the pods that run, container web asks for none (resources.requests.cpu)") {
 		t.Errorf("the pods that run ask for nothing: %s %s", c.Reason, c.Message)
+	}
+	run(3, 2, time.Second)
+	says("they do again, and two in five of them ask for what all did before", "0.245", 6, false)
+}
+
+// The pods can be read at most looks, and not at some. The count goes up and down as if they could be read each time, but in a minute in which they cannot none is removed: a release may have halved what they
+// ask for. When they cannot be read for longer, it stays. (A list that failed in every fifth minute kept 14 pods for hours where five were enough: each time the wait before a removal began anew. A list that failed
+// from a release on, for which what was read before it counted on, took away pods that were needed. Both were found by reviews.)
+func TestAListOfThePodsThatFails(t *testing.T) {
+	ctx := context.Background()
+	metrics := byCPUAlone(70)
+	run := func(fails func(minute int) bool, release, minutes int) (counts, left []int32) { // from minute `release` on each pod asks for half as much. left: the count that is the policy's own (tell)
+		f := centralHarness(t, autoscalerv1alpha1.ModeActive, "75", 120)
+		minute, cpu := 0, "250m"
+		store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			cores := 0.69 // four pods' worth. From minute 5 on 0.175 more in each minute up to 14, and from minute 30 on four again
+			if minute >= 5 && minute < 30 {
+				cores = min(2.44, 0.69+0.175*float64(minute-4))
+			}
+			fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"%g"]}]}}`, cores)
+		}))
+		defer store.Close()
+		t.Setenv("VICTORIAMETRICS_URL", store.URL)
+		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+			a.Spec.Metrics, a.Spec.MaxReplicas = metrics, 20
+		})
+		d := targetOf(t, f)
+		d.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
+		d.Spec.Template.Labels = map[string]string{"app": "web"}
+		if err := f.r.Update(ctx, d); err != nil {
+			t.Fatal(err)
+		}
+		f.r.APIReader = interceptor.NewClient(f.r.Client.(client.WithWatch), interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			var away error
+			if fails(minute) {
+				away = errors.New("the API server is away")
+			}
+			switch l := list.(type) {
+			case *appsv1.ReplicaSetList:
+				l.Items = append(l.Items, *startupReplicaSet("h1", "1", d.Spec.Template, d.UID))
+				return away
+			case *corev1.PodList:
+				for i := range *targetOf(t, f).Spec.Replicas {
+					p := startupPod(podSpec{name: fmt.Sprintf("web-%d", i), hash: "h1", createdAgo: time.Hour, readyAfter: time.Second})
+					p.Spec.Containers = []corev1.Container{{Name: "web", Resources: asking(cpu, "64Mi")}}
+					l.Items = append(l.Items, *p)
+				}
+				return away
+			}
+			return c.List(ctx, list, opts...)
+		}})
+		for ; minute < minutes; minute++ {
+			if minute == release {
+				cpu = "125m"
+			}
+			f.at(10 + 60*minute)
+			f.reconcile(t)
+			f.events()
+			counts, left = append(counts, *targetOf(t, f).Spec.Replicas), append(left, f.r.of(f.req.String()).scale.left)
+		}
+		return counts, left
+	}
+	never := func(int) bool { return false }
+	want, _ := run(never, -1, 70)
+	if most, last := slices.Max(want), want[69]; most < 14 || last > 5 {
+		t.Fatalf("without a failure: %v", want)
+	}
+	for what, fails := range map[string]func(int) bool{"in every fifth minute": func(m int) bool { return m%5 == 4 }, "in every second one": func(m int) bool { return m%2 == 1 },
+		"in two of three": func(m int) bool { return m%3 != 0 }, "for two minutes in the rise": func(m int) bool { return m == 8 || m == 9 }} {
+		got, left := run(fails, -1, 70)
+		if !slices.Equal(got[:30], want[:30]) || got[69] != want[69] {
+			t.Errorf("%s: %v\nand without a failure %v", what, got, want)
+		}
+		waited := 0
+		for m := 1; m < len(got); m++ {
+			if fails(m) && got[m] < got[m-1] {
+				t.Errorf("%s: %d pods in minute %d, and %d after a look that could not read them", what, got[m-1], m-1, got[m])
+			}
+			if left[m] != got[m] { // a removal waited, which the policy does not know
+				if waited++; !fails(m) || left[m] != 0 {
+					t.Errorf("%s: %d pods in minute %d, of which the policy is said to have left %d", what, got[m], m, left[m])
+				}
+			}
+		}
+		if (waited > 0) != (what != "for two minutes in the rise") {
+			t.Errorf("%s: %d removals have waited", what, waited)
+		}
+	}
+	down := 0
+	for release := 28; release < 60; release += 3 { // at any moment of the way down
+		got, _ := run(func(m int) bool { return m >= release }, release, 75)
+		if release > 28 && got[release-1] < got[29] {
+			down++
+		}
+		if stays := got[release-1:]; slices.Min(stays) != stays[0] || release > 30 && slices.Max(stays) != stays[0] {
+			t.Errorf("a release in minute %d, and nobody can read the pods from then on: %v", release, stays)
+		}
+	}
+	if down < 3 {
+		t.Errorf("%d releases on the way down", down)
+	}
+	// For an autoscaler with a query and a capacity of its own it makes no difference what the pods ask for.
+	metrics = autoscalerv1alpha1.MetricsConfig{Requests: &autoscalerv1alpha1.RequestsMetric{CapacityPerReplica: quantity("175m"), Source: &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: "sum(own)"}}}
+	if got, _ := run(func(m int) bool { return m%5 == 4 }, -1, 70); !slices.Equal(got, want) {
+		t.Errorf("with a query of its own %v, want %v", got, want)
 	}
 }
 
