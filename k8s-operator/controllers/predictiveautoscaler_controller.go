@@ -2513,13 +2513,14 @@ func (r *PredictiveAutoscalerReconciler) updateStatusWithError(
 // decision, and after failedWriteRetry a complete new reconcile reads and decides again. The failed decision is never replayed.
 func (r *PredictiveAutoscalerReconciler) retryFailedWrite(ctx context.Context, key string, a *autoscalerv1alpha1.PredictiveAutoscaler,
 	writeErr error, v2 *v2Outcome, central *centralOutcome) (ctrl.Result, error) {
-	r.of(key).retryAt = r.now().Add(failedWriteRetry)
+	at := r.now().Add(failedWriteRetry)
+	r.of(key).retryAt = at
 	res, err := r.updateStatusWithError(ctx, a, "ScalingError", writeErr.Error(), central)
 	if err == nil {
 		err = r.seedCentral(ctx, key, a, v2)
 	}
 	if err == nil {
-		res.RequeueAfter = failedWriteRetry
+		res.RequeueAfter = max(time.Millisecond, at.Sub(r.now())) // the status can take seconds: they are part of the wait
 	}
 	return res, err
 }
