@@ -108,7 +108,7 @@ func TestRecommendPublishesTheCalculationAndRequestsNothing(t *testing.T) {
 	wantOnly(t, "decision", seriesOf(t, decisionActionGauge, ns, name), "action=recommend", 1)
 	wantOnly(t, "calculated", seriesOf(t, calculatedReplicasGauge, ns, name), "", 5)
 	wantOnly(t, "target", seriesOf(t, targetReplicasGauge, ns, name), "", 1)
-	wantOnly(t, "ready", seriesOf(t, targetReadyReplicasGauge, ns, name), "", 0)
+	wantOnly(t, "ready", seriesOf(t, targetReadyReplicasGauge, ns, name), "application="+name+",kind=Deployment", 0)
 	wantAbsent(t, "requested (Recommend asks for nothing)", seriesOf(t, requestedReplicasGauge, ns, name))
 	wantAbsent(t, "applied", seriesOf(t, appliedReplicasGauge, ns, name))
 	wantAbsent(t, "applied timestamp", seriesOf(t, appliedTimestampGauge, ns, name))
@@ -365,11 +365,14 @@ func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000")
 	ns, name := req.Namespace, req.Name
 	forecastServer(t).Store(6000.0)
-	source, err := os.ReadFile("metrics.go")
-	if err != nil {
-		t.Fatal(err)
+	perTarget := 0
+	for _, file := range []string{"metrics.go", "stage_metrics.go"} {
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		perTarget += len(regexp.MustCompile(`\[\]string\{[^}]*"application"`).FindAllString(string(source), -1))
 	}
-	perTarget := strings.Count(string(source), `[]string{"application"`)
 	published := func(target string) {
 		t.Helper()
 		if d := runRPMReconcile(t, r, req, path); d.Application != target || d.ForecastStatus != "used" {
@@ -909,13 +912,30 @@ func TestNothingOfAFormerAutoscalerOrTargetStays(t *testing.T) {
 		t.Errorf("the same autoscaler: %v", got)
 	}
 	forecast()
-	r.of(key).lastReconcile = time.Now()
+	r.of(key).lastReconcile, r.of(key).retryAt = time.Now(), time.Now().Add(time.Hour)
 	again("uid-second")
-	if _, err := r.Reconcile(ctx, req); err != nil { // the former one had just been decided: this one does not wait for that
+	if _, err := r.Reconcile(ctx, req); err != nil { // the former one had just been decided, and was to try something again later: this one does not wait for that
 		t.Fatal(err)
 	}
 	if got := left(); len(got) > 0 || len(seriesOf(t, currentRpmGauge, ns, name)) != 1 || r.of(key).uid != "uid-second" {
 		t.Errorf("another one of its name: %v, %v", got, r.of(key).uid)
+	}
+	// The Deployment was deleted and created again under its name, and nobody has looked in between.
+	forecast()
+	var d appsv1.Deployment
+	if err := r.Get(ctx, req.NamespacedName, &d); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
+	d.ResourceVersion, d.UID = "", "uid-of-the-next-deployment"
+	if err := r.Create(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, req)
+	if got := left(); len(got) > 0 || len(seriesOf(t, currentRpmGauge, ns, name)) != 1 || r.of(key).scale.targetUID != "uid-of-the-next-deployment" {
+		t.Errorf("another Deployment of its name: %v, %v", got, r.of(key).scale.targetUID)
 	}
 	forecast()
 	a := getPA(t, r, req)
@@ -948,5 +968,40 @@ func TestNothingOfAFormerAutoscalerOrTargetStays(t *testing.T) {
 	}
 	if got := left(); len(got) > 0 || r.of(key).uid != "uid-third" {
 		t.Errorf("one that the cache does not show yet: %v, %v", got, r.of(key).uid)
+	}
+}
+
+// An autoscaler was deleted and created again under its name, and the cache goes on showing the former one for some looks. The API server has the next one: it is decided once for its
+// time, and what it has decided stays.
+func TestACacheThatShowsTheFormerAutoscalerForAWhile(t *testing.T) {
+	ctx := context.Background()
+	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120) // five pods
+	view, key := f.behind(t), f.req.NamespacedName.String()
+	f.reconcile(t)
+	former := f.pa(t).DeepCopy()
+	if err := f.r.Delete(ctx, former.DeepCopy()); err != nil {
+		t.Fatal(err)
+	}
+	next := former.DeepCopy()
+	next.ResourceVersion, next.UID, next.Status = "", "uid-next", autoscalerv1alpha1.PredictiveAutoscalerStatus{}
+	if err := f.r.Create(ctx, next); err != nil {
+		t.Fatal(err)
+	}
+	d := targetOf(t, f)
+	d.Spec.Replicas = ptrTo(int32(1))
+	if err := f.r.Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	f.at(70)
+	before := f.stub.requests.Load()
+	for look := 1; look <= 3; look++ {
+		view.cached = former.DeepCopy()
+		if _, err := f.r.Reconcile(ctx, f.req); err != nil {
+			t.Fatal(err)
+		}
+		up := seriesOf(t, scaleEventsTotal, f.req.Namespace, f.req.Name)
+		if asked, uid := f.stub.requests.Load()-before, f.r.of(key).uid; asked != 1 || uid != "uid-next" || len(up) != 1 || replicasOf(t, f.r, f.req.NamespacedName) != 5 {
+			t.Fatalf("look %d: %d forecasts asked for, it remembers %s, %v", look, asked, uid, up)
+		}
 	}
 }

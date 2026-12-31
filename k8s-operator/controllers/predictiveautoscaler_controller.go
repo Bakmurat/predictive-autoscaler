@@ -412,10 +412,10 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 
 	key := req.NamespacedName.String()
-	mine := r.ofObject(key, &autoscaler)
+	mine := r.of(key) // it can still be of a former object of this name, and it stays as it is until it is sure which one is there now
 	// A retry comes first, after a failed /scale write or a missing rate: nothing runs before it is due, also not the reconcile that
 	// the failure's own status update triggers, and it does not wait for the next interval or grid origin.
-	retry := !mine.retryAt.IsZero()
+	retry := mine.uid == autoscaler.UID && !mine.retryAt.IsZero()
 	again := false // this is the second decision of its interval, for want of the rate
 	if retry {
 		if wait := mine.retryAt.Sub(r.now()); wait > 0 {
@@ -437,8 +437,8 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			log.Error(err, "Failed to read the autoscaler past the cache; nothing is decided before that")
 			return ctrl.Result{RequeueAfter: staleDecisionRetry}, nil
 		}
-		mine = r.ofObject(key, &autoscaler)
 	}
+	mine = r.ofObject(key, &autoscaler) // the cache may show the former one for a while: with that, each look would begin anew
 
 	if retry {
 		again = again && mine.usualAt.Sub(r.now()) >= missingRateRest // the look and the read take time, too
@@ -524,8 +524,11 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	// minReplicas is at least 1. This is not scale-to-zero support.
 	paused := currentReplicas == 0
 	mode := autoscaler.Spec.EffectiveMode()
-	if st := r.getOrCreateScaleState(key); st.mode != mode || st.targetUID != workload.UID || st.autoscalerUID != autoscaler.UID ||
-		st.paused != paused {
+	st := r.getOrCreateScaleState(key)
+	if st.targetUID != "" && st.targetUID != workload.UID { // the target was deleted and created again under its name
+		forgetTargetMetrics(autoscaler.Namespace, autoscaler.Name)
+	}
+	if st.mode != mode || st.targetUID != workload.UID || st.autoscalerUID != autoscaler.UID || st.paused != paused {
 		*st = scaleState{mode: mode, targetUID: workload.UID, autoscalerUID: autoscaler.UID, paused: paused}
 		// A fresh Active state (operator restart, leader change, switch to Active, re-created target, a target resumed
 		// from 0 replicas) has no write history, and the persisted status can lag the last write (a failed status
@@ -984,7 +987,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		ns, name := autoscaler.Namespace, autoscaler.Name
 		lastDecisionGauge.WithLabelValues(ns, name).Set(float64(r.now().UnixMilli()) / 1000)
 		recordStages(ns, name, stageReplicas{calculated: desiredReplicas, target: currentReplicas,
-			ready: ready, requested: requested})
+			ready: ready, requested: requested, kind: kind, of: ref.Name})
 		recordCapacity(ns, name, capacityRPM, capacitySource, capacityOK)
 		if v2out != nil {
 			recordPredictionWindow(ns, name, v2out.Response, dec.V2 != nil && dec.V2.Accepted)

@@ -166,7 +166,9 @@ ledger says in `autoscaler_name` whose decision it was.
 `/manager check` compares `capacityPerReplica` with what the query gave for each ready pod in the last seven days, as a ninth question,
 "One pod" ([what it needs](user-guide.md#ask-before-the-switch-the-check)). A script that waits for the exit code 0 gets a 1 when your
 metrics store does not know how many pods were ready, or when no pod got nearly so many requests. The question about the permission
-now comes before the two that ask the store about seven days.
+now comes before the two that ask the store about seven days. For an Argo Rollout, and without kube-state-metrics, there is an answer
+a day after the upgrade: only then the store has enough of `predictive_autoscaler_target_ready_replicas` with its new labels `kind`
+and `application`, which say of which target the number is.
 
 ## The rate of five seconds ago, not of half a minute ago (the CRD stays the same)
 

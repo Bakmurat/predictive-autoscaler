@@ -1164,10 +1164,8 @@ func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 	// Two clusters in one store can each have a workload of this name. Then the number of its pods is known only when it is the same in both.
 	alike := func(series string) string { return "(max(" + series + ") == min(" + series + "))" }
 	// A rate looks back, so right after pods have gone it has the requests of these, too. It belongs to the highest number of the last five minutes, not to that of now.
-	// The operator's own number does not say of which target it is, and this autoscaler can have had another one. The rate that it writes beside that number has the name.
-	own := fmt.Sprintf("{namespace=%q,autoscaler=%q", a.Namespace, a.Name)
-	ready := alike("max_over_time((predictive_autoscaler_target_ready_replicas" + own + "} and on (namespace, autoscaler) predictive_autoscaler_current_rpm" + own +
-		fmt.Sprintf(",application=%q})[5m:30s])", ref.Name))
+	// This autoscaler can have had another target, also one of the same name: a Deployment, and then a Rollout.
+	ready := alike(fmt.Sprintf("max_over_time(predictive_autoscaler_target_ready_replicas{namespace=%q,autoscaler=%q,kind=%q,application=%q}[5m])", a.Namespace, a.Name, targetKind(a), ref.Name))
 	from := "for a Rollout only the operator's own metrics say it"
 	if known := readyPodsSeries(a); known != "" {
 		ready, from = alike("max_over_time("+known+"[5m])")+" or "+ready, "kube_deployment_status_replicas_ready of kube-state-metrics, or the operator's own metrics"

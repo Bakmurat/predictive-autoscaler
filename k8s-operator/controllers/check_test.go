@@ -373,9 +373,8 @@ Not looked at: whether one pod can serve what capacityPerReplica says, whether t
 	for _, q := range s.asked {
 		asked = append(asked, q.Get("query")+" "+q.Get("time")+" "+q.Get("max_lookback"))
 	}
-	const kube = `max_over_time(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}[5m])`                                       // a rate has the requests of pods that have just gone, too
-	const own = `max_over_time((predictive_autoscaler_target_ready_replicas{namespace="shop",autoscaler="web-pa"} and on (namespace, autoscaler) ` + // of this target, and not of a former one
-		`predictive_autoscaler_current_rpm{namespace="shop",autoscaler="web-pa",application="web"})[5m:30s])`
+	const kube = `max_over_time(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}[5m])`                                             // a rate has the requests of pods that have just gone, too
+	const own = `max_over_time(predictive_autoscaler_target_ready_replicas{namespace="shop",autoscaler="web-pa",kind="Deployment",application="web"}[5m])` // of this target, and not of a former one
 	const each = `(((` + query + `) >= 0 < +Inf) / on() (((max(` + kube + `) == min(` + kube + `)) or (max(` + own + `) == min(` + own + `))) > 0))[7d:7m]`
 	if !slices.Equal(asked, []string{query + "  ", query + " 946684800 ", "max_over_time((" + query + ")[7d:1m])  5m", "count_over_time(((" + query + ") >= 0 < +Inf)[7d:7m])  5m",
 		"count_over_time(" + each + ")  5m", "quantile_over_time(0.98, " + each + ")  5m"}) {
@@ -2108,8 +2107,7 @@ func TestTheCheckOfARollout(t *testing.T) {
 			t.Errorf("%s: %+v", name, r)
 		}
 		// kube-state-metrics knows no Rollouts, and a Deployment of the same name is another workload.
-		const own = `max_over_time((predictive_autoscaler_target_ready_replicas{namespace="shop",autoscaler="web-pa"} and on (namespace, autoscaler) ` +
-			`predictive_autoscaler_current_rpm{namespace="shop",autoscaler="web-pa",application="web-ro"})[5m:30s])`
+		const own = `max_over_time(predictive_autoscaler_target_ready_replicas{namespace="shop",autoscaler="web-pa",kind="Rollout",application="web-ro"}[5m])`
 		if q := s.asked[len(s.asked)-1].Get("query"); !strings.Contains(q, `) / on() (((max(`+own+`) == min(`+own+`))) > 0))[7d:7m]`) {
 			t.Errorf("%s: the store was asked %s", name, q)
 		}

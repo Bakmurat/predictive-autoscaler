@@ -197,7 +197,7 @@ var targetMetrics = []interface{ DeletePartialMatch(prometheus.Labels) int }{pre
 	actualNeededReplicasGauge, predictionErrorPercentGauge, sanityRejectionsTotal, overestimateOverridesTotal,
 	overestimateStreakGauge, predictedRpmGauge, currentRpmGauge, forecastRpmGauge, forecastTargetTsGauge,
 	forecastIssuedTsGauge, forecastStepMinutesGauge, modelTrainedTsGauge, modelTrainingCutoffTsGauge, modelInfoGauge,
-	scaleEventsTotal, desiredReplicasGauge}
+	scaleEventsTotal, desiredReplicasGauge, targetReadyReplicasGauge}
 
 // targetOfAutoscaler remembers every autoscaler's target ("namespace/autoscaler" -> its kind, namespace and name): once it has another
 // one, nothing else says that the series of targetMetrics with the former one are still there.
@@ -211,9 +211,13 @@ func recordTarget(ns, name, kind, target string) {
 	if target == "" {
 		targetOfAutoscaler.Delete(key)
 	}
-	if !had || before == any(now) {
-		return
+	if had && before != any(now) {
+		forgetTargetMetrics(ns, name)
 	}
+}
+
+// forgetTargetMetrics removes what the targetMetrics of an autoscaler say: it was about another target.
+func forgetTargetMetrics(ns, name string) {
 	for _, m := range targetMetrics {
 		m.DeletePartialMatch(prometheus.Labels{"namespace": ns, "autoscaler": name})
 	}
