@@ -443,6 +443,7 @@ division by 0 gives infinity, and 0 / 0 gives `NaN` with Prometheus and no answe
 
 **A counter of an ingress controller, a gateway or a mesh** has its own labels, and each counts something else. For ingress-nginx,
 Traefik, Envoy Gateway and Linkerd the queries are written and tried: [The request rate from a gateway](gateways.md).
+For consumers of Kafka and RabbitMQ: [Applications that take their work from a queue](workers.md).
 
 #### Istio with VictoriaMetrics
 The `istio` preset is the same plain `sum(rate(...[1m]))` for every store. With VictoriaMetrics it therefore reads too
@@ -470,15 +471,16 @@ If one of these can happen to you, add a third line that compares the pods that 
 ```promql
 sum(rate(http_requests_total{namespace="shop",service="web"}[2m]))
   and count(last_over_time(http_requests_total{namespace="shop",service="web"}[30s]))
-  and sum(last_over_time(up{namespace="shop",service="web"}[30s]))
+  and sum(max by (pod) (last_over_time(up{namespace="shop",service="web"}[30s])))
       >= 0.7 * max(min_over_time(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}[2m]))
 ```
 
 When fewer than seven of ten ready pods were scraped in the last 30 seconds, this answers nothing, and the count is held.
-When fewer are missing, the rate is that much too low: a tenth of the pods, a tenth of the rate. After the pods can be scraped
-again, the rate stays too low for as long as the range of the first line. With the default settings no pod goes for that: a
-scale-down needs more time.
-`up` is 1 for every pod whose last scrape worked, under the labels of that scrape. The second number comes from
+When fewer are missing, the rate is too low by what they get: a tenth of the pods, a tenth of the rate, if all get about the
+same. After the pods can be scraped again, the rate stays too low for as long as the range of the first line. With the default
+settings no pod goes for that: a scale-down needs more time.
+`up` is 1 for every scrape that worked, under the labels of that scrape. **Does Prometheus read two ports of each pod?** Then
+name the one with this counter in `up`, for example `endpoint="metrics"`. The second number comes from
 kube-state-metrics, which the usual Prometheus charts install; both have to be in the store that the operator asks. `[30s]`
 is two scrape intervals, as above. New pods count two minutes after they became ready, because Prometheus needs a moment to
 find them. For the counter of a gateway, ask for [the pods of the gateway](gateways.md#a-gateway-with-several-pods) in both

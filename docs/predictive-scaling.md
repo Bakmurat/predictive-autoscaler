@@ -63,7 +63,8 @@ long to start that scaling after the rise is too late.
 - **Better: a store that keeps its data when its pod is replaced.** The forecasting service remembers the rates that it has read.
   But a query that is new to it begins with what the store has, and a Prometheus without a volume has nothing then. The chart
   `kube-prometheus-stack` has no volume until you write a `storageSpec` into its values, under `prometheus:` and `prometheusSpec:`.
-  The chart `prometheus` has one.
+  The chart `prometheus` has one. Let it keep
+  eight days at least; the 10 and 15 days that these two keep by default are enough.
 - **A default storage class** for one 2 GiB volume (ReadWriteOnce).
 - **History, if you have it.** With at least four complete UTC days of this counter in the store the forecast can act
   within minutes: one day for the forecast to look back on, and three to judge it. With less, it can act once
@@ -86,7 +87,7 @@ changes the number. But when your store has no sample of the counter from the la
 nothing. To the operator that means "not known": it keeps the pod count, and an alert follows after ten minutes. Without
 the guard, a store that falls behind would show less and less traffic, and the operator would remove pods under full
 load. A counter from an ingress controller, a gateway or a mesh works as well: [here are the queries](gateways.md) for four of
-them.
+them. Does your application take its work from a queue? [Kafka and RabbitMQ](workers.md).
 
 **Both times depend on how often your pods are scraped.** The sample is for every 15 seconds. This is how many samples
 your store got from one pod in ten minutes:
@@ -162,20 +163,21 @@ short of pods. Too low, and you pay for idle ones.
 Measure it with a load test on one pod with its production resources, and take about 80 % of the highest rate that still
 met the target ([how](configuration.md#measuring-capacityperreplica)).
 
-**No load test yet?** Take the highest rate per ready pod at which the service met its target in the last days. With the
-same mix of requests this can only be too low. For the last seven days this gives the rate that a ready pod got. The highest
-moments, 2 % of the time, are left out: at the beginning of a rise many requests meet few pods.
+**No load test yet?** Begin with the highest rate per ready pod at which the service met its target in the last days. It is
+what your pods have served already, and nobody knows how much more they can. For the last seven days this gives the rate that a
+ready pod got. The highest moments, 2 % of the time, are left out: at the beginning of a rise many requests meet few pods.
 
 ```promql
 quantile_over_time(0.98, (
   sum(rate(http_requests_total{namespace="shop",service="web"}[2m]))
-  / (max(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}) > 0)
+  / (max(max_over_time(kube_deployment_status_replicas_ready{namespace="shop",deployment="web"}[5m])) > 0)
 )[7d:7m])
 ```
 
-The ready pods come from kube-state-metrics, which the usual Prometheus charts install. Look at your latency in these
-days, too: if your users had to wait, take less. The [check](user-guide.md#ask-before-the-switch-the-check) compares this rate
-with your number.
+`[5m]` has to be longer than the range of the rate: right after pods have gone, the rate still has their requests. The ready
+pods come from kube-state-metrics, which the usual Prometheus charts install. Look at your latency in these
+days, too: if your users had to wait, take less. The [check](user-guide.md#ask-before-the-switch-the-check)
+compares this rate with your number.
 
 Measure again when a release makes a request more expensive. Nothing here reacts to CPU.
 
@@ -737,7 +739,7 @@ latency and CPU, and measure the capacity again.
 - **A daily pattern only.** Weekdays, holidays and trends are not known, and on the day the clocks change the pattern is
   one hour off.
 - **Deployments and Argo Rollouts only.**
-- **The request rate only.** CPU, memory and queue lengths are not used.
+- **One rate only:** requests per second, or [messages of a queue](workers.md). CPU and memory are not used.
 - **No cloud request signing** for the metrics store, and no client certificates.
 - **One forecasting service**, one pod with one volume. While it is down, scaling is reactive.
 - **No scaling to zero and no schedules.**

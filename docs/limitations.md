@@ -16,7 +16,8 @@ production-ready. Known limits, most important first:
    the replica count changed after the decision (see coexistence.md).
 3. **One request-rate series per workload.** The `istio` preset needs Istio sidecars. Other sources need a `prometheus`
    query, restricted to `{{ .Namespace }}` and `{{ .Name }}` substitutions, that returns exactly one series in requests
-   per second. Only request rate is supported; CPU and memory are not. Active mode needs the HPA removed, and after that
+   per second, or in [messages per second](workers.md) for an application that takes its work from a queue. CPU and memory
+   are not supported. Active mode needs the HPA removed, and after that
    nothing reacts to CPU: a release that makes each request more expensive gets no more pods until `capacityPerReplica`
    is measured again. An HPA that has to go on reacting to CPU can stay and
    [get the forecast as one more metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
