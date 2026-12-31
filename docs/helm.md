@@ -637,9 +637,10 @@ cluster (its first 40 characters count, and a `fullnameOverride` that they share
 an operator that hangs raises no alert for an autoscaler that the other cluster has under the same name. A running release
 cannot be renamed: that takes a new installation, with new volumes.
 
-**A monitoring operator loads only the objects that its selectors match, and reports no other.** `metrics.labels` puts
-labels on all of them, the scrape objects and the rule objects. kube-prometheus-stack with its default values needs its
-own release name there; without it nothing is scraped, and no alert exists:
+**A monitoring operator loads only the objects that its selectors match, and gives no warning about the others.** (Version
+0.96 of the Prometheus Operator writes into `status.bindings` of a ServiceMonitor which Prometheus has loaded it.)
+`metrics.labels` puts labels on all of them, the scrape objects and the rule objects. kube-prometheus-stack with its default
+values needs its own release name there; without it nothing is scraped, and no alert exists:
 
 ```yaml
 metrics:

@@ -5,6 +5,7 @@
 | [user-guide.md](user-guide.md) | **Start here.** The end-to-end User Guide: every feature, from a local try to Active scaling, monitoring, alerts, troubleshooting and uninstalling. |
 | [getting-started.md](getting-started.md) | **The shortest way:** two images, one values file and one autoscaler, from Recommend to Active and back. |
 | [predictive-scaling.md](predictive-scaling.md) | **Predictive scaling, step by step:** the same way with every choice explained: choosing the numbers, reading the status, the days after, failures, an HPA or KEDA that gets the forecast or goes, going back. |
+| [gateways.md](gateways.md) | **No counter of your own?** The request rate from ingress-nginx, Traefik, Envoy Gateway or Linkerd: what to switch on, the query, and what it counts. |
 | [concepts.md](concepts.md) | Components, how one scaling decision is made, units, the evidence ledger. |
 | [configuration.md](configuration.md) | Every `PredictiveAutoscaler` field (and which ones are ignored), effective defaults, operator settings. |
 | [coexistence.md](coexistence.md) | Running next to HPA/KEDA/VPA, the paused-KEDA fallback pattern, GitOps. |
