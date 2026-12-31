@@ -19,7 +19,7 @@ import (
 func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 	fence := regexp.MustCompile("(?ms)^( *)```(yaml|promql)\n(.*?)^ *```$")
 	inline := regexp.MustCompile("`(sum\\(rate\\([^`]+)`")
-	for page, least := range map[string]int{"predictive-scaling.md": 3, "getting-started.md": 1, "legacy-engine.md": 1, "user-guide.md": 2, "gateways.md": 4,
+	for page, least := range map[string]int{"predictive-scaling.md": 3, "getting-started.md": 1, "legacy-engine.md": 1, "user-guide.md": 2, "gateways.md": 4, "workers.md": 11,
 		"configuration.md": 8} {
 		text, err := os.ReadFile(filepath.Join("..", "..", "docs", page))
 		if err != nil {
@@ -68,6 +68,29 @@ func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 		if checked < least {
 			t.Errorf("%s: %d queries found, want at least %d", page, checked, least)
 		}
+	}
+}
+
+// What the pages say to put into a query is accepted there, too: docs/gateways.md leaves the canary of an Ingress out with an empty label, which the operator refuses in its usual form.
+func TestTheLabelThatLeavesACanaryOut(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "gateways.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	label := regexp.MustCompile("`(,canary=[^`]+)` behind `([^`]+)`, in both lines").FindStringSubmatch(text)
+	query := regexp.MustCompile("(?s)query: >-\n(.*?nginx_ingress.*?)\n```").FindStringSubmatch(text)
+	if label == nil || query == nil {
+		t.Fatal("docs/gateways.md does not say it")
+	}
+	source := &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: strings.ReplaceAll(query[1], label[2], label[2]+label[1])}
+	compiled, err := compileMetricQuery(source, "shop", "web")
+	if err != nil || strings.Count(compiled.Query, "canary=~") != 2 {
+		t.Errorf("%v: %+v", err, compiled)
+	}
+	source.Query = strings.ReplaceAll(source.Query, "canary=~", "canary=")
+	if _, err := compileMetricQuery(source, "shop", "web"); !errors.Is(err, errInvalidMetricQuery) {
+		t.Errorf("canary=\"\" is accepted: %v", err)
 	}
 }
 

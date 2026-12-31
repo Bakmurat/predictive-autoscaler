@@ -9,6 +9,7 @@ CEL rules) is tested on a real one: k8s-operator/controllers/docs_envtest_test.g
 
 import copy
 import json
+import math
 import operator
 import os
 import random
@@ -417,11 +418,11 @@ PROMETHEUS = rf"sum\(rate\({X}\[(?P<range>\w+)\]\)\){GUARD}"
 VICTORIAMETRICS = (rf"sum\(rate\({X}\[(?P<range>\w+)\]\) \* clamp_max\(lifetime\((?P=x)\[(?P=range)\]\) / (?P<covered>\d+), 1\)\)"
                    rf"{GUARD}")
 REAL_ZERO = PROMETHEUS + r" or \(0 \* sum\(up\{[^}]*\} == 1\) unless count\(last_over_time\((?P=x)\[1h\]\)\)\)"
-THIRD_LINE = (r"and sum\(last_over_time\(up(?P<up>\{[^}]*\})\[(?P<fresh>\w+)\]\)\) "
+THIRD_LINE = (r"and sum\(max by \(pod\) \(last_over_time\(up(?P<up>\{[^}]*\})\[(?P<fresh>\w+)\]\)\)\) "
               r">= 0\.7 \* max\(min_over_time\(kube_deployment_status_replicas_ready(?P<ready>\{[^}]*\})\[2m\]\)\)")
 PODS_COUNTED = PROMETHEUS + " " + THIRD_LINE
 PER_POD = (r"quantile_over_time\(0\.98, \( sum\(rate\((?P<x>[^\[\]]+)\[(?P<range>\w+)\]\)\) "
-           r"/ \(max\(kube_deployment_status_replicas_ready\{[^}]*\}\) > 0\) \)\[7d:7m\]\)")
+           r"/ \(max\(max_over_time\(kube_deployment_status_replicas_ready\{[^}]*\}\[5m\]\)\) > 0\) \)\[7d:7m\]\)")
 QUERY_PAGES = ["predictive-scaling.md", "getting-started.md", "user-guide.md", "configuration.md"]
 
 
@@ -436,7 +437,7 @@ def sample_queries(path):
 
 
 def seconds(duration):
-    return int(duration[:-1]) * {"s": 1, "m": 60, "h": 3600}[duration[-1]]
+    return int(duration[:-1]) * {"s": 1, "m": 60, "h": 3600, "d": 86400}[duration[-1]]
 
 
 @pytest.mark.parametrize("name", QUERY_PAGES)
@@ -514,19 +515,20 @@ def test_the_first_form_answers_the_rate_or_nothing_and_never_a_false_zero(tmp_p
 @pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
 @pytest.mark.parametrize("what,seen", [
     ("all are scraped", [40, 40, 40]), ("one of four scrapes fails", [40, None, 30]), ("two of four scrapes fail", [40, [], []]),
-    ("two of four are in a server that is lost", [40, [], []]), ("twice as many are ready now", [40, 40, 40]),
+    ("two of four fail, with two ports each", [40, [], []]), ("two of four are in a server that is lost", [40, [], []]), ("twice as many are ready now", [40, 40, 40]),
     ("nobody counts the ready pods any more", [40, 40, []])])
 def test_the_guard_that_counts_the_pods(tmp_path, tool, what, seen):
     """Four pods with 10 requests/s each, scraped every 15 s. After ten minutes something happens; the rate is asked for before
     it, after a minute and a half, and after four. A pod that is not scraped has no counter, so without this guard the rate
     would be half of the truth in the third and the fourth case. Three quarters are let through, as the page says."""
     (query,) = [q for q in sample_queries(DOCS / "configuration.md") if re.fullmatch(PODS_COUNTED, q)]
-    gone = {"one of four scrapes fails": 1, "two of four scrapes fail": 2, "two of four are in a server that is lost": 2}.get(what, 0)
+    gone = {"one of four scrapes fails": 1, "two of four scrapes fail": 2, "two of four are in a server that is lost": 2, "two of four fail, with two ports each": 2}.get(what, 0)
     series = {}
     for k in range(4):
         labels, away = f'{{{LABELS},pod="{k}"}}', k < gone
         series[f"http_requests_total{labels}"] = "0+150x40 stale" if away else "0+150x80"
-        series[f"up{labels}"] = "1x80" if not away else "1x40 stale" if "server" in what else "1x40 0x40"
+        for port in ("",) if "ports" not in what else ('endpoint="http",', 'endpoint="metrics",'):       # four of the eight scrapes still work
+            series[f"up{{{port}{labels[1:]}"] = "1x80" if not away else "1x40 stale" if "server" in what else "1x40 0x40"
     ready = {"twice as many are ready now": "4x40 8x40", "nobody counts the ready pods any more": "4x40 stale"}.get(what, "4x80")
     if "twice" in what:                                                    # the new ones are found half a minute after they are ready
         series |= {f'{m}{{{LABELS},pod="{k}"}}': f"_x42 {v}" for k in range(4, 8) for m, v in (("up", "1x38"), ("http_requests_total", "0x38"))}
@@ -538,19 +540,23 @@ def test_the_guard_that_counts_the_pods(tmp_path, tool, what, seen):
 def test_the_rate_that_a_ready_pod_got(tmp_path, tool):
     """Seven days, a sample a minute: 4 pods and 100 requests/s; for ten hours 240 requests/s and 8 pods, so 30 for each; and once 20 minutes of 400 before the
     pods are there, 100 for each, which do not count. While no pod is ready there is no number. And a second application, with 240 requests/s for 4 pods in the
-    first four minutes of every hour: looks at the full five minutes would hardly see them."""
+    first four minutes of every hour: looks at the full five minutes would hardly see them. And a third, with 4 pods and one pod in turn, a quarter of an hour
+    each, and always 20 requests/s for a pod: right after three have gone, the rate still has their requests."""
     (query,) = [q for q in sample_queries(PAGE) if re.fullmatch(PER_POD, q)]
-    count, counter, ready, hourly, every_hour = 0, [], [], 0, []
+    count, counter, ready, hourly, every_hour, turns, in_turn, there = 0, [], [], 0, [], 0, [], []
     for m in range(7 * 1440 + 10):
         busy, burst, away = 3000 <= m < 3600, 5000 <= m < 5020, 7000 <= m < 7060
         count += 60 * (240 if busy else 400 if burst else 100)
         hourly += 60 * (240 if 0 < m % 60 <= 4 else 80)
         counter.append(str(count)), ready.append("8" if busy else "0" if away else "4"), every_hour.append(str(hourly))
-    pods, other = 'kube_deployment_status_replicas_ready{namespace="shop",deployment="%s"}', lambda q: q.replace('deployment="web"', 'deployment="hourly"').replace('service="web"', 'service="hourly"')
+        turns += 60 * 20 * (4 if (m - 1) // 15 % 2 == 0 else 1)
+        in_turn.append(str(turns)), there.append("4" if m // 15 % 2 == 0 else "1")
+    pods, other = 'kube_deployment_status_replicas_ready{namespace="shop",deployment="%s"}', lambda q, name="hourly": re.sub('(deployment|service)="web"', rf'\1="{name}"', q)
     series = {f"http_requests_total{{{LABELS}}}": " ".join(counter), pods % "web": " ".join(ready),
-              other(f"http_requests_total{{{LABELS}}}"): " ".join(every_hour), pods % "hourly": " ".join(["4"] * len(ready))}
+              other(f"http_requests_total{{{LABELS}}}"): " ".join(every_hour), pods % "hourly": " ".join(["4"] * len(ready)),
+              other(f"http_requests_total{{{LABELS}}}", "turns"): " ".join(in_turn), pods % "turns": " ".join(there)}
     tool(tmp_path, 60, series, [(f"round({query}, 0.01)", (7 * 1440 + 5) * 60, [30]), (f"round({query.replace('[7d:7m]', '[30m:5m]')}, 0.01)", 7055 * 60, []),
-                                (f"round({other(query)}, 0.01)", (7 * 1440 + 5) * 60, [60])])
+                                (f"round({other(query)}, 0.01)", (7 * 1440 + 5) * 60, [60]), (f"round({other(query, 'turns')}, 0.01)", (7 * 1440 + 5) * 60, [20])])
 
 
 # --- the queries for a gateway -----------------------------------------------------------------------------------------
@@ -625,6 +631,17 @@ def test_the_query_for_a_gateway_counts_what_the_page_says(tmp_path, tool, title
 
 
 @pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_the_query_for_ingress_nginx_without_a_canary(tmp_path, tool):
+    """nginx has the label `canary` with the name of the Ingress for the requests that it gave to the canary, and empty for the others."""
+    text, (query, _) = " ".join(section(GATEWAYS, "## ingress-nginx").split()), gateway("ingress-nginx")
+    more, place = re.search(r"`(,canary=[^`]+)` behind `([^`]+)`, in both lines, leaves the canary out", text).groups()
+    assert query.count(place) == 2
+    series = {f'nginx_ingress_controller_requests{{{SCRAPED % (1, 1)},exported_namespace="shop",exported_service="web-svc",ingress="web",status="200"{c}}}': f"0+{n * 30}x40"
+              for c, n in (("", 7), (',canary="web-canary"', 3))}
+    tool(tmp_path, 30, series, [(query, 600, [10]), (query.replace(place, place + more), 600, [7])])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
 @pytest.mark.parametrize("title", ["ingress-nginx", "Traefik", "Envoy Gateway"])
 def test_the_third_line_notices_a_pod_of_the_gateway_that_is_not_scraped(tmp_path, tool, title):
     """Two pods of the gateway; after ten minutes one of them cannot be scraped, for five."""
@@ -649,6 +666,215 @@ def test_the_third_line_notices_a_pod_of_the_gateway_that_is_not_scraped(tmp_pat
                    for c in ("retry", "pending_failure_eject", "pending_overflow", "active_overflow")}
     tool(tmp_path, every, series, [(f"round({query}, 0.01)", at, [10]) for at in (300, 600)] + [(query, at, []) for at in (600 + 2 * every, 750, 870)]
          + [(f"round({query}, 0.01)", 1200, [10])])
+
+
+# --- applications that take their work from a queue ---------------------------------------------------------------------
+# docs/workers.md. The labels are those that kafka-exporter and RabbitMQ had in a real cluster (kind, 2026-12-30).
+
+WORKERS = DOCS / "workers.md"
+EXPORTER = ('container="prometheus-kafka-exporter",endpoint="exporter-port",instance="10.244.0.14:9308",job="kafka-exporter",'
+            'namespace="kafka",pod="kafka-exporter-57f7bffd4b-k2csk",service="kafka-exporter"')
+BROKER = 'container="rabbitmq",endpoint="prometheus",instance="10.244.0.35:15692",job="rabbitmq",namespace="rabbitmq",pod="rabbitmq-0",service="rabbitmq"'
+PARTITIONS, PER_WORKER = 12, 20                                                 # the page's example
+
+
+def queue_queries(title):
+    """The queries of one section, how often Prometheus reads with what the section switches on, and in how many seconds a backlog has to be gone."""
+    found = [yaml.safe_load(b) for b in re.findall(r"^```yaml\n(.*?)^```$", section(WORKERS, f"## {title}"), re.M | re.S)]
+    queries, objects = [m["source"]["query"] for m in found if "source" in m], [m for m in found if "source" not in m]
+    if title == "Kafka":
+        assert objects[0]["prometheus"]["serviceMonitor"] == {"enabled": True, "additionalLabels": {"release": "kps"}}
+        every = 30                                                             # the default of the chart that brings the object
+    else:
+        assert objects[0]["metadata"]["labels"] == {"release": "kps"}
+        every = seconds(objects[0]["spec"]["endpoints"][0]["interval"])
+    for q in queries:
+        times = {seconds(d) for d in re.findall(r"\[(\w+)\]", q)}
+        assert times == {120, 2 * every} and 120 >= 4 * every                  # the guide's own rule
+    (gone_in,) = {int(n) for q in queries for n in re.findall(r"\) / (\d+)", q)}
+    if title == "Kafka":                                                       # the numbers of partitions of the two examples; both are asked here with twelve
+        assert [re.findall(r">= (\d+)", q) for q in queries] == [["12", "12"], ["120", "120"]] and "for a topic with 120 partitions" in WORKERS.read_text()
+        queries = [q.replace(">= 120", f">= {PARTITIONS}") for q in queries]
+    return queries, every, gone_in
+
+
+def queue_series(title, every, arrive, waits, minutes=20):
+    """The raw series of `minutes`: `arrive` messages a second, all together or {partition: messages}, and what waits, {partition: messages}. Others are there that
+    must not count. RabbitMQ with "restarted" for the arrivals: a counter that ended after four minutes, because no message has come since, or because nobody
+    reads it any more; with None: one that nobody has ever read."""
+    n, out = minutes * 60 // every, {}
+    if title == "Kafka":
+        for p in range(PARTITIONS):
+            each = arrive[p] if isinstance(arrive, dict) else arrive / PARTITIONS
+            for topic, group, factor in (("orders", "billing", 1), ("orders", "audit", 1), ("orders-old", "billing", 7)):
+                out[f'kafka_topic_partition_current_offset{{{EXPORTER},partition="{p}",topic="{topic}"}}'] = f"1000+{each * factor * every}x{n} stale"
+                out[f'kafka_consumergroup_lag{{consumergroup="{group}",{EXPORTER},partition="{p}",topic="{topic}"}}'] = (
+                    f"{waits.get(p, 0) if (topic, group) == ('orders', 'billing') else 5000}x{n} stale")
+        return out
+    for queue, vhost, factor in (("mail", "/", 1), ("mail", "/test", 3), ("mail-old", "/", 3)):
+        where = f'{BROKER},queue="{queue}",vhost="{vhost}"'
+        if arrive is not None:
+            a_second, last = (60, 240 // every) if arrive == "restarted" else (arrive, n)
+            for exchange, part in (("", 2), ('exchange="events",', 1)):                          # two exchanges lead to the queue
+                out[f"rabbitmq_detailed_queue_exchange_messages_published_total{{{exchange}{where}}}"] = f"0+{a_second * factor * part * every / 3}x{last} stale"
+        out[f"rabbitmq_detailed_queue_messages{{{where}}}"] = f"{sum(waits.values()) if factor == 1 else 5000}x{n} stale"
+    return out
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+@pytest.mark.parametrize("title,arrive,waits,more", [
+    ("Kafka", 60, {}, 0), ("RabbitMQ", 60, {}, 0),
+    ("Kafka", 60, {0: 2000, 7: 1000}, 3000), ("RabbitMQ", 60, {0: 3000}, 3000),
+    ("Kafka", 0, {p: -1 for p in range(3, 12)}, 0),                            # partitions from which the group has never read; nothing arrives
+    ("Kafka", 60, {p: -3643 for p in range(11)} | {11: 3000}, 3000),           # the topic was made again: the group's old offsets are ahead of the new ones
+])
+def test_the_query_for_a_queue_counts_what_arrives_and_what_waits(tmp_path, tool, title, arrive, waits, more):
+    queries, every, gone_in = queue_queries(title)
+    query, want = queries[-1], round(arrive + more / gone_in, 2)
+    tool(tmp_path, every, queue_series(title, every, arrive, waits),
+         [(f"round({query}, 0.01)", at, [want]) for at in (600, 900, 1200)] + [(query, 1200 + 4 * every, [])])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_a_part_of_the_partitions_is_not_taken_for_all(tmp_path, tool):
+    """156 messages a second over 12 partitions. After ten minutes the exporter shows eight of them, because it cannot reach one of the brokers. 104 a second are
+    left, and the query for whole partitions would go from 240 to 120: half of the pods."""
+    queries, every, _ = queue_queries("Kafka")
+    series = queue_series("Kafka", every, 156, {})
+    for name, values in series.items():
+        if int(re.search(r'partition="(\d+)"', name)[1]) >= 8:
+            series[name] = re.sub(r"x\d+ stale", f"x{600 // every} stale", values)
+    for query, before in zip(queries, (240, 156)):
+        tool(tmp_path, every, series, [(f"round({query}, 0.01)", at, [before]) for at in (300, 600)] + [(query, at, []) for at in (660 + every, 720, 900, 1200)])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_a_part_of_the_partitions_is_not_taken_for_all_when_the_messages_take_long(tmp_path, tool):
+    """One message in 15 minutes for each of 12 partitions, and each takes ten minutes: with the times that the page asks for, an hour. Then the offsets of nine
+    partitions are gone for the exporter, and it goes on showing what waits. For an hour their former samples still have a rate."""
+    (query, _), every, _ = queue_queries("Kafka")
+    row = next(line for line in WORKERS.read_text().splitlines() if line.startswith("| One message takes longer than a minute |"))
+    assert "Make both times, `[2m]` in its two places and `300`, several times longer than one message takes. The two `[1m]` stay." in row
+    assert [query.count(t) for t in ("[2m]", "/ 300", "[1m]")] == [2, 1, 2]
+    query = query.replace("[2m]", "[1h]").replace("/ 300", "/ 3600").replace(str(PARTITIONS * PER_WORKER), "0.0199")
+    series = queue_series("Kafka", every, PARTITIONS / 900, {}, minutes=120)
+    for name, values in series.items():
+        if "offset" in name and int(re.search(r'partition="(\d+)"', name)[1]) >= 3:
+            series[name] = re.sub(r"x\d+ stale", f"x{3600 // every} stale", values)
+    tool(tmp_path, every, series, [(f"round({query}, 0.0001)", 3600 - 60, [0.0199])] + [(query, 60 * m, []) for m in (62, 75, 98, 115)])
+
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+@pytest.mark.parametrize("waits", [{}, {0: 3000}])
+def test_a_counter_of_arrivals_that_nobody_reads_is_not_taken_for_no_messages(tmp_path, tool, waits):
+    """The object of RabbitMQ's documentation lacks this family, and somebody can take it out later. A query that says 0 then takes the pods away while they keep up
+    with a full load. The store cannot tell that from a broker that has restarted at a quiet time. The same holds for the line for VictoriaMetrics."""
+    (query,), every, _ = queue_queries("RabbitMQ")
+    other = re.findall(r"^```promql\n(.*?)^```$", section(WORKERS, "## With VictoriaMetrics"), re.M | re.S)[1]
+    first = query.split(" + sum(")[0]
+    asked = [query] + [query.replace(first, re.sub(r"\s+", " ", other).strip())] * (tool is vmalert)
+    for arrivals in (None, "restarted"):
+        tool(tmp_path, every, queue_series("RabbitMQ", every, arrivals, waits), [(q, at, []) for q in asked for at in (600, 1200)])
+
+
+def with_another_pod(title, every, before):
+    """What the next pod of the exporter, or of RabbitMQ, has from the second scrape on after `before` has ended: Kafka's offsets go on, and RabbitMQ counts from 0."""
+    n, after = 600 // every, {}
+    for k, v in before.items():
+        if any(w in k for w in ("audit", "orders-old", "mail-old", "/test")):
+            continue
+        start, step = re.match(r"(-?[\d.]+)(?:\+([\d.]+))?x", v).groups()
+        goes_on = title == "Kafka" or not step
+        after[k.replace("k2csk", "new12").replace("10.244.0.35", "10.244.0.77")] = (
+            f"_x{n + 1} {(float(start) + (n + 2) * float(step or 0)) * goes_on}+{step or 0}x{n}")
+    return after
+
+
+@pytest.mark.parametrize("title,number", [("Kafka", 0), ("Kafka", 1), ("RabbitMQ", 0)])
+def test_with_victoriametrics_the_other_line_does_not_count_a_replaced_pod_twice(tmp_path, title, number):
+    """After ten minutes the exporter, or RabbitMQ, gets another pod. 100 messages arrive in a second, two whole partitions for a pod. The page's query for
+    Prometheus and the one with the page's other line, both on VictoriaMetrics' own engine."""
+    queries, every, _ = queue_queries(title)
+    lines = [re.sub(r"\s+", " ", b).strip() for b in re.findall(r"^```promql\n(.*?)^```$", section(WORKERS, "## With VictoriaMetrics"), re.M | re.S)]
+    other, query = lines[title == "RabbitMQ"], queries[number]
+    plain, factor = re.fullmatch(r"(\(?sum\(rate\([^\[]*\[2m\]\)) (\* clamp_max\(lifetime\([^\[]*\[2m\]\) / (?:\d+), 1\))\)", other).groups()
+    assert query.count(plain + ")") == 1 and int(re.search(r"/ (\d+), 1", factor)[1]) == 120 - every
+    before = queue_series(title, every, 100, {}, minutes=10)
+    after = with_another_pod(title, every, before)
+    twice, right = (240, 120) if (title, number) == ("Kafka", 0) else (200, 100)
+    asked = [(f"round({query}, 0.1)", at, [twice]) for at in (600 + 2 * every, 600 + 3 * every)]
+    asked += [(f"round({query.replace(plain + ')', other)}, 0.1)", at, [right]) for at in range(600, 901, every)]
+    vmalert(tmp_path, every, before | after, asked)
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_the_query_for_few_partitions_asks_for_so_many_pods_that_the_busiest_one_can_do_its_part(tmp_path, tool):
+    """A pod takes whole partitions. With n pods the busiest one has PARTITIONS / n of them, rounded up."""
+    (query, plain), every, gone_in = queue_queries("Kafka")
+    whole = str(PARTITIONS * PER_WORKER)
+    assert re.findall(r"\b\d{3}\b", query).count(whole) == 2 and re.sub(r"\s+", " ", plain).split(" and ")[0] in re.sub(r"\s+", " ", query)
+    pods = lambda rate: math.ceil(rate / PER_WORKER - 1e-9)
+    for arrive in (0, 1, 19, 20, 21, 59, 60, 61, 79, 80, 81, 119, 120, 121, 160, 239, 240, 300):
+        busiest = lambda n: math.ceil(PARTITIONS / n) * arrive / PARTITIONS
+        enough = next((n for n in range(1, PARTITIONS) if busiest(n) <= PER_WORKER), PARTITIONS) if arrive else 0
+        rate = 0 if arrive == 0 else PARTITIONS * PER_WORKER / max(0.5, PARTITIONS * PER_WORKER // arrive)
+        # The formula itself: not a pod too few, and none too many. Beyond what all partitions can take it asks for more than there are, and ScalingLimited says so.
+        assert pods(rate) == (enough if arrive <= PARTITIONS * PER_WORKER else 2 * PARTITIONS), (arrive, rate)
+        if arrive == 0 or PARTITIONS * PER_WORKER % arrive:                    # on the edge between two counts the last digit of a sum decides
+            tool(tmp_path, every, queue_series("Kafka", every, arrive, {}), [(f"round({query}, 0.01)", 600, [round(rate, 2)]), (query, 1200 + 4 * every, [])])
+    # Long work: a constant that is rounded to 0 asks for no pods at all, and one that is rounded up for one pod too many.
+    text = " ".join(section(WORKERS, "## Kafka").split())
+    seldom, small = re.search(r"never to 0: with one message in ten minutes \(([\d.]+) per second\) it is ([\d.]+)\.", text).groups()
+    assert f"it is {PARTITIONS} x {PER_WORKER}. Never round it up: {PARTITIONS} x 20.7 is {int(PARTITIONS * 20.7)}." in text
+    assert 0.99 * PARTITIONS / 600 < float(small) <= PARTITIONS * float(seldom) <= PARTITIONS / 600
+    tool(tmp_path, every, queue_series("Kafka", every, 0, {p: 250 for p in range(PARTITIONS)}), [(f"round({query.replace(whole, small)}, 0.0001)", 600, [2 * float(small)])])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+def test_the_lines_for_messages_with_keys_ask_for_enough_pods_for_the_busiest_partition(tmp_path, tool):
+    (query, _), every, gone_in = queue_queries("Kafka")
+    busiest, lines = [re.sub(r"\s+", " ", b).strip() for b in re.findall(r"^```promql\n(.*?)^```$", section(WORKERS, "### When your case is another one"), re.M | re.S)]
+    middle = re.search(r"(?<=/ \( ).*(?= \)\), 0.5\))", query)[0]
+    other = query.replace(middle, lines)
+    assert middle.startswith("sum(rate(") and middle.endswith(f"/ {gone_in}") and other.count(lines) == 1 and lines.startswith(f"{PARTITIONS} * max(sum by (partition) (rate(")
+    for each, waits in (([9] + [3.5] * 11, {}), ([19] + [1] * 11, {}), ([5] * 12, {3: 900}), ([3] * 12, {})):
+        most = max(a + waits.get(p, 0) / gone_in for p, a in enumerate(each))
+        rate = PARTITIONS * PER_WORKER / (PER_WORKER // most)
+        a_pod = math.ceil(PARTITIONS / math.ceil(rate / PER_WORKER - 1e-9))    # the most partitions that one pod gets
+        assert a_pod * most <= PER_WORKER                                      # also when its partitions are all as busy as the busiest
+        tool(tmp_path, every, queue_series("Kafka", every, dict(enumerate(each)), waits),
+             [(f"round({other}, 0.01)", 600, [round(rate, 2)]), (f"round({busiest}, 0.01)", 600, [max(each)]), (other, 1200 + 4 * every, [])])
+    # Another pod of the exporter has series of its own, so for two minutes there are two of each partition. That is no error, and with the factor for VictoriaMetrics no jump.
+    factor = re.search(r"\* clamp_max\(lifetime\([^\[]*\[2m\]\) / \d+, 1\)", section(WORKERS, "## With VictoriaMetrics"))[0]
+    counter = 'rate(kafka_topic_partition_current_offset{topic="orders"}[2m])'
+    assert lines.count(counter) == 1
+    before = queue_series("Kafka", every, dict(enumerate([9] + [3.5] * 11)), {}, minutes=10)
+    tool(tmp_path, every, before | with_another_pod("Kafka", every, before),
+         [(f"count(({other.replace(counter, counter + ' ' + factor) if tool is vmalert else other}) <= 120)", at, [1]) for at in range(600, 901, every)])
+
+
+@pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])
+@pytest.mark.parametrize("title", ["Kafka", "RabbitMQ"])
+def test_the_alert_finds_a_backlog_that_stays(tmp_path, tool, title):
+    """Each partition finishes 5 messages a second, or one of them nothing; RabbitMQ's consumers finish 60 together, or nothing."""
+    alerts = [re.sub(r"\s+", " ", b).strip() for b in re.findall(r"^```promql\n(.*?)^```$", section(WORKERS, "## An alert for a backlog that stays"), re.M | re.S)]
+    alert, every = alerts[title == "RabbitMQ"], queue_queries(title)[1]
+    n, stuck, idle = 1200 // every, 0, None
+    for speed, waits, raised in ((5, {}, False), (5, {3: 2900}, False), (5, {3: 3100}, True), (stuck, {3: 10}, True), (stuck, {}, False), (idle, {3: 10}, title == "RabbitMQ")):
+        series = queue_series(title, every, 60, waits if title == "Kafka" else {p: 12 * w for p, w in waits.items()})
+        for p in range(PARTITIONS if title == "Kafka" else 1):
+            name = (f'kafka_consumergroup_current_offset{{consumergroup="billing",{EXPORTER},partition="{p}",topic="orders"}}' if title == "Kafka" else
+                    f'rabbitmq_detailed_queue_messages_acked_total{{{BROKER},queue="mail",vhost="/"}}')
+            if speed is not None:
+                series[name] = f"1000+{(speed if p == 3 or title == 'RabbitMQ' else 5) * (1 if title == 'Kafka' else 12) * every}x{n}"
+        tool(tmp_path, every, series, [(f"count({alert})", 900, [1] if raised else [])])
+    before = queue_series(title, every, 60, {3: 3100 * (1 if title == "Kafka" else 12)}, minutes=10)
+    name = "kafka_consumergroup_current_offset{" if title == "Kafka" else "rabbitmq_detailed_queue_messages_acked_total{"
+    before |= {re.sub(r"^kafka_consumergroup_lag\{|^rabbitmq_detailed_queue_messages\{", name, k): f"1000+{(5 if title == 'Kafka' else 60) * every}x{600 // every} stale"
+               for k in before if k.startswith(("kafka_consumergroup_lag{", "rabbitmq_detailed_queue_messages{"))}
+    tool(tmp_path, every, before | with_another_pod(title, every, before), [(f"count({alert} / 2)", at, [1]) for at in (600, 1200)] + [
+        (f"count({alert.replace('> 600', '> 250')})", at, [1]) for at in range(600 + 2 * every, 901, every)])       # no error, and with VictoriaMetrics half the time for a minute
 
 
 def pod(name, every, phase, end, rate, start=0, stop=10**9, lost=None):

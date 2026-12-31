@@ -18,7 +18,7 @@ not pay on the last days stays out.
 - **A Deployment**, and nothing else that scales it. An HPA may stay while you only look, or for good:
   [it can use the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 - **A metrics store with the Prometheus query API**, and in it a **counter of the requests** that arrive at the
-  Deployment. It has to keep its data over a restart: the chart `kube-prometheus-stack` does that only
+  Deployment. It has to keep its data when its pod is replaced: the chart `kube-prometheus-stack` does that only
   [with a volume](predictive-scaling.md#2-what-you-need). A store that needs a token, a tenant header or a private CA has
   [its own values](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca).
 - **Time or history.** The first forecast needs one day of this counter. A forecast may act after about four days of it:
@@ -118,6 +118,7 @@ Everything in it is an example. Set your own:
   `{{ .Name }}` become the Deployment's; if your Service has another name, write that one. **VictoriaMetrics needs
   another first line.** Both forms, and how to test them: [the query, step by step](predictive-scaling.md#the-query).
   Your application has no such counter? [ingress-nginx, Traefik, Envoy Gateway and Linkerd count, too](gateways.md).
+  It takes its work from a queue? [Kafka and RabbitMQ](workers.md).
 - **Its two times**, `[2m]` and `[30s]`, are for a scrape every 15 seconds. The two usual Prometheus charts scrape less
   often unless told otherwise. kube-prometheus-stack, every 30 seconds: write `[2m]` and `[1m]`. The chart `prometheus`,
   every 60 seconds: write `[4m]` and `[2m]`.

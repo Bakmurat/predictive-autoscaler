@@ -16,7 +16,8 @@ production-ready. Known limits, most important first:
    the replica count changed after the decision (see coexistence.md).
 3. **One request-rate series per workload.** The `istio` preset needs Istio sidecars. Other sources need a `prometheus`
    query, restricted to `{{ .Namespace }}` and `{{ .Name }}` substitutions, that returns exactly one series in requests
-   per second. Only request rate is supported; CPU and memory are not. Active mode needs the HPA removed, and after that
+   per second, or in [messages per second](workers.md) for an application that takes its work from a queue. CPU and memory
+   are not supported. Active mode needs the HPA removed, and after that
    nothing reacts to CPU: a release that makes each request more expensive gets no more pods until `capacityPerReplica`
    is measured again. An HPA that has to go on reacting to CPU can stay and
    [get the forecast as one more metric](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
@@ -75,7 +76,7 @@ production-ready. Known limits, most important first:
    - Where the query or the settings allow no replay there is no evidence, and the forecast is not used.
 8. **History first.** The first forecast needs one day of requests in your metrics store, and a forecast may act only
    after about four days have been recorded. A new workload is scaled by the reactive rule until then. A Prometheus
-   without a volume loses this history with every restart, and then there can be no forecast for up to a day.
+   without a volume loses this history when its pod is replaced, and then there can be no forecast for up to a day.
 9. **Single forecasting replica on a ReadWriteOnce volume:** it is a single point of failure (the operator falls back to
    the reactive rule when it is down).
 10. **Operator state in memory:** the stabilization timers, the demand memory and the forecast cache are lost on restart
