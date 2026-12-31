@@ -510,7 +510,7 @@ without TensorFlow, Keras, CUDA, pandas or scikit-learn, and started as `python 
   replayed ones, and at most `1 - minAvailabilityBps` of the time without a measurement (5% by default). The replay
   runs again only when the paired evidence or the policy changed. The costs carry their
   epoch, models, recipes, window and policy fingerprint (capacity, bounds, caps, headroom, startup delay, decision
-  interval) and count only when all of them match; an autoscaler without `capacityPerReplica` (or `targetRPS`) has no
+  interval) and count only when all of them match; an autoscaler without `capacityPerReplica` (or `targetRPS`), also one that goes by `metrics.cpu`, has no
   policy, so E1 is never promoted for it. Each issuance records the policy fingerprint and the costs it used.
 - **Lab qualification (C2.8 evaluation only):** `forecaster.statistical.labQualification.configMap` mounts a reviewed
   `lab-qualification/v1` file (`ml-engine/forecasting/qualification.py`) and lets the forecaster read the

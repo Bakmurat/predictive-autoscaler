@@ -60,7 +60,7 @@ func TestADeploymentAsAWorkload(t *testing.T) {
 		Conditions: failure(corev1.ConditionTrue, "FailedCreate", "no room")}
 	w := deploymentWorkload(dep)
 	for i, v := 0, reflect.ValueOf(*w); i < v.NumField(); i++ {
-		if name := v.Type().Field(i).Name; v.Field(i).IsZero() != slices.Contains([]string{"SelectorErr", "Serves", "Releasing", "Hold"}, name) {
+		if name := v.Type().Field(i).Name; v.Field(i).IsZero() != slices.Contains([]string{"SelectorErr", "Serves", "Serving", "Preview", "Releasing", "Hold"}, name) {
 			t.Errorf("%s is %v", name, v.Field(i))
 		}
 	}

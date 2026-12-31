@@ -39,6 +39,9 @@ func perReplicaCapacityRPM(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (rp
 		if req.TargetRPS != 0 || math.IsNaN(rps) || rps <= 0 || rps > maxCapacityPerReplicaRPS {
 			return 0, "", false
 		}
+		if hasCPU(req.Source) {
+			return rps * 60, capacitySourceCPU, true
+		}
 		return rps * 60, capacitySourcePerReplica, true
 	}
 	if req.TargetRPS > 0 {
@@ -53,14 +56,21 @@ func asWritten(rpm float64) string {
 	return strconv.FormatFloat(rps, 'f', -1, 64)
 }
 
-// capacityCondition is the CapacityConfigured condition for a spec: its status, reason and message.
-func capacityCondition(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (ok bool, reason, msg string) {
+// capacityCondition is the CapacityConfigured condition for a spec: its status, reason and message. lacksCPU is what byCPU has said.
+func capacityCondition(spec autoscalerv1alpha1.PredictiveAutoscalerSpec, lacksCPU string) (ok bool, reason, msg string) {
 	if rpm, source, ok := perReplicaCapacityRPM(spec); ok {
+		if source == capacitySourceCPU {
+			return true, "CPUTarget", fmt.Sprintf("%s CPU cores per replica: %d %% of the CPU that a pod asks for (spec.metrics.cpu.targetPercent)", asWritten(rpm), spec.Metrics.CPU.TargetPercent)
+		}
 		each := asWritten(rpm) + unitOf(spec.Metrics.Requests.Source) + " per replica from spec.metrics.requests."
 		if source == capacitySourceTargetRPS {
 			return true, "DeprecatedTargetRPS", each + "targetRPS (deprecated: set capacityPerReplica instead)"
 		}
 		return true, "CapacityPerReplica", each + "capacityPerReplica"
+	}
+	if lacksCPU != "" {
+		return false, "CPURequestUnknown", "spec.metrics.cpu.targetPercent is a part of the CPU that a pod asks for, and that is not known: " + lacksCPU +
+			". No replica count is calculated: the current count is held"
 	}
 	req := spec.Metrics.Requests
 	if req != nil && req.CapacityPerReplica != nil {
@@ -71,6 +81,12 @@ func capacityCondition(spec autoscalerv1alpha1.PredictiveAutoscalerSpec) (ok boo
 		return false, "CapacityInvalid", fmt.Sprintf("spec.metrics.requests.capacityPerReplica %q is not greater than 0 and at most %g requests per second. "+
 			"No replica count is calculated: the current count is held", req.CapacityPerReplica.String(), float64(maxCapacityPerReplicaRPS))
 	}
+	instead := "set spec.metrics.cpu in place of spec.metrics.requests, to go by the CPU as an HPA does"
+	if cpu := spec.Metrics.CPU; cpu != nil && cpu.Enabled { // it is there, and nothing goes by it
+		if instead = "take spec.metrics.requests out, because beside it spec.metrics.cpu changes nothing"; spec.ForecastEngine() != autoscalerv1alpha1.EngineStatistical {
+			instead = "take the engine statistical, because with " + spec.ForecastEngine() + " spec.metrics.cpu changes nothing"
+		}
+	}
 	return false, "CapacityMissing", "no per-replica capacity is configured: set spec.metrics.requests.capacityPerReplica (requests per second one " +
-		"ready replica serves within its SLO, measured with a load test). No replica count is calculated: the current count is held"
+		"ready replica serves within its SLO, measured with a load test), or " + instead + " (docs/cpu.md). No replica count is calculated: the current count is held"
 }

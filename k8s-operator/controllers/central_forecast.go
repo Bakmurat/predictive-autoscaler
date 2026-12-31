@@ -720,7 +720,7 @@ func centralGap(out *v2Outcome, configured, paused bool) (reason, detail string)
 	interval := v2DecisionInterval(time.Duration(s.UpdateIntervalSeconds)*time.Second, s.SampleIntervalSeconds)
 	switch {
 	case !configured || out.SettingsErr != nil:
-		return "NotEvaluated", "the configuration is incomplete"
+		return "NotEvaluated", "it is not known what one replica can take, or the settings are not valid (see CapacityConfigured and PredictionReady)"
 	case time.Duration(interval)*time.Second > centralMaxStep: // the CRD's rule on spec refuses the same settings
 		return "CadenceTooSlow", fmt.Sprintf("one decision every %d s is too slow for the evidence (the forecast grid is %d s, the update "+
 			"interval %d s): set spec.prediction.sampleIntervalSeconds to 60 or 120 and spec.prediction.updateIntervalSeconds to at most 120",

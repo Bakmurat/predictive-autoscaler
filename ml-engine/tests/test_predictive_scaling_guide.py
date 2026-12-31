@@ -267,11 +267,11 @@ def documented_autoscalers():
 
 def test_no_example_names_the_default_engine_and_every_one_of_the_older_engine_does():
     found = dict(documented_autoscalers())
-    assert {"docs/getting-started.md", "docs/predictive-scaling.md", "docs/user-guide.md", "docs/legacy-engine.md",
+    assert {"docs/getting-started.md", "docs/predictive-scaling.md", "docs/user-guide.md", "docs/cpu.md", "docs/legacy-engine.md",
             "quickstart/predictive/autoscalers.yaml", "k8s-operator/config/samples/autoscaler_v1alpha1_predictiveautoscaler.yaml",
             "examples/nginx-test/nginx-test-predictive-autoscaler.yaml"} == set(found)
     for name, pa in documented_autoscalers():
-        prediction, requests = pa["spec"].get("prediction") or {}, pa["spec"]["metrics"]["requests"]
+        prediction, requests = pa["spec"].get("prediction") or {}, pa["spec"]["metrics"].get("requests", {})      # docs/cpu.md has none
         older = "leadTimeMinutes" in prediction or "enabled" in requests       # fields that only the older engine reads
         assert prediction.get("engine") == ("legacyLstm" if older else None), name
         assert older == (name in ("docs/legacy-engine.md", "examples/nginx-test/nginx-test-predictive-autoscaler.yaml")), name
@@ -877,6 +877,327 @@ def test_the_alert_finds_a_backlog_that_stays(tmp_path, tool, title):
         (f"count({alert.replace('> 600', '> 250')})", at, [1]) for at in range(600 + 2 * every, 901, every)])       # no error, and with VictoriaMetrics half the time for a minute
 
 
+# --- the CPU that an application uses ------------------------------------------------------------------------------------
+# docs/cpu.md. The labels are those of a kubelet and of kube-state-metrics in a real cluster (kind, 2026-12-30).
+
+CPU_PAGE = DOCS / "cpu.md"
+CADVISOR = 'cpu="total",endpoint="https-metrics",instance="172.18.0.3:10250",job="kubelet",metrics_path="/metrics/cadvisor",namespace="shop",node="n1"'
+RESOURCE = 'instance="n1",job="kubelet",metrics_path="/metrics/resource",namespace="shop"'      # the second address that the chart of VictoriaMetrics reads
+
+
+def cpu_autoscaler():
+    """The page's autoscaler, and what it has for a query of the user's own."""
+    short, own = (yaml.safe_load(b) for b in re.findall(r"^```yaml\n(.*?)^```$", CPU_PAGE.read_text(), re.M | re.S))
+    return short["spec"], own["metrics"]["requests"]
+
+
+def cpu_query(asked=""):
+    """The query of the operator for spec.metrics.cpu, as the page writes it (cpu_target_test.go compares the page with the code), or another one that is asked with its abbreviations."""
+    query, words = re.findall(r"^```\n(.*?)^```$", section(CPU_PAGE, "## What it stands for"), re.M | re.S)
+    query = asked or query
+    for word, means in (line.split(" = ", 1) for line in words.strip().splitlines()):
+        query = query.replace(word, means)
+    return " ".join(query.split())
+
+
+def cpu_series(name, cores, burns=0.0, start=0, ready_after=0, stop=10**9, total=1800, every=15, states=1, again=None, unseen=False, addresses=1, out=lambda t: False, lost=10**9,
+               unread=10**9, unknown=10**9):
+    """The counters of one pod: it begins at `start`, burns `burns` cores until it is ready, then uses `cores` (or cores(t)), and ends at `stop`. Its containers can
+    start `again`. cAdvisor counts two containers, the pause container and the whole pod; kube-state-metrics runs `states` times, and with `unseen` its
+    first read of the pod came when that was ready. With two `addresses` the store has the counters of the containers from /metrics/resource, too. While out(t) it
+    is not Ready, and works on. Its node is `lost`: nobody can measure it from then on, and 45 seconds later it is not Ready. From `unread` on the store gets no CPU
+    of it, and from `unknown` on not whether it is Ready, and it works on."""
+    cpu, ready, used, began = [], [], 0.0, start
+    for t in range(0, total + 1, every):
+        if not start <= t <= stop:
+            cpu.append("stale" if stop < t <= stop + every else "_"), ready.append(cpu[-1])
+            continue
+        if t == again:
+            used, began = 0.0, again
+        up = t >= began + ready_after or again is not None and t < again
+        cpu.append(used if t < lost else "_"), ready.append(("0" if out(t) or t >= lost + 45 else "1") if up else "_" if unseen else "0")
+        used += every * (burns if not up else cores(t) if callable(cores) else cores)
+        for values, end in ((cpu, unread), (ready, unknown)):
+            if t >= end:
+                values[-1] = "stale" if t < end + every else "_"
+    parts = {f'container="web",{CADVISOR}': 0.75, f'container="proxy",{CADVISOR}': 0.25, CADVISOR: 1, f'image="registry.k8s.io/pause:3.10",{CADVISOR}': 0.001}
+    if addresses == 2:
+        parts |= {f'container="{c}",{RESOURCE}': part for c, part in (("web", 0.75), ("proxy", 0.25))}
+    out = {f'container_cpu_usage_seconds_total{{{labels},pod="{name}"}}': " ".join(v if isinstance(v, str) else f"{part * v:.4f}" for v in cpu)
+           for labels, part in parts.items()}
+    for k in range(states):
+        where = f'container="kube-state-metrics",endpoint="http",instance="10.244.0.{7 + k}:8080",job="kube-state-metrics",namespace="shop",pod="{name}"'
+        out[f'kube_pod_status_ready{{condition="true",{where}}}'] = " ".join(ready)
+        out[f'kube_pod_status_ready{{condition="false",{where}}}'] = " ".join({"1": "0", "0": "1"}.get(r, r) for r in ready)
+    return out
+
+
+PODS = [f"web-64f587d556-{p}" for p in ("gjnlq", "glsq8", "l2l66", "7lvlv")]
+
+
+def cpu_cases(what):
+    """Four pods with 0.2 cores each and one event at 600 seconds, and what the query has to say at which second: the highest of five minutes, so a pod that ends,
+    or starts again, is missed only after that time, and then the others have its load."""
+    series, asked = {}, [(at, 0.8) for at in (300, 600, 900, 1500)]
+    more, one = {}, PODS[0]
+    if what == "an overload":                                                 # all have too much to do: of each minute they are Ready for half, each at another time
+        more = {p: dict(cores=lambda t: 0.2 if t < 600 else 0.5, out=lambda t, k=k: t >= 600 and (t + 15 * k) % 60 >= 30) for k, p in enumerate(PODS)}
+        asked = [(600, 0.8)] + [(at, 2.0) for at in range(720, 1801, 60)]
+    elif what == "a pod that is not Ready for twenty minutes":               # and works on: an HPA counts it, too
+        more = {one: dict(out=lambda t: 600 <= t)}
+        asked = [(at, 0.8) for at in range(600, 1801, 60)]
+    elif what == "a node that is lost":                                       # two pods were there, and the others get their load when Kubernetes notices it
+        more = {p: dict(lost=600) if k < 2 else dict(cores=lambda t: 0.2 if t < 645 else 0.4) for k, p in enumerate(PODS)}
+        asked = [(at, 0.8) for at in range(600, 1801, 60)]
+    elif what == "a pod that ends":
+        more = {one: dict(stop=600)}
+    elif what.startswith("three of four"):                                    # one pod cannot stand for the three others, nor be all that there are: no answer when the last whole look is five minutes old
+        more = {p: {"unread" if "CPU" in what else "unknown": 600} for p in PODS[1:]}
+        asked = [(at, 0.8) for at in (300, 600, 720, 840)] + [(at, None) for at in range(1020, 1801, 60)]
+    elif what.startswith("one of four"):                                      # the others stand for its CPU, and without its readiness it does not count
+        more = {one: {"unread" if "CPU" in what else "unknown": 600}}
+        asked = [(at, 0.8) for at in (300, 600, 720, 840)] + [(at, 0.8 if "CPU" in what else 0.6) for at in range(1020, 1801, 60)]
+    for p in PODS:
+        series |= cpu_series(p, **{"cores": 0.2, "states": 2 if what.startswith("kube-state") else 1, "addresses": 2 if what.startswith("two addresses") else 1, **more.get(p, {})})
+    if what == "neighbours":                                                  # a Deployment, two DaemonSets, a Job and a CronJob whose names begin like this one's
+        for p in ("web-api-6cfd6fcdc7-99cqp", "web-agent-wgv9n", "web-db-tvmpr", "web-migrate-m95rr", "web-29783520-x7k2p", "web-0"):
+            series |= cpu_series(p, 0.9)
+    elif what.startswith("a pod that starts"):                                # ready after 40 seconds in which it burned 40 core-seconds; `unseen`: the first read of it found it ready
+        series |= cpu_series("web-64f587d556-zzzzz", 0.2, burns=1.0, start=600, ready_after=40, unseen=what.endswith("unseen"))
+        asked = [(600, 0.8), (660, 0.8), (720, 0.8), (780, 1.0), (1500, 1.0)]
+    elif what == "a container that starts again":                             # it was ready two minutes ago, and then it burned for 40 seconds: this counts, as for an HPA
+        series |= cpu_series(one, 0.2, burns=1.0, ready_after=40, again=600)
+        asked = [(600, 0.8), (1080, 0.8), (1500, 0.8)]
+    elif what == "a pod that ends":
+        asked = [(600, 0.8), (840, 0.8), (900, 0.6), (1500, 0.6)]
+    elif what == "a release that does not start":                             # its three pods are there and not Ready, and nobody can measure them: they have no image
+        for p in ("bcdfg", "hjklm", "npqrs"):
+            series |= {k: v for k, v in cpu_series(f"web-7bdf4c99d8-{p}", 0.2, start=600, ready_after=10**9).items() if "kube_pod" in k}
+    elif what == "no kube-state-metrics":
+        series, asked = {k: v for k, v in series.items() if "kube_pod" not in k}, [(600, None), (900, None)]
+    elif what.startswith("a kubelet"):                                        # that pod is taken for as busy as the others
+        series = {k: v for k, v in series.items() if not ("cpu_usage" in k and PODS[0] in k)}
+    return series, asked
+
+
+CPU_CASES = ["four pods", "kube-state-metrics twice", "two addresses of a kubelet", "neighbours", "a pod that starts", "a pod that starts unseen",
+             "a container that starts again", "a pod that ends", "no kube-state-metrics", "a kubelet that cannot be read", "an overload", "a pod that is not Ready for twenty minutes",
+             "a node that is lost", "a release that does not start", "three of four pods without CPU", "three of four pods without readiness", "one of four pods without CPU", "one of four pods without readiness"]
+ENGINES = pytest.mark.parametrize("tool", [promtool, vmalert], ids=["prometheus", "victoriametrics"])      # asked at full minutes only: promtool has the samples of these
+
+
+def cores(query, asked):
+    return [(f"round({query}, 0.01)", at, [] if v is None else [round(v, 3)]) for at, v in asked]
+
+
+@ENGINES
+@pytest.mark.parametrize("what", CPU_CASES)
+def test_the_query_for_the_cpu(tmp_path, tool, what):
+    series, asked = cpu_cases(what)
+    tool(tmp_path, 15, series, cores(cpu_query(), asked) + [(cpu_query(), 1800 + 120, [])])               # the store got the last sample at 1800
+
+
+@ENGINES
+def test_the_query_for_the_cpu_during_a_release_that_replaces_the_pods_one_by_one(tmp_path, tool):
+    """One a minute: each new pod is Ready after 45 seconds of a start that burns, and then an old one ends. Eight pods serve all the time, and three of them have
+    been Ready for less than two minutes."""
+    series = {}
+    for k in range(8):
+        series |= cpu_series(f"web-64f587d556-{'bcdfghjk'[k]}lnpq", 0.2, stop=630 + 60 * k) | cpu_series(f"web-7bdf4c99d8-{'bcdfghjk'[k]}lnpq", 0.2, burns=0.5, start=600 + 60 * k, ready_after=45)
+    tool(tmp_path, 15, series, cores(cpu_query(), [(at, 1.6) for at in range(300, 1801, 60)]))
+
+
+def told_to_end(name, at, stop, total=1800, every=15):
+    """What kube-state-metrics says of a pod from the moment at which it is told to end until it is gone."""
+    said = " ".join("_" if t < at or t > stop + every else "stale" if t > stop else str(1798000000 + at + 30) for t in range(0, total + 1, every))
+    return {f'kube_pod_deletion_timestamp{{job="kube-state-metrics",namespace="shop",pod="{name}"}}': said}
+
+
+@ENGINES
+def test_the_query_for_the_cpu_while_a_pod_is_told_to_end(tmp_path, tool):
+    """One of three pods is told to end, for example because its node is drained. For 75 seconds it is still Ready and has nothing to do, and 15 seconds after it is gone another one is Ready. Until
+    then two pods do the work of three: whoever counts the one that ends beside them has half of the load too much, and for five minutes."""
+    series = cpu_series(PODS[0], lambda t: 0.2 if t < 570 else 0, stop=645) | told_to_end(PODS[0], 570, 645) | cpu_series(PODS[3], 0.2, start=585, ready_after=75)
+    for p in PODS[1:3]:
+        series |= cpu_series(p, lambda t: 0.3 if 570 <= t < 660 else 0.2)
+    tool(tmp_path, 15, series, cores(cpu_query(), [(at, 0.6) for at in range(300, 1801, 60)]))
+
+
+@ENGINES
+def test_the_query_for_the_cpu_after_new_pods_while_each_connection_stays_where_it_is(tmp_path, tool):
+    """Two pods become four at an even load, and the new ones, which are Ready at 615, have nothing to do: with open connections, a load balancer that starts late or a canary for a few. Whoever
+    counts them half a minute before they are in the mean has twice the load, and for five minutes."""
+    series = reduce(operator.or_, (cpu_series(p, 0.2) for p in PODS[:2])) | reduce(operator.or_, (cpu_series(p, 0.0, burns=0.5, start=585, ready_after=30) for p in PODS[2:]))
+    tool(tmp_path, 15, series, cores(cpu_query(), [(at, 0.4) for at in range(300, 1801, 60)]))
+
+
+@ENGINES
+@pytest.mark.parametrize("every", [10, 15, 30, 60])
+def test_the_query_for_the_cpu_sees_a_sudden_load_in_time(tmp_path, tool, every):
+    """Whatever the time between two reads is: at a constant load the number is right, and it has the whole of a load that doubles after a minute. With
+    seldom reads VictoriaMetrics needs a second one, because it begins with the sample before the range."""
+    series = reduce(operator.or_, (cpu_series(p, lambda t: 0.2 if t < 600 else 0.4, every=every, total=1500) for p in PODS))
+    seen = 720 if tool is vmalert and every > 20 else 660
+    tool(tmp_path, every, series, cores(cpu_query(), [(at, 0.8) for at in range(300, 601, 60)] + [(at, 1.6) for at in range(seen, 1501, 60)]))
+
+
+def test_the_query_for_the_cpu_looks_twice_a_minute(tmp_path):
+    """The operator asks at any second, and the looks are at full and half minutes. (promtool has only the samples up to the last full minute.)"""
+    series = reduce(operator.or_, (cpu_series(p, lambda t: 0.2 if t < 630 else 0.4, total=900) for p in PODS))
+    vmalert(tmp_path, 15, series, cores(cpu_query(), [(660, 1.2), (690, 1.6), (900, 1.6)]))
+
+
+@ENGINES
+def test_the_query_for_the_cpu_with_reads_every_30_seconds_that_keep_the_kubelets_times(tmp_path, tool):
+    """The kubelet looks at a container every 10 to 20 seconds and gives that time with the value: here 20 and 40 seconds lie between two samples in turn, for
+    two pods at other times than for the others. From two samples in a minute Prometheus' rate() would be a sixth too low."""
+    series = {}
+    for k, p in enumerate(PODS):
+        for name, values in cpu_series(p, 0.2, every=10).items():
+            keep = {(30 * (k % 2)) % 60, (30 * (k % 2) + 20) % 60}
+            series[name] = " ".join(v if "status_ready" in name or 10 * i % 60 in keep else "_" for i, v in enumerate(values.split()))
+    tool(tmp_path, 10, series, [(f"abs(({cpu_query()}) / 0.8 - 1) < bool 0.03", at, [1]) for at in range(420, 1801, 60)])
+
+
+@ENGINES
+def test_the_query_for_the_cpu_in_an_overload_with_a_pod_that_nobody_can_measure(tmp_path, tool):
+    """Eight pods have too much to do, and of each minute they are Ready for half, each at another time. The CPU of one of them cannot be read: the others stand for it."""
+    series = reduce(operator.or_, (cpu_series(f"web-64f587d556-{'bcdfghjk'[k]}lnpq", lambda t: 0.2 if t < 600 else 0.5, out=lambda t, k=k: t >= 600 and (t + 15 * k) % 60 >= 30,
+                                              unread=600 if k == 0 else 10**9) for k in range(8)))
+    tool(tmp_path, 15, series, cores(cpu_query(), [(600, 1.6)] + [(at, 4.0) for at in range(720, 1801, 60)]))
+
+
+@ENGINES
+@pytest.mark.parametrize("missing", ["unread", "unknown"])
+def test_the_query_for_the_cpu_holds_with_one_of_three_pods_missing(tmp_path, tool, missing):
+    """As the page says it: of three pods one is already too many, and of four it is not (cpu_cases)."""
+    assert "With three pods or fewer, one that is missing is already too many: then there is no answer" in " ".join(CPU_PAGE.read_text().split())
+    series = reduce(operator.or_, (cpu_series(p, 0.2, **({missing: 600} if k == 0 else {})) for k, p in enumerate(PODS[:3])))
+    tool(tmp_path, 15, series, cores(cpu_query(), [(600, 0.6)] + [(at, None) for at in range(1020, 1801, 60)]))
+
+
+@ENGINES
+@pytest.mark.parametrize("missing", ["unread", "unknown"])
+def test_the_query_for_the_cpu_counts_the_pods_that_are_missing_and_not_their_series(tmp_path, tool, missing):
+    """One of three pods is missing, and the two others have twice as many series: their CPU comes from two addresses, and kube-state-metrics runs twice for them. It is one of three all the same."""
+    series = reduce(operator.or_, (cpu_series(p, 0.2, **({missing: 600} if k == 0 else {"addresses": 2, "states": 2})) for k, p in enumerate(PODS[:3])))
+    tool(tmp_path, 15, series, cores(cpu_query(), [(600, 0.6)] + [(at, None) for at in range(1020, 1801, 60)]))
+
+
+@ENGINES
+@pytest.mark.parametrize("missing,others", [("unread", 0.8), ("unknown", 0.6)])
+def test_the_query_for_the_cpu_goes_on_without_one_of_four_pods_whose_series_come_twice(tmp_path, tool, missing, others):
+    """The other way round: the missing pod is the one with twice as many series. It is one of four, and the look counts: without its CPU the three others stand for it, and without its state it is left out."""
+    series = reduce(operator.or_, (cpu_series(p, 0.2, **({missing: 600, "addresses": 2, "states": 2} if k == 0 else {})) for k, p in enumerate(PODS[:4])))
+    tool(tmp_path, 15, series, cores(cpu_query(), [(600, 0.8)] + [(at, others) for at in range(1020, 1801, 60)]))
+
+
+def once_a_minute(series, seconds):
+    """What a store has of a counter that it reads once a minute, each pod at its own second, and of the states that it reads every 30 seconds (from series with a sample every 10)."""
+    keep = lambda name, i: i % 3 == 0 if "status_ready" in name else 10 * i % 60 == seconds[re.search('pod="(.*?)"', name)[1]]                    # noqa: E731
+    return {name: " ".join(v if keep(name, i) else "stale" if v == "stale" else "_" for i, v in enumerate(values.split())) for name, values in series.items()}
+
+
+@ENGINES
+def test_the_query_for_the_cpu_with_reads_once_a_minute(tmp_path, tool):
+    """At any look one of these two pods was read 50 seconds ago, and no pod is missing for that."""
+    pair = PODS[:2]
+    series = reduce(operator.or_, (cpu_series(p, 0.2, every=10) for p in pair))
+    tool(tmp_path, 10, once_a_minute(series, dict(zip(pair, (10, 40)))), [(f"abs(({cpu_query()}) / 0.4 - 1) < bool 0.05", at, [1]) for at in range(420, 1801, 60)])
+
+
+@ENGINES
+@pytest.mark.parametrize("seldom,reads", [(0, 40), (1, 10), (3, 10)])
+def test_the_check_asks_how_often_the_store_reads_the_pod_that_it_reads_least(tmp_path, tool, seldom, reads):
+    """The kubelets of some nodes can be read more seldom than the others. The number is wrong with these already, so the check's question (check.go) is about them."""
+    question = cpu_query(re.search(r'pod\.in\("(min\(max by \(pod\).*?)"\)', (ROOT / "k8s-operator/controllers/check.go").read_text())[1])
+    series = {}
+    for k, p in enumerate(PODS[:3]):
+        for name, values in cpu_series(p, 0.2, addresses=2).items():
+            series[name] = " ".join(v if k >= seldom or i % 4 == k else "_" for i, v in enumerate(values.split()))
+    tool(tmp_path, 15, series, [(f"abs(({question}) - {reads}) <= bool 1", at, [1]) for at in range(900, 1801, 60)])
+
+
+def test_the_patterns_for_names_that_are_too_long():
+    """The page has one for a blue-green Rollout whose versions could look alike, and one for a name of which nothing of the hash is left. Kubernetes cuts "<name>-<hash>-" at 58 characters."""
+    pod = lambda name, digits: f"{name}-{digits}-"[:58] + "x7k2p"                                                                                      # noqa: E731
+    rollout, longer = re.findall(r'^\| more than \d+ characters.*?\| `"(.*?)"`', CPU_PAGE.read_text(), re.M)
+    for n in range(48, 64):
+        name, digits = ("shop-front-" * 6)[:n].rstrip("-").ljust(n, "w"), ("64f587d556", "7bdf4c99d", "5c8d6f77", "bf4d99")
+        for pattern in ([rollout] if n <= 53 else []) + ([longer] if n > 53 else []):
+            mine = re.compile(pattern.replace("<name>", re.escape(name)).replace("<first 53 characters of the name>", re.escape(name[:53])))
+            assert all(mine.fullmatch(pod(name, d)) for d in digits), (n, pattern)
+            if pattern == rollout:
+                assert not [x for x in ("-api", "-db", "-cdc", "-preview", "-backend") for d in digits if mine.fullmatch(pod(name + x, d))], n
+
+
+@ENGINES
+def test_the_query_for_the_cpu_in_an_overload_with_reads_once_a_minute(tmp_path, tool):
+    """Four pods have too much to do, and of each minute they are Ready for half, each at another time. The CPU of a pod that is not Ready just now was read up to a minute ago, and it counts."""
+    series = reduce(operator.or_, (cpu_series(p, lambda t: 0.2 if t < 600 else 0.5, every=10, out=lambda t, k=k: t >= 600 and (t + 15 * k) % 60 >= 30) for k, p in enumerate(PODS)))
+    tool(tmp_path, 10, once_a_minute(series, dict(zip(PODS, (20, 40, 50, 10)))), [(f"abs(({cpu_query()}) / 2 - 1) < bool 0.05", at, [1]) for at in range(780, 1801, 60)])
+
+
+@ENGINES
+def test_the_query_for_the_cpu_misses_no_lost_state_with_reads_once_a_minute(tmp_path, tool):
+    """The two pods whose readiness is lost are read at another second than the two others: at every second look only these were read a short time ago."""
+    series = reduce(operator.or_, (cpu_series(p, 0.2, every=10, unknown=600 if k < 2 else 10**9) for k, p in enumerate(PODS)))
+    asked = [(f"abs(({cpu_query()}) / 0.8 - 1) < bool 0.05", 600, [1])] + [(cpu_query(), at, []) for at in range(1020, 1801, 60)]
+    tool(tmp_path, 10, once_a_minute(series, dict(zip(PODS, (10, 10, 40, 40)))), asked)
+
+
+@ENGINES
+@pytest.mark.parametrize("every,enough", [(10, True), (15, True), (30, True), (60, False)])
+def test_the_question_of_the_check_how_often_the_cpu_is_read(tmp_path, tool, every, enough):
+    """It goes by pods that are ten minutes old and still there. After a release there is none of them for ten minutes, so there is no answer, and nobody is told to read more often."""
+    code = (DOCS.parent / "k8s-operator" / "controllers" / "check.go").read_text()
+    question = cpu_query(re.search(r'pod\.in\("(min\(max by \(pod\).*?)"\)', code)[1])
+    bar = int(re.search(r"readsOfCPU = (\d+)", code)[1])
+    released = 600 // every * every
+    series = {}
+    for k in range(4):                                                        # one after the other: a new one is Ready after 45 seconds, and then an old one ends
+        series |= cpu_series(PODS[k], 0.2, stop=released + 60 * (k + 1), total=2400, every=every) | cpu_series(
+            f"web-7bdf4c99d8-{'bcdf'[k]}lnpq", 0.2, burns=0.5, start=released + 60 * k, ready_after=45, total=2400, every=every)
+    gone = released + 240 + 2 * every + 120                                   # from here on nobody counts an old one
+    first = -(-(released + 600 + every) // 60) * 60                           # and from here on one of the new ones is old enough
+    tool(tmp_path, every, series, [(f"({question}) < bool {bar}", at, [0 if enough else 1]) for at in (*range(600, released + 1, 60), *range(first + 120, 2401, 60))] +
+         [(f"({question}) < {bar}", at, []) for at in range(600, 2401, 60) if enough] + [(question, at, []) for at in range(-(-gone // 60) * 60, released + 600, 60)])
+
+
+def cpu_changed(query, case):
+    """The query after the command that the table "When the query needs a change" has for the case."""
+    rows = re.findall(r"^\| ([^|]+?) \| ([^|]+?) \| ([^|]+?) \|$", section(CPU_PAGE, "## When the query needs a change"), re.M)
+    (command,) = [re.fullmatch("`(.*)`", sed)[1] for what, sed, _ in rows if case in what]
+    return subprocess.run(["sed", command], input=query, capture_output=True, text=True, check=True).stdout
+
+
+@ENGINES
+def test_the_changes_that_the_page_has_for_the_query(tmp_path, tool):
+    """One container of two, which has three quarters of the CPU; another cluster with a Deployment of the same name."""
+    query = cpu_query()
+    here = reduce(operator.or_, (cpu_series(p, 0.2) for p in PODS))
+    web = cpu_changed(query, "one container")
+    assert query.count('container!=""') == web.count('container="web"') > 0 and 'container!=""' not in web
+    tool(tmp_path, 15, here, cores(web, [(at, 0.6) for at in (600, 1500)]))
+    mine = cpu_changed(query, "several clusters")
+    assert mine.count('{cluster="one",') == query.count("{") - 2 * query.count("{6,10}") > 0                                # each metric's name, and not the two numbers in a pattern
+    there = reduce(operator.or_, (cpu_series(p.replace("64f587d556", "7bdf4c99d8"), 0.5) for p in PODS))
+    both = {k.replace("{", '{cluster="one",', 1): v for k, v in here.items()} | {k.replace("{", '{cluster="two",', 1): v for k, v in there.items()}
+    tool(tmp_path, 15, both, cores(mine, [(600, 0.8), (1500, 0.8)]) + cores(query, [(600, 2.8)]))
+
+
+def test_the_numbers_of_the_page_for_the_cpu():
+    short, own = cpu_autoscaler()
+    text = " ".join(CPU_PAGE.read_text().split())
+    millis = lambda v: int(v.removesuffix("m"))
+    ask, each = re.search(r"With a request of (\w+) that is (\w+) here", text).groups()
+    target = short["metrics"]["cpu"]["targetPercent"]
+    assert short["metrics"] == {"cpu": {"targetPercent": target}} and millis(each) * 100 == millis(ask) * target
+    assert own["capacityPerReplica"] == each and f"with the capacity beside it, {ask} x {target} % here" in text and f"in place of `cpu: {{targetPercent: {target}}}`" in text
+    jumps = re.findall(r"^\| (\d+m) \| (\d+m) \| ([\d.]+) times \|$", CPU_PAGE.read_text(), re.M)
+    assert len(jumps) == 3 and all(a == ask and f"{millis(limit) / millis(each):.1f}" == times for a, limit, times in jumps)
+
+
 def pod(name, every, phase, end, rate, start=0, stop=10**9, lost=None):
     """The counter of one pod, scraped every so many seconds, on a grid of 5 seconds; `lost`: the moment of a failed scrape."""
     count, out = 0, []
@@ -1473,6 +1794,7 @@ def test_every_page_with_the_crd_command_says_what_comes_first(name, before):
 
 ENGINE_NOTE = "## The statistical engine is the default (CRD revision 11)"
 FRESH_NOTE = "## The rate of five seconds ago, not of half a minute ago (the CRD stays the same)"
+CPU_NOTE = "## An autoscaler can go by the CPU (the CRD stays the same)"
 ACTS_NOTE = "## Forecasts may act without a switch in the chart (the CRD stays the same)"
 
 
@@ -1525,6 +1847,8 @@ def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
     engine, capacity, store = (anchor_of(h) for h in (ENGINE_NOTE, "## capacityPerReplica replaces the hidden defaults (CRD revision 3)",
                                                        "## Access to the metrics store (no new CRD revision)"))
     assert [(r, links) for r, _, links in rows] == [("any, and samples that reach VictoriaMetrics more than five seconds late", {anchor_of(FRESH_NOTE)}),
+                                                    ("any, and an autoscaler has `spec.metrics.cpu` without a query and without a capacity", {anchor_of(CPU_NOTE)}),
+                                                    ("any, and an autoscaler says `InvalidMetricQuery` because its query exceeds 2048 bytes", {anchor_of(CPU_NOTE)}),
                                                     ("4 to 10", {engine}), ("3 or older", {engine}), ("10 or older", {engine}), ("5 or older", {store}),
                                                     ("2 or older", {capacity}), ("10, and an autoscaler sets `behavior.centralForecast`", {anchor_of(ACTS_NOTE)}),
                                                     ("10 or older", {"allow-the-forecast"}), ("2 or older", {capacity}),
@@ -1538,6 +1862,18 @@ def test_the_table_of_an_upgrade_has_every_section_that_needs_something():
     # Whatever else tells an owner to do something is said to be of no concern, or a choice.
     order = [page.index(h) for h in ("## Demand memory for scale-down (CRD revision 6)", "## Access to the metrics store (no new CRD revision)", "## Forecast families (CRD revision 5)")]
     assert order == sorted(order)
+
+
+def test_the_note_on_the_cpu_shows_whom_it_concerns():
+    """Each column of its command is a field that there is, and the words behind it say what each of them has to show."""
+    note = section(UPGRADING, CPU_NOTE)
+    columns = dict(re.findall(r"([A-Z]+):(\.[\w.]+)", re.search(r"custom-columns='(.*?)'", note)[1]))
+    assert '[?(@.type=="Ready")].reason' in note and columns.pop("READY") == ".status.conditions" and "**Has one `InvalidMetricQuery` under READY,**" in note
+    assert [p for name, p in columns.items() if name not in ("NAMESPACE", "NAME") and not crd_field(p.strip("."))] == []
+    limit = int(re.search(r"maxRenderedQuery = (\d+)", (ROOT / "k8s-operator/controllers/metric_source.go").read_text())[1])
+    assert f"A query can have {limit:,} now" in " ".join(note.split())
+    words = " ".join(note.split("```")[2].split())
+    assert set(columns) - {"NAMESPACE", "NAME", "MODE"} == {c for c in columns if re.search(rf"\b{c}\b", words)}
 
 
 def test_the_note_on_the_fresher_rate_says_who_has_to_do_what():

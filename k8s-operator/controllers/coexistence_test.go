@@ -243,6 +243,59 @@ func failingLists(base client.WithWatch, fail map[string]error) client.WithWatch
 	})
 }
 
+// A VerticalPodAutoscaler that changes the memory alone changes nothing for an autoscaler that goes by the CPU. For one that goes by the requests it does: a pod with less memory can serve fewer.
+func TestAVPAThatLeavesTheCPUAlone(t *testing.T) {
+	const ns = "shop"
+	dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns, UID: "dep-uid"}}
+	policy := func(container, mode string, resources ...interface{}) map[string]interface{} {
+		p := map[string]interface{}{"containerName": container}
+		if mode != "" {
+			p["mode"] = mode
+		}
+		if resources != nil {
+			p["controlledResources"] = resources
+		}
+		return p
+	}
+	for name, c := range map[string]struct {
+		policies []interface{}
+		leaves   bool
+	}{
+		"no policy at all":                          {nil, false},
+		"the memory of all":                         {[]interface{}{policy("*", "", "memory")}, true},
+		"both resources of all":                     {[]interface{}{policy("*", "", "cpu", "memory")}, false},
+		"all, and it does not say what":             {[]interface{}{policy("*", "Auto")}, false},
+		"the memory of one container alone":         {[]interface{}{policy("web", "", "memory")}, false},
+		"one is switched off, the memory of others": {[]interface{}{policy("log", "Off"), policy("*", "", "memory")}, true},
+		"the CPU of one, the memory of others":      {[]interface{}{policy("web", "", "cpu"), policy("*", "", "memory")}, false},
+		"all are switched off":                      {[]interface{}{policy("*", "Off")}, true},
+	} {
+		vpa := vpaObj("v", ns, "web", "Recreate")
+		if c.policies != nil {
+			vpa.Object["spec"].(map[string]interface{})["resourcePolicy"] = map[string]interface{}{"containerPolicies": c.policies}
+		}
+		if got := leavesTheCPU(vpa); got != c.leaves {
+			t.Errorf("%s: %v", name, got)
+		}
+		for _, cpu := range []bool{true, false} {
+			self := paObj("self", ns, "web", autoscalerv1alpha1.ModeActive)
+			if cpu {
+				self.Spec.Metrics = byCPUAlone(70)
+				byCPU(self, podCPU{Mean: 250000, Usual: 250000})
+			} else {
+				self.Spec.Metrics.Requests = &autoscalerv1alpha1.RequestsMetric{CapacityPerReplica: quantity("40"), Source: &autoscalerv1alpha1.MetricSource{Preset: "prometheus", Query: "x"}}
+			}
+			found, err := checkReplicaWriters(context.Background(), fake.NewClientBuilder().WithScheme(envScheme()).WithObjects(self, dep, vpa.DeepCopy()).Build(), nil, self, dep)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if warned := len(found.Warnings) == 1; warned != !(cpu && c.leaves) {
+				t.Errorf("%s, by the CPU %v: %v", name, cpu, found.Warnings)
+			}
+		}
+	}
+}
+
 // Absence of an optional API is accepted only from a successful fresh discovery (Codex task-08 r05 BLOCKER: a 404 is
 // no proof of absence); everything else fails the check.
 func TestCheckReplicaWritersAcceptsAbsenceOnlyFromDiscovery(t *testing.T) {

@@ -805,9 +805,9 @@ func TestTheEvidenceSurvivesATimeWithoutTheForecast(t *testing.T) {
 	}{
 		"paused": {func(t *testing.T, f *v2Fixture) { scaleTo(t, f, 0) }, "NotEvaluated", "the target is paused", "NotEvaluated"},
 		"without a capacity": {spec(func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Metrics.Requests.CapacityPerReplica = nil }),
-			"NotEvaluated", "the configuration is incomplete", "CapacityMissing"},
+			"NotEvaluated", "it is not known what one replica can take, or the settings are not valid (see CapacityConfigured and PredictionReady)", "CapacityMissing"},
 		"with an invalid horizon": {spec(func(s *autoscalerv1alpha1.PredictiveAutoscalerSpec) { s.Prediction.HorizonMinutes = 61 }),
-			"NotEvaluated", "the configuration is incomplete", "SettingsInvalid"},
+			"NotEvaluated", "it is not known what one replica can take, or the settings are not valid (see CapacityConfigured and PredictionReady)", "SettingsInvalid"},
 		"with an invalid query":            {spec(withoutForecast["the metric query is invalid"]), "NotEvaluated", "the metric query is invalid", "NotEvaluated"},
 		"switched off":                     {spec(withoutForecast["forecasting is switched off"]), "NotEvaluated", "forecasting is switched off", ""},
 		"on a grid of 300 s":               {cadence(300, 60), "CadenceTooSlow", slow, "CadenceTooSlow"},

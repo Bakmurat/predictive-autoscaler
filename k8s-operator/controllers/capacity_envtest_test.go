@@ -2,10 +2,12 @@ package controllers
 
 import (
 	"context"
+	"reflect"
 	"strings"
 	"testing"
 
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -123,6 +125,50 @@ func TestEnvtestNoCapacityHoldsWithoutWriting(t *testing.T) {
 	if c == nil || c.Status != "False" || c.Reason != "CapacityMissing" || sa == nil || sa.Reason != "CapacityMissing" ||
 		pa.Status.CalculatedReplicas != 0 {
 		t.Fatalf("status: %+v / %+v / calculated %d", c, sa, pa.Status.CalculatedReplicas)
+	}
+}
+
+// The short form through the real API server, as somebody writes it. The server fills in what is left out, the operator writes the count and the status, and what it puts in place of
+// the short form stays in its memory.
+func TestEnvtestAnAutoscalerThatGoesByTheCPUAlone(t *testing.T) {
+	f := envHarness(t, autoscalerv1alpha1.ModeActive) // its store answers 50 to every question
+	ctx, ns := context.Background(), f.req.Namespace
+	if err := f.c.Delete(ctx, &autoscalerv1alpha1.PredictiveAutoscaler{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	pa := &unstructured.Unstructured{Object: map[string]interface{}{"apiVersion": autoscalerv1alpha1.GroupVersion.String(), "kind": "PredictiveAutoscaler",
+		"metadata": map[string]interface{}{"name": "web", "namespace": ns},
+		"spec": map[string]interface{}{"mode": "Active", "targetDeployment": map[string]interface{}{"name": "web", "namespace": ns}, "minReplicas": int64(1), "maxReplicas": int64(12),
+			"metrics": map[string]interface{}{"cpu": map[string]interface{}{"targetPercent": int64(50)}}}}}
+	if err := f.c.Create(ctx, pa); err != nil {
+		t.Fatal(err)
+	}
+	d := f.deployment(t)
+	d.Spec.Template.Spec.Containers[0].Resources = asking("20", "64Mi")
+	if err := f.c.Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, f.r, f.req)
+	if n := *f.deployment(t).Spec.Replicas; n != 5 { // 50 cores, and half of 20 for each pod
+		t.Errorf("%d replicas, %+v", n, lastDecision(t, f.path))
+	}
+	if err := f.c.Get(ctx, f.req.NamespacedName, pa); err != nil {
+		t.Fatal(err)
+	}
+	metrics, _, _ := unstructured.NestedMap(pa.Object, "spec", "metrics")
+	if want := map[string]interface{}{"cpu": map[string]interface{}{"enabled": true, "targetPercent": int64(50)}}; !reflect.DeepEqual(metrics, want) {
+		t.Errorf("stored: %v", metrics)
+	}
+	query, _ := cpuQuery(ns, "web", "")
+	if got, _, _ := unstructured.NestedString(pa.Object, "status", "metricSource", "query"); got != query {
+		t.Errorf("status.metricSource.query: %s", got)
+	}
+	var a autoscalerv1alpha1.PredictiveAutoscaler
+	if err := f.c.Get(ctx, f.req.NamespacedName, &a); err != nil {
+		t.Fatal(err)
+	}
+	if c := meta.FindStatusCondition(a.Status.Conditions, "CapacityConfigured"); c == nil || c.Status != "True" || c.Reason != "CPUTarget" || !strings.HasPrefix(c.Message, "10 CPU cores per replica: 50 %") {
+		t.Errorf("CapacityConfigured: %+v", c)
 	}
 }
 

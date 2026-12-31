@@ -64,6 +64,10 @@ var startupListTimeout = 3 * time.Second
 // target out often makes the API server slow too.
 const lostReadinessMemory = 5 * time.Minute
 
+// bridgedLooks: for so many looks that cannot read the pods, what these asked for before counts on: enough to add pods, and not to take some away, because a release may have halved it since.
+// Without them a list that fails once in five minutes would begin the wait before a removal anew each time, and the count would never go down. For longer nobody knows the amount, and the count is held.
+const bridgedLooks = 2
+
 type startupSample struct {
 	created time.Time
 	seconds int64
@@ -87,9 +91,27 @@ type startupTracker struct {
 	listedAt time.Time
 	// served holds the listed pods of all the target's ReplicaSets this process has seen Ready, for lostReadiness: a rollout
 	// forgets seenReady, but a pod that it is about to replace is still lost. After an operator restart it begins like seenReady.
-	served map[types.UID]struct{}
-	lost   int32 // at the last successful look, which was at lostAt
-	lostAt time.Time
+	served     map[types.UID]struct{}
+	lost       int32 // at the last successful look, which was at lostAt
+	lostAt     time.Time
+	asks       *podCPU // what they ask for, by the last look that knew it
+	askNothing string  // why the last look that could read them did not
+	missed     int     // the looks since then that could not
+	// active is the version of a blue-green Rollout that has the traffic (workload.Serving), and before the one that had it until switched.
+	active, before string
+	switched       time.Time
+}
+
+// versions is those whose CPU is the demand, each for itself, with the one first that has the traffic now ("": all pods together). For five minutes after a promotion the one before is among them:
+// for so long the query keeps the highest value, and the new one has none that counts before its pods have been Ready for two minutes and worked for one.
+func (tr *startupTracker) versions(active string, now time.Time) []string {
+	if active != tr.active {
+		tr.active, tr.before, tr.switched = active, tr.active, now
+	}
+	if tr.active == "" || tr.before == "" || now.Sub(tr.switched) > 5*time.Minute {
+		return []string{active}
+	}
+	return []string{active, tr.before}
 }
 
 // startupObservation is one reconcile's view of the target's startup and of blocked scale-outs.
@@ -110,6 +132,10 @@ type startupObservation struct {
 	PendingPod      string // its name (for the log)
 	Blocked         string // Unschedulable, or what the workload says (workload.Blocked)
 	BlockedMsg      string
+	Asks            *podCPU  // what the pods that serve ask for (podsAsk), and while there are none, what the last ones did; nil: nobody knows it, or
+	AskNothing      string   // one of them asks for no CPU, and which
+	AskedBefore     bool     // both are of a look before, for this one could not read the pods (bridgedLooks)
+	Versions        []string // whose CPU is the demand (startupTracker.versions)
 }
 
 func podCondition(p *corev1.Pod, t corev1.PodConditionType) *corev1.PodCondition {
@@ -218,10 +244,10 @@ func controlledBy(obj metav1.Object, uid types.UID) bool {
 // otherwise it is nil (uncertain). serving holds the UIDs of all the target's ReplicaSets whose pods users reach, whatever
 // matches, and ready is how many of these pods are Ready, of each ReplicaSet no more than it needs (workload.Serves): what one
 // of them lacks is missing, however many idle pods another one has.
-func (r *PredictiveAutoscalerReconciler) currentReplicaSet(ctx context.Context, target *workload) (found *appsv1.ReplicaSet, serving map[types.UID]bool, ready int32, err error) {
+func currentReplicaSet(ctx context.Context, api client.Reader, target *workload) (found *appsv1.ReplicaSet, serving map[types.UID]bool, ready int32, err error) {
 	var list appsv1.ReplicaSetList
 	lctx, cancel := context.WithTimeout(ctx, startupListTimeout)
-	err = r.reader().List(lctx, &list, client.InNamespace(target.Namespace), client.MatchingLabelsSelector{Selector: target.Selector})
+	err = api.List(lctx, &list, client.InNamespace(target.Namespace), client.MatchingLabelsSelector{Selector: target.Selector})
 	cancel()
 	if err != nil {
 		return nil, nil, 0, err
@@ -282,13 +308,13 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 		}
 		m.startup = tr
 	}
-	obs := startupObservation{Ready: target.Ready, Blocked: target.Blocked, BlockedMsg: target.BlockedMsg}
+	obs := startupObservation{Ready: target.Ready, Blocked: target.Blocked, BlockedMsg: target.BlockedMsg, Versions: tr.versions(target.Serving, now)}
 	err := target.SelectorErr
 	var rs *appsv1.ReplicaSet
 	var serving map[types.UID]bool
 	if err == nil {
 		var ready int32
-		rs, serving, ready, err = r.currentReplicaSet(ctx, target)
+		rs, serving, ready, err = currentReplicaSet(ctx, r.reader(), target)
 		if err == nil && target.Serves != nil { // its status may count the pods of a preview too, and it stands still when its controller does
 			obs.Ready = ready
 		}
@@ -305,6 +331,22 @@ func (r *PredictiveAutoscalerReconciler) observePods(ctx context.Context, key st
 	if err == nil {
 		tr.lost, tr.served = lostReadiness(pods.Items, serving, served)
 		tr.lostAt = now
+		var template *corev1.PodTemplateSpec
+		if rs != nil {
+			template = &rs.Spec.Template
+		}
+		asks, nothing := podsAsk(atWork(pods.Items, serving, template), tr.asks)
+		if tr.askNothing, tr.missed = nothing, 0; asks != nil { // while there are no pods, what the last ones asked for: the template lacks what is put into them
+			tr.asks = asks
+		}
+	} else {
+		tr.missed++
+	}
+	if tr.missed <= bridgedLooks {
+		obs.AskNothing, obs.AskedBefore = tr.askNothing, tr.missed > 0
+		if tr.askNothing == "" {
+			obs.Asks = tr.asks
+		}
 	}
 	if now.Sub(tr.lostAt) <= lostReadinessMemory {
 		obs.Lost = tr.lost

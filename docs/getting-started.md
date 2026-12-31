@@ -118,7 +118,7 @@ Everything in it is an example. Set your own:
   `{{ .Name }}` become the Deployment's; if your Service has another name, write that one. **VictoriaMetrics needs
   another first line.** Both forms, and how to test them: [the query, step by step](predictive-scaling.md#the-query).
   Your application has no such counter? [ingress-nginx, Traefik, Envoy Gateway and Linkerd count, too](gateways.md).
-  It takes its work from a queue? [Kafka and RabbitMQ](workers.md).
+  It takes its work from a queue? [Kafka and RabbitMQ](workers.md). No counter at all, but an HPA on CPU? [The CPU](cpu.md).
 - **Its two times**, `[2m]` and `[30s]`, are for a scrape every 15 seconds. The two usual Prometheus charts scrape less
   often unless told otherwise. kube-prometheus-stack, every 30 seconds: write `[2m]` and `[1m]`. The chart `prometheus`,
   every 60 seconds: write `[4m]` and `[2m]`.

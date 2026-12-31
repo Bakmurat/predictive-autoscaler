@@ -7,7 +7,7 @@ spec.mode: Active on each one.
 
 Forecasts need no training: the forecasting service loads the autoscaler's request history from your metrics store once,
 and each day again once a day, or every hour while points are missing in it. An autoscaler uses a forecast with all of these:
-  spec.metrics.requests.capacityPerReplica        requests per second one replica serves
+  spec.metrics.requests.capacityPerReplica        requests per second one replica serves (or spec.metrics.cpu: docs/cpu.md)
   spec.behavior.startup.fallbackDelaySeconds      how long a new pod takes until it is Ready, until 20 starts were measured
   spec.behavior.centralForecast.shortageCost      how many idle replica-minutes one replica-minute of shortage is worth
 and only on days for which the last week says that it pays (condition PredictionReady). The operator judges that on the

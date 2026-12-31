@@ -1893,8 +1893,8 @@ def test_the_charts_own_tls_template_and_helpers_are_the_reviewed_content(w):
     change is reviewed and the constant updated."""
     found, problems = R.live_dependence(w.ctx(), os.path.join(R.repo_root(), R.CHART))
     assert problems == [] and list(found["lookup"]) == ["templates/forecaster-tls.yaml"] and found["capabilities"] == {}
-    installed, third, own = R.REVIEWED_LOOKUP["templates/forecaster-tls.yaml"]["with"]["templates/_helpers.tpl"]      # all, or no plan
-    assert installed.startswith("cc5fe690f32d54b3") and third.startswith("0b1c0afdd2669dd5") and own not in (installed, third)       # git show 0c125cc:<the file> | sha256sum; the second: release revision 3
+    third, fourth, own = R.REVIEWED_LOOKUP["templates/forecaster-tls.yaml"]["with"]["templates/_helpers.tpl"]      # all, or no plan
+    assert third.startswith("0b1c0afdd2669dd5") and fourth.startswith("2b4082ef92d8ae0d") and own not in (third, fourth)       # git show 2159ddb:<the file> | sha256sum, and 7fa391f: release revisions 3 and 4
 
 
 def test_the_mutating_calls_shape_is_an_exact_allowlist(w):

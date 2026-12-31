@@ -486,7 +486,7 @@ func TestEnvtestTheGeneratedSchemaValidatesAndDefaults(t *testing.T) {
 	for name, spec := range map[string]map[string]interface{}{
 		"min-above-max":   {"minReplicas": int64(5), "maxReplicas": int64(3)},
 		"zero-min":        {"minReplicas": int64(0)},
-		"cpu-over-100":    {"metrics": map[string]interface{}{"cpu": map[string]interface{}{"targetPercent": int64(101)}}},
+		"cpu-over-10000":  {"metrics": map[string]interface{}{"cpu": map[string]interface{}{"targetPercent": int64(10001)}}},
 		"zero-target-rps": {"metrics": map[string]interface{}{"requests": map[string]interface{}{"targetRPS": int64(0)}}},
 		"short-horizon":   {"prediction": map[string]interface{}{"horizonMinutes": int64(4)}},
 		"fast-update":     {"prediction": map[string]interface{}{"updateIntervalSeconds": int64(59)}},
@@ -524,6 +524,9 @@ func TestEnvtestTheGeneratedSchemaValidatesAndDefaults(t *testing.T) {
 	}
 	if got, _, _ := unstructured.NestedFieldNoCopy(zero.Object, "spec", "behavior", "scaleDown", "headroomPercent"); got != int64(0) {
 		t.Errorf("an explicit headroomPercent 0 must not be defaulted, got %v", got)
+	}
+	if _, err := create("cpu-over-100", map[string]interface{}{"metrics": map[string]interface{}{"cpu": map[string]interface{}{"targetPercent": int64(150)}}}); err != nil {
+		t.Errorf("an HPA can have such a target, too: %v", err)
 	}
 	u, err := create("defaults", map[string]interface{}{"metrics": map[string]interface{}{"cpu": map[string]interface{}{},
 		"requests": map[string]interface{}{"capacityPerReplica": "40"}}, "prediction": map[string]interface{}{}, "resources": map[string]interface{}{},

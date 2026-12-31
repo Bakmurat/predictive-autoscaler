@@ -164,13 +164,13 @@ TLS_TYPE = "kubernetes.io/tls"
 # The ONE reviewed use of `lookup`: the forecaster's TLS Secret is kept across upgrades by looking up the existing
 # Secret of the release's own namespace. The exception is this template CONTENT (and the helpers it includes), by
 # sha256: a changed template, or another lookup under the same file name, is not covered and needs a new review. Both
-# charts of an upgrade are read: the installed one (source 0c125cc, later that of release revision 3) and
-# this commit's.
+# charts of an upgrade are read: the installed one (that of release revision 3, or of revision 4, which is the one of
+# 0.1.0, too) and this commit's.
 REVIEWED_LOOKUP = {"templates/forecaster-tls.yaml": {
     "sha256": ("e106607acb395f1965acec2ead357658b66e0ca024b0b357bc128fc950af0418",),
-    "with": {"templates/_helpers.tpl": ("cc5fe690f32d54b39d139f2e3e033af4412c441ba246277fb5d9c7090d724901",
-                                        "0b1c0afdd2669dd516c8a0b1217d990d0ae06bf9d964265792456f31742517fc",
-                                        "2b4082ef92d8ae0d160f835188fa54c99dc28ee9b3f11e9f32aad5a88973b81a")}}}
+    "with": {"templates/_helpers.tpl": ("0b1c0afdd2669dd516c8a0b1217d990d0ae06bf9d964265792456f31742517fc",
+                                        "2b4082ef92d8ae0d160f835188fa54c99dc28ee9b3f11e9f32aad5a88973b81a",
+                                        "ddb8887757e2a35622827057dccf03d377298da3bf2ff512102e43aa0aa5245d")}}}
 # A finding about the live object, in fixed words: never the text of imageroll.spec_findings, which quotes values.
 FINDING = {"absent-live": "rendered, absent live", "live-only": "live only",
            "entries": "the number of entries differs", "values": "the values differ"}

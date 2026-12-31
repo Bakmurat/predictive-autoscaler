@@ -343,27 +343,30 @@ type TargetDeployment struct {
 
 // MetricsConfig defines metrics to monitor
 type MetricsConfig struct {
-	// CPU is ignored: the operator goes by the query in requests.source alone, which can ask for the CPU that the pods use.
+	// CPU has the autoscaler go by the CPU that the pods use, as an HPA does: the demand is the CPU of all pods, and one pod
+	// is to use targetPercent of the CPU that it asks for. It needs no query and no capacity. It changes nothing when requests
+	// has one of them, and with engine legacyLstm.
 	CPU *CPUMetric `json:"cpu,omitempty"`
 
-	// Memory is ignored: the operator goes by the query in requests.source alone.
+	// Memory is ignored.
 	Memory *MemoryMetric `json:"memory,omitempty"`
 
 	// Request rate metrics configuration
 	Requests *RequestsMetric `json:"requests,omitempty"`
 }
 
-// CPUMetric is accepted and ignored.
+// CPUMetric is the CPU of the pods as the demand.
 type CPUMetric struct {
-	// Enabled is ignored
+	// Enabled false: the field changes nothing.
 	// +kubebuilder:default=true
 	// +optional
 	Enabled bool `json:"enabled"`
 
-	// TargetPercent is ignored
+	// TargetPercent is the part of its CPU request that a pod is to use, in percent, like averageUtilization of an HPA. It can be
+	// more than 100 when the CPU limit is higher than the request.
 	// +kubebuilder:default=70
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=100
+	// +kubebuilder:validation:Maximum=10000
 	TargetPercent int32 `json:"targetPercent,omitempty"`
 }
 
@@ -416,7 +419,7 @@ type MetricSource struct {
 	// +kubebuilder:validation:Enum=istio;prometheus
 	// +kubebuilder:default=istio
 	Preset string `json:"preset,omitempty"`
-	// +kubebuilder:validation:MaxLength=2048
+	// +kubebuilder:validation:MaxLength=8192
 	// +optional
 	Query string `json:"query,omitempty"`
 }

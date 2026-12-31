@@ -58,13 +58,12 @@ long to start that scaling after the rise is too late.
   If it needs a token, a password, a tenant header or a private CA, read
   [helm.md](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca) first. Never write a password
   into the address: the chart refuses it.
-- **A counter of the requests** that arrive at the Deployment, in that store. Application libraries, service meshes and
+- **A counter of the requests** that arrive at the Deployment, in that store (or [the CPU of its pods](cpu.md)). Libraries, meshes and
   ingress controllers export one.
 - **Better: a store that keeps its data when its pod is replaced.** The forecasting service remembers the rates that it has read.
   But a query that is new to it begins with what the store has, and a Prometheus without a volume has nothing then. The chart
   `kube-prometheus-stack` has no volume until you write a `storageSpec` into its values, under `prometheus:` and `prometheusSpec:`.
-  The chart `prometheus` has one. Let it keep
-  eight days at least; the 10 and 15 days that these two keep by default are enough.
+  The chart `prometheus` has one. Let it keep eight days at least; the 10 and 15 days that these two keep by default are enough.
 - **A default storage class** for one 2 GiB volume (ReadWriteOnce).
 - **History, if you have it.** With at least four complete UTC days of this counter in the store the forecast can act
   within minutes: one day for the forecast to look back on, and three to judge it. With less, it can act once
@@ -87,7 +86,7 @@ changes the number. But when your store has no sample of the counter from the la
 nothing. To the operator that means "not known": it keeps the pod count, and an alert follows after ten minutes. Without
 the guard, a store that falls behind would show less and less traffic, and the operator would remove pods under full
 load. A counter from an ingress controller, a gateway or a mesh works as well: [here are the queries](gateways.md) for four of
-them. Does your application take its work from a queue? [Kafka and RabbitMQ](workers.md).
+them. Does your application take its work from a queue? [Kafka and RabbitMQ](workers.md). No counter at all? [The CPU](cpu.md).
 
 **Both times depend on how often your pods are scraped.** The sample is for every 15 seconds. This is how many samples
 your store got from one pod in ten minutes:
@@ -179,7 +178,7 @@ pods come from kube-state-metrics, which the usual Prometheus charts install. Lo
 days, too: if your users had to wait, take less. The [check](user-guide.md#ask-before-the-switch-the-check)
 compares this rate with your number.
 
-Measure again when a release makes a request more expensive. Nothing here reacts to CPU.
+Measure again when a release makes a request more expensive. A rate of requests does not show that.
 
 ### How long a pod takes to start
 
@@ -379,7 +378,8 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 | `NoNetBenefit` | The forecast would have cost more than it saved, over the last week, or yesterday alone lost more than 1 % of the pod time, or today it has cost too much so far (5 % of a day's pod time). | Nothing has to be done: the reactive rule scales. Look at the days below. |
 | `NotReleased` | It would pay, but the operator may not use it. | Set `operator.useCentralForecast: true` and upgrade the release. The evidence stays. It is the default, but your values say `false`, or an upgrade with `--reuse-values` has kept the former default. |
 | `NotEvaluated` | The Deployment is paused at 0 replicas, not there or in another namespace, a Rollout cannot be read, or the query is invalid. | Read the message. |
-| `CapacityMissing`, `SettingsInvalid` | A setting is missing, or does not fit the others. | Read the message. |
+| `CapacityMissing` | It is not known what one replica can take. | `CapacityConfigured` says why. |
+| `SettingsInvalid` | A setting does not fit the others. | Read the message. |
 | `CadenceTooSlow` | Decisions are too far apart to be judged. An autoscaler from an earlier version can still have 300 seconds. | Set `prediction.sampleIntervalSeconds` and `prediction.updateIntervalSeconds` to 60. |
 | `HistoryInsufficient` | There is no forecast for this minute, because the traffic of one day earlier is not known. Less than a day is recorded, or yesterday has a gap of more than five minutes at this time. The message names the first missing minute. | Nothing if it passes. Otherwise look for the gap in your store. If there is none, the store had no data when the forecasting service read that day: the service reads it again after an hour, or at once when you restart it. |
 | `ForecastMissing` | It pays, but the forecast for this minute came too late to act on, or its time is ahead of the operator's. | Nothing if it passes. Otherwise compare the clocks of your nodes. |
@@ -628,8 +628,14 @@ add the number to that HPA in the way described here.
            ignoreNullValues: "false"       # no number does not mean no pods
    ```
 
+   With a formula (`advanced.scalingModifiers`) KEDA goes by nothing but that and its triggers on CPU and memory. So give the new
+   trigger a `name`, and put it into the formula, times the `target` there: `max(forecast * 100, requests)` with a target of 100.
+
    Without KEDA, the [Prometheus Adapter](https://github.com/kubernetes-sigs/prometheus-adapter) can hand the number to
-   your HPA. Its chart needs one more rule:
+   your HPA. **Only one of the two can serve `external.metrics.k8s.io` in a cluster** ([KEDA's FAQ](https://keda.sh/faq/)): Helm refuses
+   the second one that wants it, and with another tool the later one takes it away from the other. So does KEDA run in your cluster, for
+   any application? Then add no external rule to the adapter. Delete your HPA and make a ScaledObject of it, as above: KEDA refuses one
+   while the HPA is there, and the number of pods stays as it is in between. Without KEDA the adapter's chart needs one more rule:
 
    ```yaml
    rules:
@@ -665,6 +671,8 @@ add the number to that HPA in the way described here.
 4. **Look at both ends.** Asked by hand, your store answers the query with the number that `kubectl get pa` shows under
    `Calculated`. `kubectl describe hpa` lists the new metric with a value, not `<unknown>`, and `ScalingActive` is `True`.
    The value there is the number divided by the present pods: `1500m / 1` with four pods means that six are wanted.
+   [The check](user-guide.md#ask-before-the-switch-the-check) then says `ok` at "Other scalers", and `?` with a formula of KEDA
+   or with another query than the one above.
 
 What to know about it:
 
@@ -687,7 +695,10 @@ What to know about it:
 - **An HPA ignores small differences**, 10 % by default: with eleven pods it does not follow a wish for twelve. From
   Kubernetes 1.35 on, an HPA that you write yourself can have a smaller `tolerance` in its `behavior`, for all of its
   metrics (KEDA 2.21 has no field for it).
-- **Not with a minimum of 0.** For the operator a Deployment at 0 replicas is paused, and in an outage.
+- **Not with a minimum of 0, which is KEDA's default** (`minReplicaCount`), nor with an `idleReplicaCount`. When the number is missing,
+  KEDA takes that for 0 by default (`ignoreNullValues`), and after its `cooldownPeriod` it takes the last pod away. For the operator a
+  Deployment at 0 replicas is paused, so its number brings none back. Tried with both defaults and this trigger alone: no pod was left, and
+  four minutes after the number was back there was still none. So write both lines as in the example above.
 - **On an Argo Rollout an HPA does not wait for a release.** In Active mode the operator writes no count while
   [a canary is halted, or a version that was given up still gets requests](configuration.md#an-argo-rollout), because
   Argo's controller could not end the release then. Your HPA writes one, with this number or without it. So abort a
@@ -708,9 +719,9 @@ What to know about it:
    count.
 4. **Switch to Active** (section 6). While an HPA is left, the operator refuses to write.
 
-**What you give up:** an HPA on CPU adds pods whenever the pods are busy, for any reason. This autoscaler sees only
-requests. If a release makes each request twice as expensive, it does not notice. Keep an alert on the workload's
-latency and CPU, and measure the capacity again.
+**What you give up:** an HPA on CPU adds pods whenever the pods are busy, for any reason. With a rate of requests, this
+autoscaler sees only these. If a release makes each request twice as expensive, it does not notice. Keep an alert on the
+workload's latency and CPU, and measure the capacity again.
 
 ## 9. Stop or go back
 
@@ -739,7 +750,7 @@ latency and CPU, and measure the capacity again.
 - **A daily pattern only.** Weekdays, holidays and trends are not known, and on the day the clocks change the pattern is
   one hour off.
 - **Deployments and Argo Rollouts only.**
-- **One rate only:** requests per second, or [messages of a queue](workers.md). CPU and memory are not used.
+- **One number only:** requests per second, [messages of a queue](workers.md), or [the CPU that all pods use](cpu.md).
 - **No cloud request signing** for the metrics store, and no client certificates.
 - **One forecasting service**, one pod with one volume. While it is down, scaling is reactive.
 - **No scaling to zero and no schedules.**

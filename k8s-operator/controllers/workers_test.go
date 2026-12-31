@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand"
 	"net"
 	"net/http"
@@ -1275,6 +1276,53 @@ func TestWhichAnswersAreAskedForAgain(t *testing.T) {
 		if err == nil || errors.As(err, new(settledError)) != tc.settled {
 			t.Errorf("%d %q: settled=%t, want %t: %v", tc.code, tc.body, !tc.settled, tc.settled, err)
 		}
+	}
+}
+
+// Right after a promotion two versions are asked for. A store that needs 2.7 seconds for each answer has an account for each question, and the next decision has both again: on one the second
+// question would not have the time that it needs. In the second decision of an interval both wait no longer than one would.
+func TestTheQuestionAboutTheVersionBeforeHasItsOwnAccount(t *testing.T) {
+	clock := &fakeClock{t: startupNow}
+	r := &PredictiveAutoscalerReconciler{Workers: 4}
+	r.metricsWait.now = clock.now
+	var asked atomic.Int32 // nobody waits for the end of a question that is given up
+	slow := false
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		n := asked.Add(1)
+		switch {
+		case !slow:
+			clock.t = clock.t.Add(2700 * time.Millisecond)
+		case n == 1:
+			time.Sleep(1400 * time.Millisecond)
+		default:
+			<-q.Context().Done()
+			return
+		}
+		fmt.Fprint(w, `{"status":"success","data":{"resultType":"vector","result":[{"metric":{},"value":[1,"0.7"]}]}}`)
+	}))
+	t.Cleanup(store.Close)
+	t.Setenv("PROMETHEUS_URL", store.URL)
+	of, never := &workload{Namespace: "shop", Name: "web"}, func(float64) bool { return false }
+	for range 3 {
+		if rpm, err := r.measureCPU(context.Background(), "shop/web", of, []string{"h2", "h1"}, false, never); err != nil || rpm != 42 {
+			t.Fatal(rpm, err)
+		}
+		for _, key := range []string{"shop/web", "shop/web before"} {
+			if left := r.metricsWait.keys[key].left.Round(100 * time.Millisecond); left < 2300*time.Millisecond || left > 2600*time.Millisecond { // the first one's has got a little again
+				t.Errorf("%s has %s left", key, left)
+			}
+		}
+		clock.t = clock.t.Add(time.Minute)
+	}
+	slow = true
+	asked.Store(0)
+	began := time.Now()
+	_, err := r.measureCPU(context.Background(), "shop/web", of, []string{"h2", "h1"}, true, never)
+	if took := time.Since(began); asked.Load() != 2 || err == nil || took < secondQuestion || took > secondQuestion+1100*time.Millisecond {
+		t.Errorf("%d questions in %s: %v", asked.Load(), took, err)
+	}
+	if left := r.metricsWait.keys; len(left) != 4 || left["shop/web again"] == nil || left["shop/web before again"] == nil {
+		t.Errorf("the accounts are %v", slices.Collect(maps.Keys(left)))
 	}
 }
 

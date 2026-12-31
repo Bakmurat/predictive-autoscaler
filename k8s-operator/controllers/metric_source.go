@@ -25,7 +25,7 @@ import (
 
 const (
 	metricContract   = "requests-per-second/v1"
-	maxRenderedQuery = 2048
+	maxRenderedQuery = 8192
 
 	istioQueryTemplate = `sum(rate(istio_requests_total{reporter="destination",destination_workload="{{ .Name }}",destination_workload_namespace="{{ .Namespace }}"}[1m]))`
 )
@@ -41,7 +41,10 @@ var (
 // unitOf is what the numbers of an autoscaler count, to be put after one of them for a reader. Of a query of the user's own nobody can say it (requests, messages, CPU cores, a
 // backlog divided by a time), and then it is nothing.
 func unitOf(src *autoscalerv1alpha1.MetricSource) string {
-	if src != nil && src.Preset == autoscalerv1alpha1.PresetPrometheus {
+	switch {
+	case hasCPU(src):
+		return " CPU cores"
+	case src != nil && src.Preset == autoscalerv1alpha1.PresetPrometheus:
 		return ""
 	}
 	return " requests per second"
@@ -60,6 +63,12 @@ func compileMetricQuery(src *autoscalerv1alpha1.MetricSource, namespace, name st
 		preset = src.Preset
 	}
 	switch preset {
+	case presetCPU:
+		q, err := cpuQuery(namespace, name, "")
+		if err != nil {
+			return compiledMetricQuery{}, err
+		}
+		return compiledQuery(q), nil
 	case autoscalerv1alpha1.PresetIstio:
 		if src != nil && src.Query != "" {
 			return compiledMetricQuery{}, fmt.Errorf("%w: query is only allowed with preset %q", errInvalidMetricQuery, autoscalerv1alpha1.PresetPrometheus)
@@ -83,14 +92,22 @@ func compileMetricQuery(src *autoscalerv1alpha1.MetricSource, namespace, name st
 				`{{ "{{ .Namespace }}" }} and {{ "{{ .Name }}" }}`, errInvalidMetricQuery, m[1])
 		}
 	}
+	return compiledQuery(q), nil
+}
+
+func compiledQuery(q string) compiledMetricQuery {
 	sum := sha256.Sum256([]byte(q)) // the exact rendered bytes: no normalization (whitespace may sit inside literals)
-	return compiledMetricQuery{Query: q, SHA256: hex.EncodeToString(sum[:])}, nil
+	return compiledMetricQuery{Query: q, SHA256: hex.EncodeToString(sum[:])}
 }
 
 // noSeriesHint says what to check when the rate query matched nothing. rate() needs two samples inside its range, so a
 // range too short for the scrape interval looks exactly like a wrong label; so does a counter whose newest sample is too
 // old for the guard of the documented queries. The harmless cause is named, too: a gateway that was restarted at a quiet time.
 func noSeriesHint(src *autoscalerv1alpha1.MetricSource) string {
+	if hasCPU(src) {
+		return "the store shows no CPU of pods that have been Ready for two minutes. All pods can be new. Otherwise it lacks one of these two series for more than three in ten of them, or has it without their names in the label pod: " +
+			"container_cpu_usage_seconds_total of the kubelet (cAdvisor), read every 30 seconds or more often, and kube_pod_status_ready of kube-state-metrics, read with honorLabels: docs/cpu.md"
+	}
 	hint := "the query matched nothing: its labels select no series, or the newest sample is older than the query allows " +
 		"(the store is behind, nobody scrapes, or the counter has disappeared), or nobody has called yet (many counters begin with " +
 		"the first request after a start); a range such as [1m] needs a scrape interval of at most a quarter of it"
