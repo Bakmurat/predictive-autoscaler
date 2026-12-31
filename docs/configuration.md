@@ -146,7 +146,8 @@ minutes since the previous scale-down (cooldown), and then removes at most `max(
 never below the highest count that a decision of the last 5 minutes asked for within the present `maxReplicas`. So when a
 forecast ends or is missing, the pods it wanted stay for another 5 minutes. After that they go step by step, like all
 others, so a wrong forecast can cost more than these 5 minutes. The ledger's action names the check that held:
-`hold_stabilizing`, `hold_cooldown`, or `hold_recent_decision` for what was asked for. When the overestimate cap is active,
+`hold_stabilizing` (with [`metrics.cpu`](cpu.md) also a removal for which the pods could not be read), `hold_cooldown`, or
+`hold_recent_decision` for what was asked for. When the overestimate cap is active,
 the first and the last of them are skipped but the cooldown still applies; the first scale-down after the target could not
 serve (below) waits for all three. So does the next one after a reconcile that ended before its decision (an invalid query,
 no such Deployment): it knows neither the need nor the pods, and the 5 minutes start again. This state is kept in memory. A
@@ -682,7 +683,8 @@ reached again.
 Reading the target's ReplicaSets and pods needs `get`/`list` on `replicasets` and `pods` where the operator scales (the
 chart grants them with the write bindings). Where it may not read them, `ScaleOutBlocked` is `Unknown`
 (`PodsUnreadable`); where the current ReplicaSet is uncertain, `Unknown` (`OwnershipUnresolved`); in both cases no start
-is measured and only the configured budget applies.
+is measured and only the configured budget applies. With [`metrics.cpu`](cpu.md) the pods have to be read for the capacity,
+too: from the third decision in a row on for which they cannot be, the count is held.
 
 ### Central forecast (preview)
 

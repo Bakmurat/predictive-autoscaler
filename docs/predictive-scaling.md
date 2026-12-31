@@ -378,7 +378,8 @@ kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpat
 | `NoNetBenefit` | The forecast would have cost more than it saved, over the last week, or yesterday alone lost more than 1 % of the pod time, or today it has cost too much so far (5 % of a day's pod time). | Nothing has to be done: the reactive rule scales. Look at the days below. |
 | `NotReleased` | It would pay, but the operator may not use it. | Set `operator.useCentralForecast: true` and upgrade the release. The evidence stays. It is the default, but your values say `false`, or an upgrade with `--reuse-values` has kept the former default. |
 | `NotEvaluated` | The Deployment is paused at 0 replicas, not there or in another namespace, a Rollout cannot be read, or the query is invalid. | Read the message. |
-| `CapacityMissing`, `SettingsInvalid` | A setting is missing, or does not fit the others. | Read the message. |
+| `CapacityMissing` | It is not known what one replica can take. | `CapacityConfigured` says why. |
+| `SettingsInvalid` | A setting does not fit the others. | Read the message. |
 | `CadenceTooSlow` | Decisions are too far apart to be judged. An autoscaler from an earlier version can still have 300 seconds. | Set `prediction.sampleIntervalSeconds` and `prediction.updateIntervalSeconds` to 60. |
 | `HistoryInsufficient` | There is no forecast for this minute, because the traffic of one day earlier is not known. Less than a day is recorded, or yesterday has a gap of more than five minutes at this time. The message names the first missing minute. | Nothing if it passes. Otherwise look for the gap in your store. If there is none, the store had no data when the forecasting service read that day: the service reads it again after an hour, or at once when you restart it. |
 | `ForecastMissing` | It pays, but the forecast for this minute came too late to act on, or its time is ahead of the operator's. | Nothing if it passes. Otherwise compare the clocks of your nodes. |
@@ -631,7 +632,10 @@ add the number to that HPA in the way described here.
    trigger a `name`, and put it into the formula, times the `target` there: `max(forecast * 100, requests)` with a target of 100.
 
    Without KEDA, the [Prometheus Adapter](https://github.com/kubernetes-sigs/prometheus-adapter) can hand the number to
-   your HPA. Its chart needs one more rule:
+   your HPA. **Only one of the two can serve `external.metrics.k8s.io` in a cluster** ([KEDA's FAQ](https://keda.sh/faq/)): Helm refuses
+   the second one that wants it, and with another tool the later one takes it away from the other. So does KEDA run in your cluster, for
+   any application? Then add no external rule to the adapter. Delete your HPA and make a ScaledObject of it, as above: KEDA refuses one
+   while the HPA is there, and the number of pods stays as it is in between. Without KEDA the adapter's chart needs one more rule:
 
    ```yaml
    rules:
@@ -691,7 +695,10 @@ What to know about it:
 - **An HPA ignores small differences**, 10 % by default: with eleven pods it does not follow a wish for twelve. From
   Kubernetes 1.35 on, an HPA that you write yourself can have a smaller `tolerance` in its `behavior`, for all of its
   metrics (KEDA 2.21 has no field for it).
-- **Not with a minimum of 0.** For the operator a Deployment at 0 replicas is paused, and in an outage.
+- **Not with a minimum of 0, which is KEDA's default** (`minReplicaCount`), nor with an `idleReplicaCount`. When the number is missing,
+  KEDA takes that for 0 by default (`ignoreNullValues`), and after its `cooldownPeriod` it takes the last pod away. For the operator a
+  Deployment at 0 replicas is paused, so its number brings none back. Tried with both defaults and this trigger alone: no pod was left, and
+  four minutes after the number was back there was still none. So write both lines as in the example above.
 - **On an Argo Rollout an HPA does not wait for a release.** In Active mode the operator writes no count while
   [a canary is halted, or a version that was given up still gets requests](configuration.md#an-argo-rollout), because
   Argo's controller could not end the release then. Your HPA writes one, with this number or without it. So abort a

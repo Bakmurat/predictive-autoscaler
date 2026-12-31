@@ -51,13 +51,15 @@ There is no query to write and nothing to measure. The demand is the CPU of all 
 that it asks for, with all its containers. With a request of 250m that is 175m here. The autoscaler takes the request from the pods
 that run, as your HPA does. So it counts a container that is put into the pods when they are created, such as the proxy of a service
 mesh, and it follows a release that changes the request, pod by pod. When it cannot read the pods, the last request that it knows counts for
-two more decisions, which remove no pod. After that the count is held.
+two more decisions. In mode `Active` these remove no pod, and in mode `Recommend` your HPA has its own CPU metric for them. After that the
+count is held.
 
 **What it needs:**
 
 - **Each container asks for CPU** (`resources.requests.cpu`), in the pod template or by a LimitRange, and so does one that something
-  else puts into the pods. Your HPA needs that, too. While one of the pods lacks it, the count is held. That is so until the end of the
-  release with which you add it.
+  else puts into the pods. Your HPA needs that, too. While one of the pods lacks it, the count is held. So when you add it, the count is
+  held until no pod from before is left. In the pod template it makes a release. A LimitRange counts for new pods only: restart the
+  Deployment after it (`kubectl rollout restart`).
 - **Three series in your store:** `container_cpu_usage_seconds_total` from the kubelets, and `kube_pod_status_ready` and
   `kube_pod_deletion_timestamp` from kube-state-metrics, all with the name of the application's pod in the label `pod`.
   kube-prometheus-stack has them, and so has the chart of VictoriaMetrics. For kube-state-metrics, a ServiceMonitor of your own needs
@@ -139,7 +141,7 @@ Each part is there because the number was wrong without it:
 Deployment. It leaves out those of a Deployment `web-api`, a DaemonSet `web-agent` or a Job `web-migrate`.
 
 **Two kinds of names are too long for it,** because Kubernetes cuts the names of the pods at 63 characters. The autoscaler says
-`InvalidMetricQuery` for them. Take the query of an autoscaler with a shorter name, write another pattern behind each `pod=~`, and
+`InvalidMetricQuery` for them. Take the query of an autoscaler whose Deployment has a shorter name, write another pattern behind each `pod=~`, and
 [give it to the autoscaler yourself](#when-the-query-needs-a-change):
 
 | Name | Why | Pattern |

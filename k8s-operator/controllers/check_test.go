@@ -798,7 +798,7 @@ func TestTheCheckSaysWhatToLookAt(t *testing.T) {
 					"If the store holds several clusters, write the query yourself, with the label of this one: docs/cpu.md, \"When the query needs a change\""}},
 			"... and a store that has their CPU once a minute": {func(s *checkShop) { onCPU("1", autoscalerv1alpha1.ModeRecommend, nil)(s); s.reads = "10" },
 				[]string{"(spec.metrics.cpu.targetPercent). The store has the CPU of the pods, or of some of them, only every 60 seconds. That is too seldom: when many pods end at once, the number is several times too high for " +
-					"five minutes.\nLet it read the kubelets every 30 seconds or more often: docs/cpu.md, \"1. Create the autoscaler\""}},
+					"five minutes.\nLet it read the kubelets every 30 seconds or more often, or look why it could not read one of them in the last ten minutes: docs/cpu.md, \"1. Create the autoscaler\""}},
 			"... and a low limit, too": {func(s *checkShop) { onCPU("100m", autoscalerv1alpha1.ModeActive, nil)(s); s.settled = "9" },
 				[]string{"But the CPU limit of container web is only 1.4 times that.", " The store shows 9 pods of this name and namespace that have been Ready for two minutes, and the Deployment has 4 pods.",
 					"\nRaise the limit to 2 times that at least,", " If the store holds several clusters, write the query yourself,"}},
@@ -1079,8 +1079,9 @@ const fresh = ` and predictive_autoscaler_last_decision_timestamp_seconds > time
 // kedaInTheShop: a ScaledObject with the CPU as trigger 0 and the number of the autoscaler as trigger 1, and the HPA of this name ("": there is none) with a value for these metrics.
 func kedaInTheShop(s *checkShop, name string, metrics ...string) {
 	so := scaledObj("so", "shop", "web", nil)
+	so.Object["spec"].(map[string]interface{})["minReplicaCount"] = int64(2)
 	so.Object["spec"].(map[string]interface{})["triggers"] = []interface{}{map[string]interface{}{"type": "cpu"}, map[string]interface{}{"type": "prometheus", "name": "forecast",
-		"metadata": map[string]interface{}{"threshold": "1", "query": `max(predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler="web-pa"}` + fresh}}}
+		"metadata": map[string]interface{}{"threshold": "1", "ignoreNullValues": "false", "query": `max(predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler="web-pa"}` + fresh}}}
 	if s.discovery, s.more = nil, append(s.more, so); name != "" {
 		s.more = append(s.more, kedaHPA(name, metrics...))
 	}
@@ -1091,9 +1092,18 @@ func kedaAsks(query, threshold, metricType string) func(*checkShop) {
 	return func(s *checkShop) {
 		kedaInTheShop(s, "keda-hpa-so", "s0-cpu", "s1-prometheus")
 		t := s.more[0].(*unstructured.Unstructured).Object["spec"].(map[string]interface{})["triggers"].([]interface{})[1].(map[string]interface{})
-		if t["metadata"] = map[string]interface{}{"query": query, "threshold": threshold}; metricType != "" {
+		if t["metadata"] = map[string]interface{}{"query": query, "threshold": threshold, "ignoreNullValues": "false"}; metricType != "" {
 			t["metricType"] = metricType
 		}
+	}
+}
+
+// inScaledObject is kedaInTheShop with a change of the object, and of its trigger with the number.
+func inScaledObject(change func(so, trigger map[string]interface{})) func(*checkShop) {
+	return func(s *checkShop) {
+		kedaInTheShop(s, "keda-hpa-so", "s0-cpu", "s1-prometheus")
+		so := s.more[0].(*unstructured.Unstructured).Object
+		change(so, so["spec"].(map[string]interface{})["triggers"].([]interface{})[1].(map[string]interface{}))
 	}
 }
 
@@ -1137,8 +1147,8 @@ func TestTheCheckFindsNothingWrong(t *testing.T) {
 			"KEDA with a name of the user's own for its HPA, and other quotes": {func(s *checkShop) {
 				so := scaledObj("so", "shop", "web", nil)
 				spec := so.Object["spec"].(map[string]interface{})
-				spec["advanced"] = map[string]interface{}{"horizontalPodAutoscalerConfig": map[string]interface{}{"name": "web-by-keda"}}
-				spec["triggers"] = []interface{}{map[string]interface{}{"type": "prometheus", "metadata": map[string]interface{}{"threshold": "1", "query": `max(predictive_autoscaler_calculated_replicas{autoscaler='web-pa',namespace='shop'}` + fresh}}}
+				spec["advanced"], spec["minReplicaCount"] = map[string]interface{}{"horizontalPodAutoscalerConfig": map[string]interface{}{"name": "web-by-keda"}}, int64(1)
+				spec["triggers"] = []interface{}{map[string]interface{}{"type": "prometheus", "metadata": map[string]interface{}{"threshold": "1", "ignoreNullValues": "false", "query": `max(predictive_autoscaler_calculated_replicas{autoscaler='web-pa',namespace='shop'}` + fresh}}}
 				s.discovery, s.more = nil, append(s.more, so, kedaHPA("web-by-keda", "s0-prometheus"))
 			}, "HorizontalPodAutoscaler/web-by-keda and ScaledObject/so have this autoscaler's number among the metrics."},
 			"an HPA that has another target": {func(s *checkShop) { s.more = append(s.more, hpaObj("h", "shop", "StatefulSet", "apps/v1", "web")) },
@@ -1284,7 +1294,7 @@ func TestTheCheckFindsNothingWrong(t *testing.T) {
 					return is, nil
 				}
 				s.more = append(s.more, fedHPA("web-hpa", "web-pa", true))
-			}, "the operator needs none. What has its number sets the count (see Other scalers), and in mode Recommend the operator writes nothing."},
+			}, "the operator needs none: in mode Recommend it writes nothing. What sets the count: see Other scalers."},
 		},
 	} {
 		for name, c := range cases {
@@ -1388,6 +1398,26 @@ func TestTheCheckAsksForTheCPUOfTheVersionThatServes(t *testing.T) {
 
 // By the CPU of the pods, and nobody knows what a pod asks for: Bounds says why, One pod points to it, and neither of them is ok.
 func TestTheCheckWhenNobodyKnowsWhatAPodAsksFor(t *testing.T) {
+	// Two of four pods are of the version before. They have the container `old` beside web, and the others have `present` (nil: none more).
+	beforeAndNow := func(old corev1.Container, present *corev1.Container) func(*checkShop) {
+		return func(s *checkShop) {
+			s.running(4, "250m", "1")
+			former := s.web.Spec.Template.DeepCopy()
+			former.Annotations = map[string]string{"release": "of before"}
+			s.more = append(s.more, startupReplicaSet("h0", "0", *former, s.web.UID))
+			n := 0
+			for _, o := range s.more {
+				if p, is := o.(*corev1.Pod); is {
+					if n++; n <= 2 {
+						p.OwnerReferences = startupPod(podSpec{name: "x", hash: "h0"}).OwnerReferences
+						p.Spec.Containers = append(p.Spec.Containers, old)
+					} else if present != nil {
+						p.Spec.Containers = append(p.Spec.Containers, *present)
+					}
+				}
+			}
+		}
+	}
 	for name, c := range map[string]struct {
 		edit   func(*checkShop)
 		bounds string
@@ -1400,7 +1430,39 @@ func TestTheCheckWhenNobodyKnowsWhatAPodAsksFor(t *testing.T) {
 			s.running(4, "250m", "1")
 			s.more[3].(*corev1.Pod).Spec.Containers[0].Resources = asking("", "64Mi")
 		},
-			"and that is not known: in the pods that run, container web asks for none (resources.requests.cpu).\nThe pod template has it by now. Wait until no pod from before is left, and run the check again: docs/cpu.md", nil},
+			"and that is not known: in the pods that run, container web asks for none (resources.requests.cpu).\nThe pods of the present template have it, or no longer have that container. Wait until no pod from before is " +
+				"left, and run the check again: docs/cpu.md", nil},
+		"... for a native sidecar": {func(s *checkShop) {
+			sidecar := func(cpu string) []corev1.Container {
+				return []corev1.Container{{Name: "logs", RestartPolicy: ptrTo(corev1.ContainerRestartPolicyAlways), ReadinessProbe: &corev1.Probe{}, Resources: asking(cpu, "64Mi")}}
+			}
+			s.pod().InitContainers = sidecar("50m")
+			s.running(4, "250m", "1")
+			s.more[3].(*corev1.Pod).Spec.InitContainers = sidecar("")
+		}, "in the pods that run, container logs asks for none (resources.requests.cpu).\nThe pods of the present template have it, or no longer have that container. Wait until no pod from before is left", nil},
+		"... whose release has just begun": {func(s *checkShop) { // none of the new pods is there yet
+			sidecar := func(cpu string) []corev1.Container {
+				return []corev1.Container{{Name: "logs", RestartPolicy: ptrTo(corev1.ContainerRestartPolicyAlways), ReadinessProbe: &corev1.Probe{}, Resources: asking(cpu, "64Mi")}}
+			}
+			s.pod().InitContainers = sidecar("50m")
+			s.running(4, "250m", "1")
+			for _, o := range s.more {
+				if p, is := o.(*corev1.Pod); is {
+					p.Spec.InitContainers = sidecar("")
+				}
+			}
+		}, "in the pods that run, container logs asks for none (resources.requests.cpu).\nThe pods of the present template have it, or no longer have that container. Wait until no pod from before is left", nil},
+		"a release takes the container out": {beforeAndNow(corev1.Container{Name: "agent"}, nil), "in the pods that run, container agent asks for none (resources.requests.cpu).\nThe pods of the present template have it, or no " +
+			"longer have that container. Wait until no pod from before is left", nil},
+		"the proxy of a mesh asks for CPU by now": {beforeAndNow(corev1.Container{Name: "proxy"}, &corev1.Container{Name: "proxy", Resources: asking("100m", "")}), "in the pods that run, container proxy asks for none " +
+			"(resources.requests.cpu).\nThe pods of the present template have it, or no longer have that container. Wait until no pod from before is left", nil},
+		"... and none of the new pods serves yet": {func(s *checkShop) { // the first one starts, or they all wait for the promotion of a blue-green Rollout
+			beforeAndNow(corev1.Container{Name: "proxy"}, &corev1.Container{Name: "proxy"})(s)
+			s.web.Status.UpdatedReplicas = s.web.Status.Replicas - 1
+		}, "in the pods that run, container proxy asks for none (resources.requests.cpu).\nDoes the release that is under way put that right? Then wait until its pods have taken the place of the others, and run the check again. If it " +
+			"does not: write resources.requests.cpu into the pod template, or for a container that something else puts into the pods, there: docs/cpu.md", []string{"Pods that come"}},
+		"it does not in the new pods either": {beforeAndNow(corev1.Container{Name: "proxy"}, &corev1.Container{Name: "proxy"}), "in the pods that run, container proxy asks for none (resources.requests.cpu).\nWrite " +
+			"resources.requests.cpu into the pod template, or for a container that something else puts into the pods, there: docs/cpu.md", nil},
 		"something else puts a container into the pods": {func(s *checkShop) {
 			s.running(4, "250m", "1")
 			for _, o := range s.more {
@@ -1420,7 +1482,7 @@ func TestTheCheckWhenNobodyKnowsWhatAPodAsksFor(t *testing.T) {
 		}, "and that is not known: the answer of the API server cannot be read.\nRun the check again. If it says the same then, look at the target (see Other scalers): docs/cpu.md", nil},
 		"the name is too long": {func(s *checkShop) {
 			s.pa.Spec.TargetDeployment.Name, s.web.Name = strings.Repeat("w", 60), strings.Repeat("w", 60)
-		}, "the autoscaler's query is not valid, so the store cannot be asked.\nCorrect the query (see Decisions): docs/user-guide.md", nil},
+		}, "the autoscaler's query is not valid, so the store cannot be asked.\nThe name of the target is too long for the operator's own query. Give the autoscaler one of its own, with another pattern for the names of the pods: docs/cpu.md", nil},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s := newCheckShop(t)
@@ -1801,6 +1863,10 @@ func TestWhoHasTheNumberOfThisAutoscaler(t *testing.T) {
 			s.more[0].(*unstructured.Unstructured).Object["spec"].(map[string]interface{})["advanced"] = map[string]interface{}{"scalingModifiers": map[string]interface{}{"formula": "max(forecast, queue)", "target": "1"}}
 		}, checkUnknown, "ScaledObject/so has this autoscaler's number among its triggers, and a formula (advanced.scalingModifiers) that says what KEDA makes of them. Whether the forecast adds pods there is not seen " +
 			"here.\nLook whether the formula has the name of that trigger, times its own target: docs/predictive-scaling.md"},
+		"... also when it takes no number for 0, for the other triggers stay": {inScaledObject(func(so, trigger map[string]interface{}) {
+			so["spec"].(map[string]interface{})["advanced"] = map[string]interface{}{"scalingModifiers": map[string]interface{}{"formula": "max(forecast, queue)", "target": "1"}}
+			delete(trigger["metadata"].(map[string]interface{}), "ignoreNullValues")
+		}), checkUnknown, "a formula (advanced.scalingModifiers) that says what KEDA makes of them."},
 		"KEDA with a formula that gives nothing": {func(s *checkShop) {
 			kedaInTheShop(s, "keda-hpa-so")
 			s.more[0].(*unstructured.Unstructured).Object["spec"].(map[string]interface{})["advanced"] = map[string]interface{}{"scalingModifiers": map[string]interface{}{"formula": "max(forecast, queue)", "target": "1"}}
@@ -1844,6 +1910,32 @@ func TestWhoHasTheNumberOfThisAutoscaler(t *testing.T) {
 			h.Status.CurrentMetrics[1].External.Current.AverageValue = quantity("0")
 			s.more = append(s.more, h)
 		}, checkLook, "shows no value for it, or 0"},
+		"KEDA that may go down to 0": {inScaledObject(func(so, _ map[string]interface{}) { so["spec"].(map[string]interface{})["minReplicaCount"] = int64(0) }), checkLook,
+			"KEDA may take the pods of ScaledObject/so down to 0. For this autoscaler a target at 0 is paused, so its number brings no pod back, whatever comes in.\nGive it the minReplicas of the autoscaler as " +
+				"minReplicaCount, and take idleReplicaCount out: docs/predictive-scaling.md"},
+		"... which is its default":  {inScaledObject(func(so, _ map[string]interface{}) { delete(so["spec"].(map[string]interface{}), "minReplicaCount") }), checkLook, "KEDA may take the pods of ScaledObject/so down to 0."},
+		"... when nothing comes in": {inScaledObject(func(so, _ map[string]interface{}) { so["spec"].(map[string]interface{})["idleReplicaCount"] = int64(0) }), checkLook, "KEDA may take the pods of ScaledObject/so down to 0."},
+		"KEDA takes no number for 0": {inScaledObject(func(_, trigger map[string]interface{}) {
+			trigger["metadata"].(map[string]interface{})["ignoreNullValues"] = "true"
+		}), checkLook,
+			"ScaledObject/so has this autoscaler's number among its triggers, but when there is none, KEDA takes that for 0, and the pods of the forecast go at once.\nWrite ignoreNullValues: \"false\" for that trigger: docs/predictive-scaling.md"},
+		"... which is its default, too": {inScaledObject(func(_, trigger map[string]interface{}) {
+			delete(trigger["metadata"].(map[string]interface{}), "ignoreNullValues")
+		}), checkLook, "KEDA takes that for 0, and the pods of the forecast go at once."},
+		"KEDA has no value, and shows its fallback": {inScaledObject(func(so, _ map[string]interface{}) {
+			so["status"] = map[string]interface{}{"health": map[string]interface{}{"s0-cpu": map[string]interface{}{"status": "Happy"}, "s1-prometheus": map[string]interface{}{"numberOfFailures": int64(7), "status": "Failing"}}}
+		}), checkLook, "KEDA has no value for this autoscaler's number (the status of ScaledObject/so says Failing). So the forecast adds no pods. With a fallback its HorizontalPodAutoscaler shows that in its place.\nLook why " +
+			"(kubectl describe scaledobject so): docs/predictive-scaling.md"},
+		"KEDA has none for another trigger": {inScaledObject(func(so, _ map[string]interface{}) {
+			so["status"] = map[string]interface{}{"health": map[string]interface{}{"s0-kafka": map[string]interface{}{"status": "Failing"}, "s1-prometheus": map[string]interface{}{"numberOfFailures": int64(0), "status": "Happy"}}}
+		}), checkOK, "That is how to keep it and have the forecast"},
+		"KEDA asks in another way, and has its defaults, and its HPA stops earlier": {func(s *checkShop) { // whose number that is, nobody knows, so nothing is said of it
+			kedaAsks(`max(predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler=~"web-pa"}`+fresh, "1", "")(s)
+			spec := s.more[0].(*unstructured.Unstructured).Object["spec"].(map[string]interface{})
+			delete(spec, "minReplicaCount")
+			delete(spec["triggers"].([]interface{})[1].(map[string]interface{})["metadata"].(map[string]interface{}), "ignoreNullValues")
+			s.more[1].(*autoscalingv2.HorizontalPodAutoscaler).Spec.MaxReplicas = 1
+		}, checkUnknown, "in another way than the guide"},
 		"KEDA whose store has no answer, which it takes for 0": {func(s *checkShop) {
 			kedaInTheShop(s, "keda-hpa-so", "s0-cpu", "s1-prometheus")
 			s.more[1].(*autoscalingv2.HorizontalPodAutoscaler).Status.CurrentMetrics[1].External.Current.AverageValue = quantity("0")
@@ -1864,6 +1956,17 @@ func TestWhoHasTheNumberOfThisAutoscaler(t *testing.T) {
 			s.more = append(s.more, h)
 		}, checkLook, "HorizontalPodAutoscaler/web-hpa has the number of this autoscaler among its metrics, but runs 11 pods at most, and this autoscaler calculates up to 12.\nGive both the same maxReplicas " +
 			"(maxReplicaCount for KEDA): docs/predictive-scaling.md"},
+		"an HPA that may go down to 0": {func(s *checkShop) {
+			h := fedHPA("web-hpa", "web-pa", true)
+			h.Spec.MinReplicas = ptrTo(int32(0))
+			s.more = append(s.more, h)
+		}, checkLook, "HorizontalPodAutoscaler/web-hpa has the number of this autoscaler among its metrics, but may go down to 0. For this autoscaler a target at 0 is paused, so its number brings no pod back, whatever comes in.\n" +
+			"Give it the minReplicas of the autoscaler: docs/predictive-scaling.md"},
+		"... to 1": {func(s *checkShop) {
+			h := fedHPA("web-hpa", "web-pa", true)
+			h.Spec.MinReplicas = ptrTo(int32(1))
+			s.more = append(s.more, h)
+		}, checkOK, "That is how to keep it and have the forecast"},
 		"KEDA that stops earlier": {func(s *checkShop) {
 			kedaInTheShop(s, "keda-hpa-so", "s0-cpu", "s1-prometheus")
 			s.more[1].(*autoscalingv2.HorizontalPodAutoscaler).Spec.MaxReplicas = 1
@@ -1899,6 +2002,26 @@ func TestWhoHasTheNumberOfThisAutoscaler(t *testing.T) {
 			s.pa.Status.Conditions = append(s.pa.Status.Conditions, metav1.Condition{Type: "PredictionReady", Status: "False", Reason: "LeadInsufficient", Message: "the lead is 100 % too long", ObservedGeneration: 3})
 			s.more = append(s.more, fedHPA("web-hpa", "web-pa", true))
 		}, checkLook, "It can have none: the lead is 100 % too long.\nChange that: docs/"},
+		"an HPA, and the service was late for one decision": {func(s *checkShop) {
+			s.pa.Status.Prediction = &autoscalerv1alpha1.PredictionStatus{Lead: &autoscalerv1alpha1.PredictionLead{}}
+			s.pa.Status.Conditions = append(s.pa.Status.Conditions, metav1.Condition{Type: "PredictionReady", Status: "False", Reason: "LeadInsufficient", Message: "too late to issue", ObservedGeneration: 3})
+			s.more = append(s.more, fedHPA("web-hpa", "web-pa", true))
+		}, checkOK, "That is how to keep it and have the forecast"},
+		"an HPA, and a pod does not become Ready": {func(s *checkShop) {
+			s.pa.Status.Prediction = &autoscalerv1alpha1.PredictionStatus{Startup: &autoscalerv1alpha1.StartupStatus{DelaySeconds: ptrTo(int32(3790)), PendingSeconds: ptrTo(int32(3790))}}
+			s.pa.Status.Conditions = append(s.pa.Status.Conditions, metav1.Condition{Type: "PredictionReady", Status: "False", Reason: "LeadInsufficient", Message: "the lead is too long", ObservedGeneration: 3})
+			s.more = append(s.more, fedHPA("web-hpa", "web-pa", true))
+		}, checkLook, "It can have none while a pod does not become Ready, by now for 63 minutes.\nLook at that pod (see Pods that come): docs/"},
+		"an HPA, and the pods take too long to start": {func(s *checkShop) { // the one that starts now has not stood longer than the others took
+			s.pa.Status.Prediction = &autoscalerv1alpha1.PredictionStatus{Startup: &autoscalerv1alpha1.StartupStatus{DelaySeconds: ptrTo(int32(3790)), PendingSeconds: ptrTo(int32(600))}}
+			s.pa.Status.Conditions = append(s.pa.Status.Conditions, metav1.Condition{Type: "PredictionReady", Status: "False", Reason: "LeadInsufficient", Message: "the lead is too long", ObservedGeneration: 3})
+			s.more = append(s.more, fedHPA("web-hpa", "web-pa", true))
+		}, checkLook, "It can have none: the lead is too long.\nChange that: docs/"},
+		"an HPA, and the service has enough autoscalers": {func(s *checkShop) {
+			s.pa.Status.Conditions = append(s.pa.Status.Conditions, metav1.Condition{Type: "PredictionReady", Status: "False", Reason: "AutoscalerLimitReached", Message: "token=abc", ObservedGeneration: 3})
+			s.more = append(s.more, fedHPA("web-hpa", "web-pa", true))
+		}, checkLook, "It can have none: the forecasting service serves as many autoscalers as it is set up for, and this one is not among them.\nRaise forecaster.statistical.maxAutoscalers (docs/helm.md, " +
+			"\"How many autoscalers\"): docs/"},
 		"... which was so before the last change of the autoscaler": {func(s *checkShop) {
 			s.pa.Status.Conditions = append(s.pa.Status.Conditions, metav1.Condition{Type: "PredictionReady", Status: "False", Reason: "LeadInsufficient", Message: "the lead is too long", ObservedGeneration: 2})
 			s.more = append(s.more, fedHPA("web-hpa", "web-pa", true))
@@ -1943,7 +2066,7 @@ func TestWhoHasTheNumberOfThisAutoscaler(t *testing.T) {
 		}
 		// Where nobody knows whether it is this autoscaler's number, the operator may have to set the count after all.
 		known := !strings.Contains(c.says, "in another way than the guide")
-		if (words["Permission"] == checkOK) != known || strings.HasPrefix(texts["Permission"], "the operator needs none.") != known {
+		if (words["Permission"] == checkOK) != known || strings.HasPrefix(texts["Permission"], "the operator needs none: ") != known {
 			t.Errorf("%s: %s %s", name, words["Permission"], texts["Permission"])
 		}
 		if strings.Contains(texts["One pod"], "CPU limit") == known {

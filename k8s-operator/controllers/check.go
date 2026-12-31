@@ -140,7 +140,7 @@ type checker struct {
 	pod       string               // this one
 	peak      float64              // the highest rate of the last seven days, per minute, that Bounds has found (0: none, or not known)
 	lacksCPU  string               // why spec.metrics.cpu gives no capacity (byCPU)
-	askedNow  bool                 // ... but the pod template asks for it, for the pods that will come
+	askedNow  bool                 // ... but the pods of the present template ask for all of it, or will (then the others only have to go)
 	room      float64              // how much CPU the application may use, in times of what the autoscaler counts with, and by whose limit (cpuRoom)
 	whose     string
 	taken     bool // every other scaler has the number of this autoscaler among its metrics
@@ -330,7 +330,7 @@ func (c *checker) run(ctx context.Context, key types.NamespacedName, out io.Writ
 	}
 	if goesByCPU(&a.Spec) {
 		c.lacksCPU = byCPU(a, c.asked(ctx, a, w, template, err))
-		c.askedNow = template != nil && templateAsks(template, nil).Lacks == "" && slices.ContainsFunc(template.Spec.Containers, func(o corev1.Container) bool {
+		c.askedNow = c.askedNow || template != nil && templateAsks(template, nil).Lacks == "" && slices.ContainsFunc(thatRun(&template.Spec), func(o corev1.Container) bool {
 			return strings.Contains(c.lacksCPU, "container "+o.Name+" "+asksForNone)
 		})
 	}
@@ -420,9 +420,13 @@ func (c *checker) target(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 // asked is what the pods of the target ask for, as the operator reckons with it. It also finds out how far their CPU limit goes.
 func (c *checker) asked(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload, template *corev1.PodTemplateSpec, err error) podCPU {
 	var pods []*corev1.Pod
+	var present types.UID
 	if w != nil && w.SelectorErr == nil {
 		if pods, err = inTime(ctx, checkAPITimeout, func(ctx context.Context) ([]*corev1.Pod, error) {
-			_, serving, _, err := currentReplicaSet(ctx, c.api, w)
+			set, serving, _, err := currentReplicaSet(ctx, c.api, w)
+			if set != nil {
+				present = set.UID
+			}
 			var all corev1.PodList
 			if err == nil {
 				err = c.api.List(ctx, &all, client.InNamespace(w.Namespace), client.MatchingLabelsSelector{Selector: w.Selector})
@@ -440,6 +444,8 @@ func (c *checker) asked(ctx context.Context, a *autoscalerv1alpha1.PredictiveAut
 	if asked, lacks := podsAsk(pods, nil); asked != nil {
 		return *asked
 	} else if lacks != "" {
+		of, _ := podsAsk(slices.DeleteFunc(pods, func(p *corev1.Pod) bool { return !controlledBy(p, present) }), nil)
+		c.askedNow = of != nil
 		return podCPU{Lacks: lacks}
 	}
 	if template != nil {
@@ -760,6 +766,8 @@ func (c *checker) takesTheCount(ctx context.Context, found writerCheck, a *autos
 				"Take selectPolicy: Disabled out of its behavior.scaleUp, or the annotation autoscaling.keda.sh/paused-scale-out off the ScaledObject"},
 			{h.Spec.MaxReplicas < a.Spec.MaxReplicas, fmt.Sprintf("runs %s at most, and this autoscaler calculates up to %d", pods(h.Spec.MaxReplicas), a.Spec.MaxReplicas),
 				"Give both the same maxReplicas (maxReplicaCount for KEDA)"},
+			{h.Spec.MinReplicas != nil && *h.Spec.MinReplicas == 0, "may go down to 0. For this autoscaler a target at 0 is paused, so its number brings no pod back, whatever comes in",
+				"Give it the minReplicas of the autoscaler"},
 			{slices.ContainsFunc(h.Status.Conditions, func(x autoscalingv2.HorizontalPodAutoscalerCondition) bool {
 				return x.Type == autoscalingv2.ScalingActive && x.Status == corev1.ConditionFalse
 			}), "says that it cannot scale (ScalingActive=False)", why},
@@ -786,7 +794,7 @@ func (c *checker) takesTheCount(ctx context.Context, found writerCheck, a *autos
 			taken, made = taken+1, true
 			if !read(h) {
 				note(&unseen, notChecked("Run the check again: "+guide, "HorizontalPodAutoscaler/%s could not be read. Whether it has a value for this autoscaler's number is not seen here.", x.Name))
-			} else { // where the name of the metric is not known, any of those from outside
+			} else if known { // where the name of the metric is not known, any of those from outside
 				canAdd(h, func(m *autoscalingv2.MetricIdentifier) bool { return strings.HasPrefix(m.Name, trigger) })
 			}
 		case x.Kind == "HorizontalPodAutoscaler" && read(h):
@@ -817,6 +825,16 @@ func (c *checker) takesTheCount(ctx context.Context, found writerCheck, a *autos
 				taken, keda = taken+1, cmp.Or(own, "keda-hpa-"+x.Name)
 				target, _, _ := unstructured.NestedString(of, "metadata", "threshold")
 				kind, _, _ := unstructured.NestedString(of, "metricType")
+				null, _, _ := unstructured.NestedString(of, "metadata", "ignoreNullValues")
+				least, _, _ := unstructured.NestedInt64(so.Object, "spec", "minReplicaCount")
+				if _, idle, _ := unstructured.NestedInt64(so.Object, "spec", "idleReplicaCount"); sure && (least == 0 || idle) { // KEDA's default is 0
+					note(&wrong, lookAt("Give it the minReplicas of the autoscaler as minReplicaCount, and take idleReplicaCount out: "+guide, "KEDA may take the pods of ScaledObject/%s down to 0. For this autoscaler a "+
+						"target at 0 is paused, so its number brings no pod back, whatever comes in.", x.Name))
+				}
+				if sure && null != "false" && formula == "" {
+					note(&wrong, lookAt(`Write ignoreNullValues: "false" for that trigger: `+guide, "ScaledObject/%s has this autoscaler's number among its triggers, but when there is none, KEDA takes that for 0, and the pods of the "+
+						"forecast go at once.", x.Name))
+				}
 				switch one, _ := strconv.ParseFloat(target, 64); { // 0 when it is no number
 				case !sure:
 					known = false
@@ -830,6 +848,13 @@ func (c *checker) takesTheCount(ctx context.Context, found writerCheck, a *autos
 						"ScaledObject/%s has this autoscaler's number among its triggers, but with another target than 1 for each pod. The number is a count of pods, so KEDA makes another one of it.", x.Name))
 				default:
 					trigger = fmt.Sprintf("s%d-", i)
+					health, _, _ := unstructured.NestedMap(so.Object, "status", "health")
+					for metric, h := range health {
+						if of, _ := h.(map[string]interface{}); strings.HasPrefix(metric, trigger) && of["status"] == "Failing" {
+							note(&wrong, lookAt("Look why (kubectl describe scaledobject "+x.Name+"): "+guide, "KEDA has no value for this autoscaler's number (the status of ScaledObject/%s says Failing). So the forecast adds no "+
+								"pods. With a fallback its HorizontalPodAutoscaler shows that in its place.", x.Name))
+						}
+					}
 				}
 				break
 			}
@@ -849,9 +874,9 @@ func (c *checker) takesTheCount(ctx context.Context, found writerCheck, a *autos
 	var do []string
 	says := "%s %s this autoscaler's number among the metrics, but the autoscaler takes no forecast into it. So it is the number for the present load."
 	if a.Spec.ForecastEngine() == autoscalerv1alpha1.EngineStatistical { // the older engine's forecast takes part without this field, which the API server refuses with it, and without this value
-		if why := noForecastEver(a); why != "" {
-			says += " It can have none: " + strings.ReplaceAll(why, "%", "%%") + "."
-			do = append(do, "Change that")
+		if why, first := noForecastEver(a); why != "" {
+			says += " It can have none" + strings.ReplaceAll(why, "%", "%%") + "."
+			do = append(do, first)
 		}
 		if a.Spec.CentralForecast() == nil {
 			do = append(do, "Set spec.behavior.centralForecast")
@@ -873,28 +898,44 @@ func (c *checker) takesTheCount(ctx context.Context, found writerCheck, a *autos
 		verb(len(found.Conflicts), "has", "have"))
 }
 
-// noForecastEver says why no forecast can take part in the number of this autoscaler, however long it runs like this ("": one can).
-func noForecastEver(a *autoscalerv1alpha1.PredictiveAutoscaler) string {
+// noForecastEver says why no forecast can take part in the number of this autoscaler, however long all goes on like this ("": one can), and what to do about it.
+func noForecastEver(a *autoscalerv1alpha1.PredictiveAutoscaler) (why, do string) {
+	const change = "Change that"
 	if !predictionEnabled(a) { // that has a word of its own
-		return ""
+		return "", ""
 	}
 	settings, err := resolveV2Settings(a.Spec)
 	if err != nil {
-		return err.Error()
+		return ": " + err.Error(), change
 	}
 	if settings.ExtraMaxReplicas == 0 || settings.ExtraMaxPercent == 0 {
-		return "spec.prediction.predictiveExtra allows no pod for it"
+		return ": spec.prediction.predictiveExtra allows no pod for it", change
 	}
 	ref := targetRef(a)
 	if compiled, err := compileMetricQuery(requestsSource(a), ref.Namespace, ref.Name); err == nil {
 		if why := replayRefusal(settings, compiled.Query); why != "" {
-			return why
+			return ": " + why, change
 		}
 	}
-	if c := meta.FindStatusCondition(a.Status.Conditions, "PredictionReady"); c != nil && c.Reason == "LeadInsufficient" && c.ObservedGeneration == a.Generation {
-		return c.Message
+	ready, st := meta.FindStatusCondition(a.Status.Conditions, "PredictionReady"), a.Status.Prediction
+	if ready == nil || ready.ObservedGeneration != a.Generation {
+		return "", ""
 	}
-	return ""
+	switch ready.Reason {
+	case v2AutoscalerLimitReached:
+		return ": the forecasting service serves as many autoscalers as it is set up for, and this one is not among them", "Raise forecaster.statistical.maxAutoscalers (" + inDocs("helm", "How many autoscalers") + ")"
+	case "LeadInsufficient":
+		if st != nil && st.Lead != nil { // the operator has one: the service was late for one decision
+			return "", ""
+		}
+		if st != nil && st.Startup != nil {
+			if s := st.Startup; s.PendingSeconds != nil && s.DelaySeconds != nil && *s.PendingSeconds >= *s.DelaySeconds { // that pod stands for the time that a start takes
+				return " while a pod does not become Ready, by now for " + lasting(time.Duration(*s.PendingSeconds)*time.Second), "Look at that pod (see Pods that come)"
+			}
+		}
+		return ": " + ready.Message, change
+	}
+	return "", ""
 }
 
 // release is how each of the others lets go of the count. The operator takes only KEDA's word for a pause.
@@ -1170,7 +1211,7 @@ func podRequests(t *corev1.PodTemplateSpec) finding {
 
 func (c *checker) permission(ctx context.Context, w *workload) finding {
 	if c.taken {
-		return fine("the operator needs none. What has its number sets the count (see Other scalers), and in mode Recommend the operator writes nothing.")
+		return fine("the operator needs none: in mode Recommend it writes nothing. What sets the count: see Other scalers.")
 	}
 	plural, _ := meta.UnsafeGuessKindToResource(schema.GroupVersionKind{Group: w.Group, Kind: w.Kind})
 	var says, do []string
@@ -1259,6 +1300,14 @@ var (
 	aVector = regexp.MustCompile(`(?i)\bvector\s*\(`)
 )
 
+// notAQuery is what to do when the query cannot be compiled. That of the operator for the CPU is not valid for one reason: the target's name is too long for it (cpuQuery).
+func notAQuery(a *autoscalerv1alpha1.PredictiveAutoscaler) string {
+	if hasCPU(requestsSource(a)) {
+		return "The name of the target is too long for the operator's own query. Give the autoscaler one of its own, with another pattern for the names of the pods: " + inDocs("cpu", "What it stands for")
+	}
+	return "Correct the query (see Decisions): " + inDocs("user-guide", "Troubleshooting")
+}
+
 func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler, w *workload) (f finding) {
 	paused := w != nil && w.Replicas == 0
 	yourself := "look up your highest rate yourself and divide it by capacityPerReplica: "
@@ -1275,8 +1324,11 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 		do := "Run the check again. If it says the same then, look at the target (see Other scalers): docs/cpu.md"
 		if strings.Contains(c.lacksCPU, asksForNone) {
 			do = "Write resources.requests.cpu into the pod template, or for a container that something else puts into the pods, there: docs/cpu.md"
+			if w != nil && w.Mixed { // the pods of the new version may not serve yet, and are not asked then
+				do = "Does the release that is under way put that right? Then wait until its pods have taken the place of the others, and run the check again. If it does not: write" + strings.TrimPrefix(do, "Write")
+			}
 			if c.askedNow {
-				do = "The pod template has it by now. Wait until no pod from before is left, and run the check again: docs/cpu.md"
+				do = "The pods of the present template have it, or no longer have that container. Wait until no pod from before is left, and run the check again: docs/cpu.md"
 			}
 		}
 		return notChecked(do, "spec.metrics.cpu.targetPercent is a part of the CPU that a pod asks for, and that is not known: %s.", c.lacksCPU)
@@ -1296,7 +1348,7 @@ func (c *checker) week(ctx context.Context, a *autoscalerv1alpha1.PredictiveAuto
 		}
 	}
 	if err != nil {
-		return notChecked("Correct the query (see Decisions): "+inDocs("user-guide", "Troubleshooting"), "the autoscaler's query is not valid, so the store cannot be asked.")
+		return notChecked(notAQuery(a), "the autoscaler's query is not valid, so the store cannot be asked.")
 	}
 	query, several, wrong, parts := compiled.Query, severalSeries(0), notARate(""), parts
 	if hasCPU(requestsSource(a)) {
@@ -1497,7 +1549,7 @@ func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 					targetRef(a).Name))
 			}
 			if n, _, err := c.ask(ctx, metricsWaitPolicy.Request, pod.in("min(max by (pod) (count_over_time(USED[10m]) and USED offset 10m and last_over_time(USED[2m])))"), nil); err == nil && n > 0 && n < readsOfCPU {
-				f = f.and(lookAt("Let it read the kubelets every 30 seconds or more often: "+inDocs("cpu", "1. Create the autoscaler"), "the store has the CPU of the pods, or of some of them, only every %.0f seconds. That is too seldom: "+
+				f = f.and(lookAt("Let it read the kubelets every 30 seconds or more often, or look why it could not read one of them in the last ten minutes: "+inDocs("cpu", "1. Create the autoscaler"), "the store has the CPU of the pods, or of some of them, only every %.0f seconds. That is too seldom: "+
 					"when many pods end at once, the number is several times too high for five minutes.", 600/n))
 			}
 		}
@@ -1511,7 +1563,7 @@ func (c *checker) onePod(ctx context.Context, a *autoscalerv1alpha1.PredictiveAu
 	ref := targetRef(a)
 	compiled, err := compileMetricQuery(requestsSource(a), ref.Namespace, ref.Name)
 	if err != nil {
-		return notChecked("Correct the query (see Decisions): "+measure, "the autoscaler's query is not valid.")
+		return notChecked(notAQuery(a), "the autoscaler's query is not valid.")
 	}
 	// Two clusters in one store can each have a workload of this name. Then the number of its pods is known only when it is the same in both.
 	alike := func(series string) string { return "(max(" + series + ") == min(" + series + "))" }

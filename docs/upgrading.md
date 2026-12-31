@@ -179,8 +179,8 @@ The CRD has the same revision. Apply it again all the same: `targetPercent` can 
 characters.
 
 `/manager check` knows an HPA, or KEDA, that [has the forecast as one of its metrics](predictive-scaling.md#keep-it-and-give-it-the-forecast):
-it says `ok` now. It says `LOOK` when that is not as in the guide: another target than 1, a lower `maxReplicas`, no value for the
-metric, or no forecast that can take part in the number.
+it says `ok` now. It says `LOOK` when that is not as in the guide: another target than 1, a lower `maxReplicas`, a minimum of 0, no value
+for the metric, or no forecast that can take part in the number.
 
 ## Two autoscalers of one Deployment have their own numbers (the CRD stays the same)
 

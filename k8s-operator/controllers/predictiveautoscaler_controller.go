@@ -2,6 +2,7 @@ package controllers
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	stderrors "errors"
@@ -641,7 +642,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		log.V(1).Info("Forecasting disabled for this autoscaler; reactive rule only")
 	} else if !capacityOK {
 		dec.ForecastStatus = "capacity_missing"
-		log.Info("No per-replica capacity configured; not forecasting and holding the current replica count")
+		log.Info("No per-replica capacity; not forecasting and holding the current replica count", "reason", cmp.Or(lacksCPU, "none is configured"))
 	} else if useV2 {
 		// Verified on the operator's side: a forecast that is not eligible now leaves the decision reactive.
 		r.runV2(ctx, key, &autoscaler, workload, v2out, now)
@@ -694,7 +695,21 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	var rate *float64
 	if needMeasured {
 		rate = &currentRPM
-		r.getOrCreateScaleState(key).demand.remember(r.now(), currentRPM, time.Duration(policy.DemandMemorySeconds)*time.Second, decisionInterval)
+	}
+	if vmErr == nil { // also while nobody knows what one pod can take: the rate is known all the same, and a gap would hold every removal until the memory spans its whole time again
+		s := r.getOrCreateScaleState(key)
+		all := []*scaleState{s}
+		if !capacityOK { // the other counts remember it when they decide (policyStep), which they do not now: the one without forecasts (tell), and the two of the evidence
+			if s.without != nil {
+				all = append(all, &s.without.state)
+			}
+			if e := mine.central; e != nil {
+				all = append(all, &e.fleets.without.state, &e.fleets.with.state)
+			}
+		}
+		for _, one := range all {
+			one.demand.remember(r.now(), currentRPM, time.Duration(policy.DemandMemorySeconds)*time.Second, decisionInterval)
+		}
 	}
 
 	// The v2 predictive term: ceil(U / capacity), capped at the predictive extra above the reactive need. No confidence
@@ -825,8 +840,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		dec.Safeguards = append(dec.Safeguards, "bounds_enforced")
 	default:
 		if keepCurrent && !capacityOK {
-			log.Info("No per-replica capacity configured: holding the current replica count",
-				"current", currentReplicas, "desired", desiredReplicas)
+			log.Info("No per-replica capacity: holding the current replica count", "current", currentReplicas, "desired", desiredReplicas)
 			dec.Safeguards = append(dec.Safeguards, "capacity_missing_hold")
 		}
 		if keepCurrent && vmErr != nil {
@@ -1058,7 +1072,6 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	// Recommend mode: the decision is complete and recorded, nothing is written and no scale history is advanced.
 	stabilized, applied := int32(0), int32(0)
 	readinessHold, headroomHold, headroomPct := false, false, autoscaler.Spec.ScaleDownHeadroomPercent()
-	unread := false // a removal waits, because what the pods ask for is known from a look before this one alone
 	if paused {
 		// Before the mode: a paused target is not written in Active mode and gets no recommendation in Recommend mode.
 		log.Info("Target paused (0 desired replicas): not scaling", "mode", mode)
@@ -1124,7 +1137,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		target, held := currentReplicas, ""
 		if !hold {
 			target, held = r.calculateScaleDownTarget(log, state, currentReplicas, eventual, autoscaler.Spec.MaxReplicas)
-			if unread = startup.AskedBefore && hasCPU(requestsSource(&autoscaler)) && target < currentReplicas; unread { // the next look that can read the pods removes them
+			if startup.AskedBefore && hasCPU(requestsSource(&autoscaler)) && target < currentReplicas { // what the pods ask for is known from a look before this one alone. The next one that can read them removes them
 				target, held = currentReplicas, heldStabilizing
 			}
 		}
@@ -1171,7 +1184,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 	}
 	// The next decision goes on from this one, if nothing has had a say in it that tell does not know. stabilized is 0 when nothing was decided for this
 	// target, and when its write was aborted.
-	if workload.Hold == "" && !unread {
+	if workload.Hold == "" {
 		state.left = stabilized
 	}
 
@@ -2259,6 +2272,10 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 	default:
 		setStatus("VPAInterference", metav1.ConditionFalse, "None", "no VerticalPodAutoscaler (other than Off) targets the "+in.target.Kind)
 	}
+	noCapacity := "no per-replica capacity is configured"
+	if in.lacksCPU != "" { // spec.metrics.cpu gives one again as soon as that is known
+		noCapacity = "it is not known what one replica can take (see CapacityConfigured)"
+	}
 	switch {
 	case in.paused:
 		set("ScalingActive", false, "TargetPaused", "the target "+in.target.Kind+" has 0 desired replicas: scaling is paused and "+
@@ -2277,7 +2294,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		set("ScalingActive", false, "GuardAborted", in.guard)
 	case in.boundsEnforced:
 		// Not a hold: the count was outside the bounds and is moved (or about to be). Demand is still not followed.
-		why := "no per-replica capacity is configured"
+		why := noCapacity
 		if in.capacityOK && !in.telemetryOK {
 			why = "the current request rate is unavailable"
 		}
@@ -2290,7 +2307,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		set("ScalingActive", false, "BoundsEnforced", fmt.Sprintf("%s, so demand is not followed and only the bounds [%d, %d] "+
 			"are enforced: %s", why, spec.MinReplicas, spec.MaxReplicas, did))
 	case !in.capacityOK:
-		set("ScalingActive", false, "CapacityMissing", "holding the current replica count: no per-replica capacity is configured")
+		set("ScalingActive", false, "CapacityMissing", "holding the current replica count: "+noCapacity)
 	case in.keepCurrent:
 		set("ScalingActive", false, "TelemetryHold", "holding the current replica count: the current request rate is unavailable")
 	default:

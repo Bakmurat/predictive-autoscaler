@@ -530,6 +530,12 @@ func TestAReleaseThatAsksForMoreCPU(t *testing.T) {
 		if c := f.cond(t, "CapacityConfigured"); c.Reason != "CPURequestUnknown" || !strings.Contains(c.Message, "that is not known: the pods could not be read. No replica count") {
 			t.Errorf("the pods cannot be read: %s %s", c.Reason, c.Message)
 		}
+		if c := f.cond(t, "ScalingActive"); c.Status != "False" || c.Message != "holding the current replica count: it is not known what one replica can take (see CapacityConfigured)" { // no setting is missing
+			t.Errorf("the pods cannot be read: %s %s", c.Reason, c.Message)
+		}
+		if c := f.cond(t, "ScaleOutBlocked"); c.Reason != "PodsUnreadable" || !strings.Contains(c.Message, "the API server is away") { // here docs/user-guide.md sends the reader
+			t.Errorf("the pods cannot be read: %s %s", c.Reason, c.Message)
+		}
 	}
 	away, pods = nil, nil
 	says("the old pods are gone, and the new ones not yet there", "0.35", 4, false)
@@ -552,7 +558,7 @@ func TestAReleaseThatAsksForMoreCPU(t *testing.T) {
 // from a release on, for which what was read before it counted on, took away pods that were needed. Both were found by reviews.)
 func TestAListOfThePodsThatFails(t *testing.T) {
 	ctx := context.Background()
-	metrics := byCPUAlone(70)
+	metrics, memory := byCPUAlone(70), ptrTo(int32(0))                                      // and what a removal remembers of the demand, in seconds (nil: ten minutes)
 	run := func(fails func(minute int) bool, release, minutes int) (counts, left []int32) { // from minute `release` on each pod asks for half as much. left: the count that is the policy's own (tell)
 		f := centralHarness(t, autoscalerv1alpha1.ModeActive, "75", 120)
 		minute, cpu := 0, "250m"
@@ -566,7 +572,7 @@ func TestAListOfThePodsThatFails(t *testing.T) {
 		defer store.Close()
 		t.Setenv("VICTORIAMETRICS_URL", store.URL)
 		f.edit(t, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
-			a.Spec.Metrics, a.Spec.MaxReplicas = metrics, 20
+			a.Spec.Metrics, a.Spec.MaxReplicas, a.Spec.Behavior.ScaleDown = metrics, 20, &autoscalerv1alpha1.ScaleDownBehavior{DemandMemorySeconds: memory}
 		})
 		d := targetOf(t, f)
 		d.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}
@@ -615,21 +621,30 @@ func TestAListOfThePodsThatFails(t *testing.T) {
 		if !slices.Equal(got[:30], want[:30]) || got[69] != want[69] {
 			t.Errorf("%s: %v\nand without a failure %v", what, got, want)
 		}
-		waited := 0
 		for m := 1; m < len(got); m++ {
 			if fails(m) && got[m] < got[m-1] {
 				t.Errorf("%s: %d pods in minute %d, and %d after a look that could not read them", what, got[m-1], m-1, got[m])
 			}
-			if left[m] != got[m] { // a removal waited, which the policy does not know
-				if waited++; !fails(m) || left[m] != 0 {
-					t.Errorf("%s: %d pods in minute %d, of which the policy is said to have left %d", what, got[m], m, left[m])
-				}
-			}
 		}
-		if (waited > 0) != (what != "for two minutes in the rise") {
-			t.Errorf("%s: %d removals have waited", what, waited)
+		if !slices.Equal(left, got) { // also when a removal has waited: nothing else has had a say in the count (tell)
+			t.Errorf("%s: %v\nof which the policy is said to have left %v", what, got, left)
+		}
+		if slices.Equal(got, want) != (what == "for two minutes in the rise") {
+			t.Errorf("%s: no removal has waited: %v", what, got)
 		}
 	}
+	// Four looks in a row: two of them hold the count, and the wait before a removal begins anew after them. But the rate was measured all the time, so the highest one of the last ten minutes is known. (When it was
+	// not, no pod went for ten more minutes, and with four such looks in every fifteen none ever did.)
+	first := func(counts []int32) int { return slices.IndexFunc(counts[30:], func(n int32) bool { return n < 14 }) }
+	memory = nil
+	remembers, _ := run(never, -1, 90)
+	for what, fails := range map[string]func(int) bool{"once": func(m int) bool { return m >= 41 && m < 45 }, "in four of fifteen": func(m int) bool { return m%15 >= 11 },
+		"in five of twenty": func(m int) bool { return m%20 >= 15 }} {
+		if got, _ := run(fails, -1, 200); got[199] != remembers[89] || what == "once" && (first(got) <= first(remembers) || first(got) > first(remembers)+6) {
+			t.Errorf("four or five looks in a row, %s: %v\nand without a failure %v", what, got, remembers)
+		}
+	}
+	memory = ptrTo(int32(0))
 	down := 0
 	for release := 28; release < 60; release += 3 { // at any moment of the way down
 		got, _ := run(func(m int) bool { return m >= release }, release, 75)
@@ -647,6 +662,95 @@ func TestAListOfThePodsThatFails(t *testing.T) {
 	metrics = autoscalerv1alpha1.MetricsConfig{Requests: &autoscalerv1alpha1.RequestsMetric{CapacityPerReplica: quantity("175m"), Source: &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: "sum(own)"}}}
 	if got, _ := run(func(m int) bool { return m%5 == 4 }, -1, 70); !slices.Equal(got, want) {
 		t.Errorf("with a query of its own %v, want %v", got, want)
+	}
+}
+
+// forecastDay is an autoscaler that goes by the CPU alone and has a forecast: in each minute so many pods are needed, the forecast asks for so many, the evidence is good or against it, and the pods can be read or not.
+// Pods are Ready at once. It returns the count after each minute, and the decision.
+func forecastDay(t *testing.T, minutes int, memory *int32, need, asked func(minute int) float64, good, fails func(minute int) bool) (counts []int32, decisions []decisionRecord) {
+	t.Helper()
+	m := newMovingDemand(t, 120, func(a *autoscalerv1alpha1.PredictiveAutoscaler) {
+		a.Spec.Metrics, a.Spec.MaxReplicas, a.Spec.Behavior.ScaleDown = byCPUAlone(70), 40, &autoscalerv1alpha1.ScaleDownBehavior{DemandMemorySeconds: memory}
+		a.Spec.Prediction.PredictiveExtra = &autoscalerv1alpha1.PredictiveExtra{MaxReplicas: ptrTo(int32(10)), MaxPercent: ptrTo(int32(200))}
+	})
+	m.r.CentralForecastUse = true
+	d := targetOf(t, m.v2Fixture)
+	d.Spec.Selector, d.Spec.Template.Labels = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}, map[string]string{"app": "web"}
+	if err := m.r.Update(context.Background(), d); err != nil {
+		t.Fatal(err)
+	}
+	minute := 0
+	m.r.APIReader = interceptor.NewClient(m.r.Client.(client.WithWatch), interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+		switch l := list.(type) {
+		case *appsv1.ReplicaSetList:
+			l.Items = append(l.Items, *startupReplicaSet("h1", "1", d.Spec.Template, d.UID))
+		case *corev1.PodList:
+			if fails(minute) {
+				return errors.New("the API server is away")
+			}
+			for i := range *targetOf(t, m.v2Fixture).Spec.Replicas {
+				p := startupPod(podSpec{name: fmt.Sprintf("web-%d", i), hash: "h1", createdAgo: time.Hour, readyAfter: time.Second})
+				p.Spec.Containers = []corev1.Container{{Name: "web", Resources: asking("250m", "64Mi")}}
+				l.Items = append(l.Items, *p)
+			}
+		default:
+			return c.List(ctx, list, opts...)
+		}
+		return nil
+	}})
+	for ; minute < minutes; minute++ {
+		if m.stub.set("shadow", asked(minute)*0.175/0.8); minute >= 1 {
+			m.evidence(t).know(m.now, goodDays(m.now, map[bool]float64{true: 600}[good(minute)], 60000))
+			m.evidence(t).live = nil // what it has cost today is little, as in a larger fleet
+		}
+		m.rpm.Store(60 * need(minute) * 0.175)
+		setReadyPods(t, m.r, m.req, int(m.count(t)))
+		m.at(10 + 60*minute)
+		decisions = append(decisions, m.next(t))
+		counts = append(counts, m.count(t))
+	}
+	return counts, decisions
+}
+
+// On a day on which the evidence is against the forecast its pods leave, down to those that the target would have without it. When the pods cannot be read in a minute in which some are to go, they go a minute
+// later, and that is all. (The count without forecasts was thrown away then, and the headroom kept two pods too many until the demand fell.)
+func TestThePodsOfAForecastLeaveAfterAListThatFailed(t *testing.T) {
+	run := func(fails int) []int32 { // 17.8 pods are needed, and until minute 10 a forecast asks for 26
+		counts, _ := forecastDay(t, 45, ptrTo(int32(0)), func(int) float64 { return 17.8 }, func(int) float64 { return 26 }, func(m int) bool { return m < 10 }, func(m int) bool { return m == fails })
+		return counts
+	}
+	want, removals := run(-1), 0
+	for minute := 11; minute < 30; minute++ {
+		if want[minute] == want[minute-1] {
+			continue
+		}
+		removals++
+		if got := run(minute); got[minute] != got[minute-1] || got[minute+1] != want[minute] || got[44] != want[44] {
+			t.Errorf("the pods cannot be read in minute %d: %v\nand without that %v", minute, got, want)
+		}
+	}
+	if want[10] != 26 || want[44] != 18 || removals < 3 {
+		t.Fatalf("%d removals: %v", removals, want)
+	}
+}
+
+// Four looks of every fifteen cannot read the pods. The rate was measured all the same, and the target remembers it. So do the count that there would be without forecasts, and the two fleets of the evidence. (They had
+// a gap, and stood still for ten minutes after each such time while the target went down. The headroom then kept the pods of a forecast that was out, and the forecast was charged for pods that nobody had.)
+func TestTheOtherCountsRememberTheSameRates(t *testing.T) {
+	run := func(fails func(minute int) bool) (last int32, before *centralDetail) {
+		need := func(m int) float64 {
+			return map[bool]float64{true: 17.8, false: map[bool]float64{true: 10, false: 14.5}[m < 75]}[m < 15]
+		}
+		counts, decisions := forecastDay(t, 135, nil, need, func(m int) float64 { return need(m) + 6 }, func(m int) bool { return m < 95 }, fails)
+		return counts[134], decisions[74].V2.Central
+	}
+	want, fleets := run(func(int) bool { return false })
+	got, others := run(func(m int) bool { return m >= 5 && m < 90 && m%15 >= 11 })
+	if want != 15 || got != want {
+		t.Errorf("40 minutes after the forecast is out there are %d pods, and %d when the pods could always be read", got, want)
+	}
+	if a, b := *others, *fleets; a.VirtualReplicas != b.VirtualReplicas || a.VirtualReplicasWith != b.VirtualReplicasWith {
+		t.Errorf("the fleets of the evidence have %d and %d pods, want %d and %d", a.VirtualReplicas, a.VirtualReplicasWith, b.VirtualReplicas, b.VirtualReplicasWith)
 	}
 }
 
@@ -682,6 +786,15 @@ func TestPodsThatCannotBeReadAtTheFirstLook(t *testing.T) {
 	}
 	if n := replicasOf(t, r, req.NamespacedName); n != before {
 		t.Errorf("%d replicas, and %d before", n, before)
+	}
+	a = getPA(t, r, req)
+	if a.Spec.MinReplicas = before + 1; r.Update(ctx, a) != nil {
+		t.Fatal("the autoscaler has not been changed")
+	}
+	reconcileOnce(t, r, req) // the bounds count all the same, and no setting is said to be missing
+	if c := condition(t, r, req.NamespacedName, "ScalingActive"); c.Reason != "BoundsEnforced" || !strings.HasPrefix(c.Message, "it is not known what one replica can take (see CapacityConfigured), so demand is not followed and only the bounds [") ||
+		replicasOf(t, r, req.NamespacedName) != before+1 {
+		t.Errorf("%s: %s", c.Reason, c.Message)
 	}
 	away = nil // they can be read, and there are none: then the template is all that is known
 	reconcileOnce(t, r, req)
