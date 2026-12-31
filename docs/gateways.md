@@ -58,10 +58,11 @@ source:
 **Change** `web-svc`, in both lines: the name of the Service in your Ingress. It is not the name of the Deployment.
 
 **It counts** each request for this Service once, over all its Ingresses, also when no pod can answer (502, 503) and when the
-client gives up (499). `status!="308"` leaves out the redirects from http to https, which nginx sends itself.
+client gives up (499). `status!="308"` leaves out the redirects from http to https, which nginx sends itself. Does your application
+answer with 308, too? Then take this part out of both lines. The redirects of nginx count then.
 
 **It also counts** what nginx refuses itself, such as an address that is not allowed (403) or too many requests (503), and
-the part of a canary. `canary=""` leaves the canary out.
+the part of a canary. `,canary=~""` behind `"web-svc"`, in both lines, leaves the canary out. (The operator refuses `canary=""`.)
 
 ## Traefik
 
@@ -145,6 +146,9 @@ source:
 are not in this counter. If several routes lead to the Deployment, name them all:
 `httproute/shop/(web-route|web-api)/rule/.*`.
 
+**Every rule of the route has to lead to this Deployment,** for the query adds them all up. Does one rule send `/api` to another
+Deployment? Then give each of the two an HTTPRoute of its own.
+
 **Why five counters?** Envoy has none that counts each request once. The first counts the requests that got a connection to a
 pod, and each new try. The others correct that: less the new tries, plus the requests that got no connection, and those that
 were too many at a time.
@@ -208,7 +212,7 @@ does not notice. Add a third line. It compares the pods that were scraped with t
 nothing until the pod can be scraped again. For Traefik:
 
 ```promql
-  and sum(last_over_time(up{namespace="traefik",job="traefik-metrics"}[1m]))
+  and sum(max by (pod) (last_over_time(up{namespace="traefik",job="traefik-metrics"}[1m])))
       >= 0.7 * max(min_over_time(kube_deployment_status_replicas_ready{namespace="traefik",deployment="traefik"}[2m]))
 ```
 

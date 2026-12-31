@@ -71,6 +71,29 @@ func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 	}
 }
 
+// What the pages say to put into a query is accepted there, too: docs/gateways.md leaves the canary of an Ingress out with an empty label, which the operator refuses in its usual form.
+func TestTheLabelThatLeavesACanaryOut(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "docs", "gateways.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	label := regexp.MustCompile("`(,canary=[^`]+)` behind `([^`]+)`, in both lines").FindStringSubmatch(text)
+	query := regexp.MustCompile("(?s)query: >-\n(.*?nginx_ingress.*?)\n```").FindStringSubmatch(text)
+	if label == nil || query == nil {
+		t.Fatal("docs/gateways.md does not say it")
+	}
+	source := &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: strings.ReplaceAll(query[1], label[2], label[2]+label[1])}
+	compiled, err := compileMetricQuery(source, "shop", "web")
+	if err != nil || strings.Count(compiled.Query, "canary=~") != 2 {
+		t.Errorf("%v: %+v", err, compiled)
+	}
+	source.Query = strings.ReplaceAll(source.Query, "canary=~", "canary=")
+	if _, err := compileMetricQuery(source, "shop", "web"); !errors.Is(err, errInvalidMetricQuery) {
+		t.Errorf("canary=\"\" is accepted: %v", err)
+	}
+}
+
 // The quickstart runs what the guide teaches, and its two copies may differ in one block only: the comparison is fair.
 func TestTheQuickstartsQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 	f, err := os.Open(filepath.Join("..", "..", "quickstart", "predictive", "autoscalers.yaml"))

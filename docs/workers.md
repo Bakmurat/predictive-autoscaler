@@ -68,11 +68,14 @@ source:
     sum(rate(kafka_topic_partition_current_offset{topic="orders"}[2m]))
     + sum(clamp_min(kafka_consumergroup_lag{consumergroup="billing",topic="orders"}, 0)) / 300
     )), 0.5)
-    and count(last_over_time(kafka_consumergroup_lag{consumergroup="billing",topic="orders"}[1m]))
+    and count(count by (partition) (rate(kafka_topic_partition_current_offset{topic="orders"}[2m])
+    and last_over_time(kafka_topic_partition_current_offset{topic="orders"}[1m]))) >= 12
+    and count(count by (partition) (last_over_time(kafka_consumergroup_lag{consumergroup="billing",topic="orders"}[1m]))) >= 12
 ```
 
-**Change** three things: `orders` and `billing` in every line, and `240`, twice. It is the number of partitions times the
-messages that one consumer thread finishes per second, rounded down. Here a pod has one thread, so it is 12 x 20.
+**Change** four things: `orders` and `billing` in every line; `12`, twice, the number of partitions; and `240`, twice. That is the
+number of partitions times the messages that one consumer thread finishes per second. Here a pod has one thread, so it is
+12 x 20. Never round it up: 12 x 20.7 is 248. And never to 0: with one message in ten minutes (0.00166 per second) it is 0.0199.
 
 **Why the 240?** The two lines in the middle are the messages per second. The rest rounds them up to whole partitions, because
 Kafka gives a partition to one pod only. With 12 partitions and 10 pods, two pods get two partitions, and eight pods get one. In
@@ -80,16 +83,19 @@ our test, with 160 messages per second, these two got 27 each and could finish 2
 others waited for work. All 10 together finished 146 per second. With this query the autoscaler asked for 12 pods, one for each
 partition, and three minutes after the rise nothing was left.
 
-**`maxReplicas`: at most the number of partitions**, divided by the threads of one pod. More pods get no partition and do
-nothing. When more arrives than all partitions together can take, the query answers 480 instead of 240, and the autoscaler says
+**`maxReplicas`: at most the number of partitions**, divided by the threads of one pod and rounded up. More pods get no partition
+and do nothing. When more arrives than all partitions together can take, the query answers 480 instead of 240, and the autoscaler says
 `ScalingLimited`. A higher `maxReplicas` does not help then. Add partitions, or make the consumer faster, and give `240`,
 `capacityPerReplica` and `maxReplicas` their new values.
 
 **`behavior.scaleDown.headroomPercent`: 0 with this query.** The usual 10 % can keep one pod more than the whole partitions
 need, and that pod takes nothing off the busiest one.
 
-**Are there at least ten partitions for each pod, also at `maxReplicas`?** Then the split is even enough, and the middle lines
-alone will do:
+**The last three lines** hold the count while the exporter shows only a part of the partitions, for example while it cannot reach
+one of your brokers. Without them the query takes the others for all there is.
+
+**Are there at least ten partitions for each consumer thread, also at `maxReplicas`?** Then the split is even enough, and the
+middle lines alone will do, here for a topic with 120 partitions:
 
 ```yaml
 source:
@@ -97,10 +103,12 @@ source:
   query: >-
     sum(rate(kafka_topic_partition_current_offset{topic="orders"}[2m]))
     + sum(clamp_min(kafka_consumergroup_lag{consumergroup="billing",topic="orders"}, 0)) / 300
-    and count(last_over_time(kafka_consumergroup_lag{consumergroup="billing",topic="orders"}[1m]))
+    and count(count by (partition) (rate(kafka_topic_partition_current_offset{topic="orders"}[2m])
+    and last_over_time(kafka_topic_partition_current_offset{topic="orders"}[1m]))) >= 120
+    and count(count by (partition) (last_over_time(kafka_consumergroup_lag{consumergroup="billing",topic="orders"}[1m]))) >= 120
 ```
 
-With 120 partitions, 10 pods finished all 160 messages per second. **Do not use this form with few partitions.** With 12 of them
+With 120 partitions, 10 pods of one thread finished all 160 messages per second. **Do not use this form with few partitions.** With 12 of them
 and a constant 130 messages per second it ran 9 or 10 pods, and the status said that all was well. After half an hour 14,000
 messages waited, the oldest for almost four minutes.
 
@@ -114,10 +122,10 @@ number, and holds the count.
 
 | Your case | What to change |
 |---|---|
-| Several consumer threads in one pod (in Spring: `concurrency`) | `capacityPerReplica` is what the pod finishes with all its threads. `240` goes by one thread, and `maxReplicas` is the partitions divided by the threads. |
+| Several consumer threads in one pod (in Spring: `concurrency`) | `capacityPerReplica` is what the pod finishes with all its threads. `240` goes by one thread, and `maxReplicas` is the partitions divided by the threads, rounded up. |
 | Your store has the numbers of more than one Kafka, for example of a test cluster | The query would add them up. Put a label that only yours has into every selector, such as `namespace="kafka"`, the namespace of its exporter. |
-| The group reads several topics | Name them all: `topic=~"orders\|refunds"`. The default assignor of Kafka's clients, `range`, splits each topic by itself, so no more pods get work than the largest topic has partitions. `240` and `maxReplicas` go by that topic then. |
-| One message takes longer than a minute | Make both times, `[2m]` and `300`, several times longer than one message takes. With the times above, a single message that takes ten minutes asks for 8 pods. And set `terminationGracePeriodSeconds` to more than one message takes: without it, Kubernetes ends a pod after 30 seconds. |
+| The group reads several topics | Best is a Deployment with a group of its own for each topic. The default assignor of Kafka's clients, `range`, splits each topic by itself: the first pod gets the first partitions of every topic, and more work than the others. One Deployment is fine when all topics have the same number of partitions, and all partitions about the same load. Then name them all, `topic=~"orders\|refunds"`. `240` and `maxReplicas` go by the partitions of one topic, and at the end it is `count by (topic, partition)` and the partitions of all topics. |
+| One message takes longer than a minute | Make both times, `[2m]` in its two places and `300`, several times longer than one message takes. The two `[1m]` stay. With the times above, a single message that takes ten minutes asks for 8 pods. Set `terminationGracePeriodSeconds` to more than one message takes: without it, Kubernetes ends a pod after 30 seconds. And **all messages of one poll have to be done within `max.poll.interval.ms`**, five minutes for the Java client. Otherwise Kafka gives the partitions to another pod, which begins with the same messages. So take one message for each poll (`max.poll.records: 1`), and make this time longer than the slowest one takes. |
 
 **Messages with keys** go to the partition of their key, and some partitions can get much more than others. This is what the
 busiest one gets:
@@ -162,9 +170,7 @@ spec:
 source:
   preset: prometheus
   query: >-
-    (sum(rate(rabbitmq_detailed_queue_exchange_messages_published_total{queue="mail",vhost="/"}[2m]))
-    or 0 * sum(rabbitmq_detailed_queue_messages{queue="mail",vhost="/"})
-    and count(last_over_time(rabbitmq_detailed_queue_exchange_messages_published_total{queue="mail",vhost="/"}[1d])))
+    sum(rate(rabbitmq_detailed_queue_exchange_messages_published_total{queue="mail",vhost="/"}[2m]))
     + sum(rabbitmq_detailed_queue_messages{queue="mail",vhost="/"}) / 300
     and count(last_over_time(rabbitmq_detailed_queue_messages{queue="mail",vhost="/"}[30s]))
 ```
@@ -173,10 +179,10 @@ source:
 refuses a label without a value. If your store has the numbers of more than one RabbitMQ, put a label that only yours has into
 every selector.
 
-**What the second and the third line are for:** the counter in the first line begins with the first message, and again after a
-restart of RabbitMQ. Until then these two say 0, if the counter was there at some time of the last day. If it was not, the query
-answers nothing, and the count is held. That is so for a new queue until its first message. And it is so when nobody reads the
-family `queue_exchange_metrics`: a 0 would then take the pods away under full load.
+**Until the first message there is no number, and the count is held.** The counter in the first line begins with a message. So it is
+for a new queue, and for every queue after a restart of RabbitMQ: when that happens in a quiet hour, the pods stay until the next
+message comes. It is the same when nobody reads the family `queue_exchange_metrics`. Nobody can tell these cases apart, and a
+query that says 0 for them takes the pods away under full load.
 
 **It counts** messages that are published with AMQP 0-9-1. `rabbitmqctl list_connections name protocol`, run where RabbitMQ
 runs, shows `{0,9,1}` for such a client. **It does not count** messages that come by AMQP 1.0 or MQTT, or that another queue
@@ -190,7 +196,7 @@ time ([prefetch](#what-your-consumer-needs)). 10 pods finished all 160 messages 
 
 The queries above are for Prometheus. VictoriaMetrics counts double for about a minute when the pod of the exporter or of
 RabbitMQ is replaced ([why](configuration.md#the-request-rate-query)). In our test the first Kafka query then said 240 in place
-of 120: 12 pods for the work of 6. So replace the line that has `rate` in it. For Kafka, read every 30 seconds:
+of 120: 12 pods for the work of 6. So replace the first line that has `rate` in it. For Kafka, read every 30 seconds:
 
 ```promql
 sum(rate(kafka_topic_partition_current_offset{topic="orders"}[2m])
@@ -200,7 +206,7 @@ sum(rate(kafka_topic_partition_current_offset{topic="orders"}[2m])
 For RabbitMQ, read every 15 seconds:
 
 ```promql
-(sum(rate(rabbitmq_detailed_queue_exchange_messages_published_total{queue="mail",vhost="/"}[2m])
+sum(rate(rabbitmq_detailed_queue_exchange_messages_published_total{queue="mail",vhost="/"}[2m])
 * clamp_max(lifetime(rabbitmq_detailed_queue_exchange_messages_published_total{queue="mail",vhost="/"}[2m]) / 105, 1))
 ```
 
@@ -290,7 +296,8 @@ max(max by (partition) (clamp_min(kafka_consumergroup_lag{consumergroup="billing
 / sum by (partition) (rate(kafka_consumergroup_current_offset{consumergroup="billing",topic="orders"}[5m]))) > 600
 ```
 
-For a group with several topics, write `by (topic, partition)` in both lines. For RabbitMQ:
+For a group with several topics, write `by (topic, partition)` in both lines. The alert knows only the partitions that the exporter
+shows. For RabbitMQ:
 
 ```promql
 sum(rabbitmq_detailed_queue_messages{queue="mail",vhost="/"})
