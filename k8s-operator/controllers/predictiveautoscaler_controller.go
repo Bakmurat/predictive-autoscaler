@@ -554,6 +554,20 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			"pod", startup.PendingPod, "pendingSeconds", *startup.Pending)
 	}
 	pods := podCount{ready: startup.Ready, lost: startup.Lost, current: currentReplicas}
+	lacksCPU, usualCPU := "", int64(0)
+	if goesByCPU(&autoscaler.Spec) {
+		asked := podCPU{Lacks: startup.AskNothing}
+		if startup.Asks != nil {
+			asked = *startup.Asks
+		} else if startup.ReadError != "" && !startup.Unresolved { // the template would lack what is put into the pods
+			asked.Lacks = "the pods could not be read"
+		} else if asked.Lacks == "" { // no pods
+			read, done := context.WithTimeout(ctx, startupListTimeout) // only the template of a Rollout with a workloadRef is asked of the API server
+			asked = templateAsks(workload.podTemplate(read, r.reader()))
+			done()
+		}
+		lacksCPU, usualCPU = byCPU(&autoscaler, asked), asked.Usual
+	}
 	var central *centralOutcome // nil without spec.behavior.centralForecast
 
 	// --- METRIC SOURCE ---
@@ -649,7 +663,13 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 
 	// --- REACTIVE COMPONENT ---
 	// Query VictoriaMetrics for current RPM
-	currentRPM, vmErr := r.measureRPM(ctx, key, compiled.Query, again)
+	var currentRPM float64
+	var vmErr error
+	if !hasCPU(requestsSource(&autoscaler)) {
+		currentRPM, vmErr = r.measureRPM(ctx, key, compiled.Query, again)
+	} else {
+		currentRPM, vmErr = r.measureCPU(ctx, key, workload, startup.Versions, again, func(rpm float64) bool { return replicasFor(rpm, capacityRPM) > currentReplicas })
+	}
 	if stderrors.Is(vmErr, errNoSeries) {
 		vmErr = fmt.Errorf("%w: %s", vmErr, noSeriesHint(requestsSource(&autoscaler)))
 	}
@@ -685,7 +705,13 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 			v2out.central = r.skipCentral(key, &autoscaler, reason, detail, pods)
 		} else {
 			policy.MaxExtraReplicas, policy.MaxExtraPercent = v2out.Settings.ExtraMaxReplicas, v2out.Settings.ExtraMaxPercent
-			v2out.central = r.runCentral(key, &autoscaler, v2out, string(workload.UID), policy, pods, rate)
+			lasting := policy
+			if usualCPU > 0 { // while a release changes what a pod asks for, the evidence does not begin anew with every pod
+				a := autoscaler.DeepCopy()
+				byCPU(a, podCPU{Mean: usualCPU})
+				lasting.CapacityRPM, _, _ = perReplicaCapacityRPM(a.Spec)
+			}
+			v2out.central = r.runCentral(key, &autoscaler, v2out, string(workload.UID), lasting, pods, rate)
 		}
 		if central = v2out.central; central.Use {
 			dec.ForecastStatus = "used"
@@ -728,7 +754,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		if prediction.Predictions[0] > maxSaneRPM {
 			log.Info("Prediction sanity check failed: values diverged, falling back to reactive",
 				"nearPredictionRPM", fmt.Sprintf("%.0f", prediction.Predictions[0]),
-				"currentRPM", fmt.Sprintf("%.0f", currentRPM),
+				"currentRPM", fmt.Sprintf("%.4g", currentRPM),
 				"maxSaneRPM", fmt.Sprintf("%.0f", maxSaneRPM))
 			// Mark the recorded issuance as rejected so a scorer never scores it, and clear any
 			// overestimate override left by earlier reconciles: a discarded forecast must not keep
@@ -871,7 +897,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		"predictionErrorPercent", fmt.Sprintf("%.1f", errorPct),
 		"desiredReplicas", desiredReplicas,
 		"currentReplicas", currentReplicas,
-		"currentRPM", fmt.Sprintf("%.0f", currentRPM))
+		"currentRPM", fmt.Sprintf("%.4g", currentRPM))
 
 	// --- COEXISTENCE CHECK AND WRITE GUARD (uncached, after the slow forecast work, immediately before any write) ---
 	checkCtx, cancelCheck := context.WithTimeout(ctx, coexistenceTimeout)
@@ -1097,12 +1123,12 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		}
 		if readinessHold {
 			log.Info("Scale-down held: the target is not ready", "desired", desiredReplicas, "ready", ready, "lostReadiness", startup.Lost,
-				"reactive", reactiveReplicas, "current", currentReplicas, "currentRPM", fmt.Sprintf("%.0f", currentRPM))
+				"reactive", reactiveReplicas, "current", currentReplicas, "currentRPM", fmt.Sprintf("%.4g", currentRPM))
 			r.recordDecision(dec, "hold_not_ready", currentReplicas)
 			stabilized = currentReplicas
 		} else if headroomHold {
 			log.Info("Scale-down held for headroom", "desired", desiredReplicas, "headroomFloor", floor,
-				"headroomPercent", headroomPct, "current", currentReplicas, "currentRPM", fmt.Sprintf("%.0f", currentRPM))
+				"headroomPercent", headroomPct, "current", currentReplicas, "currentRPM", fmt.Sprintf("%.4g", currentRPM))
 			r.recordDecision(dec, "hold_headroom", currentReplicas)
 			stabilized = currentReplicas
 		} else if target < currentReplicas {
@@ -1157,7 +1183,7 @@ func (r *PredictiveAutoscalerReconciler) Reconcile(ctx context.Context, req ctrl
 		current: currentReplicas, ready: ready, keepCurrent: keepCurrent,
 		telemetry: dec.TelemetryStatus, telemetryError: dec.TelemetryError, forecastStatus: dec.ForecastStatus,
 		forecastError: predErr, forecastIssuedAt: dec.ForecastIssuedAt, target: workload,
-		headroomHold: headroomHold, headroomPercent: headroomPct, capacityOK: capacityOK, startup: startup,
+		headroomHold: headroomHold, headroomPercent: headroomPct, capacityOK: capacityOK, lacksCPU: lacksCPU, startup: startup,
 		readinessHold: readinessHold, reactive: reactiveReplicas, need: dec.need(),
 		paused: paused, boundsEnforced: boundsEnforced, telemetryOK: vmErr == nil,
 		v2: v2out, v2Policy: v2pol, central: central,
@@ -2036,6 +2062,10 @@ var scaleWriteTimeout = 10 * time.Second
 func (r *PredictiveAutoscalerReconciler) writeStatus(ctx context.Context, a *autoscalerv1alpha1.PredictiveAutoscaler) error {
 	ctx, cancel := context.WithTimeout(ctx, scaleWriteTimeout)
 	defer cancel()
+	if req := a.Spec.Metrics.Requests; req != nil && hasCPU(req.Source) { // the operator's own words are not sent, and the answer has the spec as it is stored
+		a.Spec.Metrics.Requests = nil
+		defer func() { a.Spec.Metrics.Requests = req }()
+	}
 	return r.Status().Update(ctx, a)
 }
 
@@ -2097,11 +2127,12 @@ type statusInputs struct {
 	checkError, guard                                         string
 	headroomHold                                              bool
 	headroomPercent                                           int32
-	readinessHold                                             bool // a scale-down is held: the target cannot serve (readinessFloor)
-	capacityOK                                                bool // a per-replica capacity resolved (capacity.go)
-	paused                                                    bool // the target has 0 desired replicas: nothing is written
-	boundsEnforced                                            bool // a hold whose count was outside [minReplicas, maxReplicas]
-	telemetryOK                                               bool // the current request rate was measured
+	readinessHold                                             bool   // a scale-down is held: the target cannot serve (readinessFloor)
+	capacityOK                                                bool   // a per-replica capacity resolved (capacity.go)
+	lacksCPU                                                  string // why spec.metrics.cpu gives none (byCPU)
+	paused                                                    bool   // the target has 0 desired replicas: nothing is written
+	boundsEnforced                                            bool   // a hold whose count was outside [minReplicas, maxReplicas]
+	telemetryOK                                               bool   // the current request rate was measured
 	startup                                                   startupObservation
 	v2                                                        *v2Outcome // nil unless engine statistical
 	v2Policy                                                  *v2Policy
@@ -2172,7 +2203,7 @@ func (r *PredictiveAutoscalerReconciler) updateStatus(ctx context.Context, autos
 		calculated = "paused"
 	}
 	set("Ready", true, "ReconcileCompleted", fmt.Sprintf("calculated=%s current=%d mode=%s", calculated, in.current, in.mode))
-	capOK, capReason, capMsg := capacityCondition(autoscaler.Spec)
+	capOK, capReason, capMsg := capacityCondition(autoscaler.Spec, in.lacksCPU)
 	set("CapacityConfigured", capOK, capReason, capMsg)
 	if in.telemetry == "measured" {
 		set("TelemetryAvailable", true, "Measured", "the current request rate was measured")

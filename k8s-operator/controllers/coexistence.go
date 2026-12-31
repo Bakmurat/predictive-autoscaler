@@ -3,6 +3,7 @@ package controllers
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"time"
 
@@ -269,7 +270,7 @@ func otherReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 			if mode == "" {
 				mode = "Auto"
 			}
-			if target.isNamedBy(kind, apiVersion, name) && mode != "Off" {
+			if target.isNamedBy(kind, apiVersion, name) && mode != "Off" && !(pa != nil && hasCPU(requestsSource(pa)) && leavesTheCPU(&v)) {
 				out.Warnings = append(out.Warnings, "VerticalPodAutoscaler/"+v.GetName()+" ("+mode+")")
 			}
 		}
@@ -278,4 +279,18 @@ func otherReplicaWriters(ctx context.Context, rd client.Reader, d APIDiscovery, 
 
 	sort.Strings(out.Warnings)
 	return out, nil
+}
+
+// leavesTheCPU: this VerticalPodAutoscaler changes the CPU of no container. It has a policy for all containers ("*"), and each of its policies is switched off or names other resources alone.
+func leavesTheCPU(vpa *unstructured.Unstructured) (all bool) {
+	policies, _, _ := unstructured.NestedSlice(vpa.Object, "spec", "resourcePolicy", "containerPolicies")
+	for _, x := range policies {
+		p, _ := x.(map[string]interface{})
+		what, says, _ := unstructured.NestedStringSlice(p, "controlledResources")
+		if p["mode"] != "Off" && (!says || slices.Contains(what, "cpu")) { // without the field it is both
+			return false
+		}
+		all = all || p["containerName"] == "*"
+	}
+	return all
 }

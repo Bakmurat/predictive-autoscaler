@@ -69,6 +69,10 @@ type workload struct {
 	// Blocked says why the controller creates no pods: QuotaExceeded, FailedCreate, InvalidSpec, CanaryHalted, ActiveVersionNotScaled, ControllerBehind
 	// or "" (it does).
 	Blocked, BlockedMsg string
+	// Serving is the active version of a blue-green Rollout: it alone has the traffic ("": every pod may have some). The pods of a preview are not its, and use CPU, too.
+	Serving string
+	// Preview, for the check alone: the present pod template is not that of the active version, so a blue-green release waits for its promotion.
+	Preview bool
 	// Hold says why no count may be written now ("": one may). It would keep the workload's controller from ending a release that somebody gives up.
 	Hold string
 
@@ -352,6 +356,7 @@ func rolloutWorkload(u *unstructured.Unstructured) (*workload, error) {
 	active := ""
 	if ro.Spec.Strategy.BlueGreen != nil {
 		active = st.BlueGreen.ActiveSelector
+		w.Serving, w.Preview = active, active != st.CurrentPodHash
 	}
 	// What a release brought and still gets requests, although it was given up: aborted, or the stable pod template is the present one again.
 	givenUp := active

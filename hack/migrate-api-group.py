@@ -270,9 +270,21 @@ def identity_problems(new, entry):
 
 
 def missing_capacity(o):
-    """True when the object sets neither metrics.requests.capacityPerReplica nor a positive targetRPS."""
+    """True when the object sets neither metrics.requests.capacityPerReplica nor a positive targetRPS, and does not go by the CPU
+    (metrics.cpu alone: the capacity is a part of what a pod asks for)."""
+    return not capacity_in_spec(o) and not by_cpu(o)
+
+
+def capacity_in_spec(o):
     requests = ((o.get("spec") or {}).get("metrics") or {}).get("requests") or {}
-    return requests.get("capacityPerReplica") is None and not requests.get("targetRPS")
+    return requests.get("capacityPerReplica") is not None or bool(requests.get("targetRPS"))
+
+
+def by_cpu(o):
+    spec = o.get("spec") or {}
+    metrics, engine = spec.get("metrics") or {}, (spec.get("prediction") or {}).get("engine")
+    return (metrics.get("cpu") is not None and metrics["cpu"].get("enabled", True) and engine in (None, "statistical")
+            and not capacity_in_spec(o) and not (metrics.get("requests") or {}).get("source"))
 
 
 def capacity_problems(new):
@@ -287,6 +299,10 @@ def capacity_problems(new):
                 f"-p '{{\"spec\":{{\"metrics\":{{\"requests\":{{\"capacityPerReplica\":\"<rps>\"}}}}}}}}'. Leave the "
                 f"legacy object unchanged"]
     c = condition_at(new, "CapacityConfigured", new["metadata"].get("generation"))
+    if c.get("status") != "True" and by_cpu(new):
+        return [f"CapacityConfigured is {c.get('status')} for generation {new['metadata'].get('generation')} "
+                f"({c.get('reason', '')}): with spec.metrics.cpu every container of the target's pods has to ask for CPU "
+                f"(resources.requests.cpu): {c.get('message', '')}"]
     if c.get("status") != "True":
         return [f"CapacityConfigured is {c.get('status')} for generation {new['metadata'].get('generation')} "
                 f"({c.get('reason', '')}): fix spec.metrics.requests on the replacement {rep} (set capacityPerReplica "

@@ -174,25 +174,27 @@ spec:
                 description: Metrics configuration for predictions
                 properties:
                   cpu:
-                    description: 'CPU is ignored: the operator goes by the query in
-                      requests.source alone, which can ask for the CPU that the pods
-                      use.'
+                    description: |-
+                      CPU has the autoscaler go by the CPU that the pods use, as an HPA does: the demand is the CPU of all pods, and one pod
+                      is to use targetPercent of the CPU that it asks for. It needs no query and no capacity. It changes nothing when requests
+                      has one of them, and with engine legacyLstm.
                     properties:
                       enabled:
                         default: true
-                        description: Enabled is ignored
+                        description: 'Enabled false: the field changes nothing.'
                         type: boolean
                       targetPercent:
                         default: 70
-                        description: TargetPercent is ignored
+                        description: |-
+                          TargetPercent is the part of its CPU request that a pod is to use, in percent, like averageUtilization of an HPA. It can be
+                          more than 100 when the CPU limit is higher than the request.
                         format: int32
-                        maximum: 100
+                        maximum: 10000
                         minimum: 1
                         type: integer
                     type: object
                   memory:
-                    description: 'Memory is ignored: the operator goes by the query
-                      in requests.source alone.'
+                    description: Memory is ignored.
                     properties:
                       enabled:
                         default: true
@@ -235,7 +237,7 @@ spec:
                             - prometheus
                             type: string
                           query:
-                            maxLength: 2048
+                            maxLength: 8192
                             type: string
                         type: object
                         x-kubernetes-validations:

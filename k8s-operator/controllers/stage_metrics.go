@@ -147,7 +147,7 @@ var (
 		"Active", "RecommendMode", "TargetPaused", "TargetNotAllowed", "CheckFailed", "Conflict", "ReleaseHold", "GuardAborted",
 		"BoundsEnforced", "CapacityMissing", "TelemetryHold",
 		// CapacityConfigured
-		"CapacityPerReplica", "DeprecatedTargetRPS", "CapacityInvalid",
+		"CapacityPerReplica", "DeprecatedTargetRPS", "CapacityInvalid", "CPUTarget", "CPURequestUnknown",
 		// TelemetryAvailable
 		"Measured", "MetricsUnavailable",
 		// ForecastAvailable
@@ -306,7 +306,7 @@ func writeFailure(err error) string {
 func recordCapacity(ns, name string, rpm float64, source string, ok bool) {
 	capacityPerReplicaGauge.DeletePartialMatch(prometheus.Labels{"namespace": ns, "autoscaler": name})
 	if ok {
-		capacityPerReplicaGauge.WithLabelValues(ns, name, oneOf(source, []string{capacitySourcePerReplica, capacitySourceTargetRPS})).Set(rpm / 60)
+		capacityPerReplicaGauge.WithLabelValues(ns, name, oneOf(source, []string{capacitySourcePerReplica, capacitySourceTargetRPS, capacitySourceCPU})).Set(rpm / 60)
 	}
 }
 

@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -194,6 +196,21 @@ func TestRecordedRolloutsAsWorkloads(t *testing.T) {
 		}
 	}
 
+	// Which version alone has the traffic is known of a blue-green Rollout, and not of a canary.
+	for name, c := range map[string]struct {
+		ro      *unstructured.Unstructured
+		serving string
+		preview bool // it waits
+	}{
+		"blue-green, paused before the promotion": {blueGreen, "6cbccd9f99", true}, "blue-green, without a release": {with(blueGreen, "6cbccd9f99", "status", "currentPodHash"), "6cbccd9f99", false},
+		"blue-green, right after the promotion": {with(blueGreen, "74b948fccb", "status", "blueGreen", "activeSelector"), "74b948fccb", false},
+		"blue-green, no active version yet":     {with(blueGreen, nil, "status", "blueGreen"), "", true}, "a canary": {canary, "", false},
+	} {
+		if w, err := rolloutWorkload(c.ro); err != nil || w.Serving != c.serving || w.Preview != c.preview {
+			t.Errorf("%s: %q serves alone (a preview waits: %v), and not %q (%v), %v", name, w.Serving, w.Preview, c.serving, c.preview, err)
+		}
+	}
+
 	// A Rollout fills every field too: here one with a router that is halted at a third of the requests.
 	full := weights(withCondition(routed, "ReplicaFailure", "True", "FailedCreate", quota), "877894d5b", 33, "65fb5ffc84", 67)
 	deleted := metav1.NewTime(startupNow)
@@ -204,7 +221,7 @@ func TestRecordedRolloutsAsWorkloads(t *testing.T) {
 		t.Fatal(err)
 	}
 	for i, v := 0, reflect.ValueOf(*w); i < v.NumField(); i++ {
-		if name := v.Type().Field(i).Name; v.Field(i).IsZero() != (name == "SelectorErr") {
+		if name := v.Type().Field(i).Name; v.Field(i).IsZero() != (name == "SelectorErr" || name == "Serving" || name == "Preview") { // the last two only a blue-green release has
 			t.Errorf("%s is %v", name, v.Field(i))
 		}
 	}
@@ -831,6 +848,109 @@ func TestADeploymentInEitherField(t *testing.T) {
 	}
 	if !reflect.DeepEqual(statuses[0], statuses[1]) {
 		t.Errorf("targetDeployment: %+v\nscaleTargetRef:   %+v", statuses[0], statuses[1])
+	}
+}
+
+// The preview of a blue-green release has as many pods as the version that has the traffic, and its controller gives it more with every new count. By the CPU they would count as demand: an idle one
+// needs some, and somebody may test it with a load. An HPA looks at the active version alone, and so does a decision, before a release, while it waits and after it. For five minutes after a
+// promotion the version before counts, too, each for itself: the new one has no number at first, or one from before it had the traffic.
+func TestTheCPUOfAPreviewIsNoDemand(t *testing.T) {
+	r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "")
+	now := startupNow
+	r.Clock = func() time.Time { return now }
+	a := getPA(t, r, req)
+	a.Spec.Metrics, a.Spec.Prediction = byCPUAlone(70), autoscalerv1alpha1.PredictionConfig{}
+	if err := r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	of := map[string]string{} // the query for each version, and for all of them
+	for _, version := range []string{"", "h1", "h2"} {
+		q, err := cpuQuery(req.Namespace, req.Name, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		of[version] = q
+	}
+	cores, asked := map[string]string{}, 0
+	store := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, q *http.Request) {
+		asked++
+		result := ""
+		if v := cores[q.URL.Query().Get("query")]; v == "away" {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		} else if v != "" {
+			result = fmt.Sprintf(`{"metric":{},"value":[1,%q]}`, v)
+		}
+		fmt.Fprintf(w, `{"status":"success","data":{"resultType":"vector","result":[%s]}}`, result)
+	}))
+	t.Cleanup(store.Close)
+	t.Setenv("VICTORIAMETRICS_URL", store.URL)
+	api := onRollout(t, r, req)
+	for _, hash := range []string{"h1", "h2"} {
+		for i := range 4 {
+			p := rolloutPod(podSpec{name: fmt.Sprintf("web-%s-%d", hash, i), hash: hash, createdAgo: time.Hour, readyAfter: time.Second})
+			p.Spec.Containers = []corev1.Container{{Name: "web", Resources: asking("250m", "64Mi")}}
+			api.pods = append(api.pods, p)
+		}
+	}
+	waits, none := rolloutObj(blueGreenStrategy, "h1", "h2", 4, 4), rolloutObj(blueGreenStrategy, "h1", "h1", 4, 4)
+	promoted := with(waits, "h2", "status", "blueGreen", "activeSelector")
+	for _, c := range []struct {
+		what        string
+		after       time.Duration // the look before
+		ro          *unstructured.Unstructured
+		h1, h2, all string // what the store says of each version, and of both
+		pods        int32  // -1: nobody knows it
+		questions   int
+	}{
+		{"no release", 0, none, "0.70", "", "0.70", 4, 1},
+		{"a release waits, and its preview is tested with a load", time.Minute, waits, "0.70", "0.70", "1.40", 4, 1},
+		{"the new version is given up", time.Minute, none, "0.70", "0.70", "1.40", 4, 1},
+		{"another release waits", time.Minute, waits, "0.70", "0.24", "0.94", 4, 1},
+		{"it is promoted: the new version had nothing to do until now", time.Minute, promoted, "0.70", "0.24", "0.94", 4, 2},
+		{"... and the store does not answer for the one before", 30 * time.Second, promoted, "away", "0.70", "", -1, 2},
+		{"... which it need not when the new one alone needs more pods than there are", 30 * time.Second, promoted, "away", "1.05", "", 6, 2},
+		{"... but it has to when the new one has no number", 30 * time.Second, promoted, "away", "", "", -1, 2},
+		{"... and the new pods have no number yet", 30 * time.Second, promoted, "0.70", "", "0.70", 4, 2},
+		{"... and nobody asks for anything", 30 * time.Second, promoted, "0", "", "0", 0, 2},
+		{"... and the old ones are gone", 30 * time.Second, promoted, "", "0.70", "0.70", 4, 2},
+		{"... and are there, and have little to do", 30 * time.Second, promoted, "0.24", "1.05", "1.29", 6, 2},
+		{"four minutes after the promotion", 30 * time.Second, promoted, "1.05", "0.70", "0.70", 6, 2},
+		{"more than five minutes after it", 90 * time.Second, promoted, "1.05", "0.70", "0.70", 4, 1},
+		{"a canary: both have a part of the traffic", time.Minute, rolloutObj(canaryStrategy, "h1", "h2", 4, 4), "0.70", "0.24", "0.94", 6, 1},
+		{"blue-green again", time.Minute, waits, "0.70", "0.24", "0.94", 4, 1},
+		{"the store is away right after a promotion", time.Minute, promoted, "0.70", "away", "", -1, 1},
+		{"neither version has a number", time.Minute, promoted, "", "", "", -1, 2},
+	} {
+		now = now.Add(c.after)
+		cores, asked = map[string]string{of["h1"]: c.h1, of["h2"]: c.h2, of[""]: c.all}, 0
+		api.is(req, c.ro, rolloutSet("h1", 4), rolloutSet("h2", 4))
+		reconcileOnce(t, r, req)
+		d := lastDecision(t, path)
+		pods := d.ReactiveReplicas
+		if d.TelemetryStatus == "unavailable" {
+			pods = -1
+		}
+		away := pods < 0 && (c.h1 == "away" || c.h2 == "away") // it is said, and asked again soon
+		if pods != c.pods || asked != c.questions || away && !strings.Contains(*d.TelemetryError, "502") {
+			t.Errorf("%s: %d pods after %d questions: %+v", c.what, pods, asked, d)
+		}
+		if st := getPA(t, r, req).Status; st.MetricSource == nil || st.MetricSource.Query != of[""] { // the past days are asked for all versions, for each was the active one once
+			t.Errorf("%s: %+v", c.what, st.MetricSource)
+		}
+	}
+	// Whoever writes a query says with it what counts.
+	a = getPA(t, r, req)
+	a.Spec.Metrics = autoscalerv1alpha1.MetricsConfig{Requests: &autoscalerv1alpha1.RequestsMetric{CapacityPerReplica: quantity("5"),
+		Source: &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: "sum(own)"}}}
+	if err := r.Update(context.Background(), a); err != nil {
+		t.Fatal(err)
+	}
+	cores = map[string]string{"sum(own)": "35"}
+	api.is(req, waits, rolloutSet("h1", 4), rolloutSet("h2", 4))
+	reconcileOnce(t, r, req)
+	if d := lastDecision(t, path); d.ReactiveReplicas != 7 {
+		t.Errorf("a query of somebody's own, while a release waits: %+v", d)
 	}
 }
 

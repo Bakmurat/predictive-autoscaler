@@ -49,7 +49,7 @@ func TestPerReplicaCapacityRPM(t *testing.T) {
 		if rpm != tc.rpm || source != tc.source || ok != tc.ok {
 			t.Errorf("%s: got (%v, %q, %v), want (%v, %q, %v)", tc.name, rpm, source, ok, tc.rpm, tc.source, tc.ok)
 		}
-		cok, reason, _ := capacityCondition(spec)
+		cok, reason, _ := capacityCondition(spec, "")
 		if cok != tc.ok || reason == "" {
 			t.Errorf("%s: the condition (%v, %q) disagrees with the resolver", tc.name, cok, reason)
 		}
@@ -70,7 +70,7 @@ func TestTheCapacityIsShownAsItWasWritten(t *testing.T) {
 		{"33.333333", nil, "33.333333 requests per second"}, {"1M", &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetIstio}, "1000000 requests per second"}} {
 		spec := autoscalerv1alpha1.PredictiveAutoscalerSpec{Metrics: autoscalerv1alpha1.MetricsConfig{
 			Requests: &autoscalerv1alpha1.RequestsMetric{CapacityPerReplica: quantity(c.written), Source: c.source}}}
-		if _, _, says := capacityCondition(spec); says != c.want+" per replica from spec.metrics.requests.capacityPerReplica" {
+		if _, _, says := capacityCondition(spec, ""); says != c.want+" per replica from spec.metrics.requests.capacityPerReplica" {
 			t.Errorf("%s: %s, want %s", c.written, says, c.want)
 		}
 	}

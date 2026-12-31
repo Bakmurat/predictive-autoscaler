@@ -15,7 +15,7 @@ import (
 )
 
 // The request-rate queries a reader copies from the guides: the operator takes each of them, and it can replay recorded
-// days with it. What they answer is tested in ml-engine/tests/test_predictive_scaling_guide.py.
+// days with it. What they answer is tested in ml-engine/tests/test_predictive_scaling_guide.py. (docs/cpu.md has the operator's own query: cpu_target_test.go.)
 func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 	fence := regexp.MustCompile("(?ms)^( *)```(yaml|promql)\n(.*?)^ *```$")
 	inline := regexp.MustCompile("`(sum\\(rate\\([^`]+)`")

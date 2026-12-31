@@ -501,6 +501,30 @@ def test_allow_reactive_does_not_bypass_the_capacity_at_activation(tmp_path):
     assert p.returncode == 1 and "no per-replica capacity" in p.stdout and cluster.verbs() == ["create", "create"]
 
 
+def test_a_replacement_that_goes_by_the_cpu_has_its_capacity(tmp_path):
+    """spec.metrics.cpu alone: the operator takes a part of what a pod asks for. When it cannot, the pods are to be changed and not the autoscaler."""
+    cluster = _capacity_cluster(tmp_path)
+    assert cluster.plan().returncode == 0 and cluster.step("prepare").returncode == 0
+
+    def by_cpu(o):
+        o["spec"]["metrics"] = {"cpu": {"enabled": True, "targetPercent": 70}}
+        o["spec"].setdefault("prediction", {})["engine"] = "statistical"
+        o["metadata"].update(generation=o["metadata"]["generation"] + 1)
+        reconciled(o)
+    cluster.edit(k(NEW, "shop", "api-pa"), reconciled)
+    cluster.edit(k(NEW, "shop", "web-pa"), by_cpu)
+    p = cluster.step("verify")
+    assert p.returncode == 1 and "no per-replica capacity" not in p.stdout and "every container of the target's pods has to ask for CPU" in p.stdout, p.stdout
+    cluster.edit(k(NEW, "shop", "web-pa"), lambda o: (_condition("CapacityConfigured", status="True", reason="CPUTarget")(o), _condition("ForecastAvailable", status="True")(o),
+                                                      o["status"].update(calculatedReplicas=5)))
+    p = cluster.step("verify")
+    assert "capacity" not in p.stdout and "CapacityConfigured" not in p.stdout, p.stdout
+    # The older engine does not go by it.
+    cluster.edit(k(NEW, "shop", "web-pa"), lambda o: (o["spec"]["prediction"].update(engine="legacyLstm"), reconciled(o)))
+    p = cluster.step("verify")
+    assert p.returncode == 1 and "no per-replica capacity" in p.stdout, p.stdout
+
+
 def test_a_legacy_target_rps_may_be_carried_as_the_same_capacity_per_replica(cluster):
     ready(cluster)
     cluster.edit(k(NEW, "shop", "web-pa"), lambda o: (o["spec"]["metrics"]["requests"].pop("targetRPS"),

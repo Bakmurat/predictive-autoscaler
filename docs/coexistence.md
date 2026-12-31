@@ -41,7 +41,9 @@ its next sync and the workload flaps between their answers.
   warning event, and scaling continues. No mode means `Auto`. `Initial` also changes requests (on pods created by
   scale-ups), and the in-place modes change running pods without recreating them. A VPA does not own the replica count,
   but changing requests changes the per-replica capacity that `capacityPerReplica` assumes. Tune the two together, or use `Off` to keep
-  only the VPA's recommendations. When the check could not complete, the condition is `Unknown` (reason `CheckFailed`)
+  only the VPA's recommendations. An autoscaler that [goes by the CPU](cpu.md) follows the requests by itself, as an HPA does, and works
+  against a VPA that changes them. One that changes the memory alone (`controlledResources: [memory]` for `containerName: "*"`) is not
+  reported for it. When the check could not complete, the condition is `Unknown` (reason `CheckFailed`)
   rather than `False`.
 - **Recommend mode** (the default) reports conflicts in the same conditions and writes nothing anyway. A
   PredictiveAutoscaler in Recommend mode can therefore run next to an existing HPA or KEDA object: to compare the two

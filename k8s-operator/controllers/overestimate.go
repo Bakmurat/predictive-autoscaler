@@ -68,7 +68,7 @@ func adjustForOverestimation(
 				"predicted", predictedReplicas,
 				"reactive", reactiveReplicas,
 				"ratio", fmt.Sprintf("%.2f", ratio),
-				"currentRPM", fmt.Sprintf("%.0f", currentRPM),
+				"currentRPM", fmt.Sprintf("%.4g", currentRPM),
 				"lastRPM", fmt.Sprintf("%.0f", state.lastRPM),
 				"rpmIncreasePct", fmt.Sprintf("%.1f", rpmIncrease*100))
 			return predictedReplicas
