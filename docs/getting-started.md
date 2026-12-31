@@ -18,7 +18,7 @@ not pay on the last days stays out.
 - **A Deployment**, and nothing else that scales it. An HPA may stay while you only look, or for good:
   [it can use the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
 - **A metrics store with the Prometheus query API**, and in it a **counter of the requests** that arrive at the
-  Deployment. It has to keep its data over a restart: the chart `kube-prometheus-stack` does that only
+  Deployment. Best is one that keeps its data over a restart: the chart `kube-prometheus-stack` does that only
   [with a volume](predictive-scaling.md#2-what-you-need). A store that needs a token, a tenant header or a private CA has
   [its own values](helm.md#a-metrics-store-that-needs-credentials-a-tenant-header-or-a-private-ca).
 - **Time or history.** The first forecast needs one day of this counter. A forecast may act after about four days of it:

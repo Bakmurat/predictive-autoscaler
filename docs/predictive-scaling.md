@@ -57,10 +57,10 @@ long to start that scaling after the rise is too late.
   into the address: the chart refuses it.
 - **A counter of the requests** that arrive at the Deployment, in that store. Application libraries, service meshes and
   ingress controllers export one.
-- **A store that keeps its data over a restart**, and for eight days at least. A Prometheus without a volume begins with
-  nothing every time, and then there can be no forecast for up to a day. The chart `kube-prometheus-stack` has no volume
-  until you write a `storageSpec` into its values, under `prometheus:` and `prometheusSpec:`. The chart `prometheus` has
-  one. The 10 and 15 days that they keep by default are enough.
+- **Better: a store that keeps its data over a restart.** The forecasting service remembers the rates that it has read. But a
+  new autoscaler, or a changed query, begins with what the store has. A Prometheus without a volume has nothing after every
+  restart. The chart `kube-prometheus-stack` has no volume until you write a `storageSpec` into its values, under
+  `prometheus:` and `prometheusSpec:`. The chart `prometheus` has one.
 - **A default storage class** for one 2 GiB volume (ReadWriteOnce).
 - **History, if you have it.** With at least four complete UTC days of this counter in the store the forecast can act
   within minutes: one day for the forecast to look back on, and three to judge it. With less, it can act once

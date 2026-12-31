@@ -75,7 +75,8 @@ production-ready. Known limits, most important first:
    - Where the query or the settings allow no replay there is no evidence, and the forecast is not used.
 8. **History first.** The first forecast needs one day of requests in your metrics store, and a forecast may act only
    after about four days have been recorded. A new workload is scaled by the reactive rule until then. A Prometheus
-   without a volume loses this history with every restart, and then there can be no forecast for up to a day.
+   without a volume loses this history with every restart. The forecasting service remembers what it has read for its
+   autoscalers, but a new one begins from nothing then.
 9. **Single forecasting replica on a ReadWriteOnce volume:** it is a single point of failure (the operator falls back to
    the reactive rule when it is down).
 10. **Operator state in memory:** the stabilization timers, the demand memory and the forecast cache are lost on restart
