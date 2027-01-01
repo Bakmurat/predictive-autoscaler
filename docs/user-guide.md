@@ -948,14 +948,20 @@ autoscalers), and `activate` one autoscaler at a time. Full procedure: [upgradin
 
 ## 14. Uninstalling safely
 
-1. Switch every autoscaler to `mode: Recommend` (or delete them). Their Deployments keep their replica counts.
-2. `helm uninstall pa -n predictive-autoscaler` with an explicit kubeconfig and context.
-3. What stays on purpose: the CRD and every PredictiveAutoscaler. The forecasting service's chart-created claim stays
+1. **First an HPA or KEDA that reads [the operator's number](predictive-scaling.md#8-when-you-have-an-hpa-or-keda), if you
+   have one.** Take the number out of the `metrics` of your HPA. With KEDA, take the trigger out of the ScaledObject: KEDA
+   writes the HPA itself. If only `cpu` and `memory` triggers are left there, take its `fallback` out in the same edit, for
+   KEDA refuses it then. Go on when `kubectl describe hpa` lists only the metrics that are left, each with a value. Left in
+   place, a number that is gone keeps the HPA from removing pods, or keeps KEDA on its `fallback`.
+2. Switch every autoscaler to `mode: Recommend` (or delete them). With its next decision the operator stops changing replica
+   counts.
+3. `helm uninstall pa -n predictive-autoscaler` with an explicit kubeconfig and context.
+4. What stays on purpose: the CRD and every PredictiveAutoscaler. The forecasting service's chart-created claim stays
    only with `forecaster.statistical.persistence.retain: true` (the default; the older engine's models have
    `forecaster.persistence.retain`). With `false` it is deleted with the release, and a claim you brought with
    `existingClaim` is never the chart's to delete. Delete your autoscaler objects when you no longer need them, and a
    retained claim only if you mean to lose the journal, or the older engine's models.
-4. **Do not delete the CRD as routine.** Deleting it deletes every PredictiveAutoscaler in the cluster.
+5. **Do not delete the CRD as routine.** Deleting it deletes every PredictiveAutoscaler in the cluster.
 
 With Argo CD the CRD (and, with `retain: true`, the claim) are also protected from pruning ([helm.md](helm.md#argo-cd)).
 

@@ -195,7 +195,8 @@ kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type m
 
 Write it into `web-pa.yaml` too. Otherwise the next `apply` of the file switches it on again.
 
-To remove the installation, stop every autoscaler first. Then:
+To remove the installation, begin with an HPA or KEDA that reads the operator's number, if you have one:
+[take the number out there](user-guide.md#14-uninstalling-safely). Then stop every autoscaler as above, and:
 
 ```sh
 helm --kubeconfig <file> --kube-context <context> uninstall pa -n predictive-autoscaler

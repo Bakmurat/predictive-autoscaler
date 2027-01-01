@@ -628,10 +628,17 @@ What to know about it:
 - **On days on which the forecast may not be used**, the number is what the measured requests need (`PredictionReady`).
 - **Your HPA removes the pods**, by its own `behavior.scaleDown`. The number falls with the demand at once: the waits and
   holds of Active mode are not in it.
-- **When the number is missing**, because the operator or its metrics are gone, the HPA adds pods by its other metrics, but
-  removes none until the number is back. Then it removes what is too many at once, without its usual wait.
-  `PredictiveAutoscalerOperatorDown` tells you. If your ScaledObject has a `fallback`, its `replicas` take the place of the
-  missing number.
+- **When the number is missing**, because the operator or its metrics are gone, the HPA can still add pods by its other
+  metrics, but removes none until the number is back. After that its `behavior.scaleDown` holds as always. When the number was
+  away for longer than the `stabilizationWindowSeconds` there, five minutes by default, the removal can begin at once. If your
+  ScaledObject has a `fallback`, KEDA supplies a substitute once consecutive failures exceed `failureThreshold`. By default it
+  uses `fallback.replicas`. Other settings of `fallback.behavior` can change that number.
+- **Two [alerts](#6-switch-to-active) of the chart tell you, when they are on**: `PredictiveAutoscalerOperatorDown` when no
+  operator has answered for ten minutes by default, and `PredictiveAutoscalerNotDeciding` when one answers, but has stopped
+  deciding.
+  When only the HPA does not get the number, `kubectl describe hpa` shows it.
+- **Before you uninstall the operator**, take the number out of your HPA or ScaledObject
+  ([the order](user-guide.md#14-uninstalling-safely)).
 - **An HPA adds pods in steps.** If its `behavior` says nothing about it, it at most doubles them every 15 seconds, or goes to
   four. The ten minutes that the forecast looks ahead leave time for that.
 - **An HPA ignores small differences**, 10 % by default: with eleven pods it does not follow a wish for twelve. From

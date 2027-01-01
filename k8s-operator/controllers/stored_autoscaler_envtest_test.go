@@ -51,6 +51,7 @@ var storedBefore = map[string]map[string]interface{}{
 func TestEnvtestAutoscalersStoredUnderTheOldCRD(t *testing.T) {
 	needEnvtest(t)
 	needTool(t, "jq")
+	needTool(t, "helm")
 	ctx := context.Background()
 	server := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("testdata", "crd-revision-10.yaml")}, ErrorIfCRDPathMissing: true}
 	cfg, err := server.Start()
@@ -183,7 +184,7 @@ func TestEnvtestAutoscalersStoredUnderTheOldCRD(t *testing.T) {
 		t.Fatalf("precondition: a running operator sees no engine, got %q", engine)
 	}
 
-	apply10 := command(t, upgradeSection(t, "Every upgrade"), "apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/")
+	apply10 := command(t, upgradeSection(t, "Every upgrade"), "helm show crds <chart> | ")
 	user.run(t, apply10)
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) { // the API server takes it up in a moment
 		if _, pa := read("api-pa"); pa.Spec.Prediction.Engine != "" && seen() != "" {
@@ -330,7 +331,7 @@ func TestEnvtestAutoscalersStoredUnderTheOldCRD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	user.run(t, strings.Replace(apply10, "charts/predictive-autoscaler/crds/", old, 1))
+	user.run(t, strings.NewReplacer("helm show crds <chart> | ", "", "-f -", "-f "+old).Replace(apply10))
 	for deadline := time.Now().Add(time.Minute); ; time.Sleep(50 * time.Millisecond) {
 		probe := manifest("probe-pa", storedBefore["api-pa"])
 		if err := f.c.Create(ctx, probe, client.DryRunAll); err != nil {
