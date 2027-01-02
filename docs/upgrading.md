@@ -81,9 +81,9 @@ The steps are always the same:
    ```
 
    **Do your autoscalers decide again?** Five minutes later ask [the check](user-guide.md#ask-before-the-switch-the-check) about each
-   one, at least about those in mode `Active`. Its first answer, `Decisions`, begins with `ok` when the operator has decided within the last
-   three minutes, with a measured rate. `kubectl get pa -A` does not show that: when nobody decides, the count of before the upgrade still
-   stands there.
+   one, at least about those in mode `Active`. Its first answer, `Decisions`, names the time of the last decision. That must be after the
+   upgrade (with a longer `updateIntervalSeconds` than the default, a minute, wait longer). When it begins with `ok`, the rate was measured,
+   too. `kubectl get pa -A` does not show that: when nobody decides, the count of before the upgrade still stands there.
 
    Then do what the table names for after the upgrade.
 
@@ -130,13 +130,13 @@ decision it was.
 
 `/manager check` compares `capacityPerReplica` with what the query gave for each ready pod in the last seven days, as a ninth question,
 "One pod" ([what it needs](user-guide.md#ask-before-the-switch-the-check)). **Does a script of yours wait for the exit code 0?** It gets a 1
-when your metrics store does not know how many pods were ready, or when the requests for each ready pod stayed far below
-`capacityPerReplica`. And it gets a 1 when the autoscaler has `spec.metrics.cpu` or `spec.metrics.memory`: they never changed anything, so
+when your metrics store does not know how many pods were ready, or when a ready pod got far fewer requests than it will get in mode
+`Active`. And it gets a 1 when the autoscaler has `spec.metrics.cpu` or `spec.metrics.memory`: they never changed anything, so
 take them out. The question about the permission now comes before the two that ask the store about seven days.
 
 For an Argo Rollout, and without kube-state-metrics, the ninth question has no answer before a day after the upgrade: only then the store
 has enough of `predictive_autoscaler_target_ready_replicas` with its new labels, which say of which target the number is. When the pods
-got far fewer requests than `capacityPerReplica`, it takes a week.
+got far fewer requests than that, it takes a week.
 
 ## What your version needs
 

@@ -19,7 +19,7 @@ address and its ports [from here](getting-started.md#3-install-the-chart), and [
 | `<file>`, `<context>` | Your kubeconfig and its context, so that nothing lands on the wrong cluster |
 | `<release>` | The name of your kube-prometheus-stack release. `helm --kubeconfig <file> --kube-context <context> list -A` shows it |
 | `shop`, `web` | The namespace, and the name of your Deployment and of its HPA |
-| `web-pa` | The new autoscaler. The name can stay. If you change it, change it in section 4, too |
+| `web-pa` | The new autoscaler: the name of your Deployment and `-pa`. **No autoscaler of this name may be there yet**, for the file of section 3 would take its place. If the operator is installed already, `kubectl --kubeconfig <file> --context <context> -n shop get pa` lists them. Is there one of this name? Then leave it, and take another name, in section 4, too |
 
 ## 1. What you need
 
@@ -48,10 +48,15 @@ address and its ports [from here](getting-started.md#3-install-the-chart), and [
 
 **Is the operator installed already?** It has to be 0.1.0 or newer. Do not use the file and the command below: they would take the place of
 your own values, and with `scaleWrite: false` the operator could no longer scale for its autoscalers in Active mode. Keep your
-`my-values.yaml`, and look for three things in it:
+`my-values.yaml`, and go through this list:
 
 - Your Prometheus has to read the operator. Compare `metrics` and `networkPolicy.metricsFrom` with those below.
-- `operator.watchNamespaces`, if you have set it, has to name the namespace of your Deployment.
+- `operator.watchNamespaces`, if you have set it, has to name the namespace of your Deployment. That gives the operator its rights there,
+  too, and no second installation may watch the same namespace.
+- Does `forecaster.engine: legacyLstm` stand there? Then stop here. [The older engine](legacy-engine.md) cannot do what this page says, and
+  an installation has one engine for all of its autoscalers.
+- Does `operator.useCentralForecast: false` stand there? Then no forecast acts, here neither. If you take it out, the forecasts of all your
+  autoscalers that have `behavior.centralForecast` may act, on days when they pay.
 - Are there eight autoscalers already, or as many as your own `maxAutoscalers` says? Then [raise it](helm.md#how-many-autoscalers) first.
   Otherwise one that scales can lose its forecast to the new one.
 
@@ -215,10 +220,10 @@ nothing else. (An edit in the cluster alone is gone with your next deployment, a
     target: {type: AverageValue, averageValue: "1"}
 ```
 
-**With KEDA**, ask your Prometheus for the number first: `predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler="web-pa"}`.
-Is there no answer? Then look at `up`, as above: with a trigger that finds no number your HPA would remove no pods. Is it there? Then it is
-one more trigger of your ScaledObject: [the second one in this example](predictive-scaling.md#keep-it-and-give-it-the-forecast). Write a
-`minReplicaCount` of at least 1, for without it KEDA may go to 0 pods, and no `idleReplicaCount`.
+**With KEDA** it is one more trigger of your ScaledObject: [the second one in this example](predictive-scaling.md#keep-it-and-give-it-the-forecast).
+First ask your Prometheus for the whole `query` of this trigger. Is there no answer? Then do not add it yet, and look at `up`, as above: with
+a trigger that finds no number your HPA would remove no pods. Write a `minReplicaCount` of at least 1, for without it KEDA may go to 0 pods,
+and no `idleReplicaCount`.
 
 **Then look at your HPA:**
 

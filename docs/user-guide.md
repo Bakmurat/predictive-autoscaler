@@ -479,7 +479,7 @@ out. Below the last two stands what to do.
 | Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? Only a plain sleep is understood. With another hook the answer is `?`, and you look yourself. A native sidecar is not asked: Kubernetes ends it after the others. |
 | Requests | Does each container ask for CPU and memory? |
 | Permission | May the operator set the count of this target? |
-| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series, is its value a rate now, and was it never infinite in these days? Times in which it was below 0 or `NaN` only count as times without a rate. |
+| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series, and is its value a rate, now and at its highest in these days? Times in which it was below 0 or `NaN` only count as times without a rate. |
 | One pod | Did a ready pod get nearly as many requests in the last seven days as `capacityPerReplica` says that it can serve, or as many as it gets on average with `minReplicas` pods? Whether the pods answered them in time is not looked at. This needs the number of ready pods in your metrics store, from kube-state-metrics or from the operator's own metrics (`?` with less than a day of it, or when the few days that are known do not settle it). It says little when the query counts something besides the requests of the pods, such as a backlog, or rounds. |
 
 `LOOK` does not mean wrong. A container that answers no requests needs no pause, and a probe only if it takes its work from a queue
