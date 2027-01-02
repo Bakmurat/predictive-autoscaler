@@ -162,7 +162,7 @@ func envHarnessOn(t *testing.T, cfg *rest.Config, mode string) *envFixture {
 	t.Cleanup(func() {
 		for _, g := range []interface{ DeleteLabelValues(...string) bool }{currentRpmGauge, actualNeededReplicasGauge,
 			predictionErrorPercentGauge, predictedRpmGauge} {
-			g.DeleteLabelValues("web", ns)
+			g.DeleteLabelValues("web", ns, "web")
 		}
 	})
 	dc, err := discovery.NewDiscoveryClientForConfig(cfg)

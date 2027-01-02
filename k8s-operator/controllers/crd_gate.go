@@ -45,8 +45,8 @@ const (
 // applyCRD is what to do about an older CRD. --force-conflicts, because Helm created the CRD as another field manager:
 // without it the apply stops on a conflict and changes nothing.
 const applyCRD = "read in docs/upgrading.md what has to be done before the new CRD, then apply this release's CRD, and the " +
-	"operator starts by itself: kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/ (without the repository: " +
-	"helm show crds <chart> --version <version> | kubectl apply --server-side --force-conflicts -f -)"
+	"operator starts by itself: helm show crds <chart> --version <version> | kubectl apply --server-side --force-conflicts -f - " +
+	"(from a checkout: kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/)"
 
 // CRDName is the operator's own CRD.
 var CRDName = "predictiveautoscalers." + autoscalerv1alpha1.GroupVersion.Group

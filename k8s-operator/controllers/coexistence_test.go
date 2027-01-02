@@ -14,6 +14,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
@@ -840,6 +841,10 @@ func TestWriteGuardAbortsWhenTheObjectsChangedDuringTheReconcile(t *testing.T) {
 
 func TestCrossNamespaceTargetIsRejected(t *testing.T) {
 	r, req, _, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	reconcileOnce(t, r, req)
+	if n, series := replicasOf(t, r, req.NamespacedName), seriesOf(t, desiredReplicasGauge, req.Namespace, req.Name); n != 5 || len(series) != 1 {
+		t.Fatalf("before: %d replicas, %v", n, series)
+	}
 	a := getPA(t, r, req)
 	a.Spec.TargetDeployment.Namespace = "elsewhere"
 	if err := r.Update(context.Background(), a); err != nil {
@@ -852,8 +857,13 @@ func TestCrossNamespaceTargetIsRejected(t *testing.T) {
 	if c := condition(t, r, req.NamespacedName, "Ready"); c.Status != metav1.ConditionFalse || c.Reason != "CrossNamespaceTarget" {
 		t.Fatalf("Ready: %+v", c)
 	}
-	if n := replicasOf(t, r, req.NamespacedName); n != 1 {
+	if n := replicasOf(t, r, req.NamespacedName); n != 5 {
 		t.Fatalf("replicas changed: %d", n)
+	}
+	for _, m := range []prometheus.Collector{desiredReplicasGauge, currentRpmGauge, actualNeededReplicasGauge} { // of the target it had
+		if series := seriesOf(t, m, req.Namespace, req.Name); len(series) > 0 {
+			t.Errorf("still exported: %v", series)
+		}
 	}
 }
 

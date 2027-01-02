@@ -62,8 +62,8 @@ var (
 	}, stageLabels)
 	targetReadyReplicasGauge = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "predictive_autoscaler_target_ready_replicas",
-		Help: "Stage 5: the target's pods that are Ready and serve, as the last reconcile read them",
-	}, stageLabels)
+		Help: "Stage 5: the target's pods that are Ready and serve, as the last reconcile read them, with the target's kind and name (application)",
+	}, []string{"namespace", "autoscaler", "kind", "application"}) // /manager check reads its past, when the target can have been another one
 	scaleWritesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "predictive_autoscaler_scale_writes_total",
 		Help: "Write attempts by outcome: applied (confirmed), stale (the target changed since the decision), guard_abort, " +
@@ -250,6 +250,7 @@ func clearReconcileStages(ns, name string) {
 	}
 	forgetPredictionWindow(ns, name)
 	forgetCentral(ns, name)
+	forgetV2Metrics(ns, name) // what the forecast added to that decision, and how far it is trusted
 }
 
 // stageReplicas is one reconcile's replica count at each stage. requested is nil when the write path intended
@@ -257,12 +258,13 @@ func clearReconcileStages(ns, name string) {
 type stageReplicas struct {
 	calculated, target, ready int32
 	requested                 *int32
+	kind, of                  string // the target
 }
 
 func recordStages(ns, name string, s stageReplicas) {
 	calculatedReplicasGauge.WithLabelValues(ns, name).Set(float64(s.calculated))
 	targetReplicasGauge.WithLabelValues(ns, name).Set(float64(s.target))
-	targetReadyReplicasGauge.WithLabelValues(ns, name).Set(float64(s.ready))
+	targetReadyReplicasGauge.WithLabelValues(ns, name, s.kind, s.of).Set(float64(s.ready))
 	if s.requested != nil {
 		requestedReplicasGauge.WithLabelValues(ns, name).Set(float64(*s.requested))
 	} else {

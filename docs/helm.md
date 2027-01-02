@@ -5,19 +5,22 @@ account and the least privilege it needs. It installs no PredictiveAutoscaler: t
 scale. This page is the reference. The shortest way to a first installation is [getting started](getting-started.md).
 
 ```
-helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 -n predictive-autoscaler --create-namespace -f my-values.yaml
+helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.2.0 -n predictive-autoscaler --create-namespace -f my-values.yaml
 ```
 
 The same command applies a change of `my-values.yaml`, and can be repeated after a failure. Before a new version, read
 [upgrading.md](upgrading.md#every-upgrade).
 
-Requirements: Kubernetes 1.33–1.35 (the versions the chart is tested against: rendered and schema-checked on 1.33, 1.34
-and 1.35, the operator's envtest on 1.35; the chart's `kubeVersion` admits any version from 1.33, but later ones are
-untested), with IPv4 addresses, IPv6 addresses or both, and a Prometheus-compatible query API with the request metrics of
-your workloads. Install **one release per cluster**, or give several releases disjoint `operator.watchNamespaces`: each
-release elects its own leader in its own namespace, so two releases watching the same namespace would both scale its
-autoscalers. Before Helm 3.18, `helm template` needs `--kube-version`, because its offline default is older than 1.33.
-Argo CD passes the cluster's version itself.
+Requirements: Kubernetes 1.33–1.38, with IPv4 addresses, IPv6 addresses or both, Helm 3.8 or later, and a
+Prometheus-compatible query API with the request metrics of your workloads. Install **one release per cluster**, or give
+several releases disjoint `operator.watchNamespaces`: each release elects its own leader in its own namespace, so two releases
+watching the same namespace would both scale its autoscalers. Before Helm 3.18, `helm template` needs `--kube-version`, because
+its offline default is older than 1.33. Argo CD passes the cluster's version itself.
+
+What is tested: with every change the chart is rendered for each of these versions and compared with its schemas, with Helm
+3.8, 3.22 and 4.3, and the operator's tests run against the API servers of 1.33, 1.35 and 1.38. When the chart, the operator or
+the forecasting service changes, the quickstart runs on amd64 and on arm64. A candidate of 0.2.0 was installed on a test cluster
+of each version of Kubernetes, and has scaled there. The chart's `kubeVersion` admits later ones, too, but they are untested.
 
 ## The values you must set
 
@@ -374,8 +377,9 @@ NetworkPolicies and renders one CiliumNetworkPolicy for all its pods that allows
 ## Persistence
 
 The forecasting service keeps one volume, `ReadWriteOnce`, 2 GiB by default: its journal
-([State](#the-statistical-forecaster)). Losing it loses the evidence for the forecast's upper bound, nothing else: the
-request history is in your metrics store, and the evidence for the central forecast in each autoscaler's status.
+([State](#the-statistical-forecaster)). Losing it loses the evidence for the forecast's upper bound, and the request rates that your
+metrics store [does not have any more](configuration.md#what-the-statistical-service-reads-from-the-metrics-store). Nothing else: the
+other rates are read again, and the evidence for the central forecast is in each autoscaler's status.
 
 The older engine keeps its models on another volume, shared with its trainer
 ([what that volume needs](legacy-engine.md#7-the-model-volume)).
@@ -687,12 +691,22 @@ metrics:
 Then look in Prometheus: `up{job="pa-predictive-autoscaler-operator-metrics"}` is 1 (for a release named `pa`), and the
 page with the rules lists the group `predictive-autoscaler`.
 
+**You have neither of the two operators**, but the chart `prometheus`, for example? Then leave `metrics` out, for the cluster does not know
+these kinds of objects. That chart reads every pod that asks for it with two annotations:
+
+```yaml
+operator:
+  podAnnotations: {prometheus.io/scrape: "true", prometheus.io/port: "8080"}
+```
+
+Your Prometheus must be allowed to ask, too (`networkPolicy.metricsFrom`, [above](#network-policies)). Then
+`up{job="kubernetes-pods",namespace="predictive-autoscaler"}` is 1. The chart's alerts are not there then: they need one of the operators.
+
 The operator exports every autoscaler's conditions as `predictive_autoscaler_condition{namespace, autoscaler, type,
 status}`: 1 for the current status (`True`, `False` or `Unknown`), 0 for the other two, in the style of
 kube-state-metrics. `predictive_autoscaler_forecasting_enabled{namespace, autoscaler}` is 1 unless
-`spec.prediction.enabled` is false. All series of an autoscaler are removed with it. Those labelled with the target
-(`application`) instead of the autoscaler are removed too when it gets another target; they stay while a second autoscaler
-has the same target.
+`spec.prediction.enabled` is false. All series of an autoscaler are removed with it. Those that carry the target
+(`application`) beside the autoscaler are removed too when it gets another target.
 
 ### Dashboard
 
@@ -742,7 +756,7 @@ them, for an audit or an evaluation. It is off by default.
 
 | Line | Written |
 |---|---|
-| `"event": "decision"` | At every decision, by default once a minute for each autoscaler: the measured rate, the forecast and whether it was used, the count that the decision wanted and the one that it left, the checks that changed it (`safeguards`), and what was done (`action`). |
+| `"event": "decision"` | At every decision, by default once a minute for each autoscaler: its name (`autoscaler_name`) and its target, the measured rate, the forecast and whether it was used, the count that the decision wanted and the one that it left, the checks that changed it (`safeguards`), and what was done (`action`). |
 | all others | With engine `legacyLstm` only: every forecast that was issued (a line without `event`), the requests for them (`forecast_attempt_started`, `forecast_attempt_completed`), one line for each run of the operator (`forecast_ledger_session`), and forecasts that were discarded (`sanity_rejected`). |
 
 `action` is `scale_up` or `scale_down` when the count was written, and `recommend` in Recommend mode. `at_target` means that

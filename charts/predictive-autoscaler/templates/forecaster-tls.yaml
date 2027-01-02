@@ -8,7 +8,7 @@
 {{- /* Kept across upgrades with lookup. Under Argo CD (no lookup) every render would make a new certificate: use
        certManager or existingSecret there (docs/helm.md). */}}
 {{- $name := include "pa.forecasterTLSSecret" . }}
-{{- $existing := lookup "v1" "Secret" .Release.Namespace $name }}
+{{- $kept := default dict (lookup "v1" "Secret" .Release.Namespace $name).data }}
 apiVersion: v1
 kind: Secret
 metadata:
@@ -17,10 +17,11 @@ metadata:
   labels: {{- include "pa.labels" . | nindent 4 }}
 type: kubernetes.io/tls
 data:
-{{- if and $existing (index $existing.data "tls.crt") (index $existing.data "ca.crt") }}
-  tls.crt: {{ index $existing.data "tls.crt" }}
-  tls.key: {{ index $existing.data "tls.key" }}
-  ca.crt: {{ index $existing.data "ca.crt" }}
+{{- /* Helm before 3.10 looks at every argument of `and`, also after a false one: each has to work by itself. */}}
+{{- if and (index $kept "tls.crt") (index $kept "ca.crt") }}
+  tls.crt: {{ index $kept "tls.crt" }}
+  tls.key: {{ index $kept "tls.key" }}
+  ca.crt: {{ index $kept "ca.crt" }}
 {{- else }}
 {{- $ca := genCA (printf "%s-ca" $svc) (int $tls.selfSigned.validityDays) }}
 {{- $cert := genSignedCert $svc nil $dns (int $tls.selfSigned.validityDays) $ca }}

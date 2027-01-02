@@ -14,13 +14,12 @@ import (
 	autoscalerv1alpha1 "predictive-autoscaler/api/v1alpha1"
 )
 
-// The request-rate queries a reader copies from the guides: the operator takes each of them, and it can replay recorded
-// days with it. What they answer is tested in ml-engine/tests/test_predictive_scaling_guide.py.
+// The queries a reader copies from the guides: the operator takes each of them, and it can replay recorded days with it. What they answer is tested in ml-engine/tests/test_predictive_scaling_guide.py.
 func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 	fence := regexp.MustCompile("(?ms)^( *)```(yaml|promql)\n(.*?)^ *```$")
 	inline := regexp.MustCompile("`(sum\\(rate\\([^`]+)`")
 	for page, least := range map[string]int{"predictive-scaling.md": 3, "getting-started.md": 1, "legacy-engine.md": 1, "user-guide.md": 2, "gateways.md": 4, "workers.md": 11,
-		"configuration.md": 8} {
+		"configuration.md": 8, "hpa-on-cpu.md": 1} {
 		text, err := os.ReadFile(filepath.Join("..", "..", "docs", page))
 		if err != nil {
 			t.Fatal(err)
@@ -41,7 +40,7 @@ func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 				queries = append(queries, f[3])
 				continue
 			}
-			m := map[string]interface{}{}
+			var m interface{} // a file, or a piece of one that is a list
 			if err := yaml.Unmarshal([]byte(strings.ReplaceAll("\n"+f[3], "\n"+f[1], "\n")), &m); err != nil {
 				t.Fatalf("%s: %v in\n%s", page, err, f[3])
 			}
@@ -52,7 +51,7 @@ func TestTheDocumentedQueriesAreAcceptedAndCanBeReplayed(t *testing.T) {
 		}
 		checked := 0
 		for _, q := range queries {
-			if !strings.Contains(q, "rate(") || strings.Contains(q, "...") { // a check to run by hand, or shortened
+			if !strings.Contains(q, "rate(") && !strings.Contains(q, "{{ .Name }}") || strings.Contains(q, "...") { // a check to run by hand, or shortened
 				continue
 			}
 			checked++

@@ -33,8 +33,15 @@ by one point. It keeps what it read, per UTC day, and no query of it asks for mo
     for whole, or GAP_REPEAT_S after that while a point is missing in it or all of them (a store that has lost sight of
     its old data for a minute answers without a series, too). What is missing before the first observation, on the day
     that has it, is no gap. No request waits for this: a request finds at most one day that is due, the one asked for
-    longest ago, and repeat() reads it. If that fails, for whatever reason, the day stays as it is until its next turn.
-So a change of a point older than the overlap shows when its day is read again; everything else is as in a full read.
+    longest ago, and repeat() reads it. If the store fails, the day stays as it is until its next turn; if `before` does
+    (below), until the next request.
+So a change of a point older than the overlap shows when its day is read again; everything else is as in a full read,
+but for what the store does not have any more. Where an answer has nothing, a value that was received before stays: the one
+that is kept here, or after a restart the one that `before` knows (for the service, its journal, which has the first value
+that was received for a time: a correction that came later is lost with the store). A Prometheus without a volume begins at
+nothing when its pod is replaced, many keep fewer days than a forecast can use, and two of them behind one address have different
+gaps. What an answer has always counts. So a sample that is deleted in the store stays here, and the rates of another store,
+which a wrong address named, fill the gaps of the right one, until the query is another one.
 received_at_ms is when a point was first received with its present value. response_sha256 is over the bodies of all its
 answers so far, in order (over the hash of a repeat's): it covers what this read received, and also a point that only a
 later request journals.
@@ -54,7 +61,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
 import numpy as np
 
@@ -75,8 +82,10 @@ REPEAT_S = DAY                    # a kept day is read again this long after it 
 GAP_REPEAT_S = 3600               # ... or this long while a point is missing in it
 REST_FACTOR = 15                  # a first read that got no day: 5 minutes after one that took the whole deadline
 CLOCK_STEP_S = 60                 # a request may be this much older than the newest one (it waited); more: a clock step
+LOST_S = 3600                     # the log names a day of which the store does not have so much any more
 
 Fetch = Callable[..., Tuple[int, bytes]]
+Before = Callable[[int, int], Iterable[Tuple[int, float, int]]]      # (first, last time) -> (time, RPS, first receipt in ms)
 
 __all__ = ["HistoryRefused", "HistoryUnavailable", "RollingHistory", "RpsGrid", "plan_chunks", "read_rps_history",
            "watermark"]
@@ -302,6 +311,7 @@ class _Day:
     received: np.ndarray          # epoch ms at which the value was first received (no meaning where it is NaN)
     since: int                    # the first grid time asked for: a window's first day is read from the window's start
     asked_s: float                # when it was last asked for whole, also without success
+    lost: bool = False            # the store had lost LOST_S of it or more when it was last asked: the log has said so
 
 
 class RollingHistory:
@@ -311,9 +321,9 @@ class RollingHistory:
     _beginnings = itertools.count(1)                    # each one that begins with nothing gets the next number
 
     def __init__(self, base_url: str, signal: ResolvedSignal, *, interval_s: int, history_seconds: int,
-                 settlement_s: int, fetch: Fetch):
+                 settlement_s: int, fetch: Fetch, before: Before = lambda first, last: ()):
         _check(signal, interval_s, history_seconds, settlement_s)
-        self.base_url, self.signal, self.fetch = base_url, signal, fetch
+        self.base_url, self.signal, self.fetch, self.before = base_url, signal, fetch, before
         self.interval_s, self.history_seconds, self.settlement_s = interval_s, history_seconds, settlement_s
         self._lock = threading.Lock()                   # held while a request asks the store
         self._days: Dict[int, _Day] = {}                # the day's first grid time -> what is kept of it
@@ -396,7 +406,7 @@ class RollingHistory:
                 return
             lo, hi = again
             day = self._days[lo // DAY * DAY]
-            day.asked_s = self._latest_s
+            asked_s, day.asked_s = day.asked_s, self._latest_s
         digest = hashlib.sha256()
         try:
             samples, at_ms = self._asker(digest, deadline_s, monotonic, receipt_ms)(lo, hi)
@@ -405,7 +415,11 @@ class RollingHistory:
         with self._lock:
             if self._days.get(lo // DAY * DAY) is day:             # not when the history started again meanwhile
                 self._digest.update(digest.digest())
-                self._take(lo, hi, samples, at_ms, self._latest_s)
+                try:
+                    self._take(lo, hi, samples, at_ms, self._latest_s)
+                except HistoryUnavailable:         # the store has answered, and only `before` has not: due with the next request
+                    day.asked_s = asked_s
+                    raise
 
     def _asker(self, digest, deadline_s: float, monotonic: Callable[[], float], receipt_ms: Callable[[], int]):
         return _asker(self.base_url, self.signal, self.interval_s, digest, monotonic(), fetch=self.fetch,
@@ -454,21 +468,49 @@ class RollingHistory:
         return len(missing)
 
     def _take(self, lo: int, hi: int, samples: List[Tuple[int, float]], at_ms: int, now_s: float) -> None:
-        """A valid answer for lo..hi replaces what is kept there; an unchanged value keeps its first receipt."""
+        """A valid answer for lo..hi replaces what is kept there; an unchanged value keeps its first receipt, and what the
+        answer does not have stays as it was received before (module docstring). If that cannot be looked up, nothing changes."""
         dt = self.interval_s
         got = np.full((hi - lo) // dt + 1, np.nan)
         for ts, rps in samples:
             got[(ts - lo) // dt] = rps
+        had, received, parts = np.full(len(got), np.nan), np.zeros(len(got), dtype=np.int64), []
         for d in range(lo // DAY * DAY, hi + 1, DAY):
             a, b = max(lo, d), min(hi, d + DAY - dt)
+            here, at = slice((a - lo) // dt, (b - lo) // dt + 1), slice((a - d) // dt, (b - d) // dt + 1)
+            parts.append((d, a, b, here, at))
+            if d in self._days:
+                had[here], received[here] = self._days[d].values[at], self._days[d].received[at]
+        there = np.isfinite(got)
+        values, received = np.where(there, got, had), np.where((had == got) | ~there, received, at_ms)
+        unknown = np.flatnonzero(np.isnan(values))
+        if unknown.size:
+            self._remember(values, received, lo, lo + int(unknown[0]) * dt, lo + int(unknown[-1]) * dt, at_ms)
+        for d, a, b, here, at in parts:
             day = self._days.get(d)
             if day is None:
                 day = self._days[d] = _Day(np.full(DAY // dt, np.nan), np.zeros(DAY // dt, dtype=np.int64), a, now_s)
-            new, at = got[(a - lo) // dt:(b - lo) // dt + 1], slice((a - d) // dt, (b - d) // dt + 1)
-            day.received[at] = np.where(day.values[at] == new, day.received[at], at_ms)
-            day.values[at] = new
+            day.values[at], day.received[at] = values[here], received[here]
             day.since = min(day.since, a)
+            if a == max(d, day.since) and b - a >= LOST_S:           # the day as a whole, not a tail
+                self._note_loss(day, d, int(np.count_nonzero(np.isfinite(values[here]) & ~there[here])) * dt)
         self._newest = hi if self._newest is None else max(self._newest, hi)
+
+    def _remember(self, values: np.ndarray, received: np.ndarray, lo: int, first: int, last: int, at_ms: int) -> None:
+        """Fill what is missing from first to last with what was received before a restart; the arrays begin at lo. Its receipt
+        is not later than this answer's, also when the clock was set back since."""
+        for ts, rps, received_ms in self.before(first, last):
+            i = (ts - lo) // self.interval_s
+            if first <= ts <= last and (ts - lo) % self.interval_s == 0 and np.isnan(values[i]):
+                values[i], received[i] = rps, min(received_ms, at_ms)
+
+    def _note_loss(self, day: _Day, d: int, lost_s: int) -> None:
+        """One line in the log when the store begins to lack what it had, not one for each day of it."""
+        if lost_s >= LOST_S and not any(other.lost for other in self._days.values()):
+            logger.warning("the metrics store has no samples any more for %d minutes of %s for %s/%s; the rates that were read "
+                           "before are kept, for this day and for every other one", lost_s // 60,
+                           np.datetime64(d, "s").astype("datetime64[D]"), self.signal.namespace, self.signal.name)
+        day.lost = lost_s >= LOST_S
 
     def _due(self, start: int, tail: int, now_s: float) -> Optional[Tuple[int, int]]:
         """The kept day whose repeat is due, as (first, last time to ask for): the one asked for longest ago, the newest

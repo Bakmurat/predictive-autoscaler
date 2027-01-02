@@ -165,9 +165,12 @@ TLS_TYPE = "kubernetes.io/tls"
 # Secret of the release's own namespace. The exception is this template CONTENT (and the helpers it includes), by
 # sha256: a changed template, or another lookup under the same file name, is not covered and needs a new review. Both
 # charts of an upgrade are read: the installed one (source 0c125cc, later that of release revision 3) and
-# this commit's.
+# this commit's. The second form of the template (reviewed on 2027-01-02) looks up the same Secret and keeps the same three
+# values; its arguments of `and` work by themselves, for Helm before 3.10. Only for a Secret without data is it another
+# one: it makes a certificate, where the first form stopped.
 REVIEWED_LOOKUP = {"templates/forecaster-tls.yaml": {
-    "sha256": ("e106607acb395f1965acec2ead357658b66e0ca024b0b357bc128fc950af0418",),
+    "sha256": ("e106607acb395f1965acec2ead357658b66e0ca024b0b357bc128fc950af0418",
+               "b27b24d6fd3304ba9fd7e96dd43c8fe2c49de450074f82ec8963d5625678c43a"),
     "with": {"templates/_helpers.tpl": ("cc5fe690f32d54b39d139f2e3e033af4412c441ba246277fb5d9c7090d724901",
                                         "0b1c0afdd2669dd516c8a0b1217d990d0ae06bf9d964265792456f31742517fc",
                                         "2b4082ef92d8ae0d160f835188fa54c99dc28ee9b3f11e9f32aad5a88973b81a")}}}

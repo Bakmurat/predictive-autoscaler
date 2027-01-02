@@ -31,7 +31,7 @@ from tests.test_chart import CHART, _merge, by_kind, helm
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
-PAGE, START, LEGACY, HELM = (DOCS / f"{name}.md" for name in ("predictive-scaling", "getting-started", "legacy-engine", "helm"))
+PAGE, START, LEGACY, HELM, ON_CPU = (DOCS / f"{name}.md" for name in ("predictive-scaling", "getting-started", "legacy-engine", "helm", "hpa-on-cpu"))
 CONTROLLERS = ROOT / "k8s-operator" / "controllers"
 CRD = yaml.safe_load(next((CHART / "crds").glob("*.yaml")).read_text())["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
@@ -164,19 +164,19 @@ def test_every_sample_tag_is_a_quoted_placeholder():
     assert len(tags) == 2 and set(tags) == {'"<tag>"'}      # in quotes: a commit such as 1234567e8901 is a number in YAML
 
 
-@pytest.mark.parametrize("name", INSTALL_PAGES + ["helm.md", "upgrading.md"])
+@pytest.mark.parametrize("name", INSTALL_PAGES + ["helm.md", "upgrading.md", "hpa-on-cpu.md"])
 def test_a_page_installs_the_version_of_this_chart(name):
     """At a tag the pages name that version, and the chart takes the images of the same one."""
     text = (DOCS / name).read_text()
     assert {v for v in re.findall(r"--version (\S+?)`?(?=\s|\.\s|$)", text) if v != "X.Y.Z"} == {VERSION}
     assert f"{RELEASE} --version {VERSION}" in " ".join(text.replace("\\\n", " ").split())
-    assert set(re.findall(r"oci://[^\s`]+", text)) == {RELEASE}
+    assert set(re.findall(r"oci://[^\s`]+", text)) - {"oci://ghcr.io/prometheus-community/charts/prometheus-adapter"} == {RELEASE}
     if name in ("getting-started.md", "predictive-scaling.md"):
         assert f"install version {VERSION}" in " ".join(text.split()) and "(helm.md#your-own-images)" in text
         assert not [m for m in manifests(DOCS / name) if "images" in m]
 
 
-@pytest.mark.parametrize("name", INSTALL_PAGES + ["helm.md", "upgrading.md", "../quickstart/README.md"])
+@pytest.mark.parametrize("name", INSTALL_PAGES + ["helm.md", "upgrading.md", "hpa-on-cpu.md", "../quickstart/README.md"])
 def test_no_command_has_a_comment_behind_it(name):
     # An interactive zsh, the usual shell on a Mac, takes "# ..." for arguments: TAG=... would not even be set.
     assert not [line for b in blocks(DOCS / name, "sh") for line in b.splitlines() if re.search(r"\S\s+#", line)]
@@ -283,7 +283,7 @@ def documented_autoscalers():
 
 def test_no_example_names_the_default_engine_and_every_one_of_the_older_engine_does():
     found = dict(documented_autoscalers())
-    assert {"docs/getting-started.md", "docs/predictive-scaling.md", "docs/user-guide.md", "docs/legacy-engine.md",
+    assert {"docs/getting-started.md", "docs/predictive-scaling.md", "docs/user-guide.md", "docs/legacy-engine.md", "docs/hpa-on-cpu.md",
             "quickstart/predictive/autoscalers.yaml", "k8s-operator/config/samples/autoscaler_v1alpha1_predictiveautoscaler.yaml",
             "examples/nginx-test/nginx-test-predictive-autoscaler.yaml"} == set(found)
     for name, pa in documented_autoscalers():
@@ -384,7 +384,7 @@ def test_what_follows_the_switch_to_active_is_said(name):
     assert f"keeps {spare} % spare capacity" in after
 
 
-@pytest.mark.parametrize("name", INSTALL_PAGES)
+@pytest.mark.parametrize("name", INSTALL_PAGES + ["hpa-on-cpu.md"])
 def test_the_install_command_can_be_repeated_after_a_failure(name):
     """A wrong address or a missing storage class ends the first installation. `helm install` then refuses the name."""
     text = (DOCS / name).read_text()
@@ -1048,6 +1048,172 @@ def test_the_count_for_an_hpa_in_a_store_with_other_clusters_and_installations(t
         engine(tool, tmp_path, 60, {
             COUNT + own: "4x40", LAST + own: f"{zero}+60x10 {zero + 600}x29", COUNT + other: "14x40", LAST + other: f"{zero}+60x40"},
             [(query, 600, [14]), *((q, at, want) for q in (with_label, f"max({adapter})") for at, want in ((600, [4]), (1080, [])))])
+
+
+# --- an HPA on CPU: its own measure is the demand ---------------------------------------------------------------------
+
+def on_cpu():
+    """The page's three files, and the metric that a reader adds to the HPA."""
+    of = {"metric" if isinstance(m, list) else m.get("kind") or ("adapter" if "rules" in m else "values"): m for m in manifests(ON_CPU)}
+    assert set(of) == {"values", "PredictiveAutoscaler", "adapter", "metric"} and len(blocks(ON_CPU, "yaml")) == 4
+    return of
+
+
+def test_the_values_for_an_hpa_on_cpu_are_complete(tmp_path):
+    """A reader walked the page and was stuck: the operator was not read, and the adapter asked another store. Everything that the usual Prometheus stack needs stands on the page, and it is what the long one says in two places."""
+    of, whole = on_cpu(), next(m for m in values_blocks() if "metrics" in m and "alerts" in m["metrics"])
+    values = of["values"]
+    assert values["operator"] == {"rbac": {"scaleWrite": False}} and values["networkPolicy"] == whole["networkPolicy"]
+    assert {**values["metrics"], "labels": None} == {**whole["metrics"], "labels": None} and values["metrics"]["labels"] == {"release": "<release>"}
+    assert "| `<release>` |" in ON_CPU.read_text()
+    store = of["adapter"]["prometheus"]
+    assert values["prometheus"] == {"url": f"{store['url']}:{store['port']}"} and values["prometheus"]["url"] == "http://prometheus-operated.monitoring.svc:9090"      # the Service that the Prometheus Operator makes, whatever the release is called
+    docs = helm(_merge(values, {"metrics": {"labels": {"release": "stack"}}}), tmp_path)
+    read = by_kind(docs, "PrometheusRule") + by_kind(docs, "ServiceMonitor")
+    assert len(read) >= 3 and all(d["metadata"]["labels"]["release"] == "stack" for d in read)
+    rules = [(way, peer, x["port"]) for p in by_kind(docs, "NetworkPolicy") for way, peers in (("egress", "to"), ("ingress", "from")) for e in p["spec"].get(way, []) for peer in e.get(peers, []) for x in e.get("ports", [])]
+    monitoring = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "monitoring"}}}
+    assert ("egress", monitoring, 9090) in rules and len([1 for way, peer, _ in rules if way == "ingress" and peer == monitoring]) >= 2
+    assert not [r for d in by_kind(docs, "ClusterRole") + by_kind(docs, "Role") for r in d["rules"] if any("/scale" in x for x in r.get("resources", [])) and {"update", "patch"} & set(r["verbs"])]
+
+
+@both_stores
+def test_the_four_measures_are_asked_for_at_once(tmp_path, tool):
+    """One line for each, and one less for every measure that is not there, for example because kube-state-metrics has a list of what it may write."""
+    (ask,) = blocks(ON_CPU, "promql")
+    ours = {k: "1x20" for k in (MEASURED, TARGET, WISH, READY_PODS, MEASURED.replace('"utilization"', '"average"'))}
+    others = {k.replace('"web"', '"another"'): "1x20" for k in ours} | {k.replace('"shop"', '"elsewhere"'): "1x20" for k in ours} | {k.replace('"cpu"', '"memory"'): "1x20" for k in ours if '"cpu"' in k}
+    for gone in (None, *{k.split("{")[0] for k in ours}):
+        engine(tool, tmp_path, 30, others | {k: v for k, v in ours.items() if k.split("{")[0] != gone}, [(f"count({ask.strip()})", 300, [3 if gone else 4])])
+
+
+def test_the_page_for_an_hpa_on_cpu_gives_it_the_number_as_the_long_one_does():
+    of, (_, rule, hpa) = on_cpu(), kept()
+    assert of["metric"] == [m for m in hpa["spec"]["metrics"] if m["type"] == "External"] and of["adapter"]["rules"] == {"default": False, "external": [rule]}
+    pa, other = of["PredictiveAutoscaler"], autoscaler()
+    assert pa["spec"]["mode"] == "Recommend"
+    for field in ("targetDeployment", "minReplicas", "maxReplicas", "behavior"):
+        assert pa["spec"][field] == other["spec"][field], field
+    assert pa["metadata"] == other["metadata"]
+    cpu = hpa["spec"]["metrics"][0]["resource"]
+    assert cpu["name"] == "cpu" and cpu["target"]["type"] == "Utilization"
+    query, text = pa["spec"]["metrics"]["requests"]["source"]["query"], " ".join(ON_CPU.read_text().split())
+    assert hpa["metadata"]["name"] == pa["spec"]["targetDeployment"]["name"]                            # so nothing in the query has to be changed for this pair
+    assert query.count('horizontalpodautoscaler="{{ .Name }}"') == 4 and "Write it in the four places where `horizontalpodautoscaler=\"{{ .Name }}\"` stands." in text
+    # The name of the autoscaler stands in the file, in the commands, in the question to the adapter and in the metric.
+    assert of["metric"][0]["external"]["metric"]["selector"]["matchLabels"]["autoscaler"] == pa["metadata"]["name"] and f"labelSelector=autoscaler%3D{pa['metadata']['name']}'" in text
+    assert query.count('metric_name="cpu",metric_target_type="utilization"') == 2 and "Write `metric_target_type=\"average\"` in both places." in text
+    assert query.count('namespace="{{ .Namespace }}"') == 5 and "such as `cluster=\"prod\"`, in all five places, and" in text
+    # A higher count counts after the window. The estimate is later by that much, and so the forecast looks further ahead than by itself.
+    assert set(pa["spec"]["prediction"]) == {"minLeadSeconds", *other["spec"]["prediction"]} and pa["spec"]["prediction"]["minLeadSeconds"] == 900
+    longer = re.search(r"for nine minutes `\[(\d+)m\]` and `(\d+)`", text)                                # the advice for pods that are busy for longer
+    assert int(longer[1]) == 9 + 1 and int(longer[2]) == 60 * (int(longer[1]) + 10) and 900 == 60 * (5 + 10)
+    # A forecast may go the whole way between the two bounds, as in the other example in the text.
+    low, high, extra = pa["spec"]["minReplicas"], pa["spec"]["maxReplicas"], pa["spec"]["prediction"]["predictiveExtra"]
+    told = re.search(r"from (\d+) to (\d+) pods it would be `\{maxReplicas: (\d+), maxPercent: (\d+)\}`\. \(More than (\d+) percent is refused\.\)", text)
+    for a, b, pods, percent in ((low, high, extra["maxReplicas"], extra["maxPercent"]), map(int, told.groups()[:4])):
+        assert (pods, percent) == (b - a, 100 * (b - a) // a)
+    assert int(told[5]) == crd_field("spec.prediction.predictiveExtra.maxPercent")["maximum"]
+    assert query.count("[5m]") == 1 and "a higher count of pods counts only after five minutes." in text and "looks fifteen minutes ahead in place of ten." in text
+
+
+HPA = 'namespace="shop",horizontalpodautoscaler="web"'
+READY_PODS, WISH = 'kube_deployment_status_replicas_ready{namespace="shop",deployment="web",instance="a"}', f'kube_horizontalpodautoscaler_status_desired_replicas{{{HPA},instance="a"}}'
+MEASURED, TARGET = (f'kube_horizontalpodautoscaler_{n}_target_metric{{{HPA},metric_name="cpu",metric_target_type="utilization",instance="a"}}' for n in ("status", "spec"))
+# What kube-state-metrics said of a real HPA (70 %), every 30 seconds: the CPU in percent, the ready pods and the HPA's wish. The work needs 1.2 pods, then 6.6 for a quarter of an hour, and 1.2 again.
+RISE = ("44 43 41 43 42 42 43 41 43 91 177 200 116 78 76 65 64 67 63 66 66 66 66 65 64 66 66 66 67 67 65 66 66 55 28 12 12 12 11 12 12 12 12 12", "2 2 2 2 2 2 2 2 2 2 2 4 6 6 7x28 4", "2 2 2 2 2 2 2 2 2 3 6 6 6 7x29 4")
+# The same rise ten minutes after its pods were asked for by a forecast. Each one burns 20 core-seconds before it is ready, as much as the whole work needs in a minute and a half.
+EARLY = ("43 42 43 40 42 42 27 27 17 17 17 16 14 14 14 13 12 12 11 12 12 28 51 68 67 66 64 67 65 68 65 68 65 65 67 67 67 66 66 66 66 66 67 67", "2 2 2 2 3 3 5 5 5 5 6 6 6 6 7x29", "2 2 2 3 3 5 5 5 5 6 6 6 6 7x30")
+# Not recorded but calculated: five pods join two, and each one uses half of what it asks for during the first four minutes in which it is ready. The work needs 1.2 pods.
+WARM = ("42x5 48x8 12x24", "2x5 7x33", "2x4 7x34")
+
+
+def samples(text):
+    """43 7x2 : 43 7 7 7, as promtool reads it."""
+    return [v for part in text.split() for v, _, n in [part.partition("x")] for _ in range(int(n or 0) + 1)]
+
+
+def recorded(run, every=1):
+    assert len({len(samples(v)) for v in run}) == 1
+    return {k: " ".join(samples(v)[::every]) for k, v in zip((MEASURED, READY_PODS, WISH), run)} | {TARGET: "70x60"}
+
+
+def need(slow=False):
+    """The page's query, for a store that reads kube-state-metrics every 30 seconds, or every 60."""
+    query = on_cpu()["PredictiveAutoscaler"]["spec"]["metrics"]["requests"]["source"]["query"].replace("{{ .Namespace }}", "shop").replace("{{ .Name }}", "web")
+    if slow:
+        (longer, than, other, short) = re.search(r"Then write `(\[\w+\])` in place of `(\[\w+\])`, and `(\[\w+\])` in place of all four `(\[\w+\])`\.", " ".join(ON_CPU.read_text().split())).groups()
+        assert query.count(than) == 1 and query.count(short) == 4
+        query = query.replace(than, longer).replace(short, other)
+    return query
+
+
+@both_stores
+@pytest.mark.parametrize("slow", [False, True])
+def test_the_hpas_own_measure_reads_a_rise_never_too_high_and_in_full_after_five_minutes(tmp_path, tool, slow):
+    """Right after a rise the HPA's word is older than the count of its pods: the product of the two reads 11.4 for 6.6. Its seven pods are ready after seven minutes, and the demand ends after seventeen, when the HPA still keeps them."""
+    every = 60 if slow else 30
+    product = f"max({READY_PODS}) * max({MEASURED}) / max({TARGET})"
+    engine(tool, tmp_path, every, recorded(RISE, every // 30), [
+        (f"max_over_time(({need(slow)})[1260s:{every}s]) <= bool 7", 1260, [1]),                       # never more than the HPA itself asked for
+        *([] if slow else [(f"max_over_time(({product})[1260s:{every}s]) >= bool 11", 1260, [1])]),
+        *((f"abs(({need(slow)}) - {pods}) <= bool {off}", at, [1]) for at, pods, off in ((240, 1.2, .1), (720, 6.6, .3), (960, 6.6, .3), (1140, 1.2, .2)))])
+
+
+@both_stores
+@pytest.mark.parametrize("slow", [False, True])
+def test_pods_that_start_early_do_not_look_like_demand(tmp_path, tool, slow):
+    """From minute two on five pods start ahead of the rise and burn CPU, and the HPA asks for seven because of the forecast. Else the next day's would come earlier still. Meanwhile it may read too little, for the old pods have
+    less to do: that does no harm, as a forecast takes the highest of a quarter of an hour. When the demand comes, two minutes show it in full."""
+    every = 60 if slow else 30
+    engine(tool, tmp_path, every, recorded(EARLY, every // 30), [
+        (f"max_over_time(({need(slow)})[10m:{every}s]) <= bool 1.3", 600, [1]), (f"max_over_time(({need(slow)})[5m:{every}s]) >= bool 1", 600, [1]), (f"abs(({need(slow)}) - 6.6) <= bool 0.3", 780, [1])])
+
+
+@both_stores
+@pytest.mark.parametrize("slow", [False, True])
+def test_pods_that_warm_up_after_they_are_ready_do_not_look_like_demand_either(tmp_path, tool, slow):
+    """What the five minutes are for: with a minute and a half the pods' own CPU reads as 4.8 pods, and every day's pods would come earlier than the last one's."""
+    every = 60 if slow else 30
+    short = re.sub(r"\[[56]m\]", "[2m]" if slow else "[90s]", need(slow))
+    engine(tool, tmp_path, every, recorded(WARM, every // 30), [(f"max_over_time(({need(slow)})[18m:{every}s]) <= bool 1.5", 1080, [1]), (f"max_over_time(({short})[18m:{every}s]) >= bool 4.5", 1080, [1])])
+
+
+@both_stores
+def test_an_hpa_that_is_careful_makes_the_estimate_careful(tmp_path, tool):
+    """Six ready pods, and only one of them reports its CPU: 140 % at a target of 70 %. An HPA takes the other five for idle and stays at six; the product alone says twelve, and as a metric of that HPA it would bring them."""
+    some = {READY_PODS: "6x40", MEASURED: "140x40", TARGET: "70x40"}
+    engine(tool, tmp_path, 30, some | {WISH: "6x40"}, [(need(), 600, [6]), (f"max({READY_PODS}) * max({MEASURED}) / max({TARGET})", 600, [12])])
+    engine(tool, tmp_path, 30, some | {WISH: "7x40"}, [(need(), 600, [7])])                             # all report it, and behavior.scaleUp lets the HPA add one a minute
+    engine(tool, tmp_path, 30, some | {WISH: "12x40"}, [(need(), 600, [12])])                           # all report it: it is the demand
+
+
+@both_stores
+def test_the_hpas_measure_is_gone_with_the_hpa_and_there_only_once(tmp_path, tool):
+    """An HPA that is deleted or cannot be measured, a store that no longer reads: no number, and not the last one, nor the HPA's wish alone. Two kube-state-metrics, or two stores that read one: still one number."""
+    quiet = {READY_PODS: "3x40", TARGET: "70x40", WISH: "3x40"}
+    engine(tool, tmp_path, 30, quiet | {MEASURED: "35x10 stale"}, [(need(), 300, [1.5]), (need(), 420, [])])
+    for gone in (MEASURED, TARGET, READY_PODS, WISH):                                                    # each of the four alone
+        engine(tool, tmp_path, 30, {MEASURED: "35x40"} | quiet | {gone: f"{(quiet | {MEASURED: '35'})[gone].split('x')[0]}x10 _x30"}, [(need(), 300, [1.5]), (need(), 690, [])])
+    twice = {k.replace('instance="a"', f'instance="{i}"'): v for i in "ab" for k, v in (quiet | {MEASURED: "35x40"}).items()}
+    engine(tool, tmp_path, 30, twice, [(need(), 600, [1.5])])
+
+
+@both_stores
+def test_every_measure_is_divided_by_its_own_target(tmp_path, tool):
+    """The highest of several, as the HPA does it: of the CPU of two containers 50 % of 90 % and 60 % of 80 %. Their other metrics, the operator's number among them, are none of this."""
+    of = lambda text, c: text.replace('instance="a"', f'container="{c}"')      # noqa: E731
+    other = {k.replace('metric_name="cpu",metric_target_type="utilization"', f'metric_name="{n}",metric_target_type="average"'): "9000x40" for k in (MEASURED, TARGET) for n in ("cpu", "predictive_autoscaler_calculated_replicas")}
+    engine(tool, tmp_path, 30, {READY_PODS: "4x40", WISH: "9x40", of(MEASURED, "app"): "50x40", of(TARGET, "app"): "90x40", of(MEASURED, "proxy"): "60x40", of(TARGET, "proxy"): "80x40"} | other, [(need(), 600, [3])])
+
+
+@both_stores
+def test_the_memory_of_pods_that_start_early_would_look_like_demand(tmp_path, tool):
+    """Why the page leaves the memory out: every pod uses 72 % of what it asks for, at 80 % target, with work or without. The same early start as above reads as more than five pods then, before any demand."""
+    of_memory = lambda text: text.replace('metric_name="cpu"', 'metric_name="memory"')      # noqa: E731
+    assert "**Your HPA goes by the memory, too?** Leave that out of the query." in ON_CPU.read_text()
+    early = recorded(EARLY)
+    engine(tool, tmp_path, 30, {of_memory(MEASURED): "72x60", READY_PODS: early[READY_PODS], WISH: early[WISH], of_memory(TARGET): "80x60"}, [(f"({of_memory(need())}) >= bool 5", 600, [1]), (of_memory(need()), 60, [1.8])])
 
 
 def test_the_reference_gives_each_store_its_own_form():

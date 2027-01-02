@@ -37,9 +37,9 @@ func recommendHarness(t *testing.T, mode string, rpm string) (*PredictiveAutosca
 	rec := events.NewFakeRecorder(100)
 	r.Recorder = rec
 	t.Cleanup(func() {
-		currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace)
-		actualNeededReplicasGauge.DeleteLabelValues(req.Name, req.Namespace)
-		predictionErrorPercentGauge.DeleteLabelValues(req.Name, req.Namespace)
+		currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name)
+		actualNeededReplicasGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name)
+		predictionErrorPercentGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name)
 	})
 	return r, req, path, rec
 }

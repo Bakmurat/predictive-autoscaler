@@ -135,6 +135,7 @@ func TestQueryCurrentRPMOnlyAcceptsOneFiniteMeasurement(t *testing.T) {
 		{"nan", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"NaN"]}]}}`, 200, 0, false},
 		{"inf", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"+Inf"]}]}}`, 200, 0, false},
 		{"overflow_after_conversion", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"1e308"]}]}}`, 200, 0, false},
+		{"too_large", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"1e999"]}]}}`, 200, 0, false},
 		{"negative", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"-3"]}]}}`, 200, 0, false},
 		{"not_a_number", `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"x"]}]}}`, 200, 0, false},
 		{"http_error", `oops`, 503, 0, false},
@@ -155,6 +156,10 @@ func TestQueryCurrentRPMOnlyAcceptsOneFiniteMeasurement(t *testing.T) {
 			}
 			if tc.code == 200 && !errors.Is(err, errMetricsUnavailable) {
 				t.Fatalf("error %v is not errMetricsUnavailable", err)
+			}
+			said := map[string]string{"nan": "rate: it is not a number (NaN)", "inf": "rate: it is infinite", "too_large": "rate: it is infinite", "negative": "rate: it is below 0"}[tc.name]
+			if value := new(notARate); errors.As(err, value) != (said != "") || !strings.Contains(err.Error(), said) {
+				t.Errorf("%v\nwithout %q", err, said)
 			}
 		})
 	}
@@ -243,8 +248,8 @@ func TestReconcileHoldsWhenTheCurrentRateIsUnavailable(t *testing.T) {
 					Predictions: tc.forecast, Confidence: 0.9, anchorAt: now.Add(-time.Minute), issuedAt: now,
 				}}
 			}
-			currentRpmGauge.WithLabelValues(req.Name, req.Namespace).Set(4321) // a previous measurement
-			t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace) })
+			currentRpmGauge.WithLabelValues(req.Name, req.Namespace, req.Name).Set(4321) // a previous measurement
+			t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name) })
 			rec := runRPMReconcile(t, r, req, path)
 			if rec.AppliedReplicas != 5 || rec.DesiredReplicas != 5 || rec.DesiredSource != "keep_current" {
 				t.Fatalf("metrics unavailable must hold 5 replicas: %+v", rec)
@@ -268,20 +273,24 @@ func TestReconcileHoldsWhenTheCurrentRateIsUnavailable(t *testing.T) {
 func TestAnEmptyAnswerSaysWhatToCheck(t *testing.T) {
 	const empty = `{"status":"success","data":{"resultType":"vector","result":[]}}`
 	const two = `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"5"]},{"value":[1,"6"]}]}}`
-	hint, wayOut := "a range such as [1m] needs a scrape interval of at most a quarter of it", "the prometheus preset with a longer range, such as [5m]"
+	hint, wayOut, gauges := "a range such as [1m] needs a scrape interval of at most a quarter of it", "the prometheus preset with a longer range, such as [5m]", "one of its metrics is not in the store"
 	if !strings.Contains(istioQueryTemplate, "[1m]") {
 		t.Fatalf("the hint names another range than the istio preset has: %s", istioQueryTemplate)
 	}
 	for _, tc := range []struct {
-		name, body   string
-		source       *autoscalerv1alpha1.MetricSource
-		hint, wayOut bool
+		name, body           string
+		source               *autoscalerv1alpha1.MetricSource
+		hint, wayOut, gauges bool
 	}{
-		{"the default source", empty, nil, true, true},
-		{"the istio preset", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetIstio}, true, true},
+		{"the default source", empty, nil, true, true, false},
+		{"the istio preset", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetIstio}, true, true, false},
 		{"the user's own query", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
-			Query: `sum(rate(requests_total{app="{{ .Name }}"}[1m]))`}, true, false},
-		{"several series are another mistake", two, nil, false, false},
+			Query: `sum(rate(requests_total{app="{{ .Name }}"}[1m]))`}, true, false, false},
+		{"an increase is a counter's, too", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
+			Query: `sum(increase(requests_total{app="{{ .Name }}"}[1m])) / 60`}, true, false, false},
+		{"a query without a counter", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
+			Query: `max(last_over_time(kube_deployment_status_replicas_ready{namespace="{{ .Namespace }}",deployment="{{ .Name }}"}[1m]))`}, false, false, true},
+		{"several series are another mistake", two, nil, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "")
@@ -298,7 +307,7 @@ func TestAnEmptyAnswerSaysWhatToCheck(t *testing.T) {
 				t.Fatalf("the hold and its message stay: %s %+v", d.Action, c)
 			}
 			if strings.Contains(c.Message, hint) != tc.hint || strings.Contains(c.Message, "the counter has disappeared") != tc.hint ||
-				strings.Contains(c.Message, wayOut) != tc.wayOut {
+				strings.Contains(c.Message, wayOut) != tc.wayOut || strings.Contains(c.Message, gauges) != tc.gauges {
 				t.Fatalf("message: %s", c.Message)
 			}
 		})
@@ -313,7 +322,7 @@ func TestReconcileStillScalesOnAMeasuredRate(t *testing.T) {
 	t.Cleanup(ml.Close)
 	t.Setenv("ML_API_URL", ml.URL)
 	rec := runRPMReconcile(t, r, req, path)
-	t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace) })
+	t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name) })
 	if rec.AppliedReplicas != 5 || rec.DesiredSource == "keep_current" || rec.TelemetryStatus != "measured" ||
 		rec.TelemetryError != nil { // 3000 rpm / 600 rpm per pod (targetRPS 10)
 		t.Fatalf("a measured rate must drive the reactive rule: %+v", rec)
@@ -331,7 +340,7 @@ func TestReconcilePublishesAMeasuredZero(t *testing.T) {
 	t.Cleanup(ml.Close)
 	t.Setenv("ML_API_URL", ml.URL)
 	rec := runRPMReconcile(t, r, req, path)
-	t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace) })
+	t.Cleanup(func() { currentRpmGauge.DeleteLabelValues(req.Name, req.Namespace, req.Name) })
 	if rec.TelemetryStatus != "measured" || rec.DesiredSource == "keep_current" || rec.AppliedReplicas != 1 {
 		t.Fatalf("a measured zero must follow the normal rule: %+v", rec)
 	}

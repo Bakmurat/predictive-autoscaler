@@ -133,34 +133,6 @@
             "$__all"
           ]
         }
-      },
-      {
-        "name": "application",
-        "label": "Application (target)",
-        "type": "query",
-        "datasource": {
-          "type": "prometheus",
-          "uid": "${datasource}"
-        },
-        "query": {
-          "query": "label_values(predictive_autoscaler_desired_replicas{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\"}, application)",
-          "refId": "application"
-        },
-        "definition": "label_values(predictive_autoscaler_desired_replicas{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\"}, application)",
-        "refresh": 2,
-        "includeAll": true,
-        "multi": true,
-        "allValue": ".*",
-        "sort": 1,
-        "current": {
-          "selected": true,
-          "text": [
-            "All"
-          ],
-          "value": [
-            "$__all"
-          ]
-        }
       }
     ]
   },
@@ -301,18 +273,18 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "predictive_autoscaler_current_rpm{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}",
+          "expr": "predictive_autoscaler_current_rpm{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}",
           "refId": "A",
-          "legendFormat": "{{namespace}}/{{application}} measured"
+          "legendFormat": "{{namespace}}/{{autoscaler}} measured"
         },
         {
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "predictive_autoscaler_predicted_rpm{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}",
+          "expr": "predictive_autoscaler_predicted_rpm{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}",
           "refId": "B",
-          "legendFormat": "{{namespace}}/{{application}} forecast peak"
+          "legendFormat": "{{namespace}}/{{autoscaler}} forecast peak"
         }
       ],
       "fieldConfig": {
@@ -352,27 +324,27 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "predictive_autoscaler_desired_replicas{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}",
+          "expr": "predictive_autoscaler_desired_replicas{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}",
           "refId": "A",
-          "legendFormat": "{{namespace}}/{{application}} desired"
+          "legendFormat": "{{namespace}}/{{autoscaler}} desired"
         },
         {
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "predictive_autoscaler_actual_needed_replicas{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}",
+          "expr": "predictive_autoscaler_actual_needed_replicas{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}",
           "refId": "B",
-          "legendFormat": "{{namespace}}/{{application}} measured need"
+          "legendFormat": "{{namespace}}/{{autoscaler}} measured need"
         },
         {
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "predictive_autoscaler_predicted_replicas{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}",
+          "expr": "predictive_autoscaler_predicted_replicas{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}",
           "refId": "C",
-          "legendFormat": "{{namespace}}/{{application}} forecast"
+          "legendFormat": "{{namespace}}/{{autoscaler}} forecast"
         }
       ],
       "fieldConfig": {
@@ -412,9 +384,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "sum by (namespace, application, direction) (increase(predictive_autoscaler_scale_events_total{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}[1h]))",
+          "expr": "sum by (namespace, autoscaler, direction) (increase(predictive_autoscaler_scale_events_total{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}[1h]))",
           "refId": "A",
-          "legendFormat": "{{namespace}}/{{application}} {{direction}}"
+          "legendFormat": "{{namespace}}/{{autoscaler}} {{direction}}"
         }
       ],
       "fieldConfig": {
@@ -454,9 +426,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "predictive_autoscaler_prediction_error_percent{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}",
+          "expr": "predictive_autoscaler_prediction_error_percent{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}",
           "refId": "A",
-          "legendFormat": "{{namespace}}/{{application}}"
+          "legendFormat": "{{namespace}}/{{autoscaler}}"
         }
       ],
       "fieldConfig": {
@@ -496,9 +468,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(time() - predictive_autoscaler_model_training_cutoff_timestamp_seconds{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}) / 3600 and (predictive_autoscaler_model_training_cutoff_timestamp_seconds{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"} > 0)",
+          "expr": "(time() - predictive_autoscaler_model_training_cutoff_timestamp_seconds{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}) / 3600 and (predictive_autoscaler_model_training_cutoff_timestamp_seconds{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"} > 0)",
           "refId": "A",
-          "legendFormat": "{{namespace}}/{{application}}"
+          "legendFormat": "{{namespace}}/{{autoscaler}}"
         }
       ],
       "fieldConfig": {
@@ -538,7 +510,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (namespace, application, model_name, model_version) (predictive_autoscaler_model_info{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"})",
+          "expr": "max by (namespace, application, autoscaler, model_name, model_version) (predictive_autoscaler_model_info{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"})",
           "refId": "A",
           "legendFormat": "",
           "instant": true,
@@ -550,7 +522,7 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "max by (namespace, application) (predictive_autoscaler_model_trained_timestamp_seconds{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"} > 0) * 1000",
+          "expr": "max by (namespace, application, autoscaler) (predictive_autoscaler_model_trained_timestamp_seconds{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"} > 0) * 1000",
           "refId": "B",
           "legendFormat": "",
           "instant": true,
@@ -618,9 +590,9 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "(time() - predictive_autoscaler_forecast_issued_timestamp_seconds{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}) / 60",
+          "expr": "(time() - predictive_autoscaler_forecast_issued_timestamp_seconds{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}) / 60",
           "refId": "A",
-          "legendFormat": "{{namespace}}/{{application}}"
+          "legendFormat": "{{namespace}}/{{autoscaler}}"
         }
       ],
       "fieldConfig": {
@@ -660,27 +632,27 @@
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "increase(predictive_autoscaler_sanity_rejections_total{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}[1h])",
+          "expr": "increase(predictive_autoscaler_sanity_rejections_total{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}[1h])",
           "refId": "A",
-          "legendFormat": "{{namespace}}/{{application}} sanity rejections/h"
+          "legendFormat": "{{namespace}}/{{autoscaler}} sanity rejections/h"
         },
         {
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "increase(predictive_autoscaler_overestimate_overrides_total{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}[1h])",
+          "expr": "increase(predictive_autoscaler_overestimate_overrides_total{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}[1h])",
           "refId": "B",
-          "legendFormat": "{{namespace}}/{{application}} overestimate overrides/h"
+          "legendFormat": "{{namespace}}/{{autoscaler}} overestimate overrides/h"
         },
         {
           "datasource": {
             "type": "prometheus",
             "uid": "${datasource}"
           },
-          "expr": "predictive_autoscaler_overestimate_streak{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", application=~\"$application\"}",
+          "expr": "predictive_autoscaler_overestimate_streak{job=\"${installation}-operator-metrics\", pa_install_namespace=\"$install_namespace\", namespace=~\"$namespace\", autoscaler=~\"$autoscaler\"}",
           "refId": "C",
-          "legendFormat": "{{namespace}}/{{application}} overestimate streak"
+          "legendFormat": "{{namespace}}/{{autoscaler}} overestimate streak"
         }
       ],
       "fieldConfig": {

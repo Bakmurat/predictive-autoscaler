@@ -804,8 +804,8 @@ def test_images_prefer_the_digest(render):
                                    "forecaster": f"{repository}forecaster-statistical:v8"}
     assert images(render(_merge(LEGACY, own))) == {"operator": f"{repository}operator@{digest}",
                                                    "forecaster": f"{repository}ml-api:v9", "trainer": f"{repository}ml-api:v9"}
-    assert images(render()) == {"operator": f"{repository}operator:0.1.0",                 # appVersion
-                                "forecaster": f"{repository}forecaster-statistical:0.1.0"}
+    released = yaml.safe_load((CHART / "Chart.yaml").read_text())["appVersion"]
+    assert images(render()) == {"operator": f"{repository}operator:{released}", "forecaster": f"{repository}forecaster-statistical:{released}"}
 
 
 @pytest.mark.parametrize("bad", [

@@ -334,10 +334,10 @@ of Argo Rollouts v1.9.1 and v1.10.1, and [tried](limitations.md) with the contro
   blue-green release was active and not stable yet (its analysis after the promotion was running). The active version
   keeps its size then, until another one is active. `ControllerBehind`: the controller has not taken note of the new count.
   That takes a second when it runs, so it is probably not running.
-- **Metrics tell a Rollout from a Deployment by its name only.** That holds for the operator's metrics with the label
-  `application`, and for `destination_workload` of Istio. While a Rollout and a Deployment of the same name both run,
-  the `istio` preset counts the requests of both. The [conflict check](coexistence.md) does not mix them up: an HPA on
-  the Deployment is no conflict for an autoscaler of the Rollout.
+- **Istio's metrics tell a Rollout from a Deployment by its name only** (`destination_workload`). While a Rollout and a
+  Deployment of the same name both run, the `istio` preset counts the requests of both. The operator's own metrics have the
+  label `autoscaler` beside `application`, so each autoscaler has its own. The [conflict check](coexistence.md) does not mix
+  them up either: an HPA on the Deployment is no conflict for an autoscaler of the Rollout.
 
 ### Waiting for the forecasting service and the metrics backend
 The forecast and the current request rate are requested inside the reconcile, before the decision. A few workers decide
@@ -436,6 +436,10 @@ the count is held, and `PredictiveAutoscalerTelemetryUnavailable` fires after te
 that is behind shows too little traffic for as long as that lasts, and pods are removed. What the guard cannot notice is
 a shorter delay, and that only some of the pods are measured: the rate then reads too low
 ([a guard that counts the pods](#a-guard-that-counts-the-pods)).
+
+**The value** has to be a number from 0 on. The operator takes nothing else: the count is held, and `TelemetryAvailable` says
+what is wrong with it. If a part of your query can fall below 0, for example a backlog, write `clamp_min(x, 0)` around it. A
+division by 0 gives infinity, and 0 / 0 gives `NaN` with Prometheus and no answer at all with VictoriaMetrics.
 
 **A counter of an ingress controller, a gateway or a mesh** has its own labels, and each counts something else. For ingress-nginx,
 Traefik, Envoy Gateway and Linkerd the queries are written and tried: [The request rate from a gateway](gateways.md).
@@ -788,11 +792,12 @@ the first forecast, and the next decision goes by it.
 
 **Every replay begins anew.** It goes through the last `prediction.historyDays` days, from the first midnight UTC in them,
 with forecasts from the second one on. Its seven complete days before today are the evidence. Nothing is kept from the
-replay before. The evidence is what your store has, with the start times (above) and the outages (below) that the operator
+replay before. The evidence is what your store has given, with the start times (above) and the outages (below) that the operator
 knows. So it makes no other difference whether the operator was away or restarted, whether the query was invalid for a
-while, or at which hour the replay is made. A day that your store loses, gets or corrects later is another one in the
-replays after the forecasting service has [read it again](#what-the-statistical-service-reads-from-the-metrics-store),
-within a day. Let the store keep at least `prediction.historyDays` days.
+while, or at which hour the replay is made. A day that your store gets or corrects later is another one in the replays after
+the forecasting service has [read it again](#what-the-statistical-service-reads-from-the-metrics-store), within a day. One
+that it loses stays as it was read. Let the store keep at least `prediction.historyDays` days all the same: an autoscaler with a
+query that is new to the service begins with what is there.
 
 **An outage that the operator saw** is not compared, and both virtual fleets hold. It begins when a quarter of the pods or
 more were Ready and are not now, or are gone, and lasts until fewer than a quarter are missing. The new pods of a scale-out
@@ -1075,6 +1080,24 @@ autoscaler, and asks only for what is new, always in range queries at that step:
 
 With one decision a minute that is about 51,000 points a day for one autoscaler without gaps. A later correction or
 backfill shows when its day is read again. On the day of the first recorded point, the time before it is not a gap.
+
+**What was read once stays**, also when the store does not have it any more: a Prometheus without a volume begins with
+nothing when its pod is replaced, some stores keep fewer days than `historyDays`, and two Prometheus servers behind one address
+have different gaps. The service goes on with the rates that it has read, for `historyDays`. After its own restart it takes
+them from its journal, as they were received first. What the store does have always counts, so a corrected value is taken
+over. Only the minutes that nobody had read yet are lost: the last two or three before the store went away. The service's log says once when an hour or
+more of what was read is missing in the store.
+
+**The journal goes by the query, not by the autoscaler.** One that you delete and create again, or another one with the same
+query, step and settlement time, begins with the rates that were read for the former one, also with those that the store does
+not have any more.
+
+**To make it forget**, for example a load test that must not become a forecast, it is not enough to delete the samples in the
+store. Change the query as well: one more pair of parentheses around it will do. (The preset `istio` has no query to change. Write
+`preset: prometheus` then, with [its query](#spec) in parentheses.) For the service that is another query, with
+a history of its own, and it reads only what the store has now. The evidence for forecasts starts again, too. It has to be a
+query that no autoscaler of this installation has had before: the rates of a former one come back from the journal. Do the same
+when `prometheus.url` or the tenant header named the wrong store for a while: its rates would fill the gaps of the right one.
 
 No decision waits for a day that is read again. If the store does not give that day, it stays in use as it was read
 before, until its next turn. The service's log names the day and the reason.

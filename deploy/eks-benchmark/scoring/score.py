@@ -58,7 +58,8 @@ from component_report import summarize_components
 
 CANONICAL = 'sum(rate(istio_requests_total{{reporter="destination",destination_workload="{app}",destination_workload_namespace="{ns}"}}[1m])) * 60'
 REPLICAS = 'kube_deployment_status_replicas{{deployment="{d}",namespace="{ns}"}}'
-SCALE_EVENTS = 'increase(predictive_autoscaler_scale_events_total{{application="{d}",namespace="{ns}",direction="{dir}"}}[{secs}s])'
+# Of the application: one autoscaler after the other can have scaled it, and each has a counter of its own.
+SCALE_EVENTS = 'sum(increase(predictive_autoscaler_scale_events_total{{application="{d}",namespace="{ns}",direction="{dir}"}}[{secs}s]))'
 
 
 def parse_ts(s):

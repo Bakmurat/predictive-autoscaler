@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -107,7 +108,7 @@ func TestRecommendPublishesTheCalculationAndRequestsNothing(t *testing.T) {
 	wantOnly(t, "decision", seriesOf(t, decisionActionGauge, ns, name), "action=recommend", 1)
 	wantOnly(t, "calculated", seriesOf(t, calculatedReplicasGauge, ns, name), "", 5)
 	wantOnly(t, "target", seriesOf(t, targetReplicasGauge, ns, name), "", 1)
-	wantOnly(t, "ready", seriesOf(t, targetReadyReplicasGauge, ns, name), "", 0)
+	wantOnly(t, "ready", seriesOf(t, targetReadyReplicasGauge, ns, name), "application="+name+",kind=Deployment", 0)
 	wantAbsent(t, "requested (Recommend asks for nothing)", seriesOf(t, requestedReplicasGauge, ns, name))
 	wantAbsent(t, "applied", seriesOf(t, appliedReplicasGauge, ns, name))
 	wantAbsent(t, "applied timestamp", seriesOf(t, appliedTimestampGauge, ns, name))
@@ -359,24 +360,26 @@ func exported(t *testing.T, ns, autoscaler, application string) []string {
 	return out
 }
 
-// Nothing of a deleted autoscaler stays on a dashboard as if it were alive, and nothing of a target it no longer has: also
-// not the series labelled with the target instead of the autoscaler, whose name is gone from the object by then.
+// Nothing of a deleted autoscaler stays on a dashboard as if it were alive, and nothing of a target it no longer has.
 func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000")
 	ns, name := req.Namespace, req.Name
 	forecastServer(t).Store(6000.0)
-	source, err := os.ReadFile("metrics.go")
-	if err != nil {
-		t.Fatal(err)
+	perTarget := 0
+	for _, file := range []string{"metrics.go", "stage_metrics.go"} {
+		source, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		perTarget += len(regexp.MustCompile(`\[\]string\{[^}]*"application"`).FindAllString(string(source), -1))
 	}
-	perTarget := strings.Count(string(source), `[]string{"application"`)
 	published := func(target string) {
 		t.Helper()
 		if d := runRPMReconcile(t, r, req, path); d.Application != target || d.ForecastStatus != "used" {
 			t.Fatalf("setup: %+v", d)
 		}
 		for _, c := range []*prometheus.CounterVec{sanityRejectionsTotal, overestimateOverridesTotal} { // events of other decisions
-			c.WithLabelValues(target, ns).Inc()
+			c.WithLabelValues(target, ns, name).Inc()
 		}
 		if got := exported(t, ns, "", target); len(got) != perTarget {
 			t.Fatalf("setup: %d metrics are labelled with the target, %d of them exported for %s: %v", perTarget, len(got), target, got)
@@ -405,7 +408,7 @@ func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	published(other.Name)
 	gone("the former target", "", name)
 
-	// A second autoscaler of the same target (one in Recommend mode beside the Active one) publishes the target's series too.
+	// A second autoscaler of the same target (one in Recommend mode beside the Active one) has series of its own.
 	beside := getPA(t, r, req)
 	beside.Name, beside.ResourceVersion, beside.UID, beside.Spec.Mode = name+"-beside", "", "beside", autoscalerv1alpha1.ModeRecommend
 	if err := r.Create(context.Background(), beside); err != nil {
@@ -413,6 +416,15 @@ func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	}
 	second := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: ns, Name: beside.Name}}
 	reconcileOnce(t, r, second)
+	of := func(q ctrl.Request) (n int) { // the metrics with the target's name that this autoscaler publishes
+		for _, m := range exported(t, ns, q.Name, "") {
+			if slices.Contains(exported(t, ns, "", other.Name), m) {
+				n++
+			}
+		}
+		return n
+	}
+	was := of(second)
 	remove := func(q ctrl.Request) {
 		t.Helper()
 		if err := r.Delete(context.Background(), getPA(t, r, q)); err != nil {
@@ -422,11 +434,63 @@ func TestADeletedAutoscalerAndAFormerTargetLeaveNoSeriesAtAll(t *testing.T) {
 	}
 	remove(req)
 	gone("the first autoscaler", name, "")
-	if got := exported(t, ns, "", other.Name); len(got) != perTarget {
-		t.Fatalf("the other autoscaler still has this target: %v", got)
+	if n := of(second); n != was || n < 7 {
+		t.Fatalf("the other autoscaler still has this target: %d of its %d metrics", n, was)
 	}
 	remove(second)
 	gone("after both were deleted", second.Name, other.Name)
+}
+
+// To try other settings somebody makes a second autoscaler for the same Deployment, in mode Recommend beside the one that scales it. Each has its numbers under
+// its own name: neither writes over the other's, and one that cannot measure removes only its own. So does the ledger: a line says who decided.
+func TestTwoAutoscalersOfOneDeploymentHaveTheirOwnNumbers(t *testing.T) {
+	r, req, path := stageHarness(t, autoscalerv1alpha1.ModeActive, "3000") // needs 5 at the capacity of the harness
+	beside := getPA(t, r, req)
+	beside.Name, beside.ResourceVersion, beside.UID, beside.Spec.Mode = req.Name+"-beside", "", "beside", autoscalerv1alpha1.ModeRecommend
+	beside.Spec.MinReplicas = 9
+	if err := r.Create(context.Background(), beside); err != nil {
+		t.Fatal(err)
+	}
+	second := ctrl.Request{NamespacedName: types.NamespacedName{Namespace: req.Namespace, Name: beside.Name}}
+	t.Cleanup(func() { forgetConditionMetrics(second.Namespace, second.Name) })
+	numbers := func(when string, first, other float64) {
+		t.Helper()
+		for q, want := range map[ctrl.Request]float64{req: first, second: other} {
+			got := seriesOf(t, desiredReplicasGauge, q.Namespace, q.Name)
+			if len(got) != 1 || got["application="+req.Name] != want {
+				t.Errorf("%s: desired_replicas of %s: %v, want %v", when, q.Name, got, want)
+			}
+		}
+	}
+	for range 2 { // in both orders
+		for _, q := range []ctrl.Request{req, second} {
+			reconcileOnce(t, r, q)
+			if d := lastDecision(t, path); d.AutoscalerName != q.Name || d.Application != req.Name {
+				t.Fatalf("the line of %s says %q and %q", q.Name, d.AutoscalerName, d.Application)
+			}
+		}
+	}
+	numbers("both have decided", 5, 9)
+	for q, want := range map[ctrl.Request]metav1.ConditionStatus{req: metav1.ConditionFalse, second: metav1.ConditionTrue} {
+		if c := condition(t, r, q.NamespacedName, "ConflictDetected"); c.Status != want { // only one that scales is in the way of another
+			t.Errorf("ConflictDetected of %s: %s %s: %s", q.Name, c.Status, c.Reason, c.Message)
+		}
+	}
+	if d := getPA(t, r, second); d.Status.CalculatedReplicas != 9 {
+		t.Errorf("Calculated of the second one: %d", d.Status.CalculatedReplicas)
+	}
+
+	vmServer(t, "", 500) // the second one's store answers no more
+	reconcileOnce(t, r, second)
+	if d := lastDecision(t, path); d.AutoscalerName != second.Name || d.TelemetryStatus != "unavailable" {
+		t.Fatalf("setup: %+v", d)
+	}
+	if got := seriesOf(t, currentRpmGauge, second.Namespace, second.Name); len(got) != 0 {
+		t.Errorf("the second one has no rate: %v", got)
+	}
+	if got := seriesOf(t, currentRpmGauge, req.Namespace, req.Name); got["application="+req.Name] != 3000 {
+		t.Errorf("the first one's rate went with it: %v", got)
+	}
 }
 
 // The time of the last completed decision is what tells an operator that still answers its scrape but decides nothing any
@@ -801,5 +865,160 @@ func TestV2SaysWhyTheServiceHasNoForecastYet(t *testing.T) {
 				t.Fatalf("a passing cause is not a warning: %s", ev)
 			}
 		})
+	}
+}
+
+// An autoscaler that was deleted and created again under its name, before a reconcile saw that it was gone, is another one: it has nothing of what the operator remembers of the
+// former, and none of its series. Nor does one whose new target cannot be read go on showing what the forecast added for the old one, and how far it was trusted.
+func TestNothingOfAFormerAutoscalerOrTargetStays(t *testing.T) {
+	ctx := context.Background()
+	r, req, _, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "3000")
+	ns, name, key := req.Namespace, req.Name, req.String()
+	t.Cleanup(func() { forgetConditionMetrics(ns, name) })
+	forecast := func() { // as a decision with a forecast leaves them
+		forecastRpmGauge.WithLabelValues(name, ns, name, "1").Set(9)
+		modelInfoGauge.WithLabelValues(name, ns, name, "m", "1").Set(1)
+		scaleEventsTotal.WithLabelValues(name, ns, name, "up").Inc()
+		predictiveExtraReplicasGauge.WithLabelValues(ns, name).Set(2)
+		predictiveCappedGauge.WithLabelValues(ns, name).Set(1)
+		predictionGateGauge.WithLabelValues(ns, name, "Trusted").Set(1)
+	}
+	left := func() (all []string) {
+		for what, c := range map[string]prometheus.Collector{"forecast": forecastRpmGauge, "model": modelInfoGauge, "events": scaleEventsTotal, "extra": predictiveExtraReplicasGauge,
+			"capped": predictiveCappedGauge, "gate": predictionGateGauge} {
+			if len(seriesOf(t, c, ns, name)) > 0 {
+				all = append(all, what)
+			}
+		}
+		slices.Sort(all)
+		return all
+	}
+	again := func(uid types.UID) {
+		t.Helper()
+		a := getPA(t, r, req)
+		if err := r.Delete(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		a.ResourceVersion, a.UID, a.Status = "", uid, autoscalerv1alpha1.PredictiveAutoscalerStatus{}
+		if err := r.Create(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	again("uid-first")
+	reconcileOnce(t, r, req)
+	forecast()
+	reconcileOnce(t, r, req)
+	if got := left(); !slices.Equal(got, []string{"events", "forecast", "model"}) { // no forecast for this decision, so it added nothing. The rest is of the older engine, with its times
+		t.Errorf("the same autoscaler: %v", got)
+	}
+	forecast()
+	r.of(key).lastReconcile, r.of(key).retryAt = time.Now(), time.Now().Add(time.Hour)
+	again("uid-second")
+	if _, err := r.Reconcile(ctx, req); err != nil { // the former one had just been decided, and was to try something again later: this one does not wait for that
+		t.Fatal(err)
+	}
+	if got := left(); len(got) > 0 || len(seriesOf(t, currentRpmGauge, ns, name)) != 1 || r.of(key).uid != "uid-second" {
+		t.Errorf("another one of its name: %v, %v", got, r.of(key).uid)
+	}
+	// The Deployment was deleted and created again under its name, and nobody has looked in between.
+	forecast()
+	var d appsv1.Deployment
+	if err := r.Get(ctx, req.NamespacedName, &d); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.Delete(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
+	d.ResourceVersion, d.UID = "", "uid-of-the-next-deployment"
+	if err := r.Create(ctx, &d); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, req)
+	if got := left(); len(got) > 0 || len(seriesOf(t, currentRpmGauge, ns, name)) != 1 || r.of(key).scale.targetUID != "uid-of-the-next-deployment" {
+		t.Errorf("another Deployment of its name: %v, %v", got, r.of(key).scale.targetUID)
+	}
+	forecast()
+	a := getPA(t, r, req)
+	a.Spec.TargetDeployment.Name = "gone"
+	if err := r.Update(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, req)
+	if got := left(); len(got) > 0 || condition(t, r, req.NamespacedName, "Ready").Reason != "DeploymentNotFound" {
+		t.Errorf("a target that is not there: %v", got)
+	}
+	// The API server has the next one of the name already, and the cache still shows that one: until it has the next one, everything stays as it is.
+	forecast()
+	a = getPA(t, r, req)
+	a.Spec.Behavior = &autoscalerv1alpha1.BehaviorConfig{CentralForecast: &autoscalerv1alpha1.CentralForecastBehavior{ShortageCost: 120}}
+	if err := r.Update(ctx, a); err != nil {
+		t.Fatal(err)
+	}
+	r.of(key).lastReconcile = time.Time{}
+	r.APIReader = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object,
+		opts ...client.GetOption) error {
+		err := c.Get(ctx, key, obj, opts...)
+		if a, ok := obj.(*autoscalerv1alpha1.PredictiveAutoscaler); ok {
+			a.UID = "uid-third"
+		}
+		return err
+	}})
+	if _, err := r.Reconcile(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if got := left(); len(got) != 6 || r.of(key).uid != "uid-second" {
+		t.Errorf("one that the cache does not show yet: %v, %v", got, r.of(key).uid)
+	}
+}
+
+// An autoscaler was deleted and made again under its name, and the operator's cache still shows the former one. Until the cache has the new one, nothing is decided, written or forgotten. So what
+// the operator remembers is never of an object that the cache does not have yet, and the retry after a failed write, for one, comes when it is due.
+func TestACacheThatShowsTheFormerAutoscalerForAWhile(t *testing.T) {
+	ctx := context.Background()
+	f := centralHarness(t, autoscalerv1alpha1.ModeActive, "3000", 120) // five pods
+	view, key := f.behind(t), f.req.NamespacedName.String()
+	next := func(uid types.UID) *autoscalerv1alpha1.PredictiveAutoscaler {
+		a := f.pa(t)
+		if err := f.r.Delete(ctx, a.DeepCopy()); err != nil {
+			t.Fatal(err)
+		}
+		a.ResourceVersion, a.UID, a.Status = "", uid, autoscalerv1alpha1.PredictiveAutoscalerStatus{}
+		if err := f.r.Create(ctx, a); err != nil {
+			t.Fatal(err)
+		}
+		return f.pa(t)
+	}
+	former := next("uid-former")
+	f.reconcile(t)
+	next("uid-next")
+	d := targetOf(t, f)
+	d.Spec.Replicas = ptrTo(int32(1))
+	if err := f.r.Update(ctx, d); err != nil {
+		t.Fatal(err)
+	}
+	before := f.stub.requests.Load()
+	look := func(second int, cached *autoscalerv1alpha1.PredictiveAutoscaler, wait time.Duration, uid types.UID, decided bool, pods int32) {
+		t.Helper()
+		f.at(second)
+		if cached != nil {
+			view.cached = cached.DeepCopy()
+		}
+		res, err := f.r.Reconcile(ctx, f.req)
+		if asked := f.stub.requests.Load() > before; err != nil || res.RequeueAfter != wait || asked != decided || f.r.of(key).uid != uid || replicasOf(t, f.r, f.req.NamespacedName) != pods {
+			t.Errorf("at %d: %v, %v; a forecast was asked for: %t; it remembers %s; %d pods", second, res, err, asked, f.r.of(key).uid, replicasOf(t, f.r, f.req.NamespacedName))
+		}
+	}
+	for _, second := range []int{70, 75, 130} {
+		look(second, former, staleDecisionRetry, former.UID, false, 1)
+	}
+	failingScaleWrites(f.r, 1)
+	look(135, nil, failedWriteRetry, "uid-next", true, 1)
+	look(140, nil, 10*time.Second, "uid-next", true, 1)
+	if up := seriesOf(t, scaleEventsTotal, f.req.Namespace, f.req.Name); len(up) > 0 {
+		t.Errorf("scale events of the former one: %v", up)
+	}
+	look(150, nil, 31*time.Second, "uid-next", true, 5)
+	if up := seriesOf(t, scaleEventsTotal, f.req.Namespace, f.req.Name); len(up) != 1 {
+		t.Errorf("scale events: %v", up)
 	}
 }

@@ -18,17 +18,19 @@ identity is this repository's `release` workflow at that exact tag. Before anyth
 Each run uploads a `release-inventory-X.Y.Z` artifact (version, source commit, image and chart digests).
 
 ## Before the first release (once)
-- Add a repository ruleset for tags `v*`: only the maintainer may create them; updates and deletions are blocked. This
+- Add repository rulesets for tags `v*`: only the maintainer may create one, and nobody may change or delete one. They
   must be in place **before the first tag is pushed**, because a workflow cannot protect its own tags.
-- After the first release, make the four GHCR packages public (package settings on GitHub).
+- The four packages on GHCR need nothing: made by the workflow of a public repository, they were public at once. Look all the
+  same whether they can be pulled without a login.
 
 ## Steps
 1. Set `version` and `appVersion` in `charts/predictive-autoscaler/Chart.yaml` to `X.Y.Z` (the workflow refuses a tag
    that differs from either), update `docs/upgrading.md`, and merge to `main` with every CI check green (the workflow
    checks them on the tagged commit itself).
 
-   The commands in `docs/getting-started.md`, `docs/helm.md`, `docs/legacy-engine.md`, `docs/predictive-scaling.md`,
-   `docs/upgrading.md` and `docs/user-guide.md` name the version: change it there, too. A test compares it with the chart's.
+   The commands in `docs/getting-started.md`, `docs/helm.md`, `docs/hpa-on-cpu.md`, `docs/legacy-engine.md`,
+   `docs/predictive-scaling.md`, `docs/upgrading.md` and `docs/user-guide.md` name the version: change it there, too. A test compares it with the chart's.
+   So does another one with `VERSION` in `ml-engine/api/statistical.py`, which the forecasting service answers in `/health`.
    What an upgrade needs from the reader stands in `docs/upgrading.md`.
 2. Optional dry run: run the `release` workflow by hand with `version: X.Y.Z`. It runs the gate, builds the three images
    and checks the packaged chart, and pushes nothing.
@@ -41,8 +43,13 @@ Each run uploads a `release-inventory-X.Y.Z` artifact (version, source commit, i
    ```
 4. Tag and push: `git tag -a vX.Y.Z -m "vX.Y.Z" && git push origin vX.Y.Z` (with `-s` in place of `-a` if you have a key to sign it).
 5. When the packages can be pulled, install the release on a cluster of its own as `docs/getting-started.md` says. Then publish it in the list
-   of releases, to which the guides lead, with the inventory of the run:
-   `gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file <notes> <inventory>`.
+   of releases, to which the guides lead, with the inventory of the run. Name a folder for it: without one some versions of `gh`
+   refuse to write the file.
+
+   ```bash
+   gh run download <run> -n release-inventory-X.Y.Z -D inventory
+   gh release create vX.Y.Z --verify-tag --title vX.Y.Z --notes-file <notes> inventory/release-inventory-X.Y.Z.json
+   ```
 6. If a release fails half-way (for example one image pushed), that version is **abandoned**: never delete its packages
    to reuse the number, and never rerun it (the preflight refuses). Fix the cause and release the next patch version.
 

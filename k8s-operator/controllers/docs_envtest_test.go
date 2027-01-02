@@ -31,6 +31,7 @@ func TestEnvtestTheDocumentedAutoscalersAndTheirPatchesAreAccepted(t *testing.T)
 	}{
 		{"docs/getting-started.md", statistical, 1, 1},    // back to Recommend
 		{"docs/predictive-scaling.md", statistical, 1, 2}, // the same, and forecasting off
+		{"docs/hpa-on-cpu.md", statistical, 1, 0},
 		{"docs/user-guide.md", statistical, 1, 1},
 		{"docs/legacy-engine.md", legacy, 1, 0},
 		{"quickstart/predictive/autoscalers.yaml", statistical, 2, 0},
@@ -50,9 +51,13 @@ func TestEnvtestTheDocumentedAutoscalersAndTheirPatchesAreAccepted(t *testing.T)
 		}
 		var created []*unstructured.Unstructured
 		for _, object := range objects {
-			m := map[string]interface{}{}
-			if err := yaml.Unmarshal([]byte(object), &m); err != nil {
+			var parsed interface{}
+			if err := yaml.Unmarshal([]byte(object), &parsed); err != nil {
 				t.Fatalf("%s: %v in\n%s", source.file, err, object)
+			}
+			m, ok := parsed.(map[string]interface{})
+			if !ok { // a piece for an object that the reader has
+				continue
 			}
 			u := &unstructured.Unstructured{Object: m}
 			u.SetNamespace(f.req.Namespace)

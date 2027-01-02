@@ -6,7 +6,6 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/metrics"
 )
 
@@ -16,7 +15,7 @@ var (
 			Name: "predictive_autoscaler_predicted_replicas",
 			Help: "Number of replicas predicted by ML model",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 
 	actualNeededReplicasGauge = prometheus.NewGaugeVec(
@@ -24,7 +23,7 @@ var (
 			Name: "predictive_autoscaler_actual_needed_replicas",
 			Help: "Number of replicas actually needed based on current metrics",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 
 	predictionErrorPercentGauge = prometheus.NewGaugeVec(
@@ -32,7 +31,7 @@ var (
 			Name: "predictive_autoscaler_prediction_error_percent",
 			Help: "Prediction error as percentage: abs(predicted - actual) / actual * 100",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 
 	// sanityRejectionsTotal counts forecasts discarded by the divergence check (first step > 10x live rate).
@@ -41,7 +40,7 @@ var (
 			Name: "predictive_autoscaler_sanity_rejections_total",
 			Help: "Forecasts discarded by the divergence sanity check",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 
 	// decisionRequestsTotal counts the requests that the wait allowances account (forecast_wait.go). It is about the operator, not
@@ -59,7 +58,7 @@ var (
 			Name: "predictive_autoscaler_overestimate_overrides_total",
 			Help: "Total number of overestimate detection overrides",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 
 	overestimateStreakGauge = prometheus.NewGaugeVec(
@@ -67,7 +66,7 @@ var (
 			Name: "predictive_autoscaler_overestimate_streak",
 			Help: "Current consecutive overestimate count",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 
 	predictedRpmGauge = prometheus.NewGaugeVec(
@@ -75,7 +74,7 @@ var (
 			Name: "predictive_autoscaler_predicted_rpm",
 			Help: "Raw lead-window peak RPM selected for the last scaling decision, before replica safeguards; absent when no nonempty usable forecast participated. Early reconcile errors do not refresh this metric.",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 
 	currentRpmGauge = prometheus.NewGaugeVec(
@@ -83,7 +82,7 @@ var (
 			Name: "predictive_autoscaler_current_rpm",
 			Help: "Current RPM from VictoriaMetrics query",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 
 	// Forecast record (set at issuance, before the outcome exists). One series per horizon step.
@@ -92,63 +91,63 @@ var (
 			Name: "predictive_autoscaler_forecast_rpm",
 			Help: "Forecast request rate (requests per minute) for horizon step N, set when the forecast is issued",
 		},
-		[]string{"application", "namespace", "step"},
+		[]string{"application", "namespace", "autoscaler", "step"},
 	)
 	forecastTargetTsGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "predictive_autoscaler_forecast_target_timestamp_seconds",
 			Help: "Unix time the forecast for horizon step N refers to",
 		},
-		[]string{"application", "namespace", "step"},
+		[]string{"application", "namespace", "autoscaler", "step"},
 	)
 	forecastIssuedTsGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "predictive_autoscaler_forecast_issued_timestamp_seconds",
 			Help: "Unix time the current forecast was issued (fetched from the forecasting service)",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 	forecastStepMinutesGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "predictive_autoscaler_forecast_step_minutes",
 			Help: "Minutes between consecutive horizon steps of the current forecast",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 	modelTrainedTsGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "predictive_autoscaler_model_trained_timestamp_seconds",
 			Help: "Unix time the model behind the current forecast finished training; -1 if unknown",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 	modelTrainingCutoffTsGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "predictive_autoscaler_model_training_cutoff_timestamp_seconds",
 			Help: "Unix time of the last observation the model behind the current forecast was trained on; -1 if unknown",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 	modelInfoGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "predictive_autoscaler_model_info",
 			Help: "Model name and version behind the current forecast (value is always 1)",
 		},
-		[]string{"application", "namespace", "model_name", "model_version"},
+		[]string{"application", "namespace", "autoscaler", "model_name", "model_version"},
 	)
 	scaleEventsTotal = prometheus.NewCounterVec(
 		prometheus.CounterOpts{
 			Name: "predictive_autoscaler_scale_events_total",
 			Help: "Replica changes applied by the operator, by direction (up or down)",
 		},
-		[]string{"application", "namespace", "direction"},
+		[]string{"application", "namespace", "autoscaler", "direction"},
 	)
 	desiredReplicasGauge = prometheus.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "predictive_autoscaler_desired_replicas",
 			Help: "Replica count the operator decided on in the last reconcile (before scale-down stabilization)",
 		},
-		[]string{"application", "namespace"},
+		[]string{"application", "namespace", "autoscaler"},
 	)
 	// Forecast contract v2 (design C2 section 8): replicas the verified forecast added above the reactive need, whether
 	// the predictive-extra cap bound, and the forecasting service's trust phase (one-hot over the fixed phases).
@@ -193,44 +192,34 @@ var (
 	)
 )
 
-// targetMetrics are the metrics labelled with the target (application) and not with the autoscaler.
+// targetMetrics are the metrics that carry the target (application) beside the autoscaler.
 var targetMetrics = []interface{ DeletePartialMatch(prometheus.Labels) int }{predictedReplicasGauge,
 	actualNeededReplicasGauge, predictionErrorPercentGauge, sanityRejectionsTotal, overestimateOverridesTotal,
 	overestimateStreakGauge, predictedRpmGauge, currentRpmGauge, forecastRpmGauge, forecastTargetTsGauge,
 	forecastIssuedTsGauge, forecastStepMinutesGauge, modelTrainedTsGauge, modelTrainingCutoffTsGauge, modelInfoGauge,
-	scaleEventsTotal, desiredReplicasGauge}
+	scaleEventsTotal, desiredReplicasGauge, targetReadyReplicasGauge}
 
-// targetOfAutoscaler remembers every autoscaler's target ("namespace/autoscaler" -> metricTarget): once the
-// autoscaler is gone, or has another target, nothing else says whose series targetMetrics still hold.
+// targetOfAutoscaler remembers every autoscaler's target ("namespace/autoscaler" -> its kind, namespace and name): once it has another
+// one, nothing else says that the series of targetMetrics with the former one are still there.
 var targetOfAutoscaler sync.Map
 
-// metricTarget is a target. The series carry its namespace and name only, so targets of two kinds with one name share them.
-type metricTarget struct {
-	types.NamespacedName
-	kind string
-}
-
 // recordTarget removes the targetMetrics series of the target the autoscaler had before, if it has another one now
-// (target "": the autoscaler is gone) and no other autoscaler publishes them too.
+// (target "": the autoscaler is gone). Those of another autoscaler with the same target are its own.
 func recordTarget(ns, name, kind, target string) {
-	key, now := ns+"/"+name, metricTarget{types.NamespacedName{Namespace: ns, Name: target}, kind}
+	key, now := ns+"/"+name, kind+"/"+target
 	before, had := targetOfAutoscaler.Swap(key, now)
 	if target == "" {
 		targetOfAutoscaler.Delete(key)
 	}
-	if !had || before == any(now) {
-		return
+	if had && before != any(now) {
+		forgetTargetMetrics(ns, name)
 	}
-	shared := false
-	former := before.(metricTarget).NamespacedName
-	targetOfAutoscaler.Range(func(autoscaler, other any) bool {
-		shared = autoscaler != any(key) && other.(metricTarget).NamespacedName == former
-		return !shared
-	})
-	if !shared {
-		for _, m := range targetMetrics {
-			m.DeletePartialMatch(prometheus.Labels{"namespace": ns, "application": former.Name})
-		}
+}
+
+// forgetTargetMetrics removes what the targetMetrics of an autoscaler say: it was about another target.
+func forgetTargetMetrics(ns, name string) {
+	for _, m := range targetMetrics {
+		m.DeletePartialMatch(prometheus.Labels{"namespace": ns, "autoscaler": name})
 	}
 }
 

@@ -395,6 +395,30 @@ func TestAFailedWriteWithAFailedStatusUpdateIsNotRepeatedAtOnce(t *testing.T) {
 	}
 }
 
+// When an API server is slow, publishing the status of a failed write takes seconds, too. They are part of the wait for the retry, and do not come on top of it.
+func TestASlowStatusUpdateDoesNotPutOffTheRetry(t *testing.T) {
+	for took, wait := range map[time.Duration]time.Duration{0: failedWriteRetry, 8 * time.Second: failedWriteRetry - 8*time.Second, 20 * time.Second: time.Millisecond} {
+		f := v2Harness(t, autoscalerv1alpha1.ModeActive, "3000")
+		attempts, published := failingScaleWrites(f.r, 1), 0
+		wrapClient(f.r, interceptor.Funcs{
+			SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+				if sub == "status" && *attempts == 1 { // the one that says that the write has failed
+					published, f.now = published+1, f.now.Add(took)
+				}
+				return c.SubResource(sub).Update(ctx, obj, opts...)
+			},
+		})
+		f.at(1)
+		res, err := f.r.Reconcile(context.Background(), f.req)
+		if err != nil || res.RequeueAfter != wait || *attempts != 1 || published != 1 {
+			t.Fatalf("the status took %s: the next look after %v (%v), %d attempts, %d updates of the status", took, res.RequeueAfter, err, *attempts, published)
+		}
+		if f.now = f.now.Add(res.RequeueAfter); reconcileOnce(t, f.r, f.req).RequeueAfter <= 0 || *attempts != 2 {
+			t.Fatalf("the status took %s: %d attempts by the time of the retry", took, *attempts)
+		}
+	}
+}
+
 // The next decision still comes within seconds, but a scale-down whose outcome is not known keeps its cooldown
 // (TestAWriteWhoseAnswerWasLostStartsItsTimers has the refused write, which is repeated at once).
 func TestAFailedScaleDownIsDecidedAgainWithinSeconds(t *testing.T) {

@@ -56,6 +56,26 @@ func TestPerReplicaCapacityRPM(t *testing.T) {
 	}
 }
 
+// The message has the number as it was written, and what the query counts.
+func TestTheCapacityIsShownAsItWasWritten(t *testing.T) {
+	of := func(query string) *autoscalerv1alpha1.MetricSource {
+		return &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus, Query: query}
+	}
+	own := of(`sum(rate(container_cpu_usage_seconds_total{container!=""}[2m]))`) // nobody can say what a query of the user's own counts
+	for _, c := range []struct {
+		written string
+		source  *autoscalerv1alpha1.MetricSource
+		want    string
+	}{{"175m", own, "0.175"}, {"1.1", own, "1.1"}, {"40", of(`sum(rate(http_requests_total{job="web"}[2m]))`), "40"}, {"175m", nil, "0.175 requests per second"},
+		{"33.333333", nil, "33.333333 requests per second"}, {"1M", &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetIstio}, "1000000 requests per second"}} {
+		spec := autoscalerv1alpha1.PredictiveAutoscalerSpec{Metrics: autoscalerv1alpha1.MetricsConfig{
+			Requests: &autoscalerv1alpha1.RequestsMetric{CapacityPerReplica: quantity(c.written), Source: c.source}}}
+		if _, _, says := capacityCondition(spec); says != c.want+" per replica from spec.metrics.requests.capacityPerReplica" {
+			t.Errorf("%s: %s, want %s", c.written, says, c.want)
+		}
+	}
+}
+
 // A forecast is never converted to replicas on a guessed capacity (the former 30,000 rpm fallback).
 func TestAForecastIsNotConvertedWithoutACapacity(t *testing.T) {
 	r, a, _, _ := rpmGaugeReconciler(t)
@@ -80,8 +100,8 @@ func capacityHarness(t *testing.T, mode, rpm string, req *autoscalerv1alpha1.Req
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		desiredReplicasGauge.DeleteLabelValues(creq.Name, creq.Namespace)
-		predictedReplicasGauge.DeleteLabelValues(creq.Name, creq.Namespace)
+		desiredReplicasGauge.DeleteLabelValues(creq.Name, creq.Namespace, creq.Name)
+		predictedReplicasGauge.DeleteLabelValues(creq.Name, creq.Namespace, creq.Name)
 	})
 	return r, creq, path, func() []string { return drain(rec) }
 }
@@ -187,7 +207,7 @@ func TestNoCapacityHoldsAndSaysWhy(t *testing.T) {
 				}
 				for _, g := range []interface{ DeleteLabelValues(...string) bool }{desiredReplicasGauge, predictedReplicasGauge,
 					actualNeededReplicasGauge, predictionErrorPercentGauge} {
-					if g.DeleteLabelValues(req.Name, req.Namespace) {
+					if g.DeleteLabelValues(req.Name, req.Namespace, req.Name) {
 						t.Fatal("a replica series was published without a capacity")
 					}
 				}

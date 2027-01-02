@@ -33,9 +33,13 @@ jobs:
         run: LOG=/dev/null scripts/verify.sh --go-only
 
   envtest:
-    name: operator write path (envtest, Kubernetes 1.35 API server)
+    name: operator write path (envtest, Kubernetes ${{ matrix.kubernetes }} API server)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        kubernetes: ["1.33", "1.35", "1.38"]      # the oldest and the newest that the guides name, and the one of the kind tests
     env:                                    # Helm 3: only there does an upgrade that failed leave something behind
       HELM_VERSION: v3.22.0
       HELM_SHA256: 1e4ab49e429626cf6c6958d914248b78c9730803c2751b87627e171dc800e7bb
@@ -56,11 +60,13 @@ jobs:
           tar -xzf helm.tgz linux-amd64/helm && mv linux-amd64/helm bin/
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
       - name: envtest
-        run: make envtest
+        run: make envtest ENVTEST_K8S_VERSION=${{ matrix.kubernetes }}.0
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97   # v7.0.0
+        if: matrix.kubernetes == '1.35'
         with:
           python-version: "3.12"
       - name: envtest (evaluation tooling, the conditional JSON Patch)
+        if: matrix.kubernetes == '1.35'
         run: python -m pip install pytest && make envtest-python ENVTEST_PYTHON=python
 
   python:
@@ -106,13 +112,14 @@ jobs:
         run: LOG=/dev/null PYTHON=python C28_REQUIRE_GO=1 PROMQL_ENGINES_REQUIRED=1 scripts/verify.sh --python-only
 
   chart:
-    name: chart (helm ${{ matrix.helm }} lint + template, kubeconform 1.33–1.35)
+    name: chart (helm ${{ matrix.helm }}, kubeconform 1.33–1.38)
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        include:                            # Helm 3 (Argo CD's) and Helm 4; tarball checksums pinned here
+        include:                            # the oldest Helm that the guides name, Helm 3 (Argo CD's) and Helm 4; tarball checksums pinned here
+          - {helm: v3.8.0, sha256: 8408c91e846c5b9ba15eb6b1a5a79fc22dd4d33ac6ea63388e5698d1b2320c8b}
           - {helm: v3.22.0, sha256: 1e4ab49e429626cf6c6958d914248b78c9730803c2751b87627e171dc800e7bb}
           - {helm: v4.3.0, sha256: 86584a54def73570558f66f5111cc53dfed56689637ae32c1201205d494f54fb}
     env:

@@ -7,6 +7,7 @@ import copy
 import io
 import json
 import os
+import re
 import sys
 import tempfile
 import unittest
@@ -40,6 +41,16 @@ def green():
         checks.append(check(name, s))
     runs = [run(s, p) for p, s in suites.items()]
     return checks, runs
+
+
+def check_names(path):
+    """The names of the checks that a workflow file makes. A job with a matrix makes one for each cell: of one list, or of `include`."""
+    with open(os.path.join(ROOT, path)) as fh:
+        jobs = yaml.safe_load(fh)["jobs"]
+    for job in jobs.values():
+        matrix = job.get("strategy", {}).get("matrix", {})
+        for cell in matrix.get("include") or [{k: v} for k, values in matrix.items() for v in values] or [{}]:
+            yield re.sub(r"\$\{\{ matrix\.(\w+) \}\}", lambda m: str(cell[m[1]]), job["name"])
 
 
 NOT_FOUND = '{"errors":[{"code":"MANIFEST_UNKNOWN","message":"manifest unknown"}]}'
@@ -105,6 +116,11 @@ class NoRedirect(unittest.TestCase):
 
 
 class Ci(unittest.TestCase):
+    def test_every_required_check_is_one_that_its_workflow_makes(self):
+        # a name that no job has would refuse every release, and nobody would see it before the tag is there
+        for path in set(rc.REQUIRED_CHECKS.values()):
+            self.assertLessEqual({n for n, p in rc.REQUIRED_CHECKS.items() if p == path}, set(check_names(path)), path)
+
     def test_green(self):
         self.assertEqual(rc.check_ci(*green(), SHA, REPO), [])
 
