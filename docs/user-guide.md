@@ -97,7 +97,7 @@ forecast quality. Details: [quickstart/README.md](../quickstart/README.md).
 
 ## 4. Install with Helm
 
-Requirements: Kubernetes 1.33–1.35 (tested; the chart admits any version from 1.33, later ones are untested), Helm, a
+Requirements: Kubernetes 1.33–1.38 (tested; the chart admits any version from 1.33, later ones are untested), Helm, a
 default storage class (ReadWriteOnce), and a Prometheus-compatible query API holding your workload's request counter.
 Istio is needed only for the `istio` metric preset; KEDA is optional. The chart and its images are released together
 ([the list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases)); you can also run

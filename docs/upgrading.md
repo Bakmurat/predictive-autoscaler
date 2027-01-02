@@ -85,6 +85,12 @@ of your own that join the operator's metrics, a script that waits for the check'
 There is a new guide for a Deployment with an HPA on CPU: [it gets the forecast](hpa-on-cpu.md) without a counter of requests and without
 a load test.
 
+**Kubernetes 1.36, 1.37 and 1.38** are tested now, too. Until now an installation had been tried on 1.35 alone. On 1.38 the operator of
+0.1.0 has one wrong message: when an autoscaler names a Rollout and Argo Rollouts is not installed, it says `RolloutNotFound`.
+
+**Helm 3.8 and 3.9** can install the chart now, as the guides said. 0.1.0 needs Helm 3.10 or later: with the chart's own certificate, the
+default, an older one stops at `index of untyped nil`.
+
 ### The history stays when the metrics store loses it
 
 The forecasting service goes on with the request rates that it has read, also when the metrics store does not have them any more, for

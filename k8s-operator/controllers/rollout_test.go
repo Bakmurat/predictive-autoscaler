@@ -849,6 +849,8 @@ func TestARolloutThatCannotBeRead(t *testing.T) {
 			notServed + `no matches for kind "Rollout" in version "argoproj.io/v1alpha1"`, true},
 		"no CRD any more": {apierrors.NewGenericServerResponse(404, "get", resource, "web", "404 page not found", 0, true), "RolloutUnreadable",
 			notServed + "the server could not find the requested resource (get rollouts.argoproj.io web)", true},
+		"no CRD any more, in the words of Kubernetes 1.38": {&apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Reason: metav1.StatusReasonNotFound, // it names no object
+			Message: "404 page not found", Code: 404}}, "RolloutUnreadable", notServed + "404 page not found", true},
 		"no permission": {apierrors.NewForbidden(resource, "web", errors.New("no")), "RolloutUnreadable",
 			`the operator is not allowed to read Rollouts here; the chart grants it with operator.rbac.argoRollouts: true: rollouts.argoproj.io "web" is forbidden: no`, false},
 		"no object": {nil, "RolloutNotFound", "", true},

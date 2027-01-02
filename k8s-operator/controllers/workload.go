@@ -194,7 +194,7 @@ func targetFailure(kind, name string, err error) (reason, message string, absent
 		return "DeploymentNotFound", "the autoscaler names no target: write scaleTargetRef or targetDeployment into it (a CRD from before revision 12 drops scaleTargetRef)", true
 	case kind != rolloutGVK.Kind:
 		return "DeploymentNotFound", err.Error(), errors.IsNotFound(err)
-	case meta.IsNoMatchError(err), errors.IsNotFound(err) && errors.HasStatusCause(err, metav1.CauseTypeUnexpectedServerResponse): // the path, not the object
+	case meta.IsNoMatchError(err), errors.IsNotFound(err) && !notThere(err): // the path, not the object
 		return "RolloutUnreadable", "the cluster does not serve Rollouts (" + rolloutGVK.GroupVersion().String() + "), so Argo Rollouts is not installed: " + err.Error(), true
 	case errors.IsNotFound(err):
 		return "RolloutNotFound", err.Error(), true

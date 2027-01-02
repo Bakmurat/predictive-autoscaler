@@ -51,7 +51,7 @@ long to start that scaling after the rise is too late.
 
 ## 2. What you need
 
-- **Kubernetes** 1.33 to 1.35 (tested; later versions are not), Helm, and the right to install a CRD and cluster roles.
+- **Kubernetes** 1.33 to 1.38 (tested; later versions are not), Helm, and the right to install a CRD and cluster roles.
 - **A Deployment**, or an Argo Rollout ([what to write for it](user-guide.md#an-argo-rollout)). Other kinds, such as a
   StatefulSet, are not supported. Its readiness probe must succeed only when the pod can really serve.
 - **A Prometheus-compatible metrics store** (Prometheus, VictoriaMetrics, Thanos Query, ...) that the cluster can reach.

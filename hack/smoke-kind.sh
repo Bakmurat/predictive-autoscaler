@@ -16,7 +16,7 @@
 #      API CIDRs tightened;
 #   9. authentication (on by default): only the operator's audience-bound token is accepted; a certificate rotation
 #      leaves forecasts flowing;
-#  10. a helm upgrade keeps the model; helm uninstall keeps the CRD, the autoscaler, the claim and the replica count.
+#  10. a helm upgrade keeps the model and the certificate; helm uninstall keeps the CRD, the autoscaler, the claim and the replica count.
 #
 # It only ever talks to its own cluster: a kubeconfig in its work directory, and a context it checks before every step.
 #   hack/smoke-kind.sh            build images, create the cluster, run, delete the cluster
@@ -453,9 +453,13 @@ replicas_before="$(k -n demo get deploy web -o jsonpath='{.spec.replicas}')"
 guard
 cur="$(current_app_pod forecaster)" || die "no single forecasting-service pod before the upgrade"
 read -r _ old_uid <<<"$cur"
+# The chart makes the certificate once and looks it up in every upgrade: a write of any kind would change this number.
+tls_version() { k -n "$NS" get secret pa-predictive-autoscaler-forecaster-tls -o jsonpath='{.metadata.uid}/{.metadata.resourceVersion}'; }
+tls_before="$(tls_version)"; [ -n "$tls_before" ] || die "no certificate before the upgrade"
 # The upgrade changes the forecasting service's pod template, so it is replaced (Recreate) and must reload the model.
 h upgrade pa "$ROOT/charts/predictive-autoscaler" -n "$NS" -f "$WORK/values.yaml" --set training.hours=192 \
   --set-string forecaster.podAnnotations.smoke/upgrade=2 --wait --timeout 6m >/dev/null || die "helm upgrade"
+[ "$(tls_version)" = "$tls_before" ] || die "the upgrade did not keep the certificate"
 read -r _ _ ready_at <<<"$(wait_replacement forecaster "$old_uid")"
 [ -n "$ready_at" ] || die "no Ready replacement forecasting-service pod"     # dies if the pod was not replaced
 wait_for "$FRESH_FORECAST_TIMEOUT" "a forecast from the upgraded forecasting service is used" fresh_forecast_after "$ready_at"
@@ -464,6 +468,6 @@ k get crd "$crd" >/dev/null || die "uninstall deleted the CRD"
 k -n demo get pa web-pa >/dev/null || die "uninstall deleted the autoscaler"
 k -n "$NS" get pvc pa-predictive-autoscaler-models >/dev/null || die "uninstall deleted the model claim"
 [ "$(k -n demo get deploy web -o jsonpath='{.spec.replicas}')" = "$replicas_before" ] || die "uninstall changed the replica count"
-pass "upgrade kept the model; uninstall kept the CRD, the autoscaler, the claim and the replica count ($replicas_before)"
+pass "upgrade kept the model and the certificate; uninstall kept the CRD, the autoscaler, the claim and the replica count ($replicas_before)"
 
 log "smoke: ALL PASS"

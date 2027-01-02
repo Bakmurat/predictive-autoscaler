@@ -590,7 +590,7 @@ func TestEnvtestTheTargetIsNamedOnce(t *testing.T) {
 		"a Rollout of apps":       {map[string]interface{}{"scaleTargetRef": ref("apps/v1", "Rollout", "web")}, kinds},
 		"a Deployment of Argo":    {map[string]interface{}{"scaleTargetRef": ref("argoproj.io/v1alpha1", "Deployment", "web")}, kinds},
 		"another version":         {map[string]interface{}{"scaleTargetRef": ref("argoproj.io/v1beta1", "Rollout", "web")}, kinds},
-		"no name":                 {map[string]interface{}{"scaleTargetRef": ref("argoproj.io/v1alpha1", "Rollout", "")}, "should be at least 1 chars long"},
+		"no name":                 {map[string]interface{}{"scaleTargetRef": ref("argoproj.io/v1alpha1", "Rollout", "")}, "be at least 1 char"}, // "should be at least 1 chars long", and since Kubernetes 1.38 "must be at least 1 character"
 		"no version":              {map[string]interface{}{"scaleTargetRef": map[string]interface{}{"kind": "Rollout", "name": "web"}}, "spec.scaleTargetRef.apiVersion: Required value"},
 	} {
 		u, err := create(c.spec)

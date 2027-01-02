@@ -14,7 +14,7 @@ not pay on the last days stays out.
 
 ## 1. What you need
 
-- **Kubernetes** 1.33 to 1.35 (tested; later versions are not), Helm 3.8 or later, and a default storage class for one
+- **Kubernetes** 1.33 to 1.38 (tested; later versions are not), Helm 3.8 or later, and a default storage class for one
   2 GiB volume (ReadWriteOnce). Start on a test cluster.
 - **A Deployment.** An HPA or KEDA on it can stay, and get the forecast (step 7). Nothing else should scale it.
 - **A metrics store with the Prometheus query API**, and in it a **counter of the requests** that arrive at the

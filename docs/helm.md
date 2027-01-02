@@ -11,13 +11,16 @@ helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --
 The same command applies a change of `my-values.yaml`, and can be repeated after a failure. Before a new version, read
 [upgrading.md](upgrading.md#every-upgrade).
 
-Requirements: Kubernetes 1.33–1.35 (the versions the chart is tested against: rendered and schema-checked on 1.33, 1.34
-and 1.35, the operator's envtest on 1.35; the chart's `kubeVersion` admits any version from 1.33, but later ones are
-untested), with IPv4 addresses, IPv6 addresses or both, and a Prometheus-compatible query API with the request metrics of
-your workloads. Install **one release per cluster**, or give several releases disjoint `operator.watchNamespaces`: each
-release elects its own leader in its own namespace, so two releases watching the same namespace would both scale its
-autoscalers. Before Helm 3.18, `helm template` needs `--kube-version`, because its offline default is older than 1.33.
-Argo CD passes the cluster's version itself.
+Requirements: Kubernetes 1.33–1.38, with IPv4 addresses, IPv6 addresses or both, Helm 3.8 or later, and a
+Prometheus-compatible query API with the request metrics of your workloads. Install **one release per cluster**, or give
+several releases disjoint `operator.watchNamespaces`: each release elects its own leader in its own namespace, so two releases
+watching the same namespace would both scale its autoscalers. Before Helm 3.18, `helm template` needs `--kube-version`, because
+its offline default is older than 1.33. Argo CD passes the cluster's version itself.
+
+What is tested: with every change the chart is rendered for each of these versions and compared with its schemas, with Helm
+3.8, 3.22 and 4.3, and the operator's tests run against the API servers of 1.33, 1.35 and 1.38. When the chart, the operator or
+the forecasting service changes, the quickstart runs on amd64 and on arm64. A candidate of 0.2.0 was installed on a test cluster
+of each version of Kubernetes, and has scaled there. The chart's `kubeVersion` admits later ones, too, but they are untested.
 
 ## The values you must set
 

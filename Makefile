@@ -24,7 +24,7 @@ manifests:
 manifests-check:
 	@scripts/gen-manifests.sh check
 
-# The chart's static checks (helm lint/template, kubeconform for Kubernetes 1.33-1.35) and the alert rule tests
+# The chart's static checks (helm lint/template, kubeconform for Kubernetes 1.33-1.38) and the alert rule tests
 # (promtool); needs helm and kubeconform, and promtool for the rule tests (skipped without it outside CI).
 chart-check:
 	@scripts/chart-check.sh

@@ -26,12 +26,16 @@ SEMVER = re.compile(r"^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$")
 # The CI checks a release commit must have passed: check-run name -> the workflow file that must have produced it.
 REQUIRED_CHECKS = {
     "operator (go vet, go test -race)": ".github/workflows/ci.yml",
+    "operator write path (envtest, Kubernetes 1.33 API server)": ".github/workflows/ci.yml",
     "operator write path (envtest, Kubernetes 1.35 API server)": ".github/workflows/ci.yml",
+    "operator write path (envtest, Kubernetes 1.38 API server)": ".github/workflows/ci.yml",
     "forecaster + evaluation tooling (pytest, scorer, archive)": ".github/workflows/ci.yml",
-    "chart (helm v3.22.0 lint + template, kubeconform 1.33–1.35)": ".github/workflows/ci.yml",
-    "chart (helm v4.3.0 lint + template, kubeconform 1.33–1.35)": ".github/workflows/ci.yml",
+    "chart (helm v3.8.0, kubeconform 1.33–1.38)": ".github/workflows/ci.yml",
+    "chart (helm v3.22.0, kubeconform 1.33–1.38)": ".github/workflows/ci.yml",
+    "chart (helm v4.3.0, kubeconform 1.33–1.38)": ".github/workflows/ci.yml",
     "alert rules (promtool check + unit tests)": ".github/workflows/ci.yml",
-    "newcomer install (kind, Kubernetes 1.35)": ".github/workflows/quickstart.yml",
+    "newcomer install (kind, Kubernetes 1.35, amd64)": ".github/workflows/quickstart.yml",
+    "newcomer install (kind, Kubernetes 1.35, arm64)": ".github/workflows/quickstart.yml",
     "install smoke test (kind, Kubernetes 1.35)": ".github/workflows/smoke.yml",
 }
 ACTIONS_APP = "github-actions"

@@ -1141,6 +1141,13 @@ func TestWhatTheCheckCannotRead(t *testing.T) {
 					return map[bool]error{true: notThere}[what == "*v1.Deployment"]
 				}
 			}, []string{"the target could not be read: HTTP 404 Not Found from the API server or from something in front of it (its text is not shown here).\nRun the check again."}, false},
+			"its kind is not served any more, in the words of Kubernetes 1.38": {func(s *checkShop) {
+				s.pa.Spec.TargetDeployment, s.pa.Spec.ScaleTargetRef = autoscalerv1alpha1.TargetDeployment{}, &autoscalerv1alpha1.ScaleTargetRef{APIVersion: "argoproj.io/v1alpha1", Kind: "Rollout", Name: "web"}
+				s.fails = func(_ context.Context, what string) error {
+					noPage := &apierrors.StatusError{ErrStatus: metav1.Status{Code: http.StatusNotFound, Reason: metav1.StatusReasonNotFound, Message: "404 page not found"}}
+					return map[bool]error{true: noPage}[what == "*unstructured.Unstructured"]
+				}
+			}, []string{"the target could not be read: the cluster does not serve Rollouts (argoproj.io/v1alpha1), so Argo Rollouts is not installed: HTTP 404 Not Found"}, false},
 		},
 		"Decisions": {
 			"when the last one was": {func(s *checkShop) { s.pa.Status.CentralForecast = nil },

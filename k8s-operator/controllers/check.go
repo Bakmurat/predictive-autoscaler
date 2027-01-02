@@ -1252,9 +1252,15 @@ func apiWords(err error) (words string) {
 	return words
 }
 
-// notThere: the API server itself says that it has no such object, and not something in front of it.
+// notThere: the API server itself says that it has no such object. Another 404 is that of a path which it does not serve, or of something in front of it. Until Kubernetes 1.37
+// that one is plain text, and the client library marks it. Since 1.38 the API server sends a Status for it too, but only one about an object names it.
 func notThere(err error) bool {
-	return errors.IsNotFound(err) && !errors.HasStatusCause(err, metav1.CauseTypeUnexpectedServerResponse)
+	status := errors.APIStatus(nil)
+	if !errors.IsNotFound(err) || errors.HasStatusCause(err, metav1.CauseTypeUnexpectedServerResponse) || !stderrors.As(err, &status) {
+		return false
+	}
+	details := status.Status().Details
+	return details != nil && details.Name != ""
 }
 
 // requestWords is a failed question to the metrics store. What the store, or something in front of it, has said is not shown: it can give the request back, or a login.

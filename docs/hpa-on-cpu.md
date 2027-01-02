@@ -22,7 +22,7 @@ address and its ports [from here](getting-started.md#3-install-the-chart). Repla
 
 ## 1. What you need
 
-- **Kubernetes** 1.33 to 1.35, Helm 3.8 or later, and a default storage class for one 2 GiB volume.
+- **Kubernetes** 1.33 to 1.38, Helm 3.8 or later, and a default storage class for one 2 GiB volume.
 - **kube-state-metrics** 2.7 or later. kube-prometheus-stack brings it. Ask your Prometheus for the four measures that this page uses:
 
   ```promql
