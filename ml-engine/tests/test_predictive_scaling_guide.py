@@ -31,7 +31,7 @@ from tests.test_chart import CHART, _merge, by_kind, helm
 
 ROOT = Path(__file__).resolve().parents[2]
 DOCS = ROOT / "docs"
-PAGE, START, LEGACY = (DOCS / f"{name}.md" for name in ("predictive-scaling", "getting-started", "legacy-engine"))
+PAGE, START, LEGACY, HELM = (DOCS / f"{name}.md" for name in ("predictive-scaling", "getting-started", "legacy-engine", "helm"))
 CONTROLLERS = ROOT / "k8s-operator" / "controllers"
 CRD = yaml.safe_load(next((CHART / "crds").glob("*.yaml")).read_text())["spec"]["versions"][0]["schema"]["openAPIV3Schema"]
 VALUES = yaml.safe_load((CHART / "values.yaml").read_text())
@@ -43,6 +43,8 @@ REASONS = ("NetBenefit", "EvidenceCollecting", "NoNetBenefit", "NotReleased", "N
 
 
 INSTALL_PAGES = ["predictive-scaling.md", "getting-started.md", "user-guide.md", "legacy-engine.md"]      # each with its own values file
+RELEASE = "oci://ghcr.io/bakmurat/charts/predictive-autoscaler"
+VERSION = yaml.safe_load((CHART / "Chart.yaml").read_text())["version"]
 
 
 def code(text, lang):
@@ -123,8 +125,8 @@ def test_the_values_install_the_statistical_engine_and_let_the_operator_use_it(t
     containers = {d["metadata"]["name"].rsplit("-", 1)[1]: d["spec"]["template"]["spec"]["containers"][0]
                   for d in by_kind(docs, "Deployment")}
     assert {n: c["image"] for n, c in containers.items()} == {
-        "operator": "registry.example.com/predictive-autoscaler-operator:0123456789ab",
-        "forecaster": "registry.example.com/predictive-autoscaler-forecaster-statistical:0123456789ab"}
+        "operator": f"ghcr.io/bakmurat/predictive-autoscaler-operator:{VERSION}",
+        "forecaster": f"ghcr.io/bakmurat/predictive-autoscaler-forecaster-statistical:{VERSION}"}
     assert not by_kind(docs, "CronJob")
     assert {"name": "CENTRAL_FORECAST_USE", "value": "enabled"} in containers["operator"]["env"]
 
@@ -137,27 +139,41 @@ def test_the_other_values_blocks_go_on_top_and_the_alerts_come_with_their_scrape
         assert by_kind(docs, "PrometheusRule") and by_kind(docs, "ServiceMonitor")
 
 
-@pytest.mark.parametrize("page", [PAGE, START, LEGACY], ids=lambda p: p.stem)
-def test_every_image_the_values_name_is_built_as_the_release_builds_it_and_pushed(page):
-    commands = "\n".join(blocks(page, "sh")).replace("\\\n", " ")
-    images = {i["repository"].rsplit("/", 1)[1] for m in manifests(page) for i in (m.get("images") or {}).values()}
-    assert len(images) == 2
+def test_an_image_of_your_own_is_built_as_the_release_builds_it_and_pushed():
+    own = section(HELM, "## Your own images")
+    commands = "\n".join(code(own, "sh")).replace("\\\n", " ")
+    copied, built = [yaml.safe_load(filled(b))["images"] for b in code(own, "yaml")]
     # A tag of its own for every version: with the same tag as before, an upgrade changes no Deployment.
     assert commands.index("TAG=$(git rev-parse --short=12 HEAD)") < commands.index("docker build")
-    for name in images:
+    (older,) = re.findall(r"`(docker build [^`]*ml-api[^`]*)`", " ".join(own.split()))
+    names = {i["repository"].rsplit("/", 1)[1] for i in built.values()}
+    assert len(names) == 2 and set(copied) == set(built) and not any("tag" in i for i in copied.values())      # the tag of the chart's version
+    for name in [*names, "predictive-autoscaler-ml-api"]:
         ref, release = f"<registry>/{name}:$TAG", RELEASED[name]
-        (build,) = re.findall(rf"^docker build (.*)-t {re.escape(ref)} (\S+)$", commands, re.M)
+        (build,) = re.findall(rf"^docker build (.*)-t {re.escape(ref)} (\S+)$", commands + "\n" + older, re.M)
         options = {o: v for o, v in re.findall(r"(-f|--build-arg) ([^ (]+(?:\([^)]*\))?)", build[0])}
         assert (build[1], options.pop("-f", None)) == (release["context"], release.get("file")), build
         assert options == ({"--build-arg": "SOURCE_TREE=$(git rev-parse HEAD)"} if "build-args" in release else {}), build
         assert (ROOT / release.get("file", f"{release['context']}/Dockerfile")).is_file()
-        assert f"\ndocker push {ref}\n" in commands
+        assert name not in names or f"\ndocker push {ref}\n" in commands
+    assert "Its value is `images.forecaster`." in own and VALUES["images"]["forecaster"]["repository"].endswith("/predictive-autoscaler-ml-api")
 
 
-@pytest.mark.parametrize("name", INSTALL_PAGES)
-def test_every_sample_tag_is_a_quoted_placeholder(name):
-    tags = re.findall(r"\btag: (.*?)}", (DOCS / name).read_text())
+def test_every_sample_tag_is_a_quoted_placeholder():
+    tags = [t for page in DOCS.glob("*.md") for t in re.findall(r"\btag: (.*?)}", page.read_text())]
     assert len(tags) == 2 and set(tags) == {'"<tag>"'}      # in quotes: a commit such as 1234567e8901 is a number in YAML
+
+
+@pytest.mark.parametrize("name", INSTALL_PAGES + ["helm.md", "upgrading.md"])
+def test_a_page_installs_the_version_of_this_chart(name):
+    """At a tag the pages name that version, and the chart takes the images of the same one."""
+    text = (DOCS / name).read_text()
+    assert {v for v in re.findall(r"--version (\S+?)`?(?=\s|\.\s|$)", text) if v != "X.Y.Z"} == {VERSION}
+    assert f"{RELEASE} --version {VERSION}" in " ".join(text.replace("\\\n", " ").split())
+    assert set(re.findall(r"oci://[^\s`]+", text)) == {RELEASE}
+    if name in ("getting-started.md", "predictive-scaling.md"):
+        assert f"install version {VERSION}" in " ".join(text.split()) and "(helm.md#your-own-images)" in text
+        assert not [m for m in manifests(DOCS / name) if "images" in m]
 
 
 @pytest.mark.parametrize("name", INSTALL_PAGES + ["helm.md", "upgrading.md", "../quickstart/README.md"])
@@ -167,7 +183,7 @@ def test_no_command_has_a_comment_behind_it(name):
 
 
 def test_a_private_registry_and_another_cpu_are_covered(tmp_path):
-    text = section(PAGE, "## 4. Install and create the autoscaler")
+    text = section(HELM, "## Your own images")
     assert "`--platform linux/amd64`" in text
     pull = yaml.safe_load(re.search(r"`images\.pullSecrets: (\[.*?\])`", text)[1])
     docs = helm(_merge(values_blocks()[0], {"images": {"pullSecrets": pull}}), tmp_path)
@@ -332,7 +348,7 @@ def test_the_short_way_has_no_training_and_ends_at_the_walkthrough():
     assert re.findall(r"[^.]*\btrain[^.]*\.", steps) == [" Nothing is trained: the forecast is the request rate of one day earlier."]
     assert last.count("(predictive-scaling.md") >= 3 and "(legacy-engine.md)" in last
     commands = "\n".join(blocks(START, "sh"))
-    order = [commands.index(c) for c in ("docker build ", "docker push ", " upgrade --install pa ", " apply -f web-pa.yaml", " get pa web-pa",
+    order = [commands.index(c) for c in (" upgrade --install pa ", " apply -f web-pa.yaml", " get pa web-pa",
                                          " describe pa web-pa", '"mode":"Recommend"', " uninstall pa ")]
     assert order == sorted(order)
 
@@ -370,10 +386,10 @@ def test_what_follows_the_switch_to_active_is_said(name):
 
 @pytest.mark.parametrize("name", INSTALL_PAGES)
 def test_the_install_command_can_be_repeated_after_a_failure(name):
-    """Everybody builds the images by hand, so the first installation fails easily. `helm install` then refuses the name."""
+    """A wrong address or a missing storage class ends the first installation. `helm install` then refuses the name."""
     text = (DOCS / name).read_text()
-    (install,) = [c for c in blocks(DOCS / name, "sh") if " pa charts/predictive-autoscaler" in c]
-    assert " upgrade --install pa charts/predictive-autoscaler" in install and "--create-namespace" in install
+    (install,) = [c for c in blocks(DOCS / name, "sh") if "--create-namespace" in c]
+    assert f" upgrade --install pa {RELEASE} --version {VERSION} " in " ".join(install.replace("\\\n", " ").split())
     if name != "legacy-engine.md":
         assert re.search(r"same (?:`helm` )?command (?:again|after every change)", " ".join(text.split()))
         assert "#15-troubleshooting)" in text.split("--wait --timeout 6m", 1)[1][:1200]
@@ -388,10 +404,9 @@ def test_the_troubleshooting_table_has_what_a_first_installation_meets():
 
 
 def test_a_pull_secret_needs_its_namespace_first():
-    for page in (PAGE, START):
-        text = " ".join(page.read_text().split())
-        first, then = text.index("irst create the namespace `predictive-autoscaler`"), text.index("`images.pullSecrets: ")
-        assert first < then < first + 400, page.name
+    text = " ".join(section(HELM, "## Your own images").split())
+    first, then = text.index("irst create the namespace `predictive-autoscaler`"), text.index("`images.pullSecrets: ")
+    assert first < then < first + 400
 
 
 def test_the_autoscaler_survives_the_helm_chart_of_an_application(tmp_path):
@@ -1142,16 +1157,18 @@ def paragraph(text, start):
 
 
 def test_an_upgrade_begins_with_what_changed_and_ends_with_a_look_at_the_pods():
-    # Some revisions of the CRD need something first. The tag must change: the images of a source build are not pulled again
-    # under the old one, and no pod is replaced. What the chart refuses shows before anything is changed.
+    # Some revisions of the CRD need something first. The tag of an own build must change: under the old one its images are not
+    # pulled again, and no pod is replaced. What the chart refuses shows before anything is changed.
     first = section(UPGRADING, "## Every upgrade")
-    commands = "\n".join(code(first, "sh")).replace("\\\n", " ")
-    steps = [commands.index(c) for c in ("cp my-values.yaml my-values-before.yaml", " > autoscalers-before.yaml", "helm template pa ", "/crd-revision", "TAG=$(git rev-parse --short=12 HEAD)", "docker build ", "docker push ", " --dry-run=server",
-                                         " apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/", " --wait ", " get pods ")]
+    commands = re.sub(r" +", " ", "\n".join(code(first, "sh")).replace("\\\n", " "))
+    steps = [commands.index(c) for c in ("cp my-values.yaml my-values-before.yaml", " > autoscalers-before.yaml", "helm template pa <chart> ", "/crd-revision", " --dry-run=server", "helm show crds <chart> | kubectl ",
+                                         " apply --server-side --force-conflicts -f -", " upgrade pa <chart> -n predictive-autoscaler -f my-values.yaml --wait ", " get pods ")]
     assert steps == sorted(steps) and ".image" in commands
-    assert "for the two images that you built" in paragraph(first, "**Write the new tag**")     # not for the other engine's
-    built = "\n".join(blocks(PAGE, "sh")).replace("\\\n", " ")
-    assert set(re.findall(r"^docker .*$", commands, re.M)) == set(re.findall(r"^docker .*$", built, re.M))
+    own = " ".join(first[first.index("**Look for `images:` in `my-values.yaml`.**"):first.index("5. **Write into")].split())
+    assert "(helm.md#your-own-images)" in own and "under a new tag, and write that tag there" in own
+    assert "take `repository`, `tag` and `digest` out" in own  # with them the released chart goes on with the images that somebody has built
+    assert f"`<chart>` stands for the chart and its version, for example `{RELEASE} --version {VERSION}`." in " ".join(UPGRADING.read_text().split())
+    assert not re.search(r"charts/predictive-autoscaler", "\n".join(blocks(UPGRADING, "sh")))
 
 
 # --- the evidence for the central forecast -------------------------------------------------------------------------
@@ -1645,11 +1662,13 @@ def test_helm_template_needs_the_version_only_where_the_page_says_it(tmp_path):
 UNRELEASED = r"no release is published yet|not available yet|no published (?:release )?(?:images|releases)|come with v0\.1\.0"
 
 
-def test_the_release_steps_name_every_page_that_says_there_is_no_release():
-    pages = {str(p.relative_to(ROOT)) for p in (*ROOT.glob("*.md"), *DOCS.glob("*.md"), *ROOT.glob("quickstart/*.md"))
-             if p.name != "releasing.md" and re.search(UNRELEASED, re.sub(r"\s+", " ", p.read_text()), re.I)}
-    step = re.search(r"^1\. (.*?)^2\. ", section(DOCS / "releasing.md", "## Steps"), re.M | re.S)[1]
-    assert len(pages) >= 6 and set(re.findall(r"`((?:docs/)?[\w-]+\.md)`", step)) - {"docs/upgrading.md"} == pages
+def test_the_release_steps_name_every_page_to_change():
+    pages = {str(p.relative_to(ROOT)): " ".join(p.read_text().split()) for p in (*ROOT.glob("*.md"), *DOCS.glob("*.md"), *ROOT.glob("quickstart/*.md"))
+             if p.name != "releasing.md"}
+    step = " ".join(re.search(r"^1\. (.*?)^2\. ", section(DOCS / "releasing.md", "## Steps"), re.M | re.S)[1].split())
+    named = re.search(r"The commands in (.*?) name the version", step)[1]
+    assert set(re.findall(r"`((?:docs/)?[\w-]+\.md)`", named)) == {n for n, text in pages.items() if f"--version {VERSION}" in text}
+    assert not {n for n, text in pages.items() if re.search(UNRELEASED, text, re.I)}  # that nothing is published
 
 
 def test_the_dashboards_help_leads_to_the_page_and_not_to_a_training():

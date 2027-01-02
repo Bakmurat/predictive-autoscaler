@@ -238,32 +238,14 @@ saved enough, or until the next day. If you keep `minReplicas` far above what th
 
 ## 4. Install and create the autoscaler
 
-No release is published yet, so build the two images from a checkout. Every command names the kubeconfig and the
-context, so that nothing lands on the wrong cluster: replace `<file>`, `<context>` and `<registry>`, and `<tag>` with
-what the last command here prints. It is the commit, so that every version gets a tag of its own.
-
-```sh
-TAG=$(git rev-parse --short=12 HEAD)
-docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
-docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
-  -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
-docker push <registry>/predictive-autoscaler-operator:$TAG
-docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
-echo $TAG
-```
-
-- **Your nodes have another CPU than your computer**, for example an Apple laptop? Add `--platform linux/amd64`, or your
-  nodes' platform, to both `docker build` commands. Otherwise the pods stop with `exec format error`.
-- **The registry is private?** First create the namespace `predictive-autoscaler` and, in it, a
-  [pull Secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/). Then name the
-  Secret in the values: `images.pullSecrets: [{name: regcred}]`.
+The chart and its two images are released together, for amd64 and arm64. These commands install version 0.1.0;
+[the list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases) names the newest one. To run images from your
+own registry, or a build of your own, name them in the values ([how](helm.md#your-own-images)). Every command names the
+kubeconfig and the context, so that nothing lands on the wrong cluster: replace `<file>` and `<context>`.
 
 `my-values.yaml`:
 
 ```yaml
-images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
-  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical, tag: "<tag>"}
 prometheus:
   url: http://prometheus-server.monitoring.svc:80       # your store's query API, without /api/v1: its Service and port
                                                         # kube-prometheus-stack: the Service named ...-prometheus, port 9090
@@ -274,7 +256,8 @@ networkPolicy:
 ```
 
 ```sh
-helm --kubeconfig <file> --kube-context <context> upgrade --install pa charts/predictive-autoscaler \
+helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 
@@ -678,10 +661,17 @@ What to know about it:
 - **On days on which the forecast may not be used**, the number is what the measured requests need (`PredictionReady`).
 - **Your HPA removes the pods**, by its own `behavior.scaleDown`. The number falls with the demand at once: the waits and
   holds of Active mode are not in it.
-- **When the number is missing**, because the operator or its metrics are gone, the HPA adds pods by its other metrics, but
-  removes none until the number is back. Then it removes what is too many at once, without its usual wait.
-  `PredictiveAutoscalerOperatorDown` tells you. If your ScaledObject has a `fallback`, its `replicas` take the place of the
-  missing number.
+- **When the number is missing**, because the operator or its metrics are gone, the HPA can still add pods by its other
+  metrics, but removes none until the number is back. After that its `behavior.scaleDown` holds as always. When the number was
+  away for longer than the `stabilizationWindowSeconds` there, five minutes by default, the removal can begin at once. If your
+  ScaledObject has a `fallback`, KEDA supplies a substitute once consecutive failures exceed `failureThreshold`. By default it
+  uses `fallback.replicas`. Other settings of `fallback.behavior` can change that number.
+- **Two [alerts](#6-switch-to-active) of the chart tell you, when they are on**: `PredictiveAutoscalerOperatorDown` when no
+  operator has answered for ten minutes by default, and `PredictiveAutoscalerNotDeciding` when one answers, but has stopped
+  deciding.
+  When only the HPA does not get the number, `kubectl describe hpa` shows it.
+- **Before you uninstall the operator**, take the number out of your HPA or ScaledObject
+  ([the order](user-guide.md#14-uninstalling-safely)).
 - **An HPA adds pods in steps.** If its `behavior` says nothing about it, it at most doubles them every 15 seconds, or goes to
   four. The ten minutes that the forecast looks ahead leave time for that.
 - **An HPA ignores small differences**, 10 % by default: with eleven pods it does not follow a wish for twelve. From

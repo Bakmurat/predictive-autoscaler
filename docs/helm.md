@@ -1,13 +1,11 @@
 # Installing with Helm
 
-The chart `charts/predictive-autoscaler` installs the operator and the forecasting service, each with its own service
+The chart installs the operator and the forecasting service, each with its own service
 account and the least privilege it needs. It installs no PredictiveAutoscaler: those belong with the workloads they
 scale. This page is the reference. The shortest way to a first installation is [getting started](getting-started.md).
 
 ```
-helm upgrade --install pa charts/predictive-autoscaler -n predictive-autoscaler --create-namespace -f my-values.yaml
-# from a release (docs/releasing.md):
-# helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z -n predictive-autoscaler --create-namespace -f my-values.yaml
+helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 -n predictive-autoscaler --create-namespace -f my-values.yaml
 ```
 
 The same command applies a change of `my-values.yaml`, and can be repeated after a failure. Before a new version, read
@@ -42,7 +40,7 @@ in Recommend mode: they publish recommendations and change nothing until `spec.m
 
 | Value | Default | Set it when |
 |---|---|---|
-| `images.operator`, `images.statisticalForecaster` | the released images | You build the images yourself. There is no release yet, so now that is always ([how](getting-started.md#2-build-the-images)). |
+| `images.operator`, `images.statisticalForecaster` | the released images | Your nodes cannot pull from `ghcr.io`, or you build the images yourself ([how](#your-own-images)). |
 | `networkPolicy.prometheus.ports` | `[9090]` | The pods of your metrics store listen on another port. |
 | `forecaster.statistical.persistence.storageClass` | the cluster's default class | There is none, or you want another one for the 2 GiB volume (ReadWriteOnce). |
 | `networkPolicy.dns` | `kube-dns` in `kube-system` | Your cluster's DNS pods have another label or namespace. |
@@ -241,6 +239,47 @@ operator:
 - This is an operator-side check, not a permission. Keep `scaleTargets` and `watchNamespaces` as the RBAC bound: the
   allowlist narrows what the operator does within it.
 
+## Your own images
+
+You need them only if your nodes cannot pull from `ghcr.io`, or to run something that is no release, such as a change of your own.
+
+**To take the released images from your registry**, copy them there under their names and tags, and name the registry in the values:
+
+```yaml
+images:
+  operator: {repository: <registry>/predictive-autoscaler-operator}
+  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical}
+```
+
+**To build them**, type this in the root folder of a checkout. The last command prints the `<tag>`. It is the commit, so that every
+version gets a tag of its own: with the same tag as before, an upgrade would replace no pod.
+
+```sh
+TAG=$(git rev-parse --short=12 HEAD)
+docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
+docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
+  -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
+docker push <registry>/predictive-autoscaler-operator:$TAG
+docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
+echo $TAG
+```
+
+```yaml
+images:
+  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
+  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical, tag: "<tag>"}
+```
+
+Then install the chart of the same checkout: write `charts/predictive-autoscaler` in place of the address and the `--version`.
+
+- **[The older engine](legacy-engine.md) has another image** in place of the second one: `predictive-autoscaler-ml-api`, built with
+  `docker build -t <registry>/predictive-autoscaler-ml-api:$TAG ml-engine`. Its value is `images.forecaster`.
+- **Your nodes have another CPU than your computer**, for example an Apple laptop? Add `--platform linux/amd64`, or your
+  nodes' platform, to every `docker build` command. Otherwise the pods stop with `exec format error`.
+- **The registry is private?** First create the namespace `predictive-autoscaler` and, in it, a
+  [pull Secret](https://kubernetes.io/docs/tasks/configure-pod-container/pull-image-private-registry/). Then name the
+  Secret in the values: `images.pullSecrets: [{name: regcred}]`.
+
 ## The CRD
 
 - Helm installs `crds/` once and never upgrades or deletes it. Before `helm upgrade` to a release with a newer CRD,
@@ -248,8 +287,6 @@ operator:
   explicitly:
 
   ```
-  kubectl apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
-  # from a release, without a checkout:
   helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z | kubectl apply --server-side --force-conflicts -f -
   ```
 
@@ -765,7 +802,6 @@ change on upgrade and cert-manager reissues it. With `existingSecret`, you issue
 `forecaster.auth.enabled: false` goes back to plain HTTP on port 8000, with the network policies as the only boundary.
 
 ## Not in the chart (yet)
-- The release images and the published chart: these come with v0.1.0.
 - Benchmark tooling (forecast experiments, evidence archiving): repository only.
 
 Moving from a legacy (`autoscaler.example.com`) install: see [upgrading.md](upgrading.md).

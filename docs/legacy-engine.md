@@ -24,31 +24,20 @@ differ no forecast arrives, `ForecastAvailable` says which one to change, and on
 To see it run first, with generated history: `quickstart/kind.sh up --synthetic-history`
 ([quickstart](../quickstart/README.md#the-older-engine)).
 
-## 1. Build its image
+## 1. What it needs
 
 You need the same as for [getting started](getting-started.md#1-what-you-need), and a default storage class whose
-volumes support the file lock `flock`. Local disks and most block storage do, some NFS setups do not. No release is
-published yet, so build the images from a checkout:
+volumes support the file lock `flock`. Local disks and most block storage do, some NFS setups do not.
 
-```sh
-TAG=$(git rev-parse --short=12 HEAD)
-docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
-docker build -t <registry>/predictive-autoscaler-ml-api:$TAG ml-engine
-docker push <registry>/predictive-autoscaler-operator:$TAG
-docker push <registry>/predictive-autoscaler-ml-api:$TAG
-echo $TAG
-```
-
-The operator is the same for both engines. `ml-api` is the forecasting service, and the trainer runs it too.
+The operator is the same for both engines. The forecasting service of this one has an image of its own,
+`predictive-autoscaler-ml-api`, and the trainer runs it too. The chart takes it when the engine is `legacyLstm`. You can also
+[build it yourself](helm.md#your-own-images).
 
 ## 2. Install the chart
 
-`my-values.yaml`. Everything but the image, the engine and the training is as with the other engine:
+`my-values.yaml`. Everything but the engine and the training is as with the other engine:
 
 ```yaml
-images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
-  forecaster: {repository: <registry>/predictive-autoscaler-ml-api, tag: "<tag>"}
 prometheus:
   url: http://prometheus-server.monitoring.svc:80   # its Service and port; kube-prometheus-stack: ...-prometheus, port 9090
 networkPolicy:
@@ -63,7 +52,8 @@ training:
 ```
 
 ```sh
-helm --kubeconfig <file> --kube-context <context> upgrade --install pa charts/predictive-autoscaler \
+helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 

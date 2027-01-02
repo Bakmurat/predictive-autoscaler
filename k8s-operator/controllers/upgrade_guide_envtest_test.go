@@ -47,6 +47,7 @@ spec:
 func TestEnvtestTheWholeWayFromTheFirstRevisionsAndBack(t *testing.T) {
 	needEnvtest(t)
 	needTool(t, "jq")
+	needTool(t, "helm")
 	ctx := context.Background()
 	server := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("testdata", "crd-revision-2.yaml")}, ErrorIfCRDPathMissing: true}
 	cfg, err := server.Start()
