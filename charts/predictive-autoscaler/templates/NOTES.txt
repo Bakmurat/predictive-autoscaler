@@ -34,8 +34,8 @@ docs/upgrading.md says how to stay with that engine.
 
 From nothing to predictive scaling, step by step, with a complete example:
   in your checkout: docs/predictive-scaling.md
-  on GitHub (main branch, once this version is merged):
-  https://github.com/Bakmurat/predictive-autoscaler/blob/main/docs/predictive-scaling.md
+  on GitHub, for this version:
+  https://github.com/Bakmurat/predictive-autoscaler/blob/v{{ .Chart.Version }}/docs/predictive-scaling.md
 {{- else }}
 spec.mode: Active on each one.
 
@@ -53,14 +53,14 @@ history and needs at least 235 usable 10-minute points (about 39 hours); until t
 
 The older engine, from the image to the training:
   in your checkout: docs/legacy-engine.md
-  on GitHub (main branch, once this version is merged):
-  https://github.com/Bakmurat/predictive-autoscaler/blob/main/docs/legacy-engine.md
+  on GitHub, for this version:
+  https://github.com/Bakmurat/predictive-autoscaler/blob/v{{ .Chart.Version }}/docs/legacy-engine.md
 {{- end }}
 
 User Guide (every feature, end to end):
   in your checkout: docs/user-guide.md
-  on GitHub (main branch, once this version is merged):
-  https://github.com/Bakmurat/predictive-autoscaler/blob/main/docs/user-guide.md
+  on GitHub, for this version:
+  https://github.com/Bakmurat/predictive-autoscaler/blob/v{{ .Chart.Version }}/docs/user-guide.md
 
   kubectl get predictiveautoscalers -A
   kubectl -n {{ .Release.Namespace }} logs deploy/{{ include "pa.fullname" . }}-operator

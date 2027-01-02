@@ -3,7 +3,8 @@
 | Page | For |
 |---|---|
 | [user-guide.md](user-guide.md) | **Start here.** The end-to-end User Guide: every feature, from a local try to Active scaling, monitoring, alerts, troubleshooting and uninstalling. |
-| [getting-started.md](getting-started.md) | **The shortest way:** two images, one values file and one autoscaler, from Recommend to Active and back. |
+| [getting-started.md](getting-started.md) | **The shortest way:** one chart, one values file and one autoscaler, from Recommend to Active and back. |
+| [hpa-on-cpu.md](hpa-on-cpu.md) | **You have an HPA on CPU?** It gets yesterday's demand as one more metric, without a counter of requests and without a load test. |
 | [predictive-scaling.md](predictive-scaling.md) | **Predictive scaling, step by step:** the same way with every choice explained: choosing the numbers, reading the status, the days after, failures, an HPA or KEDA that gets the forecast or goes, going back. |
 | [gateways.md](gateways.md) | **No counter of your own?** The request rate from ingress-nginx, Traefik, Envoy Gateway or Linkerd: what to switch on, the query, and what it counts. |
 | [workers.md](workers.md) | **No requests at all?** Applications that take their work from Kafka or RabbitMQ: what to switch on, the query, the numbers to choose, and what to expect. |

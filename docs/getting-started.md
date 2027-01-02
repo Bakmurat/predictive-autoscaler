@@ -7,6 +7,7 @@ Up to step 6 nothing changes in your workload. Nothing is trained: the forecast 
 proven for weekly patterns or for irregular traffic. There the measured traffic still scales, and a forecast that did
 not pay on the last days stays out.
 
+- **You have an HPA on CPU?** Then [this page](hpa-on-cpu.md) is shorter: it needs no counter of requests and no load test.
 - **Just looking?** The [kind quickstart](../quickstart/README.md) runs everything on a cluster of its own, with
   generated traffic.
 - **Every step in detail**, and the days after: [predictive scaling, step by step](predictive-scaling.md).
@@ -15,8 +16,7 @@ not pay on the last days stays out.
 
 - **Kubernetes** 1.33 to 1.35 (tested; later versions are not), Helm 3.8 or later, and a default storage class for one
   2 GiB volume (ReadWriteOnce). Start on a test cluster.
-- **A Deployment**, and nothing else that scales it. An HPA may stay while you only look, or for good:
-  [it can use the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda).
+- **A Deployment.** An HPA or KEDA on it can stay, and get the forecast (step 7). Nothing else should scale it.
 - **A metrics store with the Prometheus query API**, and in it a **counter of the requests** that arrive at the
   Deployment. Best is one that keeps its data when its pod is replaced: the chart `kube-prometheus-stack` does that only
   [with a volume](predictive-scaling.md#2-what-you-need). A store that needs a token, a tenant header or a private CA has
@@ -27,8 +27,8 @@ not pay on the last days stays out.
 
 ## 2. Choose the version
 
-The commands here install version 0.1.0. [The list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases)
-names the newest one: write its number in place of 0.1.0. The chart and its two images come from `ghcr.io`, for amd64 and
+The commands here install version 0.2.0. [The list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases)
+names the newest one: write its number in place of 0.2.0. The chart and its two images come from `ghcr.io`, for amd64 and
 arm64, and you can [verify who has built them](releasing.md#verifying-a-release).
 
 Do your nodes have no way to `ghcr.io`, or do you want to build the images yourself? Then the values of the next step name your
@@ -50,7 +50,7 @@ networkPolicy:
 
 ```sh
 helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
-  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.2.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 
@@ -158,12 +158,25 @@ minutes of one idle pod you would pay to avoid one minute with a pod too few.
   kubectl --kubeconfig <file> --context <context> -n shop get pa web-pa -o jsonpath='{.status.centralForecast.history.summary}{"\n"}'
   ```
 
-## 7. Switch to Active
+## 7. Let it act
 
-You need not wait for `NetBenefit`: until then the measured traffic scales. But first watch **Calculated** for a whole
-day with its peak. Then remove every other owner of the replica count: an HPA, KEDA, or `replicas` in a manifest that a
-GitOps tool applies ([in the right order](coexistence.md#a-manifest-with-replicas)). And make sure that a pod can come and go without losing requests
-([how](user-guide.md#pods-that-come-and-go-lose-no-request)).
+Watch **Calculated** for a whole day with its peak first, and make sure that a pod can come and go without losing requests
+([how](user-guide.md#pods-that-come-and-go-lose-no-request)). You need not wait for `NetBenefit`: until then the measured
+traffic scales. Then there are two ways:
+
+- **You have an HPA or KEDA: you can keep it.** It gets the operator's number as one more metric. So it can have the pods before the
+  rise that comes every day. For everything else it goes on by its own metric, also while the operator is away. The HPA sets the
+  count; the autoscaler stays in Recommend mode and writes nothing. It takes the Prometheus Adapter or KEDA:
+  [step by step](predictive-scaling.md#keep-it-and-give-it-the-forecast).
+- **You have none: Active mode.** The operator sets the count itself, and nothing more is needed.
+
+In both ways a sudden rise that nobody could know is answered only after it has begun
+([how soon](predictive-scaling.md#6-switch-to-active)).
+
+### Active mode
+
+Remove every other owner of the replica count: an HPA, KEDA, or `replicas` in a manifest that a GitOps tool applies
+([in the right order](coexistence.md#a-manifest-with-replicas)).
 
 This looks at most of it, and changes nothing. What it calls `LOOK` or `?` is worth a thought before the switch
 ([more](user-guide.md#ask-before-the-switch-the-check)):
@@ -187,7 +200,10 @@ after the switch. After a fall the operator keeps 10 % spare capacity, so the co
 
 ## 8. Stop, or remove it
 
-This stops every change with the next decision. The Deployment keeps its pods:
+**An HPA that reads the number:** take the number out of it, and it goes on by its own metric
+([with KEDA, and what to look at](user-guide.md#14-uninstalling-safely)).
+
+**Active mode:** this stops every change with the next decision. The Deployment keeps its pods:
 
 ```sh
 kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type merge -p '{"spec":{"mode":"Recommend"}}'
@@ -195,8 +211,7 @@ kubectl --kubeconfig <file> --context <context> -n shop patch pa web-pa --type m
 
 Write it into `web-pa.yaml` too. Otherwise the next `apply` of the file switches it on again.
 
-To remove the installation, begin with an HPA or KEDA that reads the operator's number, if you have one:
-[take the number out there](user-guide.md#14-uninstalling-safely). Then stop every autoscaler as above, and:
+To remove the installation, do both first, for every autoscaler. Then:
 
 ```sh
 helm --kubeconfig <file> --kube-context <context> uninstall pa -n predictive-autoscaler

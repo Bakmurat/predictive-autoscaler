@@ -117,7 +117,7 @@ networkPolicy:
 
 ```sh
 helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
-  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.2.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 
@@ -419,6 +419,10 @@ shown as `BoundsEnforced` instead of `TelemetryHold`.
 
 ## 8. Switch to Active, and how to stop
 
+**Do you have an HPA or KEDA?** Then you can keep it, leave the autoscaler in Recommend mode and
+[give the HPA the operator's number](predictive-scaling.md#8-when-you-have-an-hpa-or-keda): it goes on as before, and the forecast
+comes on top ([the two ways side by side](predictive-scaling.md#6-switch-to-active)).
+
 Before you switch:
 - compare the recommendations (`Calculated`, `forecastReplicas`) with what you expect for a while;
 - remove or pause every other replica writer: HPAs, KEDA ScaledObjects (`autoscaling.keda.sh/paused: "true"`), and
@@ -623,7 +627,9 @@ discovery, a timeout) it writes nothing either (`CheckFailed`).
 - **GitOps (Argo CD, Flux):** remove `replicas` from the managed manifest ([in the right order](coexistence.md#a-manifest-with-replicas)), or let the tool
   ignore the field (Argo CD: `ignoreDifferences` on `/spec/replicas` together with the sync option
   `RespectIgnoreDifferences=true`). The operator cannot detect a GitOps tool, a CI job or `kubectl scale` writing the count.
-- **Recommend mode** next to an existing HPA or KEDA is safe: it reports the conflict and writes nothing anyway.
+- **Recommend mode** next to an HPA or KEDA is safe, and the way to
+  [give them the forecast](predictive-scaling.md#8-when-you-have-an-hpa-or-keda): the operator names them as a conflict
+  and writes nothing.
 
 Details, limits and the hand-over checklist: [coexistence.md](coexistence.md).
 

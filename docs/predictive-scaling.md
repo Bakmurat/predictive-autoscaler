@@ -238,7 +238,7 @@ saved enough, or until the next day. If you keep `minReplicas` far above what th
 
 ## 4. Install and create the autoscaler
 
-The chart and its two images are released together, for amd64 and arm64. These commands install version 0.1.0;
+The chart and its two images are released together, for amd64 and arm64. These commands install version 0.2.0;
 [the list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases) names the newest one. To run images from your
 own registry, or a build of your own, name them in the values ([how](helm.md#your-own-images)). Every command names the
 kubeconfig and the context, so that nothing lands on the wrong cluster: replace `<file>` and `<context>`.
@@ -257,7 +257,7 @@ networkPolicy:
 
 ```sh
 helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
-  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.2.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 
@@ -468,6 +468,22 @@ What each field means: [configuration.md](configuration.md#the-evidence-in-the-s
 
 ## 6. Switch to Active
 
+There are two ways to let it act:
+
+| | An HPA that gets the forecast ([section 8](#keep-it-and-give-it-the-forecast)) | Active mode |
+|---|---|---|
+| Who sets the count | your HPA, or KEDA's | the operator |
+| A rise that comes every day | the forecast brings the pods before it | the same |
+| A rise that nobody could know | the HPA's own metric answers it. A rate of requests is an average over a minute or two: looking every 15 seconds does not make that answer an earlier one. CPU can show a rise sooner | the measured rate answers it. It is the same average |
+| Who removes pods, and when | the HPA, by its `behavior.scaleDown` | the operator, slowly and [by more rules](user-guide.md#9-scale-down-behaviour-and-headroom): not while many pods are out, for example |
+| The operator is away | its last number counts for up to five minutes. Then the HPA goes on by its own metric: it adds pods, and removes none until the number is back | nothing is scaled until it is back |
+| What it needs | the Prometheus Adapter or KEDA | nothing more |
+
+**Do you have an HPA or KEDA? You can keep it.** Then nothing that works today is taken away, and it goes on by its own metric while the
+operator is away. Best that metric does not come through the same adapter as the number
+([what to choose](#keep-it-and-give-it-the-forecast)). The autoscaler stays in Recommend mode then. **Do you have none? Then take Active
+mode**: it needs nothing more. What follows is Active mode; only the alerts below are for both ways.
+
 You need not wait for `NetBenefit`: until then the reactive rule scales. But first:
 
 - watch `Calculated` for at least one whole day, with its peak;
@@ -571,7 +587,8 @@ The alerts named here are the ones from section 6.
 
 ## 8. When you have an HPA or KEDA
 
-You can keep it and give it the forecast, or let this autoscaler take its place.
+You can keep it and give it the forecast, or let this autoscaler take its place ([which one](#6-switch-to-active)). **Does it go by CPU?**
+Then [this page](hpa-on-cpu.md) has all of it in one piece, and the query needs no counter of requests.
 
 ### Keep it, and give it the forecast
 
@@ -580,13 +597,16 @@ run itself, in Recommend mode too. Add this number to your HPA as one more metri
 daily rise. Its own metrics go on working: they add pods when something happens that yesterday did not show, or when a
 release makes every request more expensive. The operator writes nothing.
 
+**You have none yet?** The one in step 3 is complete: write your own names and numbers into it.
+
 An HPA on an Argo Rollout stays where it is too: name the same Rollout [in the autoscaler](user-guide.md#an-argo-rollout), and
 add the number to that HPA in the way described here.
 
 1. **Leave the autoscaler in Recommend mode**, with the `minReplicas` and `maxReplicas` of your HPA.
    `ConflictDetected=True` names the HPA then. That is as it should be, and raises no alert.
 2. **Let your store read the operator's metrics**: the values are in [section 6](#6-switch-to-active). The operator needs no
-   right to change a replica count here, so you can set `operator.rbac.scaleWrite: false`.
+   right to change a replica count here. So you can set `operator.rbac.scaleWrite: false`, but only when none of its autoscalers is in
+   Active mode: for them it would end the scaling.
 3. **Add the number as a metric.** With KEDA it is one more trigger. The first one here stands for what you have:
 
    ```yaml
@@ -612,7 +632,8 @@ add the number to that HPA in the way described here.
    ```
 
    Without KEDA, the [Prometheus Adapter](https://github.com/kubernetes-sigs/prometheus-adapter) can hand the number to
-   your HPA. Its chart needs one more rule:
+   your HPA. Its chart needs the address of your store (`url` and `port` under `prometheus:`; without them it asks a Service
+   `prometheus` in the namespace `default`), and one more rule:
 
    ```yaml
    rules:
@@ -624,7 +645,8 @@ add the number to that HPA in the way described here.
            and predictive_autoscaler_last_decision_timestamp_seconds > time() - 300)
    ```
 
-   And your HPA one more metric:
+   And your HPA one more metric, the second one here. **Write only that one into the HPA that you have.** This file applied over it
+   would replace your bounds, your target and your `behavior`:
 
    ```yaml
    apiVersion: autoscaling/v2
@@ -651,6 +673,11 @@ add the number to that HPA in the way described here.
 
 What to know about it:
 
+- **Your HPA's own metric has to show a sudden rise**, for no forecast knows of it. CPU shows one when the pods compute for every request.
+  When they wait for something else, such as a database, take the requests per second. That is an average over a minute or two, so
+  do not expect an earlier answer than the operator's only because your HPA looks more often.
+- **An adapter that fails takes away everything that comes through it.** With both metrics from it the HPA changes nothing until it
+  is back (with KEDA a `fallback` can set a count). CPU comes from the metrics-server instead, and goes on.
 - **The second line of the query leaves out an old number.** An operator that hangs still shows its last one. So a number
   counts only when the same operator has decided in the last five minutes. Leave the `and` as it is: with
   `on (namespace, autoscaler)` behind it, an old number would pass because another operator has just decided.
@@ -660,13 +687,17 @@ What to know about it:
   In the rule of the Prometheus Adapter it is `{<<.LabelMatchers>>,cluster="prod"}`. The second line needs no label.
 - **On days on which the forecast may not be used**, the number is what the measured requests need (`PredictionReady`).
 - **Your HPA removes the pods**, by its own `behavior.scaleDown`. The number falls with the demand at once: the waits and
-  holds of Active mode are not in it.
+  holds of Active mode are not in it. The HPA waits as it always does: the highest wish of the last five minutes holds, by
+  default, whichever metric it came from. So pods can stay some minutes longer than without the number.
 - **When the number is missing**, because the operator or its metrics are gone, the HPA can still add pods by its other
   metrics, but removes none until the number is back. After that its `behavior.scaleDown` holds as always. When the number was
   away for longer than the `stabilizationWindowSeconds` there, five minutes by default, the removal can begin at once. If your
   ScaledObject has a `fallback`, KEDA supplies a substitute once consecutive failures exceed `failureThreshold`. By default it
   uses `fallback.replicas`. Other settings of `fallback.behavior` can change that number.
-- **Two [alerts](#6-switch-to-active) of the chart tell you, when they are on**: `PredictiveAutoscalerOperatorDown` when no
+- **When the operator cannot measure the demand**, because its query has no answer, the number is the present count. So the HPA
+  can add pods by its other metrics, but removes none until there is an answer again. After ten minutes the
+  [alert](#6-switch-to-active) `PredictiveAutoscalerTelemetryUnavailable` says so.
+- **For a missing number there are two more**: `PredictiveAutoscalerOperatorDown` when no
   operator has answered for ten minutes by default, and `PredictiveAutoscalerNotDeciding` when one answers, but has stopped
   deciding.
   When only the HPA does not get the number, `kubectl describe hpa` shows it.

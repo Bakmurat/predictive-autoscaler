@@ -49,7 +49,7 @@ from api.auth import AuthMiddleware, TokenReviewer, config_from_env
 from api.identity import KubeReader
 
 logger = logging.getLogger("api.statistical")
-VERSION = "0.1.0-preview"
+VERSION = "0.2.0"              # of the release, as in the chart (a test compares them); /health answers it
 BENCHMARK_SWITCHES = ("ALLOW_BENCHMARK_EXPERIMENTS", "SEASONAL_EXPERIMENT", "ENSEMBLE_EXPERIMENT",
                       "ENSEMBLE_HISTORY_HOURS", "VALIDITY_MASK", "COLD_START_CRONJOB")
 MAX_BODY = 64 << 10

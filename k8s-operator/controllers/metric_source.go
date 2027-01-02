@@ -90,7 +90,12 @@ func compileMetricQuery(src *autoscalerv1alpha1.MetricSource, namespace, name st
 // noSeriesHint says what to check when the rate query matched nothing. rate() needs two samples inside its range, so a
 // range too short for the scrape interval looks exactly like a wrong label; so does a counter whose newest sample is too
 // old for the guard of the documented queries. The harmless cause is named, too: a gateway that was restarted at a quiet time.
+// A query without a rate reads gauges, such as the measures of an HPA: a counter's causes would lead its owner astray.
 func noSeriesHint(src *autoscalerv1alpha1.MetricSource) string {
+	if src != nil && src.Query != "" && !strings.Contains(src.Query, "rate(") && !strings.Contains(src.Query, "increase(") {
+		return "the query matched nothing: one of its metrics is not in the store, its labels select no series, or the newest sample is older " +
+			"than the query allows (the store is behind, or nobody scrapes)"
+	}
 	hint := "the query matched nothing: its labels select no series, or the newest sample is older than the query allows " +
 		"(the store is behind, nobody scrapes, or the counter has disappeared), or nobody has called yet (many counters begin with " +
 		"the first request after a start); a range such as [1m] needs a scrape interval of at most a quarter of it"

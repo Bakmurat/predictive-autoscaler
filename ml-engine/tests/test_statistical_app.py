@@ -7,6 +7,7 @@ import threading
 import time
 
 import pytest
+import yaml
 from fastapi.testclient import TestClient
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
@@ -16,6 +17,7 @@ from forecasting.metrics import ForecastMetrics, ServiceMetrics  # noqa: E402
 from forecasting.service import ServiceError  # noqa: E402
 
 OPERATOR = "system:serviceaccount:pa-system:pa-operator"
+CHART = os.path.join(os.path.dirname(__file__), "..", "..", "charts", "predictive-autoscaler", "Chart.yaml")
 
 
 class FakeService:
@@ -52,6 +54,13 @@ class FakeService:
 def client(env=None, svc=None):
     svc = svc or FakeService()
     return TestClient(statistical.create_app(env or {}, service_factory=lambda: svc)), svc
+
+
+def test_the_service_names_the_release_that_it_is_part_of():
+    with open(CHART) as f:
+        chart = yaml.safe_load(f)
+    with client()[0] as c:
+        assert c.get("/health").json()["version"] == chart["appVersion"] == chart["version"]
 
 
 @pytest.mark.parametrize("switch", statistical.BENCHMARK_SWITCHES)

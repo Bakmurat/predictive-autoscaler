@@ -4,7 +4,7 @@ The commands are for a release called `pa` in the namespace `predictive-autoscal
 `pa-predictive-autoscaler-operator` and so on. If the name of your release contains `predictive-autoscaler`, they are called
 `<release>-operator`, without the second one. `helm list -A` shows the name.
 
-`<chart>` stands for the chart and its version, for example `oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0`. If you
+`<chart>` stands for the chart and its version, for example `oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.2.0`. If you
 [build the images yourself](helm.md#your-own-images), it is `charts/predictive-autoscaler` in the checkout that they come from.
 
 ## Every upgrade
@@ -33,7 +33,8 @@ The steps are always the same:
 
    A line with `-` is what runs, one with `+` is what your values say. Write what you want to keep into `my-values.yaml`. The Secret of
    the chart's own certificate is always listed, and the upgrade keeps it.
-3. **Read what changed since your version.** This prints the revision of the CRD that you have now:
+3. **Read what changed since your version.** `helm list -A` shows it. **From 0.1.0** only [what is new in 0.2.0](#new-in-020)
+   concerns you. **From an installation that was built before 0.1.0**, this prints the revision of the CRD that you have now:
 
    ```sh
    kubectl --kubeconfig <file> --context <context> get crd predictiveautoscalers.autoscaling.devkuban.com \
@@ -41,7 +42,7 @@ The steps are always the same:
    ```
 
    **[This table](#what-your-version-needs) says what you have to do, and when.** The sections after it say what else is different, the
-   newest change first. Read them down to the one of your revision.
+   newest change first. Read them down to the one of your revision, and what is new in 0.2.0, too.
 4. **Look for `images:` in `my-values.yaml`.** A released chart names its images itself, and what stands there wins.
    - **You built the images until now, and want the released ones:** take `repository`, `tag` and `digest` out. With them the old images go on
      under the new chart. Keep `pullSecrets` if another image needs them.
@@ -76,10 +77,45 @@ The steps are always the same:
 
    Two minutes later `kubectl get pa -A` shows a calculated count for every autoscaler. Then do what the table names for after the upgrade.
 
+## New in 0.2.0
+
+The CRD has the same revision as in 0.1.0. Nothing has to be done, with three exceptions, and each has a question below: rules and graphs
+of your own that join the operator's metrics, a script that waits for the check's exit code 0, and rates that the service must not remember.
+
+There is a new guide for a Deployment with an HPA on CPU: [it gets the forecast](hpa-on-cpu.md) without a counter of requests and without
+a load test.
+
+### The history stays when the metrics store loses it
+
+The forecasting service goes on with the request rates that it has read, also when the metrics store does not have them any more, for
+example after a restart of a Prometheus without a volume. Before, there was no forecast for up to a day then. After its own restart it
+takes them from its journal, which has recorded them all along: so this holds from the first start of the new version on.
+
+**Did you ever delete samples in the store so that they do not become a forecast?** Or did `prometheus.url` or the tenant header name the
+wrong store for a while? The journal still has those rates, and the new version takes them wherever your store has none. Deleting them in
+the store does not help any more: [this does](configuration.md#what-the-statistical-service-reads-from-the-metrics-store).
+
+### Two autoscalers of one Deployment have their own numbers
+
+The operator's metrics with the label `application` have the label `autoscaler`, too. So a second autoscaler that [tries other
+settings](predictive-scaling.md#try-other-settings-beside-the-ones-in-use) no longer writes over the numbers of the first. The chart's
+alerts and its dashboard go by the new label. **Do you have a rule or a graph of your own** that joins these metrics by
+`on (namespace, application)`? Write `on (namespace, autoscaler)`: with a second autoscaler it fails otherwise. A line in the decision
+ledger says in `autoscaler_name` whose decision it was.
+
+### The check asks what one pod got
+
+`/manager check` compares `capacityPerReplica` with what the query gave for each ready pod in the last seven days, as a ninth question,
+"One pod" ([what it needs](user-guide.md#ask-before-the-switch-the-check)). **Does a script of yours wait for the exit code 0?** It gets a 1
+when your metrics store does not know how many pods were ready, or when the requests for each ready pod stayed far below
+`capacityPerReplica`. The question about the permission now comes before the two that ask the store about seven days. For an Argo
+Rollout, and without kube-state-metrics, there is an answer a day after the upgrade: only then the store has enough of
+`predictive_autoscaler_target_ready_replicas` with its new labels `kind` and `application`, which say of which target the number is.
+
 ## What your version needs
 
-Every line that fits the revision of your CRD is for you, from top to bottom. Even with many of them the CRD is applied once, and the
-release is upgraded once. Nothing that is not listed here has to be done.
+This is for an installation that was built before 0.1.0. Every line that fits the revision of your CRD is for you, from top to
+bottom. Even with many of them the CRD is applied once, and the release is upgraded once. Nothing that is not listed here has to be done.
 
 | You have revision | When | What |
 |---|---|---|
@@ -138,33 +174,6 @@ drops every field that it does not know from the autoscalers that are stored, an
    cannot go on with the journal of a newer one. It still answers until the first forecast it made itself has its outcome, about twelve
    minutes. After that it answers HTTP 500 and decisions are reactive. Move `/state/journal.sqlite*` away on its volume and restart
    it. It then starts without evidence.
-
-## The history stays when the metrics store loses it (the CRD stays the same)
-
-The forecasting service goes on with the request rates that it has read, also when the metrics store does not have them any more, for
-example after a restart of a Prometheus without a volume. Before, there was no forecast for up to a day then. After its own restart it
-takes them from its journal, which has recorded them all along: so this holds from the first start of the new version on. There is nothing
-to do for it.
-
-**Did you delete samples in the store so that they do not become a forecast?** That alone does not help any more:
-[what does](configuration.md#what-the-statistical-service-reads-from-the-metrics-store).
-
-## Two autoscalers of one Deployment have their own numbers (the CRD stays the same)
-
-The operator's metrics with the label `application` have the label `autoscaler`, too. So a second autoscaler that [tries other
-settings](predictive-scaling.md#try-other-settings-beside-the-ones-in-use) no longer writes over the numbers of the first. The chart's
-alerts and its dashboard go by the new label. **Do you have a rule or a graph of your own** that joins these metrics by
-`on (namespace, application)`? Write `on (namespace, autoscaler)`: with a second autoscaler it fails otherwise. A line in the decision
-ledger says in `autoscaler_name` whose decision it was.
-
-## The check asks what one pod got (the CRD stays the same)
-
-`/manager check` compares `capacityPerReplica` with what the query gave for each ready pod in the last seven days, as a ninth question,
-"One pod" ([what it needs](user-guide.md#ask-before-the-switch-the-check)). A script that waits for the exit code 0 gets a 1 when your
-metrics store does not know how many pods were ready, or when no pod got nearly so many requests. The question about the permission
-now comes before the two that ask the store about seven days. For an Argo Rollout, and without kube-state-metrics, there is an answer
-a day after the upgrade: only then the store has enough of `predictive_autoscaler_target_ready_replicas` with its new labels `kind`
-and `application`, which say of which target the number is.
 
 ## The rate of five seconds ago, not of half a minute ago (the CRD stays the same)
 
@@ -741,7 +750,3 @@ the change.
 
 Exit status of the tool: 0 done, 1 a check failed (nothing further was changed), 2 usage. It uses `$KUBECTL`
 (default `kubectl`) and `--context`.
-
-### History
-The 2026-10 benchmark campaign on prodcluster ran on `autoscaler.example.com`. To reproduce a past run, check out its
-pinned commit rather than the renamed tree.

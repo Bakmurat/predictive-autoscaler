@@ -273,20 +273,24 @@ func TestReconcileHoldsWhenTheCurrentRateIsUnavailable(t *testing.T) {
 func TestAnEmptyAnswerSaysWhatToCheck(t *testing.T) {
 	const empty = `{"status":"success","data":{"resultType":"vector","result":[]}}`
 	const two = `{"status":"success","data":{"resultType":"vector","result":[{"value":[1,"5"]},{"value":[1,"6"]}]}}`
-	hint, wayOut := "a range such as [1m] needs a scrape interval of at most a quarter of it", "the prometheus preset with a longer range, such as [5m]"
+	hint, wayOut, gauges := "a range such as [1m] needs a scrape interval of at most a quarter of it", "the prometheus preset with a longer range, such as [5m]", "one of its metrics is not in the store"
 	if !strings.Contains(istioQueryTemplate, "[1m]") {
 		t.Fatalf("the hint names another range than the istio preset has: %s", istioQueryTemplate)
 	}
 	for _, tc := range []struct {
-		name, body   string
-		source       *autoscalerv1alpha1.MetricSource
-		hint, wayOut bool
+		name, body           string
+		source               *autoscalerv1alpha1.MetricSource
+		hint, wayOut, gauges bool
 	}{
-		{"the default source", empty, nil, true, true},
-		{"the istio preset", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetIstio}, true, true},
+		{"the default source", empty, nil, true, true, false},
+		{"the istio preset", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetIstio}, true, true, false},
 		{"the user's own query", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
-			Query: `sum(rate(requests_total{app="{{ .Name }}"}[1m]))`}, true, false},
-		{"several series are another mistake", two, nil, false, false},
+			Query: `sum(rate(requests_total{app="{{ .Name }}"}[1m]))`}, true, false, false},
+		{"an increase is a counter's, too", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
+			Query: `sum(increase(requests_total{app="{{ .Name }}"}[1m])) / 60`}, true, false, false},
+		{"a query without a counter", empty, &autoscalerv1alpha1.MetricSource{Preset: autoscalerv1alpha1.PresetPrometheus,
+			Query: `max(last_over_time(kube_deployment_status_replicas_ready{namespace="{{ .Namespace }}",deployment="{{ .Name }}"}[1m]))`}, false, false, true},
+		{"several series are another mistake", two, nil, false, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, req, path, _ := recommendHarness(t, autoscalerv1alpha1.ModeActive, "")
@@ -303,7 +307,7 @@ func TestAnEmptyAnswerSaysWhatToCheck(t *testing.T) {
 				t.Fatalf("the hold and its message stay: %s %+v", d.Action, c)
 			}
 			if strings.Contains(c.Message, hint) != tc.hint || strings.Contains(c.Message, "the counter has disappeared") != tc.hint ||
-				strings.Contains(c.Message, wayOut) != tc.wayOut {
+				strings.Contains(c.Message, wayOut) != tc.wayOut || strings.Contains(c.Message, gauges) != tc.gauges {
 				t.Fatalf("message: %s", c.Message)
 			}
 		})

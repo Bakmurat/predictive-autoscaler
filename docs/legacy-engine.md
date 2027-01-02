@@ -53,7 +53,7 @@ training:
 
 ```sh
 helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
-  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.2.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 

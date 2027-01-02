@@ -5,7 +5,7 @@ account and the least privilege it needs. It installs no PredictiveAutoscaler: t
 scale. This page is the reference. The shortest way to a first installation is [getting started](getting-started.md).
 
 ```
-helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 -n predictive-autoscaler --create-namespace -f my-values.yaml
+helm upgrade --install pa oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.2.0 -n predictive-autoscaler --create-namespace -f my-values.yaml
 ```
 
 The same command applies a change of `my-values.yaml`, and can be repeated after a failure. Before a new version, read
