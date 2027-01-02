@@ -31,6 +31,9 @@ The steps are always the same:
      | kubectl --kubeconfig <file> --context <context> diff -f -
    ```
 
+   Before Helm 3.18 write the version of your cluster behind `<chart>`, such as `--kube-version 1.35`. Without it an older Helm stops at
+   `chart requires kubeVersion`.
+
    A line with `-` is what runs, one with `+` is what your values say. Write what you want to keep into `my-values.yaml`. The Secret of
    the chart's own certificate is always listed, and the upgrade keeps it.
 3. **Read what changed since your version.** `helm list -A` shows it. **From 0.1.0** only [what is new in 0.2.0](#new-in-020)
@@ -56,6 +59,8 @@ The steps are always the same:
    helm --kubeconfig <file> --kube-context <context> upgrade pa <chart> \
      -n predictive-autoscaler -f my-values.yaml --dry-run=server > /dev/null
    ```
+
+   Before Helm 3.13 write `--dry-run` alone.
 7. **Apply the CRD, then upgrade the release.** Helm never upgrades a CRD, and the new operator waits, unready, for the
    revision it needs. The operator that still runs goes on with the new CRD, so there is time for what the table wants between the two.
 
@@ -75,12 +80,18 @@ The steps are always the same:
      -o custom-columns='POD:.metadata.name,READY:.status.containerStatuses[*].ready,IMAGE:.spec.containers[*].image'
    ```
 
-   Two minutes later `kubectl get pa -A` shows a calculated count for every autoscaler. Then do what the table names for after the upgrade.
+   **Do your autoscalers decide again?** Five minutes later ask [the check](user-guide.md#ask-before-the-switch-the-check) about each
+   one, at least about those in mode `Active`. Its first answer, `Decisions`, begins with `ok` when the operator has decided within the last
+   three minutes, with a measured rate. `kubectl get pa -A` does not show that: when nobody decides, the count of before the upgrade still
+   stands there.
+
+   Then do what the table names for after the upgrade.
 
 ## New in 0.2.0
 
 The CRD has the same revision as in 0.1.0. Nothing has to be done, with three exceptions, and each has a question below: rules and graphs
-of your own that join the operator's metrics, a script that waits for the check's exit code 0, and rates that the service must not remember.
+of your own that join or compare the operator's metrics, a script that waits for the check's exit code 0, and rates that the service must
+not remember.
 
 There is a new guide for a Deployment with an HPA on CPU: [it gets the forecast](hpa-on-cpu.md) without a counter of requests and without
 a load test.
@@ -105,18 +116,27 @@ the store does not help any more: [this does](configuration.md#what-the-statisti
 
 The operator's metrics with the label `application` have the label `autoscaler`, too. So a second autoscaler that [tries other
 settings](predictive-scaling.md#try-other-settings-beside-the-ones-in-use) no longer writes over the numbers of the first. The chart's
-alerts and its dashboard go by the new label. **Do you have a rule or a graph of your own** that joins these metrics by
-`on (namespace, application)`? Write `on (namespace, autoscaler)`: with a second autoscaler it fails otherwise. A line in the decision
-ledger says in `autoscaler_name` whose decision it was.
+dashboard goes by the new label, and its alerts are the same as before. A line in the decision ledger says in `autoscaler_name` whose
+decision it was.
+
+**Do you have a rule or a graph of your own** with these metrics?
+
+- **It joins them by `on (namespace, application)`?** Write `on (namespace, autoscaler)`: with a second autoscaler it fails otherwise.
+- **It compares `predictive_autoscaler_target_ready_replicas` with another metric**, such as `predictive_autoscaler_target_replicas`? This
+  one metric has two more labels now, `kind` and `application`. Without `on (namespace, autoscaler)` the comparison finds nothing any more,
+  and an alert stays silent.
 
 ### The check asks what one pod got
 
 `/manager check` compares `capacityPerReplica` with what the query gave for each ready pod in the last seven days, as a ninth question,
 "One pod" ([what it needs](user-guide.md#ask-before-the-switch-the-check)). **Does a script of yours wait for the exit code 0?** It gets a 1
 when your metrics store does not know how many pods were ready, or when the requests for each ready pod stayed far below
-`capacityPerReplica`. The question about the permission now comes before the two that ask the store about seven days. For an Argo
-Rollout, and without kube-state-metrics, there is an answer a day after the upgrade: only then the store has enough of
-`predictive_autoscaler_target_ready_replicas` with its new labels `kind` and `application`, which say of which target the number is.
+`capacityPerReplica`. And it gets a 1 when the autoscaler has `spec.metrics.cpu` or `spec.metrics.memory`: they never changed anything, so
+take them out. The question about the permission now comes before the two that ask the store about seven days.
+
+For an Argo Rollout, and without kube-state-metrics, the ninth question has no answer before a day after the upgrade: only then the store
+has enough of `predictive_autoscaler_target_ready_replicas` with its new labels, which say of which target the number is. When the pods
+got far fewer requests than `capacityPerReplica`, it takes a week.
 
 ## What your version needs
 

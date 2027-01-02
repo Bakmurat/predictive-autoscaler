@@ -760,7 +760,8 @@ latency and CPU, and measure the capacity again.
 - **A daily pattern only.** Weekdays, holidays and trends are not known, and on the day the clocks change the pattern is
   one hour off.
 - **Deployments and Argo Rollouts only.**
-- **One rate only:** requests per second, or [messages of a queue](workers.md). CPU and memory are not used.
+- **One rate only:** requests per second, or [messages of a queue](workers.md). In Active mode CPU and memory are not used. An HPA on CPU
+  can stay, and [get the forecast of its own demand](hpa-on-cpu.md).
 - **No cloud request signing** for the metrics store, and no client certificates.
 - **One forecasting service**, one pod with one volume. While it is down, scaling is reactive.
 - **No scaling to zero and no schedules.**

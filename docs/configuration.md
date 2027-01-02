@@ -1093,7 +1093,8 @@ query, step and settlement time, begins with the rates that were read for the fo
 not have any more.
 
 **To make it forget**, for example a load test that must not become a forecast, it is not enough to delete the samples in the
-store. Change the query as well: one more pair of parentheses around it will do. For the service that is another query, with
+store. Change the query as well: one more pair of parentheses around it will do. (The preset `istio` has no query to change. Write
+`preset: prometheus` then, with [its query](#spec) in parentheses.) For the service that is another query, with
 a history of its own, and it reads only what the store has now. The evidence for forecasts starts again, too. It has to be a
 query that no autoscaler of this installation has had before: the rates of a former one come back from the journal. Do the same
 when `prometheus.url` or the tenant header named the wrong store for a while: its rates would fill the gaps of the right one.

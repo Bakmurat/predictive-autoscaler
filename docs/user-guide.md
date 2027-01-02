@@ -41,8 +41,9 @@ Both answers divide by one number you configure: the request rate one replica se
 (`capacityPerReplica`). Without it the operator calculates nothing and holds the current count; it never assumes one.
 
 Use it for a stateless Deployment whose traffic follows a daily pattern and whose pods take long enough to start that
-scaling after the rise is too late. It is less useful for traffic without a repeating pattern. Only the request rate is
-used, or the [messages of a queue](workers.md); CPU and memory are not.
+scaling after the rise is too late. It is less useful for traffic without a repeating pattern. In Active mode it goes by the
+request rate, or by the [messages of a queue](workers.md), and not by CPU or memory. An HPA on CPU can stay, and
+[get the forecast of its own demand](hpa-on-cpu.md).
 
 The forecast is the request rate of one day earlier, read from your metrics store. Nothing is trained.
 **[Getting started](getting-started.md)** is the shortest way to it, and
@@ -478,7 +479,7 @@ out. Below the last two stands what to do.
 | Pods that go | Does each container wait for some seconds before its end ([how](#pods-that-come-and-go-lose-no-request))? Only a plain sleep is understood. With another hook the answer is `?`, and you look yourself. A native sidecar is not asked: Kubernetes ends it after the others. |
 | Requests | Does each container ask for CPU and memory? |
 | Permission | May the operator set the count of this target? |
-| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series, and never a value that is no rate? |
+| Bounds | Is `maxReplicas` enough for the highest rate of the last seven days (`?` with less than one day in the store)? Does the query give exactly one series, is its value a rate now, and was it never infinite in these days? Times in which it was below 0 or `NaN` only count as times without a rate. |
 | One pod | Did a ready pod get nearly as many requests in the last seven days as `capacityPerReplica` says that it can serve, or as many as it gets on average with `minReplicas` pods? Whether the pods answered them in time is not looked at. This needs the number of ready pods in your metrics store, from kube-state-metrics or from the operator's own metrics (`?` with less than a day of it, or when the few days that are known do not settle it). It says little when the query counts something besides the requests of the pods, such as a backlog, or rounds. |
 
 `LOOK` does not mean wrong. A container that answers no requests needs no pause, and a probe only if it takes its work from a queue
@@ -982,8 +983,8 @@ several of the causes below by itself, and says which it is.
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
-| `helm` times out, and a pod shows `ImagePullBackOff` or `ErrImagePull` | The image cannot be pulled: a wrong name or tag, an image that was never pushed, or a private registry without a pull Secret. | `kubectl -n predictive-autoscaler describe pods` shows the image and what the registry answered. Correct `images.*` in your values, or [name the Secret](predictive-scaling.md#4-install-and-create-the-autoscaler), and run the same `helm upgrade --install` again. |
-| `helm` times out, a pod shows `CrashLoopBackOff`, and its log says `exec format error` | The image was built for another CPU than your nodes have. | [Build it again](predictive-scaling.md#4-install-and-create-the-autoscaler) with your nodes' platform, and under a new tag. |
+| `helm` times out, and a pod shows `ImagePullBackOff` or `ErrImagePull` | The image cannot be pulled: a wrong name or tag, an image that was never pushed, or a private registry without a pull Secret. | `kubectl -n predictive-autoscaler describe pods` shows the image and what the registry answered. Correct `images.*` in your values, or [name the Secret](helm.md#your-own-images), and run the same `helm upgrade --install` again. |
+| `helm` times out, a pod shows `CrashLoopBackOff`, and its log says `exec format error` | The image was built for another CPU than your nodes have. | [Build it again](helm.md#your-own-images) with your nodes' platform, and under a new tag. |
 | `helm` times out, and the forecasting service's pod and its volume claim stay `Pending` | The cluster has no default storage class. | `kubectl get storageclass` lists the classes. Set `forecaster.statistical.persistence.storageClass` and run the same `helm upgrade --install` again. |
 | The operator pod stays unready; its log says `Waiting for the Kubernetes API before starting` (or the forecasting service cannot connect to it) | The API server's address changed (a rebuilt or readdressed control plane) and `networkPolicy.kubeAPI.cidrs` still allows only the old one. Nothing is scaled meanwhile. | Compare the list with `kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes` and upgrade the release with the current addresses. On Cilium use `networkPolicy.kubeAPI.cilium: true`, which follows the API server ([helm.md](helm.md)). |
 | `Ready=False`, `CrossNamespaceTarget` | `targetDeployment.namespace` differs from the autoscaler's namespace. | Create the autoscaler in the Deployment's namespace. |
@@ -1033,7 +1034,7 @@ several of the causes below by itself, and says which it is.
 ## 16. Limitations
 
 The most important ones: during a metrics outage the replica count is held, so load changes are not followed; only
-known scalers are detected; only one request-rate series per workload is used (no CPU or memory); the operator decides once a
+known scalers are detected; only one request-rate series per workload is used (in Active mode no CPU or memory); the operator decides once a
 minute; cloud request signing for the metrics store is not supported; the forecast knows a daily pattern only, and the older engine needs a model for
 each autoscaler and a heavy image; there is a single forecasting replica on a ReadWriteOnce volume; the operator's
 scale-down timers live in memory; and some CRD fields are accepted but ignored. The full, ordered list: [limitations.md](limitations.md).

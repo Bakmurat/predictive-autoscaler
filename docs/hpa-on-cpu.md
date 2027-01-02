@@ -11,7 +11,8 @@ nothing: your HPA stays the only one that sets the count.
 > **Status:** a preview in a research prototype, tested only in test environments with generated load. Start on a test cluster.
 
 The files and commands here are for the chart `kube-prometheus-stack` in the namespace `monitoring`. For another store, take its
-address and its ports [from here](getting-started.md#3-install-the-chart). Replace everywhere:
+address and its ports [from here](getting-started.md#3-install-the-chart), and [from here](helm.md#monitoring) what to write in place of
+`metrics`, so that it reads the operator. Replace everywhere:
 
 | Here | Yours |
 |---|---|
@@ -47,9 +48,15 @@ address and its ports [from here](getting-started.md#3-install-the-chart). Repla
 
 **Is the operator installed already?** It has to be 0.1.0 or newer. Do not use the file and the command below: they would take the place of
 your own values, and with `scaleWrite: false` the operator could no longer scale for its autoscalers in Active mode. Keep your
-`my-values.yaml`, and look for two things in it. Your Prometheus has to read the operator: compare `metrics` and `networkPolicy.metricsFrom`
-with those below. And `operator.watchNamespaces`, if you have set it, has to name the namespace of your Deployment. Then go on with section
-3. The new autoscaler is in Recommend mode and changes no count, whatever the operator may do.
+`my-values.yaml`, and look for three things in it:
+
+- Your Prometheus has to read the operator. Compare `metrics` and `networkPolicy.metricsFrom` with those below.
+- `operator.watchNamespaces`, if you have set it, has to name the namespace of your Deployment.
+- Are there eight autoscalers already, or as many as your own `maxAutoscalers` says? Then [raise it](helm.md#how-many-autoscalers) first.
+  Otherwise one that scales can lose its forecast to the new one.
+
+**Did you have to change something? Then apply it:** the last command of [step 7 there](upgrading.md#every-upgrade), with the version that
+you have. Then go on with section 3. The new autoscaler is in Recommend mode and changes no count, whatever the operator may do.
 
 **For a new installation**, `my-values.yaml`:
 
@@ -190,12 +197,14 @@ kubectl --kubeconfig <file> --context <context> get --raw \
 ```
 
 After a minute or two the answer of the second command has the number under Calculated as its `value`. Does it say `NotFound`, or is the
-list of `items` empty? Ask your Prometheus for `up{job="pa-predictive-autoscaler-operator-metrics"}`. It must be 1. Without an answer the
-`<release>` in `my-values.yaml` is wrong, and with a 0 its `metricsFrom`. Is it 1? Then compare the namespace and the name in the address
-with those of your autoscaler.
+list of `items` empty? Ask your Prometheus for `up{job="pa-predictive-autoscaler-operator-metrics"}` (for a release called `pa`). It must
+be 1. Without an answer the `<release>` in `my-values.yaml` is wrong, or nobody has applied the file. With a 0 its `metricsFrom` is wrong.
+Is it 1? Then compare the namespace and the name in the address with those of your autoscaler.
 
 Then write this into the file or the chart that your HPA comes from, under `spec.metrics` and below the CPU, and apply it as always. Change
-nothing else. (An edit in the cluster alone is gone with your next deployment, and nothing says so.)
+nothing else. (An edit in the cluster alone is gone with your next deployment, and nothing says so.) Has your file
+`apiVersion: autoscaling/v1`? Then it has no `spec.metrics`. Write `autoscaling/v2`, and both metrics
+[as in this example](predictive-scaling.md#keep-it-and-give-it-the-forecast): with the new one alone your HPA would not go by CPU any more.
 
 ```yaml
 - type: External
@@ -206,8 +215,10 @@ nothing else. (An edit in the cluster alone is gone with your next deployment, a
     target: {type: AverageValue, averageValue: "1"}
 ```
 
-**With KEDA** it is one more trigger of your ScaledObject: [the second one in this example](predictive-scaling.md#keep-it-and-give-it-the-forecast).
-Write a `minReplicaCount` of at least 1, for without it KEDA may go to 0 pods, and no `idleReplicaCount`.
+**With KEDA**, ask your Prometheus for the number first: `predictive_autoscaler_calculated_replicas{namespace="shop",autoscaler="web-pa"}`.
+Is there no answer? Then look at `up`, as above: with a trigger that finds no number your HPA would remove no pods. Is it there? Then it is
+one more trigger of your ScaledObject: [the second one in this example](predictive-scaling.md#keep-it-and-give-it-the-forecast). Write a
+`minReplicaCount` of at least 1, for without it KEDA may go to 0 pods, and no `idleReplicaCount`.
 
 **Then look at your HPA:**
 

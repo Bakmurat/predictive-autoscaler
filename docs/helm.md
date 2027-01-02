@@ -691,6 +691,17 @@ metrics:
 Then look in Prometheus: `up{job="pa-predictive-autoscaler-operator-metrics"}` is 1 (for a release named `pa`), and the
 page with the rules lists the group `predictive-autoscaler`.
 
+**You have neither of the two operators**, but the chart `prometheus`, for example? Then leave `metrics` out, for the cluster does not know
+these kinds of objects. That chart reads every pod that asks for it with two annotations:
+
+```yaml
+operator:
+  podAnnotations: {prometheus.io/scrape: "true", prometheus.io/port: "8080"}
+```
+
+Your Prometheus must be allowed to ask, too (`networkPolicy.metricsFrom`, [above](#network-policies)). Then
+`up{job="kubernetes-pods",namespace="predictive-autoscaler"}` is 1. The chart's alerts are not there then: they need one of the operators.
+
 The operator exports every autoscaler's conditions as `predictive_autoscaler_condition{namespace, autoscaler, type,
 status}`: 1 for the current status (`True`, `False` or `Unknown`), 0 for the other two, in the style of
 kube-state-metrics. `predictive_autoscaler_forecasting_enabled{namespace, autoscaler}` is 1 unless
