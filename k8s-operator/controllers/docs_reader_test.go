@@ -49,9 +49,13 @@ func (r *reader) write(t *testing.T, name, text string) {
 	}
 }
 
-// try runs a command as it stands but for the placeholders, and returns what it printed.
+// released is the chart as the guides install it. The tests take the one of the checkout: it is under test, and nothing here asks the internet.
+var released = regexp.MustCompile(`oci://\S+/charts/predictive-autoscaler --version \S+`)
+
+// try runs a command as it stands but for the chart and the placeholders, and returns what it printed.
 func (r *reader) try(command string) (string, error) {
-	cmd := exec.Command("sh", "-c", strings.NewReplacer("<file>", r.kubeconfig, "<context>", r.context).Replace(command))
+	command = released.ReplaceAllString(command, "<chart>")
+	cmd := exec.Command("sh", "-c", strings.NewReplacer("<file>", r.kubeconfig, "<context>", r.context, "<chart>", "charts/predictive-autoscaler").Replace(command))
 	cmd.Dir = r.dir
 	cmd.Env = []string{"PATH=" + os.Getenv("KUBEBUILDER_ASSETS") + ":" + os.Getenv("PATH"), "HOME=" + r.dir}
 	out, err := cmd.CombinedOutput()

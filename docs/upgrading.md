@@ -4,6 +4,9 @@ The commands are for a release called `pa` in the namespace `predictive-autoscal
 `pa-predictive-autoscaler-operator` and so on. If the name of your release contains `predictive-autoscaler`, they are called
 `<release>-operator`, without the second one. `helm list -A` shows the name.
 
+`<chart>` stands for the chart and its version, for example `oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0`. If you
+[build the images yourself](helm.md#your-own-images), it is `charts/predictive-autoscaler` in the checkout that they come from.
+
 ## Every upgrade
 
 The steps are always the same:
@@ -20,10 +23,11 @@ The steps are always the same:
    Is the file with your values lost? `helm --kubeconfig <file> --kube-context <context> get values pa -n predictive-autoscaler -o yaml`
    prints them.
 2. **Look for what was changed by hand.** The upgrade writes your values over everything that somebody changed with `kubectl edit` or
-   `kubectl scale`, and nothing warns you. Run this in the checkout that you installed from:
+   `kubectl scale`, and nothing warns you. Run this with the `<chart>` that you have now (`helm list -A`
+   shows its version, too):
 
    ```sh
-   helm template pa charts/predictive-autoscaler -n predictive-autoscaler -f my-values.yaml \
+   helm template pa <chart> -n predictive-autoscaler -f my-values.yaml \
      | kubectl --kubeconfig <file> --context <context> diff -f -
    ```
 
@@ -38,40 +42,32 @@ The steps are always the same:
 
    **[This table](#what-your-version-needs) says what you have to do, and when.** The sections after it say what else is different, the
    newest change first. Read them down to the one of your revision.
-4. **Build the new checkout's images under a new tag**, and push them. The commit is a good tag. An image that was built
-   again under the tag you already run is not used: its pod is not replaced, and the old version goes on.
-
-   ```sh
-   TAG=$(git rev-parse --short=12 HEAD)
-   docker build -t <registry>/predictive-autoscaler-operator:$TAG k8s-operator
-   docker build -f ml-engine/Dockerfile.statistical --build-arg SOURCE_TREE=$(git rev-parse HEAD) \
-     -t <registry>/predictive-autoscaler-forecaster-statistical:$TAG ml-engine
-   docker push <registry>/predictive-autoscaler-operator:$TAG
-   docker push <registry>/predictive-autoscaler-forecaster-statistical:$TAG
-   echo $TAG
-   ```
-
-   The older engine has [another image](legacy-engine.md#1-build-its-image) in place of the second one.
-5. **Write the new tag** into `my-values.yaml`, for the two images that you built, and what the table says.
+4. **Look for `images:` in `my-values.yaml`.** A released chart names its images itself, and what stands there wins.
+   - **You built the images until now, and want the released ones:** take `repository`, `tag` and `digest` out. With them the old images go on
+     under the new chart. Keep `pullSecrets` if another image needs them.
+   - **You go on building them:** [build them](helm.md#your-own-images) from the new checkout, push them under a new tag, and write that
+     tag there. The commit is a good tag. An image that was built again under the tag you already run is not used: its pod is not
+     replaced, and the old version goes on.
+5. **Write into `my-values.yaml`** what the table says.
 6. **Try the upgrade.** This changes nothing, and prints only what is wrong, such as a value that the new chart refuses:
 
    ```sh
-   helm --kubeconfig <file> --kube-context <context> upgrade pa charts/predictive-autoscaler \
+   helm --kubeconfig <file> --kube-context <context> upgrade pa <chart> \
      -n predictive-autoscaler -f my-values.yaml --dry-run=server > /dev/null
    ```
 7. **Apply the CRD, then upgrade the release.** Helm never upgrades a CRD, and the new operator waits, unready, for the
    revision it needs. The operator that still runs goes on with the new CRD, so there is time for what the table wants between the two.
 
    ```sh
-   kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f charts/predictive-autoscaler/crds/
-   helm --kubeconfig <file> --kube-context <context> upgrade pa charts/predictive-autoscaler \
+   helm show crds <chart> | kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f -
+   helm --kubeconfig <file> --kube-context <context> upgrade pa <chart> \
      -n predictive-autoscaler -f my-values.yaml --wait --timeout 6m
    ```
 
    This takes less than a minute when the images are there. No decision is left out for longer than that, and the forecasting service
    is away for about twenty seconds.
 8. **Check that the pods were replaced.** The operator and the forecasting service must be Ready, and their images must
-   end in the new tag:
+   end in the new version, or in your new tag:
 
    ```sh
    kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler get pods \
@@ -100,7 +96,7 @@ release is upgraded once. Nothing that is not listed here has to be done.
 
 ## Going back
 
-You need what you kept in step 1, and the checkout and the images of before. **The CRD stays as it is.** Never apply an older one: it
+You need what you kept in step 1, and the `<chart>` of before. **The CRD stays as it is.** Never apply an older one: it
 drops every field that it does not know from the autoscalers that are stored, and applying the new CRD again does not bring them back.
 
 1. **First the autoscalers.** An older operator does not know the newer fields. In every autoscaler, in one change, and in the file that it
@@ -129,10 +125,10 @@ drops every field that it does not know from the autoscalers that are stored, an
    ```sh
    kubectl --kubeconfig <file> --context <context> -n predictive-autoscaler delete deployment pa-predictive-autoscaler-forecaster
    ```
-4. **Then the release**, in the checkout of the older version:
+4. **Then the release**, with the `<chart>` of the older version:
 
    ```sh
-   helm --kubeconfig <file> --kube-context <context> upgrade pa charts/predictive-autoscaler \
+   helm --kubeconfig <file> --kube-context <context> upgrade pa <chart> \
      -n predictive-autoscaler -f my-values-before.yaml --wait --timeout 6m
    ```
 

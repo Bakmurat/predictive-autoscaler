@@ -109,7 +109,5 @@ production-ready. Known limits, most important first:
     40 % of the time, and they do not detect a mild sustained undercoverage. The calibration itself is not validated for
     workloads that idle at or near zero (user guide, section 11: coverage about 80 % instead of 90 % at low discrete
     load in the acceptance simulations).
-15. **No published images, chart or releases yet:** the chart is installed from the source tree (helm.md); images are
-    built from source (getting-started.md).
 
 The plan to address these is tracked by the maintainers; items 1–2 come first.

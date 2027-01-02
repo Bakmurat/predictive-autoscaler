@@ -99,16 +99,14 @@ forecast quality. Details: [quickstart/README.md](../quickstart/README.md).
 
 Requirements: Kubernetes 1.33–1.35 (tested; the chart admits any version from 1.33, later ones are untested), Helm, a
 default storage class (ReadWriteOnce), and a Prometheus-compatible query API holding your workload's request counter.
-Istio is needed only for the `istio` metric preset; KEDA is optional. There are no published release images yet: build
-them from source ([getting-started.md](getting-started.md#2-build-the-images)), which also gives you the `<tag>` below.
+Istio is needed only for the `istio` metric preset; KEDA is optional. The chart and its images are released together
+([the list of releases](https://github.com/Bakmurat/predictive-autoscaler/releases)); you can also run
+[images of your own](helm.md#your-own-images).
 Always pass an explicit kubeconfig and context, and start on a test cluster.
 
 The values you must set:
 
 ```yaml
-images:
-  operator: {repository: <registry>/predictive-autoscaler-operator, tag: "<tag>"}
-  statisticalForecaster: {repository: <registry>/predictive-autoscaler-forecaster-statistical, tag: "<tag>"}
 prometheus:
   url: http://prometheus-server.monitoring.svc:80          # your query API: its Service and port
                                                             # (kube-prometheus-stack: ...-prometheus, port 9090)
@@ -118,7 +116,8 @@ networkPolicy:
 ```
 
 ```sh
-helm --kubeconfig <file> --kube-context <context> upgrade --install pa charts/predictive-autoscaler \
+helm --kubeconfig <file> --kube-context <context> upgrade --install pa \
+  oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version 0.1.0 \
   -n predictive-autoscaler --create-namespace -f my-values.yaml --wait --timeout 6m
 ```
 
@@ -907,9 +906,6 @@ tag, for with the old one no pod is replaced. Helm never upgrades a CRD. Before 
 one, apply it:
 
 ```sh
-kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts \
-  -f charts/predictive-autoscaler/crds/
-# from a release, without a checkout:
 helm show crds oci://ghcr.io/bakmurat/charts/predictive-autoscaler --version X.Y.Z | \
   kubectl --kubeconfig <file> --context <context> apply --server-side --force-conflicts -f -
 ```
@@ -952,14 +948,20 @@ autoscalers), and `activate` one autoscaler at a time. Full procedure: [upgradin
 
 ## 14. Uninstalling safely
 
-1. Switch every autoscaler to `mode: Recommend` (or delete them). Their Deployments keep their replica counts.
-2. `helm uninstall pa -n predictive-autoscaler` with an explicit kubeconfig and context.
-3. What stays on purpose: the CRD and every PredictiveAutoscaler. The forecasting service's chart-created claim stays
+1. **First an HPA or KEDA that reads [the operator's number](predictive-scaling.md#8-when-you-have-an-hpa-or-keda), if you
+   have one.** Take the number out of the `metrics` of your HPA. With KEDA, take the trigger out of the ScaledObject: KEDA
+   writes the HPA itself. If only `cpu` and `memory` triggers are left there, take its `fallback` out in the same edit, for
+   KEDA refuses it then. Go on when `kubectl describe hpa` lists only the metrics that are left, each with a value. Left in
+   place, a number that is gone keeps the HPA from removing pods, or keeps KEDA on its `fallback`.
+2. Switch every autoscaler to `mode: Recommend` (or delete them). With its next decision the operator stops changing replica
+   counts.
+3. `helm uninstall pa -n predictive-autoscaler` with an explicit kubeconfig and context.
+4. What stays on purpose: the CRD and every PredictiveAutoscaler. The forecasting service's chart-created claim stays
    only with `forecaster.statistical.persistence.retain: true` (the default; the older engine's models have
    `forecaster.persistence.retain`). With `false` it is deleted with the release, and a claim you brought with
    `existingClaim` is never the chart's to delete. Delete your autoscaler objects when you no longer need them, and a
    retained claim only if you mean to lose the journal, or the older engine's models.
-4. **Do not delete the CRD as routine.** Deleting it deletes every PredictiveAutoscaler in the cluster.
+5. **Do not delete the CRD as routine.** Deleting it deletes every PredictiveAutoscaler in the cluster.
 
 With Argo CD the CRD (and, with `retain: true`, the claim) are also protected from pruning ([helm.md](helm.md#argo-cd)).
 
@@ -1026,8 +1028,7 @@ The most important ones: during a metrics outage the replica count is held, so l
 known scalers are detected; only one request-rate series per workload is used (no CPU or memory); the operator decides once a
 minute; cloud request signing for the metrics store is not supported; the forecast knows a daily pattern only, and the older engine needs a model for
 each autoscaler and a heavy image; there is a single forecasting replica on a ReadWriteOnce volume; the operator's
-scale-down timers live in memory; some CRD fields are accepted but ignored; and there are no published releases
-yet. The full, ordered list: [limitations.md](limitations.md).
+scale-down timers live in memory; and some CRD fields are accepted but ignored. The full, ordered list: [limitations.md](limitations.md).
 
 ## 17. Glossary
 
